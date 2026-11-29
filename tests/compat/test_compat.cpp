@@ -41,7 +41,8 @@ extern "C" {
 /*  Helpers                                                            */
 /* ------------------------------------------------------------------ */
 
-static std::string read_file(const std::string &path) {
+static std::string read_file(const std::string &path)
+{
     std::ifstream f(path);
     if (!f.is_open()) {
         /* Try with COMPAT_SAMPLES_DIR prefix */
@@ -54,47 +55,56 @@ static std::string read_file(const std::string &path) {
     return ss.str();
 }
 
-static int count_directives(const htaccess_directive_t *head) {
+static int count_directives(const htaccess_directive_t *head)
+{
     int n = 0;
     for (const htaccess_directive_t *d = head; d; d = d->next)
         ++n;
     return n;
 }
 
-static bool has_directive_type(const htaccess_directive_t *head,
-                               directive_type_t type) {
+static bool has_directive_type(const htaccess_directive_t *head, directive_type_t type)
+{
     for (const htaccess_directive_t *d = head; d; d = d->next)
-        if (d->type == type) return true;
+        if (d->type == type)
+            return true;
     return false;
 }
 
-static const htaccess_directive_t *find_directive(
-    const htaccess_directive_t *head, directive_type_t type) {
+static const htaccess_directive_t *find_directive(const htaccess_directive_t *head,
+                                                  directive_type_t type)
+{
     for (const htaccess_directive_t *d = head; d; d = d->next)
-        if (d->type == type) return d;
+        if (d->type == type)
+            return d;
     return nullptr;
 }
 
 /* Count non-comment, non-blank lines in raw text */
-static int count_meaningful_lines(const std::string &text) {
+static int count_meaningful_lines(const std::string &text)
+{
     std::istringstream iss(text);
     std::string line;
     int n = 0;
     while (std::getline(iss, line)) {
         /* Trim leading whitespace */
         size_t start = line.find_first_not_of(" \t");
-        if (start == std::string::npos) continue;
+        if (start == std::string::npos)
+            continue;
         std::string trimmed = line.substr(start);
-        if (trimmed.empty() || trimmed[0] == '#') continue;
+        if (trimmed.empty() || trimmed[0] == '#')
+            continue;
         /* </FilesMatch> closing tags are not separate directives */
-        if (trimmed.find("</FilesMatch>") != std::string::npos) continue;
+        if (trimmed.find("</FilesMatch>") != std::string::npos)
+            continue;
         n++;
     }
     return n;
 }
 
 /* Count directives recursively (including children of FilesMatch) */
-static int count_directives_recursive(const htaccess_directive_t *head) {
+static int count_directives_recursive(const htaccess_directive_t *head)
+{
     int n = 0;
     for (const htaccess_directive_t *d = head; d; d = d->next) {
         n++;
@@ -109,8 +119,9 @@ static int count_directives_recursive(const htaccess_directive_t *head) {
 /* ------------------------------------------------------------------ */
 
 class CompatTest : public ::testing::Test {
-protected:
-    void SetUp() override {
+  protected:
+    void SetUp() override
+    {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
@@ -126,63 +137,56 @@ struct ParseSample {
     int expected_directive_count; /* total including nested */
 };
 
-class ParseCompletenessTest
-    : public CompatTest,
-      public ::testing::WithParamInterface<ParseSample> {};
+class ParseCompletenessTest : public CompatTest,
+                              public ::testing::WithParamInterface<ParseSample> {};
 
-TEST_P(ParseCompletenessTest, AllDirectivesParsed) {
+TEST_P(ParseCompletenessTest, AllDirectivesParsed)
+{
     auto &p = GetParam();
     std::string content = read_file(p.filename);
-    htaccess_directive_t *head = htaccess_parse(
-        content.c_str(), content.size(), p.filename.c_str());
+    htaccess_directive_t *head =
+        htaccess_parse(content.c_str(), content.size(), p.filename.c_str());
     ASSERT_NE(head, nullptr) << "Parse returned NULL for " << p.filename;
 
     int actual = count_directives_recursive(head);
-    EXPECT_EQ(actual, p.expected_directive_count)
-        << "Directive count mismatch for " << p.filename;
+    EXPECT_EQ(actual, p.expected_directive_count) << "Directive count mismatch for " << p.filename;
 
     htaccess_directives_free(head);
 }
 
-INSTANTIATE_TEST_SUITE_P(Samples, ParseCompletenessTest,
-    ::testing::Values(
-        ParseSample{"header_ops.htaccess",        6},
-        ParseSample{"php_config.htaccess",         6},
-        ParseSample{"access_control.htaccess",     4},
-        ParseSample{"redirect_rules.htaccess",     3},
-        ParseSample{"error_docs.htaccess",         3},
-        ParseSample{"files_match.htaccess",        4},  /* 2 FilesMatch + 2 nested */
-        ParseSample{"expires.htaccess",            5},
-        ParseSample{"env_vars.htaccess",           4},
-        ParseSample{"brute_force.htaccess",        4},
-        ParseSample{"combined_wordpress.htaccess", 16},
-        ParseSample{"combined_security.htaccess",  20}
-    ));
+INSTANTIATE_TEST_SUITE_P(
+    Samples, ParseCompletenessTest,
+    ::testing::Values(ParseSample{"header_ops.htaccess", 6}, ParseSample{"php_config.htaccess", 6},
+                      ParseSample{"access_control.htaccess", 4},
+                      ParseSample{"redirect_rules.htaccess", 3},
+                      ParseSample{"error_docs.htaccess", 3},
+                      ParseSample{"files_match.htaccess", 4}, /* 2 FilesMatch + 2 nested */
+                      ParseSample{"expires.htaccess", 5}, ParseSample{"env_vars.htaccess", 4},
+                      ParseSample{"brute_force.htaccess", 4},
+                      ParseSample{"combined_wordpress.htaccess", 16},
+                      ParseSample{"combined_security.htaccess", 20}));
 
 /* ================================================================== */
 /*  2. Round-trip fidelity — parse → print → re-parse                 */
 /* ================================================================== */
 
-class RoundTripTest
-    : public CompatTest,
-      public ::testing::WithParamInterface<std::string> {};
+class RoundTripTest : public CompatTest, public ::testing::WithParamInterface<std::string> {};
 
-TEST_P(RoundTripTest, ParsePrintReparse) {
+TEST_P(RoundTripTest, ParsePrintReparse)
+{
     std::string content = read_file(GetParam());
-    htaccess_directive_t *first = htaccess_parse(
-        content.c_str(), content.size(), GetParam().c_str());
+    htaccess_directive_t *first =
+        htaccess_parse(content.c_str(), content.size(), GetParam().c_str());
     ASSERT_NE(first, nullptr);
 
     char *printed = htaccess_print(first);
     ASSERT_NE(printed, nullptr);
 
-    htaccess_directive_t *second = htaccess_parse(
-        printed, strlen(printed), "round-trip");
+    htaccess_directive_t *second = htaccess_parse(printed, strlen(printed), "round-trip");
     ASSERT_NE(second, nullptr);
 
     /* Compare directive counts */
-    EXPECT_EQ(count_directives_recursive(first),
-              count_directives_recursive(second));
+    EXPECT_EQ(count_directives_recursive(first), count_directives_recursive(second));
 
     /* Compare directive types in order */
     const htaccess_directive_t *a = first;
@@ -201,19 +205,12 @@ TEST_P(RoundTripTest, ParsePrintReparse) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Samples, RoundTripTest,
-    ::testing::Values(
-        "header_ops.htaccess",
-        "php_config.htaccess",
-        "access_control.htaccess",
-        "redirect_rules.htaccess",
-        "error_docs.htaccess",
-        "files_match.htaccess",
-        "expires.htaccess",
-        "env_vars.htaccess",
-        "brute_force.htaccess",
-        "combined_wordpress.htaccess",
-        "combined_security.htaccess"
-    ));
+                         ::testing::Values("header_ops.htaccess", "php_config.htaccess",
+                                           "access_control.htaccess", "redirect_rules.htaccess",
+                                           "error_docs.htaccess", "files_match.htaccess",
+                                           "expires.htaccess", "env_vars.htaccess",
+                                           "brute_force.htaccess", "combined_wordpress.htaccess",
+                                           "combined_security.htaccess"));
 
 /* ================================================================== */
 /*  3. Execution correctness — Apache-compatible behaviour             */
@@ -221,10 +218,11 @@ INSTANTIATE_TEST_SUITE_P(Samples, RoundTripTest,
 
 /* --- 3a. Header operations match Apache semantics --- */
 
-TEST_F(CompatTest, HeaderOps_SetReplacesValue) {
+TEST_F(CompatTest, HeaderOps_SetReplacesValue)
+{
     std::string content = read_file("header_ops.htaccess");
-    htaccess_directive_t *head = htaccess_parse(
-        content.c_str(), content.size(), "header_ops.htaccess");
+    htaccess_directive_t *head =
+        htaccess_parse(content.c_str(), content.size(), "header_ops.htaccess");
     ASSERT_NE(head, nullptr);
 
     lsi_session_t *s = session_.handle();
@@ -233,14 +231,29 @@ TEST_F(CompatTest, HeaderOps_SetReplacesValue) {
 
     for (const htaccess_directive_t *d = head; d; d = d->next) {
         switch (d->type) {
-        case DIR_HEADER_SET:    exec_header(s, d); break;
-        case DIR_HEADER_UNSET:  exec_header(s, d); break;
-        case DIR_HEADER_APPEND: exec_header(s, d); break;
-        case DIR_HEADER_MERGE:  exec_header(s, d); break;
-        case DIR_HEADER_ADD:    exec_header(s, d); break;
-        case DIR_REQUEST_HEADER_SET:   exec_request_header(s, d); break;
-        case DIR_REQUEST_HEADER_UNSET: exec_request_header(s, d); break;
-        default: break;
+        case DIR_HEADER_SET:
+            exec_header(s, d);
+            break;
+        case DIR_HEADER_UNSET:
+            exec_header(s, d);
+            break;
+        case DIR_HEADER_APPEND:
+            exec_header(s, d);
+            break;
+        case DIR_HEADER_MERGE:
+            exec_header(s, d);
+            break;
+        case DIR_HEADER_ADD:
+            exec_header(s, d);
+            break;
+        case DIR_REQUEST_HEADER_SET:
+            exec_request_header(s, d);
+            break;
+        case DIR_REQUEST_HEADER_UNSET:
+            exec_request_header(s, d);
+            break;
+        default:
+            break;
         }
     }
 
@@ -263,10 +276,11 @@ TEST_F(CompatTest, HeaderOps_SetReplacesValue) {
 
 /* --- 3b. Access control: Deny,Allow with CIDR --- */
 
-TEST_F(CompatTest, ACL_DenyAllowFromCIDR) {
+TEST_F(CompatTest, ACL_DenyAllowFromCIDR)
+{
     std::string content = read_file("access_control.htaccess");
-    htaccess_directive_t *head = htaccess_parse(
-        content.c_str(), content.size(), "access_control.htaccess");
+    htaccess_directive_t *head =
+        htaccess_parse(content.c_str(), content.size(), "access_control.htaccess");
     ASSERT_NE(head, nullptr);
 
     lsi_session_t *s = session_.handle();
@@ -297,10 +311,11 @@ TEST_F(CompatTest, ACL_DenyAllowFromCIDR) {
 
 /* --- 3c. Redirect: status codes and default 302 --- */
 
-TEST_F(CompatTest, Redirect_StatusCodesAndDefault302) {
+TEST_F(CompatTest, Redirect_StatusCodesAndDefault302)
+{
     std::string content = read_file("redirect_rules.htaccess");
-    htaccess_directive_t *head = htaccess_parse(
-        content.c_str(), content.size(), "redirect_rules.htaccess");
+    htaccess_directive_t *head =
+        htaccess_parse(content.c_str(), content.size(), "redirect_rules.htaccess");
     ASSERT_NE(head, nullptr);
 
     /* First directive: Redirect 301 /old-page /new-page */
@@ -333,10 +348,11 @@ TEST_F(CompatTest, Redirect_StatusCodesAndDefault302) {
 
 /* --- 3d. RedirectMatch with backreferences --- */
 
-TEST_F(CompatTest, RedirectMatch_Backreferences) {
+TEST_F(CompatTest, RedirectMatch_Backreferences)
+{
     std::string content = read_file("redirect_rules.htaccess");
-    htaccess_directive_t *head = htaccess_parse(
-        content.c_str(), content.size(), "redirect_rules.htaccess");
+    htaccess_directive_t *head =
+        htaccess_parse(content.c_str(), content.size(), "redirect_rules.htaccess");
     ASSERT_NE(head, nullptr);
 
     const htaccess_directive_t *rm = find_directive(head, DIR_REDIRECT_MATCH);
@@ -355,20 +371,30 @@ TEST_F(CompatTest, RedirectMatch_Backreferences) {
 
 /* --- 3e. PHP config: values and admin override protection --- */
 
-TEST_F(CompatTest, PHPConfig_ValuesAndAdminProtection) {
+TEST_F(CompatTest, PHPConfig_ValuesAndAdminProtection)
+{
     std::string content = read_file("php_config.htaccess");
-    htaccess_directive_t *head = htaccess_parse(
-        content.c_str(), content.size(), "php_config.htaccess");
+    htaccess_directive_t *head =
+        htaccess_parse(content.c_str(), content.size(), "php_config.htaccess");
     ASSERT_NE(head, nullptr);
 
     lsi_session_t *s = session_.handle();
     for (const htaccess_directive_t *d = head; d; d = d->next) {
         switch (d->type) {
-        case DIR_PHP_VALUE:       exec_php_value(s, d); break;
-        case DIR_PHP_FLAG:        exec_php_flag(s, d); break;
-        case DIR_PHP_ADMIN_VALUE: exec_php_admin_value(s, d); break;
-        case DIR_PHP_ADMIN_FLAG:  exec_php_admin_flag(s, d); break;
-        default: break;
+        case DIR_PHP_VALUE:
+            exec_php_value(s, d);
+            break;
+        case DIR_PHP_FLAG:
+            exec_php_flag(s, d);
+            break;
+        case DIR_PHP_ADMIN_VALUE:
+            exec_php_admin_value(s, d);
+            break;
+        case DIR_PHP_ADMIN_FLAG:
+            exec_php_admin_flag(s, d);
+            break;
+        default:
+            break;
         }
     }
 
@@ -388,16 +414,18 @@ TEST_F(CompatTest, PHPConfig_ValuesAndAdminProtection) {
 
 /* --- 3f. ErrorDocument: local path, text message, external URL --- */
 
-TEST_F(CompatTest, ErrorDocument_ThreeModes) {
+TEST_F(CompatTest, ErrorDocument_ThreeModes)
+{
     std::string content = read_file("error_docs.htaccess");
-    htaccess_directive_t *head = htaccess_parse(
-        content.c_str(), content.size(), "error_docs.htaccess");
+    htaccess_directive_t *head =
+        htaccess_parse(content.c_str(), content.size(), "error_docs.htaccess");
     ASSERT_NE(head, nullptr);
 
     /* Should have 3 ErrorDocument directives */
     int count = 0;
     for (const htaccess_directive_t *d = head; d; d = d->next) {
-        if (d->type == DIR_ERROR_DOCUMENT) count++;
+        if (d->type == DIR_ERROR_DOCUMENT)
+            count++;
     }
     EXPECT_EQ(count, 3);
 
@@ -431,10 +459,11 @@ TEST_F(CompatTest, ErrorDocument_ThreeModes) {
 
 /* --- 3g. Expires: Cache-Control and Expires headers --- */
 
-TEST_F(CompatTest, Expires_CacheControlHeaders) {
+TEST_F(CompatTest, Expires_CacheControlHeaders)
+{
     std::string content = read_file("expires.htaccess");
-    htaccess_directive_t *head = htaccess_parse(
-        content.c_str(), content.size(), "expires.htaccess");
+    htaccess_directive_t *head =
+        htaccess_parse(content.c_str(), content.size(), "expires.htaccess");
     ASSERT_NE(head, nullptr);
 
     /* Verify ExpiresActive On is parsed */
@@ -443,7 +472,8 @@ TEST_F(CompatTest, Expires_CacheControlHeaders) {
     /* Verify ExpiresByType directives exist */
     int eby_count = 0;
     for (const htaccess_directive_t *d = head; d; d = d->next)
-        if (d->type == DIR_EXPIRES_BY_TYPE) eby_count++;
+        if (d->type == DIR_EXPIRES_BY_TYPE)
+            eby_count++;
     EXPECT_EQ(eby_count, 4);
 
     /* Execute on a session with image/jpeg content type */
@@ -461,10 +491,11 @@ TEST_F(CompatTest, Expires_CacheControlHeaders) {
 
 /* --- 3h. Environment variables: SetEnv, SetEnvIf, BrowserMatch --- */
 
-TEST_F(CompatTest, EnvVars_ConditionalSetting) {
+TEST_F(CompatTest, EnvVars_ConditionalSetting)
+{
     std::string content = read_file("env_vars.htaccess");
-    htaccess_directive_t *head = htaccess_parse(
-        content.c_str(), content.size(), "env_vars.htaccess");
+    htaccess_directive_t *head =
+        htaccess_parse(content.c_str(), content.size(), "env_vars.htaccess");
     ASSERT_NE(head, nullptr);
 
     lsi_session_t *s = session_.handle();
@@ -474,10 +505,17 @@ TEST_F(CompatTest, EnvVars_ConditionalSetting) {
 
     for (const htaccess_directive_t *d = head; d; d = d->next) {
         switch (d->type) {
-        case DIR_SETENV:       exec_setenv(s, d); break;
-        case DIR_SETENVIF:     exec_setenvif(s, d); break;
-        case DIR_BROWSER_MATCH: exec_browser_match(s, d); break;
-        default: break;
+        case DIR_SETENV:
+            exec_setenv(s, d);
+            break;
+        case DIR_SETENVIF:
+            exec_setenvif(s, d);
+            break;
+        case DIR_BROWSER_MATCH:
+            exec_browser_match(s, d);
+            break;
+        default:
+            break;
         }
     }
 
@@ -499,10 +537,11 @@ TEST_F(CompatTest, EnvVars_ConditionalSetting) {
 
 /* --- 3i. FilesMatch: conditional directive application --- */
 
-TEST_F(CompatTest, FilesMatch_ConditionalApplication) {
+TEST_F(CompatTest, FilesMatch_ConditionalApplication)
+{
     std::string content = read_file("files_match.htaccess");
-    htaccess_directive_t *head = htaccess_parse(
-        content.c_str(), content.size(), "files_match.htaccess");
+    htaccess_directive_t *head =
+        htaccess_parse(content.c_str(), content.size(), "files_match.htaccess");
     ASSERT_NE(head, nullptr);
 
     lsi_session_t *s = session_.handle();
@@ -540,10 +579,11 @@ TEST_F(CompatTest, FilesMatch_ConditionalApplication) {
 
 /* --- 3j. Combined WordPress .htaccess: full pipeline --- */
 
-TEST_F(CompatTest, CombinedWordPress_FullPipeline) {
+TEST_F(CompatTest, CombinedWordPress_FullPipeline)
+{
     std::string content = read_file("combined_wordpress.htaccess");
-    htaccess_directive_t *head = htaccess_parse(
-        content.c_str(), content.size(), "combined_wordpress.htaccess");
+    htaccess_directive_t *head =
+        htaccess_parse(content.c_str(), content.size(), "combined_wordpress.htaccess");
     ASSERT_NE(head, nullptr);
 
     lsi_session_t *s = session_.handle();
@@ -559,26 +599,32 @@ TEST_F(CompatTest, CombinedWordPress_FullPipeline) {
         case DIR_HEADER_APPEND:
         case DIR_HEADER_MERGE:
         case DIR_HEADER_ADD:
-            exec_header(s, d); break;
+            exec_header(s, d);
+            break;
         case DIR_REQUEST_HEADER_SET:
         case DIR_REQUEST_HEADER_UNSET:
-            exec_request_header(s, d); break;
+            exec_request_header(s, d);
+            break;
         case DIR_EXPIRES_ACTIVE:
         case DIR_EXPIRES_BY_TYPE:
             /* Handled below as a batch */ break;
         case DIR_FILES_MATCH:
-            exec_files_match(s, d, "page.php"); break;
+            exec_files_match(s, d, "page.php");
+            break;
         case DIR_ERROR_DOCUMENT:
             /* Don't execute — just verify it parsed */ break;
         case DIR_PHP_VALUE:
-            exec_php_value(s, d); break;
+            exec_php_value(s, d);
+            break;
         case DIR_PHP_FLAG:
-            exec_php_flag(s, d); break;
+            exec_php_flag(s, d);
+            break;
         case DIR_ORDER:
         case DIR_ALLOW_FROM:
         case DIR_DENY_FROM:
             /* ACL handled separately */ break;
-        default: break;
+        default:
+            break;
         }
     }
 
@@ -609,10 +655,11 @@ TEST_F(CompatTest, CombinedWordPress_FullPipeline) {
 
 /* --- 3k. Combined security .htaccess: ACL + headers + env + brute force --- */
 
-TEST_F(CompatTest, CombinedSecurity_InternalAccess) {
+TEST_F(CompatTest, CombinedSecurity_InternalAccess)
+{
     std::string content = read_file("combined_security.htaccess");
-    htaccess_directive_t *head = htaccess_parse(
-        content.c_str(), content.size(), "combined_security.htaccess");
+    htaccess_directive_t *head =
+        htaccess_parse(content.c_str(), content.size(), "combined_security.htaccess");
     ASSERT_NE(head, nullptr);
 
     lsi_session_t *s = session_.handle();
@@ -632,10 +679,11 @@ TEST_F(CompatTest, CombinedSecurity_InternalAccess) {
     htaccess_directives_free(head);
 }
 
-TEST_F(CompatTest, CombinedSecurity_HeadersApplied) {
+TEST_F(CompatTest, CombinedSecurity_HeadersApplied)
+{
     std::string content = read_file("combined_security.htaccess");
-    htaccess_directive_t *head = htaccess_parse(
-        content.c_str(), content.size(), "combined_security.htaccess");
+    htaccess_directive_t *head =
+        htaccess_parse(content.c_str(), content.size(), "combined_security.htaccess");
     ASSERT_NE(head, nullptr);
 
     lsi_session_t *s = session_.handle();
@@ -646,10 +694,13 @@ TEST_F(CompatTest, CombinedSecurity_HeadersApplied) {
         switch (d->type) {
         case DIR_HEADER_SET:
         case DIR_HEADER_UNSET:
-            exec_header(s, d); break;
+            exec_header(s, d);
+            break;
         case DIR_REQUEST_HEADER_UNSET:
-            exec_request_header(s, d); break;
-        default: break;
+            exec_request_header(s, d);
+            break;
+        default:
+            break;
         }
     }
 
@@ -666,13 +717,14 @@ TEST_F(CompatTest, CombinedSecurity_HeadersApplied) {
 
 /* --- 3l. Cache round-trip with real .htaccess content --- */
 
-TEST_F(CompatTest, Cache_RealContentRoundTrip) {
+TEST_F(CompatTest, Cache_RealContentRoundTrip)
+{
     int rc = htaccess_cache_init(16);
     ASSERT_EQ(rc, 0);
 
     std::string content = read_file("combined_wordpress.htaccess");
-    htaccess_directive_t *head = htaccess_parse(
-        content.c_str(), content.size(), "combined_wordpress.htaccess");
+    htaccess_directive_t *head =
+        htaccess_parse(content.c_str(), content.size(), "combined_wordpress.htaccess");
     ASSERT_NE(head, nullptr);
 
     /* Store in cache (ownership transferred) */

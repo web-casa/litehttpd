@@ -131,31 +131,46 @@ inline rc::Gen<directive_type_t> directiveTypeV6()
 }
 
 /**
- * Generate v7 directive types — LSCache bridge + rate limiting.
+ * Generate v7 directive types — LSCache bridge + rate limiting + BotChallenge.
  */
 inline rc::Gen<directive_type_t> directiveTypeV7()
 {
-    return rc::gen::element(DIR_CACHE_ENABLE, DIR_CACHE_DISABLE, DIR_CACHE_MAX_EXPIRE,
-                            DIR_CACHE_DEFAULT_EXPIRE, DIR_RATE_LIMIT,
-                            DIR_SEC_RULE_ENGINE, DIR_ESI_ENABLE,
-                            DIR_BOT_CHALLENGE, DIR_BOT_CHALLENGE_TTL,
-                            DIR_BOT_CHALLENGE_DIFFICULTY,
-                            DIR_BOT_CHALLENGE_EXEMPT,
-                            DIR_BOT_CHALLENGE_TRUSTED_PROXY,
-                            DIR_BOT_CHALLENGE_PAGE,
-                            DIR_BOT_CHALLENGE_IF);
+    return rc::gen::element(
+        DIR_CACHE_ENABLE, DIR_CACHE_DISABLE, DIR_CACHE_MAX_EXPIRE, DIR_CACHE_DEFAULT_EXPIRE,
+        DIR_RATE_LIMIT, DIR_SEC_RULE_ENGINE, DIR_ESI_ENABLE, DIR_BOT_CHALLENGE,
+        DIR_BOT_CHALLENGE_TTL, DIR_BOT_CHALLENGE_DIFFICULTY, DIR_BOT_CHALLENGE_EXEMPT,
+        DIR_BOT_CHALLENGE_TRUSTED_PROXY, DIR_BOT_CHALLENGE_PAGE, DIR_BOT_CHALLENGE_IF);
 }
 
 /**
- * Generate any of the 95 directive types.
- * NOTE: not all types have dedicated generators — unsupported types
- * fall back to DIR_HEADER_SET. See directiveOfType() for details.
+ * Generate v8 directive types — v2.6.0 native 5D challenge engine & ALTCHA.
+ */
+inline rc::Gen<directive_type_t> directiveTypeV8a()
+{
+    return rc::gen::element(DIR_BOT_CHALLENGE_MODE, DIR_BOT_CHALLENGE_CONN_LIMIT,
+                            DIR_BOT_CHALLENGE_MAX_TRIES, DIR_BOT_CHALLENGE_BLOCK_TTL,
+                            DIR_BOT_CHALLENGE_FAIL_LIMIT, DIR_BOT_CHALLENGE_FAIL_WINDOW,
+                            DIR_BOT_CHALLENGE_ROBOT_LIST, DIR_BOT_CHALLENGE_ROBOT_HITS,
+                            DIR_BOT_CHALLENGE_VERIFY_CAPTCHA);
+}
+
+inline rc::Gen<directive_type_t> directiveTypeV8b()
+{
+    return rc::gen::element(DIR_BOT_CHALLENGE_ACTION, DIR_BOT_CHALLENGE_ESCALATE,
+                            DIR_BOT_CHALLENGE_PRESET, DIR_BOT_CHALLENGE_DEBUG_HEADER,
+                            DIR_BOT_CHALLENGE_PROVIDER, DIR_ALTCHA_MAX_NUMBER, DIR_ALTCHA_TTL,
+                            DIR_ALTCHA_INVISIBLE, DIR_ALTCHA_IF);
+}
+
+/**
+ * Generate any of the 116 directive types.
  */
 inline rc::Gen<directive_type_t> anyDirectiveType()
 {
     return rc::gen::oneOf(directiveType(), directiveTypeExtra(), directiveTypeV2a(),
                           directiveTypeV2b(), directiveTypeV3(), directiveTypeV4(),
-                          directiveTypeV5(), directiveTypeV6(), directiveTypeV7());
+                          directiveTypeV5(), directiveTypeV6(), directiveTypeV7(),
+                          directiveTypeV8a(), directiveTypeV8b());
 }
 
 /**
@@ -560,14 +575,13 @@ inline rc::Gen<htaccess_directive_t *> directiveOfType(directive_type_t type)
                             });
 
     case DIR_FALLBACK_RESOURCE:
-        return rc::gen::map(
-            rc::gen::element<std::string>("/index.php", "/app.php", "/front-controller.php",
-                                          "disabled"),
-            [](const std::string &v) {
-                auto *d = allocDir(DIR_FALLBACK_RESOURCE);
-                d->value = strdup(v.c_str());
-                return d;
-            });
+        return rc::gen::map(rc::gen::element<std::string>("/index.php", "/app.php",
+                                                          "/front-controller.php", "disabled"),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_FALLBACK_RESOURCE);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
 
     case DIR_FORCE_TYPE:
         return rc::gen::map(rc::gen::element<std::string>("text/html", "application/json",
@@ -823,6 +837,140 @@ inline rc::Gen<htaccess_directive_t *> directiveOfType(directive_type_t type)
                 auto *d = allocDir(DIR_ACTION);
                 d->name = strdup(p.first.c_str());
                 d->value = strdup(p.second.c_str());
+                return d;
+            });
+
+    case DIR_BOT_CHALLENGE_MODE:
+        return rc::gen::map(
+            rc::gen::element(std::string("always"), std::string("on-demand")),
+            [](const std::string &v) {
+                auto *d = allocDir(DIR_BOT_CHALLENGE_MODE);
+                d->value = strdup(v.c_str());
+                return d;
+            });
+
+    case DIR_BOT_CHALLENGE_CONN_LIMIT:
+        return rc::gen::map(rc::gen::element(std::string("0"), std::string("200")),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_BOT_CHALLENGE_CONN_LIMIT);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
+
+    case DIR_BOT_CHALLENGE_MAX_TRIES:
+        return rc::gen::map(rc::gen::element(std::string("3"), std::string("5")),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_BOT_CHALLENGE_MAX_TRIES);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
+
+    case DIR_BOT_CHALLENGE_BLOCK_TTL:
+        return rc::gen::map(rc::gen::element(std::string("60"), std::string("300")),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_BOT_CHALLENGE_BLOCK_TTL);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
+
+    case DIR_BOT_CHALLENGE_FAIL_LIMIT:
+        return rc::gen::map(rc::gen::element(std::string("0"), std::string("10")),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_BOT_CHALLENGE_FAIL_LIMIT);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
+
+    case DIR_BOT_CHALLENGE_FAIL_WINDOW:
+        return rc::gen::map(rc::gen::element(std::string("60"), std::string("300")),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_BOT_CHALLENGE_FAIL_WINDOW);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
+
+    case DIR_BOT_CHALLENGE_ROBOT_LIST:
+        return rc::gen::map(
+            rc::gen::element(std::string("googlebot"), std::string("bingbot|googlebot")),
+            [](const std::string &v) {
+                auto *d = allocDir(DIR_BOT_CHALLENGE_ROBOT_LIST);
+                d->value = strdup(v.c_str());
+                return d;
+            });
+
+    case DIR_BOT_CHALLENGE_ROBOT_HITS:
+        return rc::gen::map(rc::gen::element(std::string("3"), std::string("10")),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_BOT_CHALLENGE_ROBOT_HITS);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
+
+    case DIR_BOT_CHALLENGE_VERIFY_CAPTCHA:
+    case DIR_BOT_CHALLENGE_DEBUG_HEADER:
+    case DIR_ALTCHA_INVISIBLE:
+        return rc::gen::map(rc::gen::element(std::string("on"), std::string("off")),
+                            [type](const std::string &v) {
+                                auto *d = allocDir(type);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
+
+    case DIR_BOT_CHALLENGE_ACTION:
+        return rc::gen::map(rc::gen::element(std::string("challenge"), std::string("deny")),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_BOT_CHALLENGE_ACTION);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
+
+    case DIR_BOT_CHALLENGE_ESCALATE:
+        return rc::gen::map(rc::gen::element(std::string("none"), std::string("firewall")),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_BOT_CHALLENGE_ESCALATE);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
+
+    case DIR_BOT_CHALLENGE_PRESET:
+        return rc::gen::map(rc::gen::element(std::string("wp-login"), std::string("ai-bots")),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_BOT_CHALLENGE_PRESET);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
+
+    case DIR_BOT_CHALLENGE_PROVIDER:
+        return rc::gen::map(rc::gen::element(std::string("builtin"), std::string("altcha")),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_BOT_CHALLENGE_PROVIDER);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
+
+    case DIR_ALTCHA_MAX_NUMBER:
+        return rc::gen::map(rc::gen::element(std::string("50000"), std::string("100000")),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_ALTCHA_MAX_NUMBER);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
+
+    case DIR_ALTCHA_TTL:
+        return rc::gen::map(rc::gen::element(std::string("300"), std::string("600")),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_ALTCHA_TTL);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
+
+    case DIR_ALTCHA_IF:
+        return rc::gen::map(
+            rc::gen::element(std::string("%{REQUEST_METHOD} == 'POST'"),
+                             std::string("%{REQUEST_URI} =~ m#^/api/#")),
+            [](const std::string &v) {
+                auto *d = allocDir(DIR_ALTCHA_IF);
+                d->value = strdup(v.c_str());
                 return d;
             });
 

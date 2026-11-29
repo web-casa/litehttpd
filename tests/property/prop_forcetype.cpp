@@ -18,19 +18,21 @@ extern "C" {
 
 static rc::Gen<std::string> genMime()
 {
-    auto types = std::vector<std::string>{
-        "text/html", "text/css", "text/plain", "application/json",
-        "application/xml", "application/pdf", "image/png", "image/jpeg"};
+    auto types = std::vector<std::string>{"text/html",        "text/css",        "text/plain",
+                                          "application/json", "application/xml", "application/pdf",
+                                          "image/png",        "image/jpeg"};
     return rc::gen::elementOf(types);
 }
 
 class ForceTypePropFixture : public ::testing::Test {
-public:
-    void SetUp() override {
+  public:
+    void SetUp() override
+    {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
-protected:
+
+  protected:
     MockSession session_;
 };
 

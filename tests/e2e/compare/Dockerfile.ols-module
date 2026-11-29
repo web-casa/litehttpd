@@ -9,19 +9,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     golang autoconf libtool pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-ARG OLS_VERSION=1.9.1
+ARG OLS_VERSION=1.9.5
 RUN git clone --depth 1 --recurse-submodules --branch v${OLS_VERSION} \
     https://github.com/litespeedtech/openlitespeed.git /tmp/openlitespeed-${OLS_VERSION}
 
 WORKDIR /tmp/openlitespeed-${OLS_VERSION}
 
-# Apply patches
+# Apply patches (Options -Indexes is enforced directly in litehttpd_htaccess)
 COPY 0001-lsiapi-phpconfig.patch /tmp/
 COPY 0002-lsiapi-rewrite.patch /tmp/
-COPY 0004-autoindex-403.patch /tmp/
 RUN patch -p1 < /tmp/0001-lsiapi-phpconfig.patch && \
-    patch -p1 < /tmp/0002-lsiapi-rewrite.patch && \
-    patch -p1 < /tmp/0004-autoindex-403.patch
+    patch -p1 < /tmp/0002-lsiapi-rewrite.patch
 
 # Use OLS build.sh to handle all deps (BoringSSL, brotli, etc.)
 # build.sh may return non-zero if modsecurity module fails, but core binary is ok

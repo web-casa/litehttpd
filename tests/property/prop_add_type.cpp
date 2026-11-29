@@ -23,38 +23,38 @@ extern "C" {
 /* Generate a simple MIME type like "text/plain" */
 static rc::Gen<std::string> genMime()
 {
-    auto types = std::vector<std::string>{
-        "text/html", "text/css", "text/plain",
-        "application/json", "application/xml",
-        "application/javascript", "image/png", "image/jpeg"};
+    auto types =
+        std::vector<std::string>{"text/html",        "text/css",        "text/plain",
+                                 "application/json", "application/xml", "application/javascript",
+                                 "image/png",        "image/jpeg"};
     return rc::gen::elementOf(types);
 }
 
 /* Generate a file extension like ".html" */
 static rc::Gen<std::string> genExt()
 {
-    auto exts = std::vector<std::string>{
-        ".html", ".css", ".js", ".json", ".xml",
-        ".png", ".jpg", ".php", ".txt", ".svg"};
+    auto exts = std::vector<std::string>{".html", ".css", ".js",  ".json", ".xml",
+                                         ".png",  ".jpg", ".php", ".txt",  ".svg"};
     return rc::gen::elementOf(exts);
 }
 
 /* Generate a simple filename base */
 static rc::Gen<std::string> genBasename()
 {
-    auto names = std::vector<std::string>{
-        "index", "style", "app", "data", "config",
-        "main", "test", "page", "script", "image"};
+    auto names = std::vector<std::string>{"index", "style", "app",  "data",   "config",
+                                          "main",  "test",  "page", "script", "image"};
     return rc::gen::elementOf(names);
 }
 
 class AddTypePropFixture : public ::testing::Test {
-public:
-    void SetUp() override {
+  public:
+    void SetUp() override
+    {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
-protected:
+
+  protected:
     MockSession session_;
 };
 

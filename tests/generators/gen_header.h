@@ -15,8 +15,7 @@
 
 namespace gen {
 
-static const std::string kAlphaChars =
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+static const std::string kAlphaChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 static const std::string kAlnumChars =
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 static const std::string kHeaderValueChars =
@@ -27,20 +26,15 @@ static const std::string kHeaderValueChars =
  */
 inline rc::Gen<std::string> alphaIdent()
 {
-    return rc::gen::mapcat(
-        rc::gen::inRange(1, 12),
-        [](int len) {
-            return rc::gen::map(
-                rc::gen::pair(
-                    rc::gen::elementOf(kAlphaChars),
-                    rc::gen::container<std::vector<char>>(
-                        (std::size_t)(len - 1),
-                        rc::gen::elementOf(kAlnumChars))),
-                [](const std::pair<char, std::vector<char>> &p) {
-                    return std::string(1, p.first) +
-                           std::string(p.second.begin(), p.second.end());
-                });
-        });
+    return rc::gen::mapcat(rc::gen::inRange(1, 12), [](int len) {
+        return rc::gen::map(
+            rc::gen::pair(rc::gen::elementOf(kAlphaChars),
+                          rc::gen::container<std::vector<char>>((std::size_t)(len - 1),
+                                                                rc::gen::elementOf(kAlnumChars))),
+            [](const std::pair<char, std::vector<char>> &p) {
+                return std::string(1, p.first) + std::string(p.second.begin(), p.second.end());
+            });
+    });
 }
 
 /**
@@ -49,15 +43,10 @@ inline rc::Gen<std::string> alphaIdent()
  */
 inline rc::Gen<std::string> headerName()
 {
-    auto prefixes = std::vector<std::string>{
-        "X", "Content", "Cache", "Accept", "Access", "Strict"};
+    auto prefixes = std::vector<std::string>{"X", "Content", "Cache", "Accept", "Access", "Strict"};
     return rc::gen::map(
-        rc::gen::pair(
-            rc::gen::elementOf(prefixes),
-            alphaIdent()),
-        [](const std::pair<std::string, std::string> &p) {
-            return p.first + "-" + p.second;
-        });
+        rc::gen::pair(rc::gen::elementOf(prefixes), alphaIdent()),
+        [](const std::pair<std::string, std::string> &p) { return p.first + "-" + p.second; });
 }
 
 /**
@@ -65,17 +54,12 @@ inline rc::Gen<std::string> headerName()
  */
 inline rc::Gen<std::string> headerValue()
 {
-    return rc::gen::mapcat(
-        rc::gen::inRange(1, 31),
-        [](int len) {
-            return rc::gen::map(
-                rc::gen::container<std::vector<char>>(
-                    (std::size_t)len,
-                    rc::gen::elementOf(kHeaderValueChars)),
-                [](const std::vector<char> &v) {
-                    return std::string(v.begin(), v.end());
-                });
-        });
+    return rc::gen::mapcat(rc::gen::inRange(1, 31), [](int len) {
+        return rc::gen::map(
+            rc::gen::container<std::vector<char>>((std::size_t)len,
+                                                  rc::gen::elementOf(kHeaderValueChars)),
+            [](const std::vector<char> &v) { return std::string(v.begin(), v.end()); });
+    });
 }
 
 /**
@@ -86,19 +70,13 @@ inline rc::Gen<std::string> simpleValue()
 {
     static const std::string kSimpleValueChars =
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.";
-    return rc::gen::mapcat(
-        rc::gen::inRange(1, 21),
-        [](int len) {
-            static const std::string chars =
-                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.";
-            return rc::gen::map(
-                rc::gen::container<std::vector<char>>(
-                    (std::size_t)len,
-                    rc::gen::elementOf(chars)),
-                [](const std::vector<char> &v) {
-                    return std::string(v.begin(), v.end());
-                });
-        });
+    return rc::gen::mapcat(rc::gen::inRange(1, 21), [](int len) {
+        static const std::string chars =
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.";
+        return rc::gen::map(
+            rc::gen::container<std::vector<char>>((std::size_t)len, rc::gen::elementOf(chars)),
+            [](const std::vector<char> &v) { return std::string(v.begin(), v.end()); });
+    });
 }
 
 } /* namespace gen */

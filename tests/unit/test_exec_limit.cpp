@@ -20,17 +20,17 @@ extern "C" {
 #include "htaccess_printer.h"
 }
 
-static htaccess_directive_t *parse(const char *input) {
+static htaccess_directive_t *parse(const char *input)
+{
     return htaccess_parse(input, strlen(input), "test");
 }
 
 /* Limit: method in list → should exec */
 TEST(LimitExecTest, LimitMethodInList)
 {
-    const char *input =
-        "<Limit GET POST>\n"
-        "Require all denied\n"
-        "</Limit>\n";
+    const char *input = "<Limit GET POST>\n"
+                        "Require all denied\n"
+                        "</Limit>\n";
     auto *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
     EXPECT_EQ(dirs->type, DIR_LIMIT);
@@ -43,10 +43,9 @@ TEST(LimitExecTest, LimitMethodInList)
 /* Limit: method not in list → should not exec */
 TEST(LimitExecTest, LimitMethodNotInList)
 {
-    const char *input =
-        "<Limit GET POST>\n"
-        "Require all denied\n"
-        "</Limit>\n";
+    const char *input = "<Limit GET POST>\n"
+                        "Require all denied\n"
+                        "</Limit>\n";
     auto *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
 
@@ -58,10 +57,9 @@ TEST(LimitExecTest, LimitMethodNotInList)
 /* LimitExcept: method not in list → should exec */
 TEST(LimitExecTest, LimitExceptMethodNotInList)
 {
-    const char *input =
-        "<LimitExcept GET POST>\n"
-        "Require all denied\n"
-        "</LimitExcept>\n";
+    const char *input = "<LimitExcept GET POST>\n"
+                        "Require all denied\n"
+                        "</LimitExcept>\n";
     auto *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
     EXPECT_EQ(dirs->type, DIR_LIMIT_EXCEPT);
@@ -74,10 +72,9 @@ TEST(LimitExecTest, LimitExceptMethodNotInList)
 /* LimitExcept: method in list → should not exec */
 TEST(LimitExecTest, LimitExceptMethodInList)
 {
-    const char *input =
-        "<LimitExcept GET POST>\n"
-        "Require all denied\n"
-        "</LimitExcept>\n";
+    const char *input = "<LimitExcept GET POST>\n"
+                        "Require all denied\n"
+                        "</LimitExcept>\n";
     auto *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
 
@@ -89,11 +86,10 @@ TEST(LimitExecTest, LimitExceptMethodInList)
 /* Limit with children parsed correctly */
 TEST(LimitExecTest, LimitChildrenParsed)
 {
-    const char *input =
-        "<Limit POST PUT>\n"
-        "Require all denied\n"
-        "Require ip 10.0.0.0/8\n"
-        "</Limit>\n";
+    const char *input = "<Limit POST PUT>\n"
+                        "Require all denied\n"
+                        "Require ip 10.0.0.0/8\n"
+                        "</Limit>\n";
     auto *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
     EXPECT_EQ(dirs->type, DIR_LIMIT);
@@ -109,10 +105,9 @@ TEST(LimitExecTest, LimitChildrenParsed)
 /* Round-trip: parse → print → parse */
 TEST(LimitExecTest, RoundTrip)
 {
-    const char *input =
-        "<Limit GET POST>\n"
-        "Require all denied\n"
-        "</Limit>\n";
+    const char *input = "<Limit GET POST>\n"
+                        "Require all denied\n"
+                        "</Limit>\n";
     auto *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
 
@@ -132,10 +127,9 @@ TEST(LimitExecTest, RoundTrip)
 /* Case-insensitive method matching */
 TEST(LimitExecTest, CaseInsensitiveMethodMatch)
 {
-    const char *input =
-        "<Limit GET>\n"
-        "Require all denied\n"
-        "</Limit>\n";
+    const char *input = "<Limit GET>\n"
+                        "Require all denied\n"
+                        "</Limit>\n";
     auto *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
 

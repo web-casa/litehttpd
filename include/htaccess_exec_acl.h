@@ -38,8 +38,7 @@ extern "C" {
  * @param directives  Head of the full directive linked list.
  * @return LSI_OK if access is allowed, LSI_ERROR if denied (403 set).
  */
-int exec_access_control(lsi_session_t *session,
-                        const htaccess_directive_t *directives);
+int exec_access_control(lsi_session_t *session, const htaccess_directive_t *directives);
 
 #ifdef __cplusplus
 } /* extern "C" */

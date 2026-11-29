@@ -13,14 +13,20 @@ extern "C" {
 #include <cstring>
 #include <cstdlib>
 
-extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
-    if (size < 4) return 0;
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
+    if (size < 4)
+        return 0;
 
     /* Split input: first half = URI, second half = target */
     size_t split = size / 2;
     char *uri = (char *)malloc(split + 2);
     char *target = (char *)malloc(size - split + 1);
-    if (!uri || !target) { free(uri); free(target); return 0; }
+    if (!uri || !target) {
+        free(uri);
+        free(target);
+        return 0;
+    }
 
     uri[0] = '/';
     memcpy(uri + 1, data, split);

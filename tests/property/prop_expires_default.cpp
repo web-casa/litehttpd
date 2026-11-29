@@ -64,30 +64,27 @@ static void free_dirs(htaccess_directive_t *head)
 
 static rc::Gen<std::string> genMimeType()
 {
-    return rc::gen::element<std::string>(
-        "text/html", "text/css", "text/javascript",
-        "image/png", "image/jpeg", "image/gif",
-        "application/json", "application/xml",
-        "application/pdf", "font/woff2"
-    );
+    return rc::gen::element<std::string>("text/html", "text/css", "text/javascript", "image/png",
+                                         "image/jpeg", "image/gif", "application/json",
+                                         "application/xml", "application/pdf", "font/woff2");
 }
 
 /* ---- Fixture ---- */
 
 class ExpiresDefaultPropFixture : public ::testing::Test {
-public:
-    void SetUp() override {
+  public:
+    void SetUp() override
+    {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
-protected:
+
+  protected:
     MockSession session_;
 };
 
 /* Property 32a: ExpiresDefault used when no ExpiresByType matches */
-RC_GTEST_FIXTURE_PROP(ExpiresDefaultPropFixture,
-                      FallbackUsedWhenNoByTypeMatch,
-                      ())
+RC_GTEST_FIXTURE_PROP(ExpiresDefaultPropFixture, FallbackUsedWhenNoByTypeMatch, ())
 {
     auto bytype_mime = *genMimeType();
     auto request_mime = *genMimeType();
@@ -115,9 +112,7 @@ RC_GTEST_FIXTURE_PROP(ExpiresDefaultPropFixture,
 }
 
 /* Property 32b: ExpiresByType takes precedence over ExpiresDefault */
-RC_GTEST_FIXTURE_PROP(ExpiresDefaultPropFixture,
-                      ByTypeTakesPrecedenceOverDefault,
-                      ())
+RC_GTEST_FIXTURE_PROP(ExpiresDefaultPropFixture, ByTypeTakesPrecedenceOverDefault, ())
 {
     auto mime = *genMimeType();
     auto bytype_dur = *gen::expiresDuration();
@@ -142,9 +137,7 @@ RC_GTEST_FIXTURE_PROP(ExpiresDefaultPropFixture,
 }
 
 /* Property 32c: ExpiresDefault alone (no ExpiresByType) sets headers */
-RC_GTEST_FIXTURE_PROP(ExpiresDefaultPropFixture,
-                      DefaultAloneSetsHeaders,
-                      ())
+RC_GTEST_FIXTURE_PROP(ExpiresDefaultPropFixture, DefaultAloneSetsHeaders, ())
 {
     auto mime = *genMimeType();
     auto default_dur = *gen::expiresDuration();
@@ -165,9 +158,7 @@ RC_GTEST_FIXTURE_PROP(ExpiresDefaultPropFixture,
 }
 
 /* Property 32d: ExpiresActive Off suppresses ExpiresDefault */
-RC_GTEST_FIXTURE_PROP(ExpiresDefaultPropFixture,
-                      InactiveSuppressesDefault,
-                      ())
+RC_GTEST_FIXTURE_PROP(ExpiresDefaultPropFixture, InactiveSuppressesDefault, ())
 {
     auto mime = *genMimeType();
     auto default_dur = *gen::expiresDuration();

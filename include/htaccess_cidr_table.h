@@ -8,25 +8,25 @@
 extern "C" {
 #endif
 
-#define CIDR_TABLE_MAX_V4  1024
-#define CIDR_TABLE_MAX_V6   256
+#define CIDR_TABLE_MAX_V4 1024
+#define CIDR_TABLE_MAX_V6 256
 
 typedef struct {
-    uint32_t network;   /* pre-masked network address */
+    uint32_t network; /* pre-masked network address */
     uint32_t mask;
 } cidr_range_v4_t;
 
 typedef struct {
     uint8_t network[16];
-    uint8_t mask[16];   /* full 16-byte mask */
-    uint8_t prefix;     /* for display/logging */
+    uint8_t mask[16]; /* full 16-byte mask */
+    uint8_t prefix;   /* for display/logging */
 } cidr_range_v6_t;
 
 typedef struct {
     cidr_range_v4_t v4[CIDR_TABLE_MAX_V4];
-    size_t          v4_count;
+    size_t v4_count;
     cidr_range_v6_t v6[CIDR_TABLE_MAX_V6];
-    size_t          v6_count;
+    size_t v6_count;
 } cidr_table_t;
 
 /* Build: returns 0 on success, -1 on bad entry or overflow (skips bad). */

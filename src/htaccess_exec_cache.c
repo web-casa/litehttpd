@@ -16,30 +16,36 @@ int cache_bridge_parse_enable(const char *value)
     if (!value)
         return 0;
     /* bare word, or word followed by ",esi=on" (handled by caller) */
-    if (strncasecmp(value, "public", 6) == 0 &&
-        (value[6] == '\0' || value[6] == ','))
+    if (strncasecmp(value, "public", 6) == 0 && (value[6] == '\0' || value[6] == ','))
         return 1;
-    if (strncasecmp(value, "private", 7) == 0 &&
-        (value[7] == '\0' || value[7] == ','))
+    if (strncasecmp(value, "private", 7) == 0 && (value[7] == '\0' || value[7] == ','))
         return 2;
     return 0; /* off */
 }
 
-/* LSWS syntax: CacheEnable public,esi=on — detect the esi modifier in the
- * value token (any position, comma-separated). */
+/* LSWS syntax: CacheEnable public,esi=on — detect the esi modifier as a
+ * case-insensitive comma-separated token. */
 static int value_has_esi(const char *value)
 {
     if (!value)
         return 0;
-    const char *p = strstr(value, "esi=on");
-    if (!p)
-        return 0;
-    /* must be at start or right after a comma */
-    return (p == value) || (p[-1] == ',');
+    const char *p = value;
+    while (*p) {
+        while (*p == ',' || *p == ' ' || *p == '\t')
+            p++;
+        const char *start = p;
+        while (*p && *p != ',')
+            p++;
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+            end--;
+        if ((size_t)(end - start) == 6 && strncasecmp(start, "esi=on", 6) == 0)
+            return 1;
+    }
+    return 0;
 }
 
-void cache_bridge_build_header(const cache_bridge_config_t *cfg,
-                               char *buf, size_t buf_size)
+void cache_bridge_build_header(const cache_bridge_config_t *cfg, char *buf, size_t buf_size)
 {
     if (!cfg || !buf || buf_size == 0)
         return;
@@ -64,15 +70,14 @@ void cache_bridge_build_header(const cache_bridge_config_t *cfg,
         snprintf(buf, buf_size, "%s,max-age=%d", visibility, max_age);
 }
 
-int exec_cache_bridge(lsi_session_t *session,
-                      const htaccess_directive_t *directives)
+int exec_cache_bridge(lsi_session_t *session, const htaccess_directive_t *directives)
 {
     if (!session || !directives)
         return LSI_OK;
 
     /* Scan directives for cache-related ones */
     cache_bridge_config_t cfg = {
-        .enabled = -1,  /* -1 = not set in .htaccess, don't override */
+        .enabled = -1, /* -1 = not set in .htaccess, don't override */
         .max_expire = 0,
         .default_expire = 0,
         .esi = 0,
@@ -86,12 +91,12 @@ int exec_cache_bridge(lsi_session_t *session,
         case DIR_CACHE_ENABLE:
             if (dir->value) {
                 cfg.enabled = cache_bridge_parse_enable(dir->value);
-                if (value_has_esi(dir->value))
-                    cfg.esi = 1;
+                cfg.esi = value_has_esi(dir->value);
             }
             break;
         case DIR_CACHE_DISABLE:
             cfg.enabled = 0;
+            cfg.esi = 0;
             break;
         case DIR_CACHE_MAX_EXPIRE:
             if (dir->value)
@@ -114,11 +119,11 @@ int exec_cache_bridge(lsi_session_t *session,
     char cache_header[256];
     cache_bridge_build_header(&cfg, cache_header, sizeof(cache_header));
 
-    lsi_session_add_resp_header(session, "X-LiteSpeed-Cache-Control", 24,
-                                cache_header, (int)strlen(cache_header));
+    lsi_session_set_resp_header(session, "X-LiteSpeed-Cache-Control",
+                                (int)(sizeof("X-LiteSpeed-Cache-Control") - 1), cache_header,
+                                (int)strlen(cache_header));
 
-    lsi_log(session, LSI_LOG_DEBUG,
-            "[htaccess] LSCache bridge: %s", cache_header);
+    lsi_log(session, LSI_LOG_DEBUG, "[htaccess] LSCache bridge: %s", cache_header);
 
     return LSI_OK;
 }

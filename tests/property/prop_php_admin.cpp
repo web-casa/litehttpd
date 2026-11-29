@@ -29,8 +29,7 @@ extern "C" {
 /*  Helper: create a PHP directive                                     */
 /* ------------------------------------------------------------------ */
 
-static htaccess_directive_t *make_php_dir(directive_type_t type,
-                                          const std::string &name,
+static htaccess_directive_t *make_php_dir(directive_type_t type, const std::string &name,
                                           const std::string &value)
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
@@ -44,7 +43,8 @@ static htaccess_directive_t *make_php_dir(directive_type_t type,
 
 static void free_php_dir(htaccess_directive_t *d)
 {
-    if (!d) return;
+    if (!d)
+        return;
     free(d->name);
     free(d->value);
     free(d);
@@ -63,18 +63,10 @@ namespace gen {
 inline rc::Gen<std::string> phpIniName()
 {
     /* Use common non-system PHP ini settings */
-    return rc::gen::element<std::string>(
-        "display_errors",
-        "error_reporting",
-        "max_execution_time",
-        "date.timezone",
-        "session.gc_maxlifetime",
-        "session.save_path",
-        "log_errors",
-        "default_charset",
-        "output_buffering",
-        "short_open_tag"
-    );
+    return rc::gen::element<std::string>("display_errors", "error_reporting", "max_execution_time",
+                                         "date.timezone", "session.gc_maxlifetime",
+                                         "session.save_path", "log_errors", "default_charset",
+                                         "output_buffering", "short_open_tag");
 }
 
 /**
@@ -82,12 +74,8 @@ inline rc::Gen<std::string> phpIniName()
  */
 inline rc::Gen<std::string> phpIniValue()
 {
-    return rc::gen::element<std::string>(
-        "1", "0", "on", "off",
-        "E_ALL", "128M", "300",
-        "UTC", "Europe/London",
-        "/tmp/sessions", "UTF-8"
-    );
+    return rc::gen::element<std::string>("1", "0", "on", "off", "E_ALL", "128M", "300", "UTC",
+                                         "Europe/London", "/tmp/sessions", "UTF-8");
 }
 
 } /* namespace gen */
@@ -97,7 +85,7 @@ inline rc::Gen<std::string> phpIniValue()
 /* ------------------------------------------------------------------ */
 
 class PhpAdminPropertyFixture : public ::testing::Test {
-public:
+  public:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();
@@ -106,7 +94,7 @@ public:
 
     void TearDown() override {}
 
-protected:
+  protected:
     MockSession session_;
 };
 
@@ -129,13 +117,11 @@ protected:
 /* php_admin_value/flag are now blocked from .htaccess (security fix H7).
  * Verify they produce NO records when called from .htaccess context. */
 
-RC_GTEST_FIXTURE_PROP(PhpAdminPropertyFixture,
-                      PhpAdminValueNotOverriddenByPhpValue,
-                      ())
+RC_GTEST_FIXTURE_PROP(PhpAdminPropertyFixture, PhpAdminValueNotOverriddenByPhpValue, ())
 {
     auto settingName = *gen::phpIniName();
-    auto adminValue  = *gen::phpIniValue();
-    auto childValue  = *gen::phpIniValue();
+    auto adminValue = *gen::phpIniValue();
+    auto childValue = *gen::phpIniValue();
 
     /* php_admin_value is silently ignored in .htaccess */
     auto *adminDir = make_php_dir(DIR_PHP_ADMIN_VALUE, settingName, adminValue);
@@ -158,13 +144,11 @@ RC_GTEST_FIXTURE_PROP(PhpAdminPropertyFixture,
     free_php_dir(childDir);
 }
 
-RC_GTEST_FIXTURE_PROP(PhpAdminPropertyFixture,
-                      PhpAdminFlagNotOverriddenByPhpFlag,
-                      ())
+RC_GTEST_FIXTURE_PROP(PhpAdminPropertyFixture, PhpAdminFlagNotOverriddenByPhpFlag, ())
 {
     auto settingName = *gen::phpIniName();
-    auto adminFlag   = *rc::gen::arbitrary<bool>();
-    auto childFlag   = *rc::gen::arbitrary<bool>();
+    auto adminFlag = *rc::gen::arbitrary<bool>();
+    auto childFlag = *rc::gen::arbitrary<bool>();
 
     std::string adminVal = adminFlag ? "on" : "off";
     std::string childVal = childFlag ? "on" : "off";

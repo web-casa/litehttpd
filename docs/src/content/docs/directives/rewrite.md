@@ -17,7 +17,7 @@ no patch required.
 | `RewriteCond` | `RewriteCond TestString Pattern [flags]` |
 | `RewriteRule` | `RewriteRule Pattern Substitution [flags]` |
 | `RewriteOptions` | `RewriteOptions inherit\|IgnoreInherit` |
-| `RewriteMap` | `RewriteMap name txt\|rnd\|int:/path` |
+| `RewriteMap` | Parsed only — intentionally disabled in `.htaccess` for security (configure `RewriteMap` in native OLS vhost config) |
 
 :::note[Engine selection]
 Patched OLS is detected automatically via an ABI marker and takes precedence.

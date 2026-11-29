@@ -26,6 +26,7 @@ if(UNIT_TEST_SOURCES)
     add_executable(unit_tests ${UNIT_TEST_SOURCES} ${MODULE_SOURCES} ${MOCK_SOURCES})
     target_compile_definitions(unit_tests PRIVATE MNAME=litehttpd_htaccess HTACCESS_UNIT_TEST)
     litehttpd_link_pcre2(unit_tests)
+    litehttpd_link_rust_core(unit_tests)
     target_link_libraries(unit_tests
         GTest::gtest
         GTest::gtest_main
@@ -54,6 +55,7 @@ if(PROPERTY_TEST_SOURCES)
     add_executable(property_tests ${PROPERTY_TEST_SOURCES} ${MODULE_SOURCES} ${MOCK_SOURCES})
     target_compile_definitions(property_tests PRIVATE MNAME=litehttpd_htaccess HTACCESS_UNIT_TEST)
     litehttpd_link_pcre2(property_tests)
+    litehttpd_link_rust_core(property_tests)
     target_link_libraries(property_tests
         GTest::gtest
         GTest::gtest_main
@@ -70,9 +72,11 @@ if(COMPAT_TEST_SOURCES)
     add_executable(compat_tests ${COMPAT_TEST_SOURCES} ${MODULE_SOURCES} ${MOCK_SOURCES})
     target_compile_definitions(compat_tests PRIVATE
         MNAME=litehttpd_htaccess
+        HTACCESS_UNIT_TEST
         COMPAT_SAMPLES_DIR="${CMAKE_SOURCE_DIR}/tests/compat/htaccess_samples"
     )
     litehttpd_link_pcre2(compat_tests)
+    litehttpd_link_rust_core(compat_tests)
     target_link_libraries(compat_tests
         GTest::gtest
         GTest::gtest_main
@@ -116,23 +120,54 @@ add_executable(test_esi_stream_hook test_esi_stream_hook.cpp
 target_compile_definitions(test_esi_stream_hook PRIVATE MNAME=litehttpd_htaccess HTACCESS_UNIT_TEST)
 target_include_directories(test_esi_stream_hook PRIVATE ../include)
 litehttpd_link_pcre2(test_esi_stream_hook)
+litehttpd_link_rust_core(test_esi_stream_hook)
 target_link_libraries(test_esi_stream_hook gtest_main pthread rt crypt)
 gtest_discover_tests(test_esi_stream_hook)
 
-add_executable(test_bot_challenge test_bot_challenge.cpp)
-target_sources(test_bot_challenge PRIVATE ../src/htaccess_exec_botchallenge.c
-                                         ../src/htaccess_botcrypto.c
-                                         ../src/htaccess_regex.c
-                                         ../src/htaccess_cidr.c
-                                         ../src/htaccess_expr.c
-                                         ${MOCK_SOURCES})
+add_executable(test_concurrent_sessions test_concurrent_sessions.cpp
+                                        ${MODULE_SOURCES} ${MOCK_SOURCES})
+target_compile_definitions(test_concurrent_sessions PRIVATE MNAME=litehttpd_htaccess HTACCESS_UNIT_TEST)
+target_include_directories(test_concurrent_sessions PRIVATE ../include)
+litehttpd_link_pcre2(test_concurrent_sessions)
+litehttpd_link_rust_core(test_concurrent_sessions)
+target_link_libraries(test_concurrent_sessions gtest_main pthread rt crypt)
+gtest_discover_tests(test_concurrent_sessions)
+
+add_executable(test_bot_challenge test_bot_challenge.cpp ${MODULE_SOURCES} ${MOCK_SOURCES})
+target_compile_definitions(test_bot_challenge PRIVATE MNAME=litehttpd_htaccess HTACCESS_UNIT_TEST)
 target_include_directories(test_bot_challenge PRIVATE ../include)
 litehttpd_link_pcre2(test_bot_challenge)
-target_link_libraries(test_bot_challenge gtest_main pthread)
+litehttpd_link_rust_core(test_bot_challenge)
+target_link_libraries(test_bot_challenge gtest_main pthread rt crypt)
 gtest_discover_tests(test_bot_challenge)
+
+add_executable(test_altcha test_altcha.cpp ${MODULE_SOURCES} ${MOCK_SOURCES})
+target_compile_definitions(test_altcha PRIVATE MNAME=litehttpd_htaccess HTACCESS_UNIT_TEST)
+target_include_directories(test_altcha PRIVATE ../include)
+litehttpd_link_pcre2(test_altcha)
+litehttpd_link_rust_core(test_altcha)
+target_link_libraries(test_altcha gtest_main pthread rt crypt)
+gtest_discover_tests(test_altcha)
 
 add_executable(test_firewall_client test_firewall_client.cpp)
 target_sources(test_firewall_client PRIVATE ../src/htaccess_firewall_client.c)
 target_include_directories(test_firewall_client PRIVATE ../include)
 target_link_libraries(test_firewall_client gtest_main pthread)
 gtest_discover_tests(test_firewall_client)
+
+add_executable(test_ratelimit test_ratelimit.cpp)
+target_sources(test_ratelimit PRIVATE ../src/htaccess_exec_ratelimit.c
+                                      ../src/htaccess_firewall_client.c
+                                      ../src/htaccess_shm.c
+                                      ../src/ols_native_api.c
+                                      ../src/htaccess_cidr.c
+                                      ${MOCK_SOURCES})
+target_include_directories(test_ratelimit PRIVATE ../include)
+target_link_libraries(test_ratelimit gtest_main pthread rt crypt)
+gtest_discover_tests(test_ratelimit)
+
+add_executable(test_abi_handshake test_abi_handshake.cpp ../src/lsiapi_shim.c)
+target_compile_definitions(test_abi_handshake PRIVATE HTACCESS_UNIT_TEST)
+target_include_directories(test_abi_handshake PRIVATE ../include)
+target_link_libraries(test_abi_handshake gtest_main ${CMAKE_DL_LIBS})
+gtest_discover_tests(test_abi_handshake)

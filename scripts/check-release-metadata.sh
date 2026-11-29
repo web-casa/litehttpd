@@ -70,6 +70,8 @@ directive_count="$(awk '
 [ -n "$release_version" ] || fail "could not read litehttpd release version from openlitespeed spec"
 [ -n "$module_version" ] || fail "could not read module version from litehttpd spec"
 [ -n "$changelog_version" ] || fail "could not read top changelog version"
+[ "$module_version" = "$release_version" ] || \
+    fail "litehttpd.spec module version $module_version does not match release version $release_version"
 [ "$changelog_version" = "$release_version" ] || \
     fail "CHANGELOG top version $changelog_version does not match release version $release_version"
 

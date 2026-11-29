@@ -183,13 +183,17 @@ TEST_F(ContainerSemanticsTest, FilesMatchSupportsDrupalStockPcreLookahead)
 {
     const char *pattern =
         "\\.(engine|inc|install|make|module|profile|po|sh|.*sql|theme|twig|tpl(\\.php)?|xtmpl|yml)"
-        "(~|\\.sw[op]|\\.bak|\\.orig|\\.save)?$|^(\\.(?!well-known).*|Entries.*|Repository|Root|Tag|Template|composer\\.(json|lock)|web\\.config|yarn\\.lock|package\\.json)$|^#.*#$|\\.php(~|\\.sw[op]|\\.bak|\\.orig|\\.save)$";
+        "(~|\\.sw[op]|\\.bak|\\.orig|\\.save)?$|^(\\.(?!well-known).*|Entries.*|Repository|Root|"
+        "Tag|Template|composer\\.(json|lock)|web\\.config|yarn\\.lock|package\\.json)$|^#.*#$|\\."
+        "php(~|\\.sw[op]|\\.bak|\\.orig|\\.save)$";
 
     EXPECT_EQ(fm_regex_matches(pattern, "web.config"), 1);
     EXPECT_EQ(fm_regex_matches(pattern, ".gitignore"), 1);
     EXPECT_EQ(fm_regex_matches(pattern, ".well-known"), 0);
 
-    setup_htaccess("/var/www/.htaccess", R"HT(<FilesMatch "\.(engine|inc|install|make|module|profile|po|sh|.*sql|theme|twig|tpl(\.php)?|xtmpl|yml)(~|\.sw[op]|\.bak|\.orig|\.save)?$|^(\.(?!well-known).*|Entries.*|Repository|Root|Tag|Template|composer\.(json|lock)|web\.config|yarn\.lock|package\.json)$|^#.*#$|\.php(~|\.sw[op]|\.bak|\.orig|\.save)$">
+    setup_htaccess(
+        "/var/www/.htaccess",
+        R"HT(<FilesMatch "\.(engine|inc|install|make|module|profile|po|sh|.*sql|theme|twig|tpl(\.php)?|xtmpl|yml)(~|\.sw[op]|\.bak|\.orig|\.save)?$|^(\.(?!well-known).*|Entries.*|Repository|Root|Tag|Template|composer\.(json|lock)|web\.config|yarn\.lock|package\.json)$|^#.*#$|\.php(~|\.sw[op]|\.bak|\.orig|\.save)$">
 Require all denied
 </FilesMatch>
 )HT");
@@ -204,7 +208,9 @@ Require all denied
 
 TEST_F(ContainerSemanticsTest, FilesMatchDrupalLookaheadAllowsWellKnown)
 {
-    setup_htaccess("/var/www/.htaccess", R"HT(<FilesMatch "\.(engine|inc|install|make|module|profile|po|sh|.*sql|theme|twig|tpl(\.php)?|xtmpl|yml)(~|\.sw[op]|\.bak|\.orig|\.save)?$|^(\.(?!well-known).*|Entries.*|Repository|Root|Tag|Template|composer\.(json|lock)|web\.config|yarn\.lock|package\.json)$|^#.*#$|\.php(~|\.sw[op]|\.bak|\.orig|\.save)$">
+    setup_htaccess(
+        "/var/www/.htaccess",
+        R"HT(<FilesMatch "\.(engine|inc|install|make|module|profile|po|sh|.*sql|theme|twig|tpl(\.php)?|xtmpl|yml)(~|\.sw[op]|\.bak|\.orig|\.save)?$|^(\.(?!well-known).*|Entries.*|Repository|Root|Tag|Template|composer\.(json|lock)|web\.config|yarn\.lock|package\.json)$|^#.*#$|\.php(~|\.sw[op]|\.bak|\.orig|\.save)$">
 Require all denied
 </FilesMatch>
 )HT");

@@ -27,7 +27,7 @@ Configure the external application in `httpd_config.conf`:
 ```apacheconf
 extprocessor python {
   type                    lsapi
-  address                 uds://tmp/lshttpd/python.sock
+  address                 uds://usr/local/lsws/extapp-sock/python.sock
   maxConns                10
   initTimeout             60
   retryTimeout            0

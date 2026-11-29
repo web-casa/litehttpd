@@ -1,71 +1,54 @@
 # OLS Custom Binary Patches
 
-Minimal patches for OpenLiteSpeed to enable features that cannot be
-implemented via the LSIAPI module interface alone.
+Minimal patches for OpenLiteSpeed **1.9.5** to enable features that cannot be
+implemented via stock OLS's public LSIAPI module interface alone.
 
 ## Why Custom OLS?
 
-Stock OLS has a hard limitation: `g_api->set_req_env("PHP_VALUE", ...)` sets
-a request environment variable, but OLS's LSAPI connector only forwards PHP
-configuration through `PHPConfig::buildLsapiEnv()`. Without patching OLS,
-`php_value` / `php_flag` directives in `.htaccess` have no effect.
+Stock OLS has two limitations for full Apache `.htaccess` compatibility:
+1. `g_api->set_req_env("PHP_VALUE", ...)` sets a request environment variable,
+   but OLS's LSAPI connector only forwards PHP INI overrides to `lsphp` via
+   `PHPConfig::buildLsapiEnv()`.
+2. Executing OLS's native C++ `RewriteEngine` on per-directory `.htaccess`
+   rules requires `parse_rewrite_rules` / `exec_rewrite_rules` /
+   `free_rewrite_rules` (the module falls back to its built-in PCRE2 native
+   rewrite engine on stock OLS).
 
-Our module (`litehttpd_htaccess.so`) already has runtime detection:
-- If `g_api->set_php_config_value != NULL` → uses native API (patched OLS)
-- If NULL → falls back to env var (stock OLS, php_value won't work)
+Our module (`litehttpd_htaccess.so`) performs a versioned ABI handshake at
+runtime via `litehttpd_get_abi_info()` (see `docs/specs/abi-handshake.md`):
+- Valid magic (`0x4C485444`), version (`>= 1`), `api_struct_size`, and feature
+  bit -> uses native patched OLS extension.
+- Stock OLS (or ABI mismatch) -> fails closed and falls back safely without
+  reading past stock `lsi_api_t`.
 
-## Patch Contents
+## Patch Set (3 Patches)
 
-### Patch 1: PHPConfig LSIAPI Extensions
+| Patch | Purpose |
+|-------|---------|
+| `0001-lsiapi-phpconfig.patch` | Exports `litehttpd_get_abi_info()` (plus legacy `litehttpd_lsiapi_extensions_v1()`), adds per-request `HttpReq::m_pReqPHPConfig` (zero cross-request pollution), `set_php_config_value`/`flag`/`get`, and `set_req_header` |
+| `0002-lsiapi-rewrite.patch` | Adds `parse_rewrite_rules`/`exec_rewrite_rules`/`free_rewrite_rules`, `RewriteEngine::getStatusCode()`, `RewriteBase` override support, and sets `LITEHTTPD_FEAT_REWRITE` |
+| `0003-readapacheconf.patch` | Integrates `readApacheConf` into `plainconf.cpp` (heap-allocated `ap_config_t`, `portmap=` applied after `ap_parse_config()`) |
 
-**Files modified:**
-- `include/ls.h` — 4 new function pointers at end of `lsi_api_t`
-- `src/lsiapi/lsiapilib.cpp` — Implementation using existing PHPConfig class
+> **Note**: `0004-autoindex-403.patch` has been removed. `Options -Indexes`
+> (403 Forbidden) is enforced directly by `litehttpd_htaccess.so` on both stock
+> and custom OLS with full `AllowOverride Indexes`, directory inheritance,
+> `<If>`, and `Options None` support.
 
-**New API functions:**
-
-| Function | Purpose |
-|----------|---------|
-| `set_php_config_value(session, name, value, type)` | Set php_value/php_admin_value |
-| `set_php_config_flag(session, name, value, type)` | Set php_flag/php_admin_flag |
-| `get_php_config(session, name, buf, buflen)` | Read back (stub, rarely needed) |
-| `set_req_header(session, name, nlen, val, vlen, op)` | Modify request headers (future) |
-
-**Type constants** (from `src/http/phpconfig.h`):
-- `PHP_VALUE = 1` (php_value)
-- `PHP_FLAG = 2` (php_flag)
-- `PHP_ADMIN_VALUE = 3` (php_admin_value)
-- `PHP_ADMIN_FLAG = 4` (php_admin_flag)
-
-**Internal flow:**
-```
-module calls g_api->set_php_config_value(session, "upload_max_filesize", "128M", 1)
-  → lambda in lsiapilib.cpp
-  → HttpSession → HttpReq → HttpContext::getPHPConfig()
-  → new PHPConfig() if needed, setPHPConfig()
-  → PHPConfig::parse(type, "upload_max_filesize 128M", err, errlen)
-  → PHPConfig::buildLsapiEnv()
-  → LsapiReq::appendSpecialEnv() reads PHPConfig → LSAPI protocol → lsphp
-```
-
-## Applying
+## Applying (OpenLiteSpeed 1.9.5)
 
 ```bash
-cd /path/to/openlitespeed-1.9.1
+cd /path/to/openlitespeed-1.9.5
+# Required by patch 0003:
+cp /path/to/litehttpd/tools/apacheconf_parser.{c,h} \
+   /path/to/litehttpd/tools/ols_config_writer.{c,h} src/main/
+
 patch -p1 < /path/to/litehttpd/patches/0001-lsiapi-phpconfig.patch
+patch -p1 < /path/to/litehttpd/patches/0002-lsiapi-rewrite.patch
+patch -p1 < /path/to/litehttpd/patches/0003-readapacheconf.patch
 ```
 
-## Building
+## Verifying Patches Against OLS Source
 
 ```bash
-./configure --prefix=/usr/local/lsws
-make -j$(nproc)
-make install
+OLS_SOURCE_DIR=/path/to/openlitespeed-1.9.5 bash tests/check_patches.sh
 ```
-
-## Compatibility
-
-- Patch appends to the END of `lsi_api_t` — ABI compatible with all existing modules
-- Stock OLS zero-initializes the struct → new pointers are NULL → old modules unaffected
-- Tested against OLS v1.9.1 source (July 2026)
-- PHPConfig class already exists in OLS source — no new classes needed

@@ -26,7 +26,7 @@ LSWS_URL="http://localhost:48080"
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 CYAN='\033[0;36m'; NC='\033[0m'
 
-TOTAL=0; PASS=0; FAIL=0; SKIP=0; KNOWN_DIFF=0
+TOTAL=0; PASS=0; FAIL=0; KNOWN_DIFF=0
 FILTER_GROUP=""; FILTER_CASE=""; FAIL_FAST=0
 
 while [[ $# -gt 0 ]]; do
@@ -207,6 +207,7 @@ get_engines_for_mode() {
 # =============================================================================
 # Main execution loop
 # =============================================================================
+# shellcheck disable=SC2034
 declare -a CASE_ID CASE_GROUP CASE_DESC CASE_METHOD CASE_PATH CASE_MODE CASE_AUTH CASE_CHECKS CASE_KNOWN
 CASE_COUNT=0
 
@@ -228,7 +229,7 @@ FIRST_DIFF=1
 for ((i=0; i<CASE_COUNT; i++)); do
   id="${CASE_ID[$i]}"; group="${CASE_GROUP[$i]}"; desc="${CASE_DESC[$i]}"
   method="${CASE_METHOD[$i]}"; path="${CASE_PATH[$i]}"; mode="${CASE_MODE[$i]}"
-  auth="${CASE_AUTH[$i]}"; checks="${CASE_CHECKS[$i]}"; known="${CASE_KNOWN[$i]}"
+  auth="${CASE_AUTH[$i]}"; checks="${CASE_CHECKS[$i]}"
 
   [[ -n "$FILTER_GROUP" && "$group" != "$FILTER_GROUP" ]] && continue
   [[ -n "$FILTER_CASE" && "$id" != "$FILTER_CASE" ]] && continue

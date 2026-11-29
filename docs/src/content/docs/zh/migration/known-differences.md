@@ -39,9 +39,9 @@ LiteHTTPD 增加了针对百分号编码绕过尝试的纵深防御路径遍历�
 
 | | 原版 OLS | LiteHTTPD（Full） | LiteHTTPD（Thin） |
 |-|---------|-----------------|-----------------|
-| 没有索引文件的目录 | 404 | **403**（需 patch 0004） | 404（不变） |
+| 没有索引文件的目录 | 404 | **403**（模块侧执行） | **403**（模块侧执行） |
 
-原版 OLS 对没有索引文件的目录返回 404。LiteHTTPD Full（patch 0004）中 `Options -Indexes` 返回 403，匹配 Apache 行为。
+原版 OLS 对没有索引文件的目录返回 404。在 LiteHTTPD（Full 与 Thin 两个版本）中，`Options -Indexes` 均由 `litehttpd_htaccess.so` 在模块侧直接返回 403，匹配 Apache 行为。
 
 ### ExecCGI 被阻止
 
@@ -113,7 +113,7 @@ ErrorDocument 500 /error.html
 
 ### 目录列表
 
-原版 OLS 对没有索引文件的目录返回 404（不像 Apache 返回 200 + 目录列表）。LiteHTTPD Full（patch 0004）+ `Options -Indexes` 返回 403，匹配 Apache 行为。
+原版 OLS 对没有索引文件的目录返回 404（不像 Apache 返回 200 + 目录列表）。配置 `Options -Indexes` 后，LiteHTTPD 无论 Thin 还是 Full 版本均由模块侧直接返回 403，匹配 Apache 行为。
 
 ### PHP SAPI
 
@@ -135,9 +135,9 @@ LiteHTTPD-Thin（在未打补丁的原版 OLS 上运行的 `.so` 模块）与 Fu
 
 | 功能 | Full 版本 | Thin 版本 |
 |------|----------|----------|
-| RewriteRule 执行 | 由打补丁的 OLS 引擎执行 | 解析但不执行；回退到 OLS 原生 `RewriteFile` 处理 |
-| php_value / php_flag | 通过 LSIAPI 传递给 lsphp | 解析但无法传递给 lsphp（无 PHPConfig 补丁） |
-| Options -Indexes (403) | 返回 403（需 Patch 0004） | 返回 404（原版 OLS 行为） |
-| readApacheConf | 启动时自动转换 Apache 配置 | 不可用 |
+| RewriteRule 执行 | 由打补丁的 OLS 原生 `RewriteEngine` 执行 | 由模块内置 PCRE2 引擎执行 |
+| php_value / php_flag | 通过逐请求 `PHPConfig` LSIAPI 传递给 lsphp | 仅环境变量降级（无 `PHPConfig` 补丁） |
+| Options -Indexes (403) | 返回 403（模块侧执行） | 返回 403（模块侧执行） |
+| readApacheConf | 启动时进程内自动转换 Apache 配置 | 不可用（可改用 `litehttpd-confconv` CLI） |
 
 其他所有指令（Header、Require、FilesMatch、Auth、Expires、SetEnv、If/ElseIf/Else 等）在两个版本中完全相同。

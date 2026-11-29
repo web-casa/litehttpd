@@ -6,24 +6,24 @@ Apache .htaccess compatibility module for OpenLiteSpeed, plus the `litehttpd-con
 
 | | LiteHTTPD-Thin | LiteHTTPD-Full |
 |-|---------------|----------------|
-| **What** | `litehttpd_htaccess.so` module only | Module + Patched OLS (4 patches) |
-| **Install on** | Stock (unmodified) OLS | Custom-built OLS |
+| **What** | `litehttpd_htaccess.so` module only | Module + Patched OLS (3 patches) |
+| **Install on** | Stock (unmodified) OLS | Custom-built OLS (v1.9.5) |
 | **Install time** | 1 minute | 10-15 minutes |
-| **Directives** | 70+ (security, headers, caching, conditionals, redirects) | **80 (adds RewriteRule execution, php_value/flag)** |
+| **Directives** | 116 (security, headers, caching, conditionals, redirects, native PCRE2 RewriteRule, ESI, 5D BotChallenge + Rust ALTCHA v1, RateLimit, `Options -Indexes`) | **116 (adds OLS native RewriteEngine, per-request `php_value`/`php_flag`, `readApacheConf`, static zstd 1.5.7, libmodsecurity 3.0.17)** |
 | **Best for** | Quick .htaccess support, Docker, evaluation | Full Apache migration, WordPress with advanced plugins |
 
-**LiteHTTPD-Thin** works on any stock OLS -- just copy the `.so` and restart. Most security, header, and caching directives work immediately. RewriteRule and php_value are parsed but not executed.
+**LiteHTTPD-Thin** works on any stock OLS -- just copy the `.so` and restart. All 116 security, header, caching, ESI, 5D BotChallenge + ALTCHA v1, RateLimit, `Options -Indexes`, and built-in PCRE2 `RewriteRule` directives work immediately (`php_value` falls back to LSAPI env variables where supported).
 
-**LiteHTTPD-Full** requires compiling OLS with 4 patches. This enables full RewriteRule execution (with [R=301,L,QSA] flags), php_value/php_flag passed to lsphp, and engine-level Options -Indexes.
+**LiteHTTPD-Full** compiles OLS v1.9.5 with 3 patches (`0001`–`0003`), static `libzstd 1.5.7` (`-DWITH_ZSTD=ON`, `zstdAutoUpdateStatic 1`), `libmodsecurity 3.0.17`, pure-`std` Rust `litehttpd-core` (statically linked ALTCHA v1), `litehttpd-firewalld`, `litehttpd-audit`, and a versioned ABI handshake (`litehttpd_get_abi_info`).
 
 ## Features
 
-- **80 .htaccess directives** -- Header, Redirect, RewriteRule/RewriteCond, SetEnv, Expires, php\_value/php\_flag, Options, Require, AuthType Basic, DirectoryIndex, FilesMatch, and more
-- **If/ElseIf/Else** conditional blocks with full **ap\_expr** engine (`&&`, `||`, `!`, `-f`, `-d`, `-ipmatch`, regex, functions)
-- **RewriteOptions** inherit/IgnoreInherit and **RewriteMap** txt/rnd/int (Full only)
-- **IPv6 CIDR** access control with `Require ip` prefix matching and `Require env`
-- **RemoveType**, **RemoveHandler**, **Action** directives
-- **WordPress uploads PHP protection** and **brute-force protection** (8 directives)
+- **116 .htaccess directives** -- Header, Redirect, RewriteRule/RewriteCond (`[E=verifycaptcha]`), SetEnv, Expires, php\_value/php\_flag, Options (`-Indexes`, `-FollowSymLinks`), Require, hardened AuthType Basic (`$apr1$`/`{SHA}`/`crypt` + bcrypt cost cap & HMAC-keyed positive cache), DirectoryIndex, FilesMatch, ESI, 5D BotChallenge + ALTCHA v1, RateLimit (`action=challenge|ban`), LSCache, ModSecurity bridge, and more
+- **Native 5D Bot Defense & Pure-`std` Rust ALTCHA v1** -- `BotChallengeMode on-demand`, `RateLimit action=challenge|ban`, opt-in `BotChallengeFailLimit`, `BotChallengeConnLimit`, `BruteForceAction challenge|challenge-drop`, `[E=verifycaptcha]`, `BotChallengePreset`, `BotChallengeEscalate firewall`, `BotChallengeDebugHeader`, and zero-CDN SHA-256 `BotChallengeProvider altcha`
+- **Rust Ops & Migration CLI** -- `litehttpd-firewalld status [--json]` (source-tagged kernel bans) and `litehttpd-audit [--json] [--strict]` (read-only `.htaccess` compatibility auditor)
+- **If/ElseIf/Else** conditional blocks with **ap\_expr** engine (`&&`, `||`, `!`, `-f`, `-d`, `-ipmatch`, regex, functions)
+- **RewriteOptions** inherit/IgnoreInherit and native/OLS RewriteEngine execution
+- **IPv4/IPv6 CIDR** access control with IPv4-mapped IPv6 unwrapping (`::ffff:`), `Require ip`/`Require not ip`, `Require env`, and `Satisfy`
 - **AllowOverride** category filtering (AuthConfig, FileInfo, Indexes, Limit, Options)
 - **HTACCESS\_VHROOT** three-level `.htaccess` merging
 - **litehttpd-confconv**: Apache `httpd.conf` to OLS config converter (65+ directives, panel detection, Macro support, SSL extended)
@@ -41,7 +41,7 @@ curl -s https://rpms.litehttpd.com/setup.sh | bash
 dnf install openlitespeed-litehttpd
 
 # Or download RPM directly from https://rpms.litehttpd.com/
-rpm -ivh openlitespeed-litehttpd-1.8.5-2.litehttpd.el9.x86_64.rpm
+rpm -ivh openlitespeed-litehttpd-1.9.5-1.litehttpd.el9.x86_64.rpm
 
 # Restart OLS
 /usr/local/lsws/bin/lswsctrl restart
@@ -80,7 +80,7 @@ sed -i 's/indexFiles index.html/indexFiles index.php, index.html/' $VHCONF
 /usr/local/lsws/bin/lswsctrl restart
 ```
 
-> **Note**: Thin mode supports 70+ directives. RewriteRule and php_value are parsed but not executed (requires Full mode patches).
+> **Note**: Thin mode supports all 116 directives including built-in PCRE2 `RewriteRule` (`[E=verifycaptcha]`), 5D BotChallenge + Rust ALTCHA v1, and module-enforced `Options -Indexes`. Full mode adds OLS-native `RewriteEngine`, per-request `PHPConfig` (`php_value`/`php_flag`), `set_req_header`, and `readApacheConf`.
 
 ## Apache Config Conversion
 
@@ -120,30 +120,28 @@ Both use the same parser. `readApacheConf` is for "set and forget" production us
 
 ## OLS Patches
 
-Four patches extend OLS for full functionality:
+Three patches extend OpenLiteSpeed 1.9.5 for full functionality (`Options -Indexes` 403 is enforced directly inside `litehttpd_htaccess.so`, so the legacy autoindex patch is no longer needed):
 
 | Patch | Description |
 |-------|-------------|
-| `0001-lsiapi-phpconfig.patch` | PHPConfig LSIAPI extensions (php_value/php_flag to lsphp) |
-| `0002-lsiapi-rewrite.patch` | RewriteRule engine LSIAPI extensions (parse/exec/free) |
-| `0003-readapacheconf.patch` | Embedded Apache config parser + readApacheConf directive |
-| `0004-autoindex-403.patch` | Options -Indexes returns 403 (match Apache behavior) |
+| `0001-lsiapi-phpconfig.patch` | Per-request PHPConfig (`php_value`/`php_flag` to lsphp), `set_req_header`, and versioned ABI handshake (`litehttpd_get_abi_info`) |
+| `0002-lsiapi-rewrite.patch` | RewriteRule engine LSIAPI extensions (`parse`/`exec`/`free` with `RewriteBase` override) |
+| `0003-readapacheconf.patch` | Embedded Apache config parser + `readApacheConf` directive (heap-allocated config, post-parse `portmap=`) |
 
-Apply to OLS 1.8.5 source before building:
+Apply to OLS 1.9.5 source before building:
 
 ```bash
-cd openlitespeed-1.8.5/
+cd openlitespeed-1.9.5/
 # Copy confconv parser/writer into OLS source tree (needed by patch 0003)
 cp /path/to/apacheconf_parser.{c,h} src/main/
 cp /path/to/ols_config_writer.{c,h} src/main/
-# Apply patches
+# Apply patches in order
 patch -p1 < 0001-lsiapi-phpconfig.patch
 patch -p1 < 0002-lsiapi-rewrite.patch
 patch -p1 < 0003-readapacheconf.patch
-patch -p1 < 0004-autoindex-403.patch
 ```
 
-Without patches, the module still works with stock OLS -- `php_value`/`php_flag` will use environment variable fallback, and RewriteRule will be parsed but not executed.
+Without patches, the module still works on stock OLS -- `RewriteRule` uses the built-in PCRE2 rewrite engine, `Options -Indexes` is enforced by the module, and `php_value`/`php_flag` degrade safely.
 
 ## Building from Source
 
@@ -151,7 +149,9 @@ Without patches, the module still works with stock OLS -- `php_value`/`php_flag`
 
 - CMake >= 3.14
 - GCC or Clang with C11 support
-- libcrypt-dev / libxcrypt-devel
+- `libpcre2-dev` / `pcre2-devel` and `pkg-config`
+- `libcrypt-dev` / `libxcrypt-devel`
+- Rust toolchain (only if building optional `firewalld/`)
 
 ### Build
 
@@ -164,10 +164,6 @@ cmake --build build -j$(nproc)
 #   build/litehttpd-confconv      -- the config converter
 ```
 
-### Build
-
-EL8/EL9/EL10 RPMs with fully static linking (BoringSSL, pcre, all deps from source).
-
 ### Build without tests
 
 ```bash
@@ -177,45 +173,46 @@ cmake --build build -j$(nproc)
 
 ## Testing
 
-The project includes 1036 tests across four test suites:
+The project includes 1,240+ C/C++ tests via CTest plus Rust unit & UDS integration tests for `litehttpd-firewalld`:
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build -j$(nproc)
 
-# Run all tests
+# Run all C/C++ tests (unit, property, compat, confconv, ESI, SHM, BotChallenge, concurrency, ABI)
 ctest --test-dir build --output-on-failure -j$(nproc)
 
-# Or run individually
-build/tests/unit_tests        # 786 unit tests
-build/tests/property_tests    # 124 property-based tests (RapidCheck)
-build/tests/compat_tests      # 52 Apache compatibility tests
-build/tests/confconv_tests    # 55 config converter tests
+# Run Rust firewalld checks & tests
+cargo fmt --manifest-path firewalld/Cargo.toml --check
+cargo clippy --manifest-path firewalld/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path firewalld/Cargo.toml
 ```
 
-### Consistency check
+### Consistency & patch checks
 
-Verifies all 80 directive types are covered across parser, printer, executor, dirwalker, free, and generator:
+Verifies all 98 directive types are covered across parser, printer, executor, dirwalker, free, and generator:
 
 ```bash
 bash tests/check_consistency.sh
+bash tests/check_patches.sh
 ```
 
-### Sanitizers
+### Sanitizers (ASan + LSan + UBSan)
 
 ```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Debug \
-  -DCMAKE_C_FLAGS="-fsanitize=address,undefined" \
-  -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined" \
+cmake -B build-san -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+  -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
   -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
-cmake --build build -j$(nproc)
-ctest --test-dir build --output-on-failure
+cmake --build build-san -j$(nproc)
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+  ctest --test-dir build-san --output-on-failure -j$(nproc)
 ```
 
 ## Supported Directives
 
 <details>
-<summary>Full list of 80 supported directives</summary>
+<summary>Full list of 98 supported directives</summary>
 
 **Headers**: Header set/unset/append/merge/add/edit/edit\*, Header always set/unset/append/merge/add/edit/edit\*, RequestHeader set/unset
 
@@ -227,7 +224,7 @@ ctest --test-dir build --output-on-failure
 
 **Redirects**: Redirect, RedirectMatch, ErrorDocument
 
-**Rewrite**: RewriteEngine, RewriteBase, RewriteCond, RewriteRule, RewriteOptions, RewriteMap
+**Rewrite**: RewriteEngine, RewriteBase, RewriteCond, RewriteRule, RewriteOptions (`RewriteMap` is parsed/recognized only and intentionally disabled in `.htaccess` for security; configure `RewriteMap` in native OLS vhost config)
 
 **Conditionals**: If, ElseIf, Else, IfModule
 

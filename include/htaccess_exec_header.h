@@ -37,8 +37,13 @@ int exec_header(lsi_session_t *session, const htaccess_directive_t *dir);
 int exec_request_header(lsi_session_t *session, const htaccess_directive_t *dir);
 
 /**
- * Reset the header shadow table. Call at the start of each request
- * to clear stale values from the previous request.
+ * Reset the per-request header shadow table for a specific session.
+ */
+void exec_header_reset_shadow_session(lsi_session_t *session);
+
+/**
+ * Legacy no-op shim kept for source compatibility with unit tests that
+ * also call session.reset() (which releases LSI_DATA_HTTP automatically).
  */
 void exec_header_reset_shadow(void);
 

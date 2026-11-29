@@ -23,8 +23,7 @@ extern "C" {
 /*  Helper                                                             */
 /* ------------------------------------------------------------------ */
 
-static htaccess_directive_t *make_php_dir(directive_type_t type,
-                                          const char *name,
+static htaccess_directive_t *make_php_dir(directive_type_t type, const char *name,
                                           const char *value)
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
@@ -38,7 +37,8 @@ static htaccess_directive_t *make_php_dir(directive_type_t type,
 
 static void free_dir(htaccess_directive_t *d)
 {
-    if (!d) return;
+    if (!d)
+        return;
     free(d->name);
     free(d->value);
     free(d);
@@ -49,7 +49,7 @@ static void free_dir(htaccess_directive_t *d)
 /* ------------------------------------------------------------------ */
 
 class PhpBlacklistFixTest : public ::testing::Test {
-protected:
+  protected:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();

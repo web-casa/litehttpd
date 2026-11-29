@@ -254,7 +254,7 @@ test_options_indexes() {
     # stock OLS re-reads .htaccess on its own cache schedule; retry to
     # absorb the reload race (flaky on GH runners, see CI history)
     ok=0
-    for i in 1 2 3 4 5; do
+    for _ in 1 2 3 4 5; do
         if assert_status_code GET /emptydir/ 200 && \
            assert_body_contains GET /emptydir/ "readme.txt"; then
             ok=1; break

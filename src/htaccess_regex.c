@@ -12,28 +12,28 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define HTRE_CACHE_SLOTS   16
-#define HTRE_PAT_MAX       512
-#define HTRE_SUBJECT_MAX   8192
-#define HTRE_MATCH_LIMIT   100000
-#define HTRE_DEPTH_LIMIT   1000
+#define HTRE_CACHE_SLOTS 16
+#define HTRE_PAT_MAX 512
+#define HTRE_SUBJECT_MAX 8192
+#define HTRE_MATCH_LIMIT 100000
+#define HTRE_DEPTH_LIMIT 1000
 
 /* Limit values match the pre-existing FilesMatch baseline
  * (htaccess_exec_files_match.c) so all executors share one policy table. */
 
 struct htre_regex {
-    pcre2_code       *code;
-    pcre2_match_context *mctx;   /* owns the resource limits */
-    char             *pattern;
-    uint32_t          flags;
-    uint64_t          hash;
-    uint64_t          used;      /* LRU counter */
+    pcre2_code *code;
+    pcre2_match_context *mctx; /* owns the resource limits */
+    char *pattern;
+    uint32_t flags;
+    uint64_t hash;
+    uint64_t used; /* LRU counter */
 };
 
 typedef struct {
     htre_regex_t *slots[HTRE_CACHE_SLOTS];
-    size_t        count;
-    uint64_t      clock;
+    size_t count;
+    uint64_t clock;
 } htre_cache_t;
 
 /* One cache per tag; tags are small ints assigned per executor. */
@@ -71,8 +71,7 @@ static void htre_free_one(htre_regex_t *re)
     free(re);
 }
 
-htre_regex_t *htre_get_cached(int tag, const char *pattern, int flags,
-                              char *errbuf, size_t errlen)
+htre_regex_t *htre_get_cached(int tag, const char *pattern, int flags, char *errbuf, size_t errlen)
 {
     if (tag < 0 || tag >= HTRE_MAX_TAGS || !pattern)
         return NULL;
@@ -98,12 +97,12 @@ htre_regex_t *htre_get_cached(int tag, const char *pattern, int flags,
     /* compile */
     int errcode = 0;
     PCRE2_SIZE erroff = 0;
-    uint32_t pflags = PCRE2_DOTALL;   /* Apache rewrite semantics: '.' matches NL */
-    if (flags & 0x1)                   /* HTRE_ICASE */
+    uint32_t pflags = PCRE2_DOTALL; /* Apache rewrite semantics: '.' matches NL */
+    if (flags & 0x1)                /* HTRE_ICASE */
         pflags |= PCRE2_CASELESS;
 
-    pcre2_code *code = pcre2_compile((PCRE2_SPTR)pattern, PCRE2_ZERO_TERMINATED,
-                                     pflags, &errcode, &erroff, NULL);
+    pcre2_code *code =
+        pcre2_compile((PCRE2_SPTR)pattern, PCRE2_ZERO_TERMINATED, pflags, &errcode, &erroff, NULL);
     if (!code) {
         if (errbuf && errlen)
             pcre2_get_error_message(errcode, (PCRE2_UCHAR *)errbuf, errlen);
@@ -160,8 +159,7 @@ htre_regex_t *htre_get_cached(int tag, const char *pattern, int flags,
     return re;
 }
 
-int htre_exec(const htre_regex_t *re, const char *subject,
-              size_t nmatch, htre_match_t *pmatch)
+int htre_exec(const htre_regex_t *re, const char *subject, size_t nmatch, htre_match_t *pmatch)
 {
     if (!re || !subject)
         return HTRE_ERROR;
@@ -177,8 +175,7 @@ int htre_exec(const htre_regex_t *re, const char *subject,
     if (!md)
         return HTRE_ERROR;
 
-    int rc = pcre2_match(re->code, (PCRE2_SPTR)subject, len, 0, 0,
-                         md, re->mctx);
+    int rc = pcre2_match(re->code, (PCRE2_SPTR)subject, len, 0, 0, md, re->mctx);
     if (rc == PCRE2_ERROR_NOMATCH) {
         pcre2_match_data_free(md);
         return HTRE_NO_MATCH;

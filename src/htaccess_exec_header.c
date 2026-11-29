@@ -8,6 +8,7 @@
  * Validates: Requirements 4.1, 4.2, 4.3, 4.4, 4.5, 4.6, 4.7
  */
 #include "htaccess_exec_header.h"
+#include "htaccess_req_ctx.h"
 #include <string.h>
 #include "htaccess_regex.h"
 #include <stdlib.h>
@@ -16,82 +17,122 @@
 /* Thread-local regex cache for Header edit patterns */
 #define HDR_REGEX_CACHE_SLOTS 4
 
-/* Thread-local shadow table: tracks headers set during this request
- * so that sequential append/merge can read back our own values,
- * working around OLS API limitation where get_resp_header doesn't
- * reflect headers set via set_resp_header in the same hook. */
-#define HDR_SHADOW_SLOTS 16
-static __thread struct {
-    char name[128];
-    char value[4096];
-    int  name_len;
-    int  val_len;
-} hdr_shadow[HDR_SHADOW_SLOTS];
-static __thread int hdr_shadow_count;
-
-static const char *shadow_get(const char *name, int name_len, int *out_len)
+/* Per-request header shadow table stored on OLS LSI_DATA_HTTP
+ * (htaccess_req_ctx_t->hdr_shadow): tracks headers set during THIS HTTP
+ * session so sequential append/merge can read back values set earlier in the
+ * same hook without cross-session leakage under concurrent event-loop I/O. */
+static const char *shadow_get(lsi_session_t *session, const char *name, int name_len, int *out_len)
 {
-    for (int i = 0; i < hdr_shadow_count; i++) {
-        if (hdr_shadow[i].name_len == name_len &&
-            strncasecmp(hdr_shadow[i].name, name, (size_t)name_len) == 0) {
-            if (out_len) *out_len = hdr_shadow[i].val_len;
-            return hdr_shadow[i].value;
+    htaccess_req_ctx_t *ctx = htaccess_req_ctx_get(session, 0);
+    if (!ctx)
+        return NULL;
+    htaccess_hdr_shadow_t *sh = &ctx->hdr_shadow;
+    for (int i = 0; i < sh->count; i++) {
+        if (sh->entries[i].name_len == name_len && sh->entries[i].name &&
+            strncasecmp(sh->entries[i].name, name, (size_t)name_len) == 0) {
+            if (out_len)
+                *out_len = sh->entries[i].val_len;
+            return sh->entries[i].value;
         }
     }
     return NULL;
 }
 
-static void shadow_set(const char *name, int name_len,
-                       const char *value, int val_len)
+static void shadow_remove(lsi_session_t *session, const char *name, int name_len);
+
+static void shadow_set(lsi_session_t *session, const char *name, int name_len, const char *value,
+                       int val_len)
 {
+    htaccess_req_ctx_t *ctx = htaccess_req_ctx_get(session, 1);
+    if (!ctx || !name || name_len <= 0 || !value || val_len < 0)
+        return;
+
+    /* Never store silently truncated names/values — invalidate stale entry so
+     * subsequent reads fall back to OLS directly instead of seeing stale data. */
+    if (name_len > HTACCESS_HDR_SHADOW_MAX_NAME || val_len > HTACCESS_HDR_SHADOW_MAX_VAL) {
+        shadow_remove(session, name, name_len);
+        return;
+    }
+
+    htaccess_hdr_shadow_t *sh = &ctx->hdr_shadow;
+
+    char *val_copy = (char *)malloc((size_t)val_len + 1);
+    if (!val_copy) {
+        shadow_remove(session, name, name_len);
+        return;
+    }
+    if (val_len > 0)
+        memcpy(val_copy, value, (size_t)val_len);
+    val_copy[val_len] = '\0';
+
     /* Update existing entry */
-    for (int i = 0; i < hdr_shadow_count; i++) {
-        if (hdr_shadow[i].name_len == name_len &&
-            strncasecmp(hdr_shadow[i].name, name, (size_t)name_len) == 0) {
-            if (val_len >= (int)sizeof(hdr_shadow[i].value))
-                val_len = (int)sizeof(hdr_shadow[i].value) - 1;
-            memcpy(hdr_shadow[i].value, value, (size_t)val_len);
-            hdr_shadow[i].value[val_len] = '\0';
-            hdr_shadow[i].val_len = val_len;
+    for (int i = 0; i < sh->count; i++) {
+        if (sh->entries[i].name_len == name_len && sh->entries[i].name &&
+            strncasecmp(sh->entries[i].name, name, (size_t)name_len) == 0) {
+            free(sh->entries[i].value);
+            sh->entries[i].value = val_copy;
+            sh->entries[i].val_len = val_len;
             return;
         }
     }
-    /* Add new entry — evict oldest if full */
-    if (hdr_shadow_count >= HDR_SHADOW_SLOTS) {
-        /* Evict slot 0 (FIFO) to make room */
-        for (int k = 0; k < HDR_SHADOW_SLOTS - 1; k++)
-            hdr_shadow[k] = hdr_shadow[k + 1];
-        hdr_shadow_count = HDR_SHADOW_SLOTS - 1;
+
+    char *name_copy = (char *)malloc((size_t)name_len + 1);
+    if (!name_copy) {
+        free(val_copy);
+        return;
     }
-    {
-        int i = hdr_shadow_count++;
-        if (name_len >= (int)sizeof(hdr_shadow[i].name))
-            name_len = (int)sizeof(hdr_shadow[i].name) - 1;
-        memcpy(hdr_shadow[i].name, name, (size_t)name_len);
-        hdr_shadow[i].name[name_len] = '\0';
-        hdr_shadow[i].name_len = name_len;
-        if (val_len >= (int)sizeof(hdr_shadow[i].value))
-            val_len = (int)sizeof(hdr_shadow[i].value) - 1;
-        memcpy(hdr_shadow[i].value, value, (size_t)val_len);
-        hdr_shadow[i].value[val_len] = '\0';
-        hdr_shadow[i].val_len = val_len;
+    memcpy(name_copy, name, (size_t)name_len);
+    name_copy[name_len] = '\0';
+
+    /* Add new entry — evict oldest (FIFO) if full */
+    if (sh->count >= HTACCESS_HDR_SHADOW_SLOTS) {
+        free(sh->entries[0].name);
+        free(sh->entries[0].value);
+        for (int k = 0; k < HTACCESS_HDR_SHADOW_SLOTS - 1; k++)
+            sh->entries[k] = sh->entries[k + 1];
+        sh->count = HTACCESS_HDR_SHADOW_SLOTS - 1;
+    }
+    int idx = sh->count++;
+    sh->entries[idx].name = name_copy;
+    sh->entries[idx].value = val_copy;
+    sh->entries[idx].name_len = name_len;
+    sh->entries[idx].val_len = val_len;
+}
+
+static void shadow_remove(lsi_session_t *session, const char *name, int name_len)
+{
+    htaccess_req_ctx_t *ctx = htaccess_req_ctx_get(session, 0);
+    if (!ctx)
+        return;
+    htaccess_hdr_shadow_t *sh = &ctx->hdr_shadow;
+    for (int i = 0; i < sh->count; i++) {
+        if (sh->entries[i].name_len == name_len && sh->entries[i].name &&
+            strncasecmp(sh->entries[i].name, name, (size_t)name_len) == 0) {
+            free(sh->entries[i].name);
+            free(sh->entries[i].value);
+            int last = --sh->count;
+            if (i < last)
+                sh->entries[i] = sh->entries[last];
+            sh->entries[last].name = NULL;
+            sh->entries[last].value = NULL;
+            sh->entries[last].name_len = 0;
+            sh->entries[last].val_len = 0;
+            return;
+        }
     }
 }
 
-static void shadow_remove(const char *name, int name_len)
+void exec_header_reset_shadow_session(lsi_session_t *session)
 {
-    for (int i = 0; i < hdr_shadow_count; i++) {
-        if (hdr_shadow[i].name_len == name_len &&
-            strncasecmp(hdr_shadow[i].name, name, (size_t)name_len) == 0) {
-            hdr_shadow[i] = hdr_shadow[--hdr_shadow_count];
-            return;
-        }
-    }
+    htaccess_req_ctx_t *ctx = htaccess_req_ctx_get(session, 0);
+    if (ctx)
+        htaccess_hdr_shadow_reset(&ctx->hdr_shadow);
 }
 
 void exec_header_reset_shadow(void)
 {
-    hdr_shadow_count = 0;
+    /* No-op: shadow state is now bound to each session's LSI_DATA_HTTP context
+     * and released automatically when the session resets or finishes. */
 }
 
 /* Regex via unified wrapper. */
@@ -102,8 +143,7 @@ void exec_header_reset_shadow(void)
  * Returns a static thread-local buffer with expanded content.
  * If no %{...}e patterns found, returns the original pointer unchanged.
  */
-static const char *expand_env_vars(lsi_session_t *session,
-                                   const char *value, int *out_len)
+static const char *expand_env_vars(lsi_session_t *session, const char *value, int *out_len)
 {
     if (!value || !strchr(value, '%'))
         return value;
@@ -125,8 +165,8 @@ static const char *expand_env_vars(lsi_session_t *session,
                     var_name[name_len] = '\0';
 
                     int env_len = 0;
-                    const char *env_val = lsi_session_get_env(
-                        session, var_name, (int)name_len, &env_len);
+                    const char *env_val =
+                        lsi_session_get_env(session, var_name, (int)name_len, &env_len);
                     if (env_val && env_len > 0) {
                         if (pos + (size_t)env_len < sizeof(expanded) - 1) {
                             memcpy(expanded + pos, env_val, (size_t)env_len);
@@ -141,7 +181,8 @@ static const char *expand_env_vars(lsi_session_t *session,
         expanded[pos++] = *p++;
     }
     expanded[pos] = '\0';
-    if (out_len) *out_len = (int)pos;
+    if (out_len)
+        *out_len = (int)pos;
     return expanded;
 }
 
@@ -155,8 +196,8 @@ static const char *expand_env_vars(lsi_session_t *session,
  * @param needle_len Length of needle.
  * @return 1 if needle is found as a token, 0 otherwise.
  */
-static int value_exists_in_header(const char *haystack, int hay_len,
-                                  const char *needle, int needle_len)
+static int value_exists_in_header(const char *haystack, int hay_len, const char *needle,
+                                  int needle_len)
 {
     if (!haystack || hay_len <= 0 || !needle || needle_len <= 0)
         return 0;
@@ -196,8 +237,7 @@ static int value_exists_in_header(const char *haystack, int hay_len,
  *
  * Supports negation: env=!VAR means "execute if VAR is NOT set".
  */
-static int check_env_condition(lsi_session_t *session,
-                               const htaccess_directive_t *dir)
+static int check_env_condition(lsi_session_t *session, const htaccess_directive_t *dir)
 {
     if (!dir->env_condition)
         return 1; /* No condition — always execute */
@@ -214,8 +254,7 @@ static int check_env_condition(lsi_session_t *session,
         return 1; /* Empty var name — always execute */
 
     int val_len = 0;
-    const char *val = lsi_session_get_env(session, var_name,
-                                           (int)strlen(var_name), &val_len);
+    const char *val = lsi_session_get_env(session, var_name, (int)strlen(var_name), &val_len);
 
     int is_set = (val != NULL);
     return negated ? !is_set : is_set;
@@ -231,19 +270,18 @@ static int check_env_condition(lsi_session_t *session,
  * @param global     1 for edit* (replace all), 0 for edit (first only).
  * @return LSI_OK on success, LSI_ERROR on failure.
  */
-static int exec_header_edit(lsi_session_t *session,
-                            const htaccess_directive_t *dir,
-                            int global)
+static int exec_header_edit(lsi_session_t *session, const htaccess_directive_t *dir, int global)
 {
     if (!dir->name || !dir->data.header_ext.edit_pattern || !dir->value)
         return LSI_ERROR;
 
     int name_len = (int)strlen(dir->name);
 
-    /* Get current header value */
+    /* Get current header value (prefer per-session shadow set earlier in this pass) */
     int cur_len = 0;
-    const char *cur_val = lsi_session_get_resp_header_by_name(
-        session, dir->name, name_len, &cur_len);
+    const char *cur_val = shadow_get(session, dir->name, name_len, &cur_len);
+    if (!cur_val || cur_len <= 0)
+        cur_val = lsi_session_get_resp_header_by_name(session, dir->name, name_len, &cur_len);
 
     if (!cur_val || cur_len <= 0)
         return LSI_OK; /* Header not present — nothing to edit */
@@ -251,9 +289,8 @@ static int exec_header_edit(lsi_session_t *session,
     /* Compile regex (cached) */
     if (strlen(dir->data.header_ext.edit_pattern) > 512)
         return LSI_ERROR; /* ReDoS prevention */
-    htre_regex_t *rep = htre_get_cached(HDR_REGEX_TAG,
-                                         dir->data.header_ext.edit_pattern,
-                                         0, NULL, 0);
+    htre_regex_t *rep =
+        htre_get_cached(HDR_REGEX_TAG, dir->data.header_ext.edit_pattern, 0, NULL, 0);
     if (!rep)
         return LSI_ERROR;
 
@@ -268,16 +305,29 @@ static int exec_header_edit(lsi_session_t *session,
             return LSI_ERROR;
     }
 
+    /* Copy cur_val into NUL-terminated buffer (cur_val may not be NUL-terminated at cur_len) */
+    char cur_buf[4096];
+    if (cur_len >= (int)sizeof(cur_buf))
+        return LSI_ERROR;
+    memcpy(cur_buf, cur_val, (size_t)cur_len);
+    cur_buf[cur_len] = '\0';
+
     int overflow = 0;
     char result[4096];
     size_t result_len = 0;
-    const char *src = cur_val;
+    const char *src = cur_buf;
     int src_len = cur_len;
     htre_match_t matches[10]; /* $0..$9 */
 
-    int hrc;
-    while (src_len > 0 &&
-           (hrc = htre_exec(rep, src, 10, matches)) == HTRE_MATCH) {
+    int hrc = HTRE_NO_MATCH;
+    while (src_len > 0) {
+        for (int k = 0; k < 10; k++) {
+            matches[k].so = -1;
+            matches[k].eo = -1;
+        }
+        hrc = htre_exec(rep, src, 10, matches);
+        if (hrc != HTRE_MATCH)
+            break;
         if (matches[0].so < 0 || matches[0].eo < 0)
             break;
 
@@ -296,8 +346,7 @@ static int exec_header_edit(lsi_session_t *session,
             if (*rp == '$' && rp[1] >= '0' && rp[1] <= '9') {
                 int idx = rp[1] - '0';
                 rp += 2;
-                if (idx < 10 && matches[idx].so >= 0 &&
-                    matches[idx].eo > matches[idx].so) {
+                if (idx < 10 && matches[idx].so >= 0 && matches[idx].eo > matches[idx].so) {
                     size_t cap_len = (size_t)(matches[idx].eo - matches[idx].so);
                     if (result_len + cap_len < sizeof(result) - 1) {
                         memcpy(result + result_len, src + matches[idx].so, cap_len);
@@ -310,7 +359,8 @@ static int exec_header_edit(lsi_session_t *session,
                 result[result_len++] = *rp++;
             }
         }
-        if (*rp) overflow = 1; /* replacement not fully consumed */
+        if (*rp)
+            overflow = 1; /* replacement not fully consumed */
 
         /* Advance past match */
         src += matches[0].eo;
@@ -351,8 +401,10 @@ static int exec_header_edit(lsi_session_t *session,
         return LSI_ERROR;
 
     /* Set the modified header value */
-    return lsi_session_set_resp_header(session, dir->name, name_len,
-                                       result, (int)result_len);
+    int rc = lsi_session_set_resp_header(session, dir->name, name_len, result, (int)result_len);
+    if (rc == LSI_OK)
+        shadow_set(session, dir->name, name_len, result, (int)result_len);
+    return rc;
 }
 
 int exec_header(lsi_session_t *session, const htaccess_directive_t *dir)
@@ -360,9 +412,14 @@ int exec_header(lsi_session_t *session, const htaccess_directive_t *dir)
     if (!session || !dir || !dir->name)
         return LSI_ERROR;
 
-    /* Reject header names containing CR/LF (header injection defense) */
-    if (strchr(dir->name, '\r') || strchr(dir->name, '\n'))
+    /* Reject CRLF, control chars, whitespace, and ':' in HTTP field-name (RFC 9110) */
+    if (dir->name[0] == '\0')
         return LSI_ERROR;
+    for (const char *p = dir->name; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c <= 0x20 || c >= 0x7f || c == ':')
+            return LSI_ERROR;
+    }
 
     /* Check env=VAR condition */
     if (!check_env_condition(session, dir))
@@ -385,18 +442,19 @@ int exec_header(lsi_session_t *session, const htaccess_directive_t *dir)
     case DIR_HEADER_ALWAYS_SET: {
         if (!value)
             return LSI_ERROR;
-        int rc = lsi_session_set_resp_header(session, dir->name, name_len,
-                                              value, val_len);
+        int rc = lsi_session_set_resp_header(session, dir->name, name_len, value, val_len);
         if (rc == LSI_OK)
-            shadow_set(dir->name, name_len, value, val_len);
+            shadow_set(session, dir->name, name_len, value, val_len);
         return rc;
     }
 
     case DIR_HEADER_UNSET:
     case DIR_HEADER_ALWAYS_UNSET: {
         int rc = lsi_session_remove_resp_header(session, dir->name, name_len);
-        if (rc == LSI_OK)
-            shadow_remove(dir->name, name_len);
+        /* Always invalidate shadow on Header unset so a deleted header can
+         * never resurrect on a subsequent append/merge even if OLS reported
+         * the header absent on one storage table. */
+        shadow_remove(session, dir->name, name_len);
         return rc;
     }
 
@@ -405,29 +463,25 @@ int exec_header(lsi_session_t *session, const htaccess_directive_t *dir)
         if (!value)
             return LSI_ERROR;
         int cur_len = 0;
-        const char *cur = shadow_get(dir->name, name_len, &cur_len);
+        const char *cur = shadow_get(session, dir->name, name_len, &cur_len);
         if (!cur || cur_len <= 0)
-            cur = lsi_session_get_resp_header_by_name(
-                session, dir->name, name_len, &cur_len);
+            cur = lsi_session_get_resp_header_by_name(session, dir->name, name_len, &cur_len);
         if (cur && cur_len > 0) {
             char buf[4096];
-            int blen = snprintf(buf, sizeof(buf), "%.*s, %.*s",
-                                cur_len, cur, val_len, value);
+            int blen = snprintf(buf, sizeof(buf), "%.*s, %.*s", cur_len, cur, val_len, value);
             if (blen > 0 && blen < (int)sizeof(buf)) {
                 lsi_session_remove_resp_header(session, dir->name, name_len);
-                int rc = lsi_session_set_resp_header(session, dir->name, name_len,
-                                                      buf, blen);
+                int rc = lsi_session_set_resp_header(session, dir->name, name_len, buf, blen);
                 if (rc == LSI_OK)
-                    shadow_set(dir->name, name_len, buf, blen);
+                    shadow_set(session, dir->name, name_len, buf, blen);
                 return rc;
             }
             return LSI_ERROR; /* overflow */
         }
         /* No existing value — just set */
-        int rc = lsi_session_set_resp_header(session, dir->name, name_len,
-                                              value, val_len);
+        int rc = lsi_session_set_resp_header(session, dir->name, name_len, value, val_len);
         if (rc == LSI_OK)
-            shadow_set(dir->name, name_len, value, val_len);
+            shadow_set(session, dir->name, name_len, value, val_len);
         return rc;
     }
 
@@ -437,33 +491,29 @@ int exec_header(lsi_session_t *session, const htaccess_directive_t *dir)
             return LSI_ERROR;
 
         int cur_len = 0;
-        const char *cur_val = shadow_get(dir->name, name_len, &cur_len);
+        const char *cur_val = shadow_get(session, dir->name, name_len, &cur_len);
         if (!cur_val || cur_len <= 0)
-            cur_val = lsi_session_get_resp_header_by_name(
-                session, dir->name, name_len, &cur_len);
+            cur_val = lsi_session_get_resp_header_by_name(session, dir->name, name_len, &cur_len);
 
         if (cur_val && cur_len > 0) {
             if (value_exists_in_header(cur_val, cur_len, value, val_len))
                 return LSI_OK; /* Already present, skip */
             char buf[4096];
-            int blen = snprintf(buf, sizeof(buf), "%.*s, %.*s",
-                                cur_len, cur_val, val_len, value);
+            int blen = snprintf(buf, sizeof(buf), "%.*s, %.*s", cur_len, cur_val, val_len, value);
             if (blen > 0 && blen < (int)sizeof(buf)) {
                 lsi_session_remove_resp_header(session, dir->name, name_len);
-                int rc = lsi_session_set_resp_header(session, dir->name, name_len,
-                                                      buf, blen);
+                int rc = lsi_session_set_resp_header(session, dir->name, name_len, buf, blen);
                 if (rc == LSI_OK)
-                    shadow_set(dir->name, name_len, buf, blen);
+                    shadow_set(session, dir->name, name_len, buf, blen);
                 return rc;
             }
             return LSI_ERROR;
         }
 
         /* No existing value — just set */
-        int rc = lsi_session_set_resp_header(session, dir->name, name_len,
-                                              value, val_len);
+        int rc = lsi_session_set_resp_header(session, dir->name, name_len, value, val_len);
         if (rc == LSI_OK)
-            shadow_set(dir->name, name_len, value, val_len);
+            shadow_set(session, dir->name, name_len, value, val_len);
         return rc;
     }
 
@@ -471,20 +521,18 @@ int exec_header(lsi_session_t *session, const htaccess_directive_t *dir)
     case DIR_HEADER_ALWAYS_ADD: {
         if (!value)
             return LSI_ERROR;
-        int rc = lsi_session_add_resp_header(session, dir->name, name_len,
-                                              value, val_len);
+        int rc = lsi_session_add_resp_header(session, dir->name, name_len, value, val_len);
         if (rc == LSI_OK) {
             /* Update shadow: track cumulative value for subsequent append/merge */
             int cur_len = 0;
-            const char *cur = shadow_get(dir->name, name_len, &cur_len);
+            const char *cur = shadow_get(session, dir->name, name_len, &cur_len);
             if (cur && cur_len > 0) {
                 char buf[4096];
-                int blen = snprintf(buf, sizeof(buf), "%.*s, %.*s",
-                                    cur_len, cur, val_len, value);
+                int blen = snprintf(buf, sizeof(buf), "%.*s, %.*s", cur_len, cur, val_len, value);
                 if (blen > 0 && blen < (int)sizeof(buf))
-                    shadow_set(dir->name, name_len, buf, blen);
+                    shadow_set(session, dir->name, name_len, buf, blen);
             } else {
-                shadow_set(dir->name, name_len, value, val_len);
+                shadow_set(session, dir->name, name_len, value, val_len);
             }
         }
         return rc;
@@ -508,9 +556,20 @@ int exec_request_header(lsi_session_t *session, const htaccess_directive_t *dir)
     if (!session || !dir || !dir->name)
         return LSI_ERROR;
 
-    /* Reject CRLF injection in header name */
-    if (strchr(dir->name, '\r') || strchr(dir->name, '\n'))
+    /* Reject CRLF and whitespace in HTTP header field-name (RFC 9110) */
+    for (const char *p = dir->name; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c <= 0x20 || c == 0x7f || c == ':')
+            return LSI_ERROR;
+    }
+
+    /* HTTPoxy defense (CVE-2016-5385): never allow RequestHeader set Proxy
+     * (which becomes HTTP_PROXY in CGI/LSAPI backend environments). */
+    if (dir->type == DIR_REQUEST_HEADER_SET && strcasecmp(dir->name, "Proxy") == 0) {
+        lsi_log(session, LSI_LOG_WARN,
+                "[htaccess] RequestHeader set Proxy blocked (HTTPoxy defense)");
         return LSI_ERROR;
+    }
 
     int name_len = (int)strlen(dir->name);
 
@@ -522,8 +581,7 @@ int exec_request_header(lsi_session_t *session, const htaccess_directive_t *dir)
         if (strchr(dir->value, '\r') || strchr(dir->value, '\n'))
             return LSI_ERROR;
         int val_len = (int)strlen(dir->value);
-        return lsi_session_set_req_header(session, dir->name, name_len,
-                                          dir->value, val_len);
+        return lsi_session_set_req_header(session, dir->name, name_len, dir->value, val_len);
     }
 
     case DIR_REQUEST_HEADER_UNSET:

@@ -12,15 +12,17 @@ extern "C" {
 }
 
 class ForceTypeTest : public ::testing::Test {
-protected:
-    void SetUp() override {
+  protected:
+    void SetUp() override
+    {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
     MockSession session_;
 };
 
-TEST_F(ForceTypeTest, ParseForceType) {
+TEST_F(ForceTypeTest, ParseForceType)
+{
     const char *input = "ForceType application/json\n";
     auto *d = htaccess_parse(input, strlen(input), "test");
     ASSERT_NE(d, nullptr);
@@ -29,7 +31,8 @@ TEST_F(ForceTypeTest, ParseForceType) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ForceTypeTest, SetsContentType) {
+TEST_F(ForceTypeTest, SetsContentType)
+{
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_FORCE_TYPE;
     d->value = strdup("application/pdf");
@@ -39,7 +42,8 @@ TEST_F(ForceTypeTest, SetsContentType) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ForceTypeTest, OverridesPreviousContentType) {
+TEST_F(ForceTypeTest, OverridesPreviousContentType)
+{
     session_.add_response_header("Content-Type", "text/html");
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_FORCE_TYPE;

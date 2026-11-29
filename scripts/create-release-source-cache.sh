@@ -18,15 +18,19 @@ CURL_TAG="${CURL_TAG:-curl-7_88_1}"
 LMDB_COMMIT="${LMDB_COMMIT:-0c8b94738866b1ba7ffac27287fd6cab83f2ade4}"
 ZLIB_COMMIT="${ZLIB_COMMIT:-e3dc0a85b7032e98380dec011bc8f2c2ee0d8fca}"
 LIBBCRYPT_COMMIT="${LIBBCRYPT_COMMIT:-55ff64349dec3012cfbbb1c4f92d4dbd46920213}"
-MODSEC_VERSION="${MODSEC_VERSION:-3.0.15}"
-MODSEC_COMMIT="${MODSEC_COMMIT:-0fb4aff98b4980cf6426697d5605c424e3d5bb60}"
+# Official release builds MUST use the pinned versions/hashes below without
+# environment overrides so source-cache inputs stay deterministic.
+MODSEC_VERSION="${MODSEC_VERSION:-3.0.17}"
+MODSEC_COMMIT="${MODSEC_COMMIT:-1925753989ccce977cdaae417b55c9726c7cf02c}"
 MODSEC_PYTHON_COMMIT="${MODSEC_PYTHON_COMMIT:-bc625d5bb0bac6a64bcce8dc9902208612399348}"
 MODSEC_LIBINJECTION_COMMIT="${MODSEC_LIBINJECTION_COMMIT:-211782219663f889f471650150df12b623c5766e}"
 MODSEC_MBEDTLS_COMMIT="${MODSEC_MBEDTLS_COMMIT:-0fe989b6b514192783c469039edd325fd0989806}"
 MODSEC_MBEDTLS_FRAMEWORK_COMMIT="${MODSEC_MBEDTLS_FRAMEWORK_COMMIT:-dff9da04438d712f7647fd995bc90fadd0c0e2ce}"
 MODSEC_TF_PSA_CRYPTO_COMMIT="${MODSEC_TF_PSA_CRYPTO_COMMIT:-29160dd877d29658279fd683b2ae57b320ddcf09}"
 MODSEC_MLDSA_NATIVE_COMMIT="${MODSEC_MLDSA_NATIVE_COMMIT:-5772b4f4a0105694b1203abb582273f78fa951b7}"
-MODSEC_SECRULES_TESTS_COMMIT="${MODSEC_SECRULES_TESTS_COMMIT:-a3d4405e5a2c90488c387e589c5534974575e35b}"
+MODSEC_SECRULES_TESTS_COMMIT="${MODSEC_SECRULES_TESTS_COMMIT:-f73c73027ef49ccf99c7911744929a71d15ff419}"
+ZSTD_VERSION="${ZSTD_VERSION:-1.5.7}"
+ZSTD_SHA256="${ZSTD_SHA256:-eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3}"
 
 # libaio 0.3.113: pagure.io removed its archive endpoints (404 since
 # 2026-10); Debian's orig tarball is the same upstream git-tag tree
@@ -129,6 +133,7 @@ verify_third_party_deps_archive() {
             "curl-${CURL_TAG}.tar.gz" \
             "lmdb-${LMDB_COMMIT}.tar.gz" \
             "zlib-${ZLIB_COMMIT}.tar.gz" \
+            "zstd-${ZSTD_VERSION}.tar.gz" \
             "libbcrypt-${LIBBCRYPT_COMMIT}.tar.gz" \
             "modsecurity-v${MODSEC_VERSION}-recursive.tar.gz"
         do
@@ -138,6 +143,7 @@ verify_third_party_deps_archive() {
             }
         done
         sha256sum -c SHA256SUMS
+        verify_sha256 "$ZSTD_SHA256" "zstd-${ZSTD_VERSION}.tar.gz"
         grep -Fxq "ModSecurity ${MODSEC_COMMIT}" MANIFEST
         grep -Fxq "bindings/python ${MODSEC_PYTHON_COMMIT}" MANIFEST
         grep -Fxq "others/libinjection ${MODSEC_LIBINJECTION_COMMIT}" MANIFEST
@@ -232,12 +238,12 @@ create_modsecurity_recursive_archive() {
     rm -rf "$repo" "$tmp_archive"
     echo "Cloning ModSecurity v${MODSEC_VERSION} with recursive submodules"
     git clone --depth 1 --branch "v${MODSEC_VERSION}" \
-        https://github.com/SpiderLabs/ModSecurity "$repo" ||
+        https://github.com/owasp-modsecurity/ModSecurity "$repo" ||
         {
             rm -rf "$repo"
             mkdir "$repo"
             git -C "$repo" init
-            git -C "$repo" remote add origin https://github.com/SpiderLabs/ModSecurity
+            git -C "$repo" remote add origin https://github.com/owasp-modsecurity/ModSecurity
             git -C "$repo" fetch --depth 1 origin "refs/tags/v${MODSEC_VERSION}"
             git -C "$repo" checkout --detach FETCH_HEAD
         }
@@ -335,6 +341,10 @@ create_third_party_deps_cache() {
         "$cache_root/zlib-${ZLIB_COMMIT}.tar.gz" \
         "$ZLIB_SHA256"
     download_checked \
+        "https://github.com/facebook/zstd/releases/download/v${ZSTD_VERSION}/zstd-${ZSTD_VERSION}.tar.gz" \
+        "$cache_root/zstd-${ZSTD_VERSION}.tar.gz" \
+        "$ZSTD_SHA256"
+    download_checked \
         "https://github.com/litespeedtech/libbcrypt/archive/${LIBBCRYPT_COMMIT}.tar.gz" \
         "$cache_root/libbcrypt-${LIBBCRYPT_COMMIT}.tar.gz" \
         "$LIBBCRYPT_SHA256"
@@ -354,6 +364,7 @@ create_third_party_deps_cache() {
             "curl-${CURL_TAG}.tar.gz" \
             "lmdb-${LMDB_COMMIT}.tar.gz" \
             "zlib-${ZLIB_COMMIT}.tar.gz" \
+            "zstd-${ZSTD_VERSION}.tar.gz" \
             "libbcrypt-${LIBBCRYPT_COMMIT}.tar.gz" \
             "modsecurity-v${MODSEC_VERSION}-recursive.tar.gz" \
             > SHA256SUMS

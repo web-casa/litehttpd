@@ -11,6 +11,7 @@ name: E2E (OLS container)
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  # Upstream drift smoke check only — not a substitute for pinned OLS 1.9.5 release acceptance.
   OLS_IMAGE: litespeedtech/openlitespeed:latest
   CT: ols-e2e
 
@@ -29,20 +30,28 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Build module (runner-native amd64)
+      - name: Setup Rust toolchain (for litehttpd-core, firewalld, and litehttpd-audit)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build module + Rust CLIs (runner-native amd64)
         run: |
-          cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+          sudo apt-get update -qq && sudo apt-get install -y -qq libpcre2-dev pkg-config
+          cmake -B build -S . -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
           cmake --build build -j"$(nproc)" --target litehttpd_htaccess
           test -f build/litehttpd_htaccess.so
+          cargo build --release --manifest-path firewalld/Cargo.toml
+          test -x firewalld/target/release/litehttpd-firewalld
+          cargo build --release --manifest-path rust/Cargo.toml -p litehttpd-audit
+          test -x rust/target/release/litehttpd-audit
 
-      - name: Build firewall daemon
-        uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release --manifest-path firewalld/Cargo.toml
-      - run: test -x firewalld/target/release/litehttpd-firewalld
+      - name: Setup Node.js (real JS PoW verification)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
 
       - name: Start OLS container
         run: |
-          docker run -d --cap-add=NET_ADMIN --name "$CT" -p 8080:80 "$OLS_IMAGE"
+          docker run -d --cap-add=NET_ADMIN --name "$CT" -p 8080:80 -p 8443:443 "$OLS_IMAGE"
           for i in $(seq 1 30); do
             docker exec "$CT" /usr/local/lsws/bin/lswsctrl status 2>/dev/null | grep -q running && break
             sleep 2
@@ -58,9 +67,28 @@ jobs:
         run: |
           docker cp build/litehttpd_htaccess.so "$CT":/usr/local/lsws/modules/litehttpd_htaccess.so
           docker cp firewalld/target/release/litehttpd-firewalld "$CT":/usr/local/bin/litehttpd-firewalld
+          docker cp rust/target/release/litehttpd-audit "$CT":/usr/local/bin/litehttpd-audit
           docker exec "$CT" sh -c '
             chmod 755 /usr/local/lsws/modules/litehttpd_htaccess.so \
-                      /usr/local/bin/litehttpd-firewalld
+                      /usr/local/bin/litehttpd-firewalld \
+                      /usr/local/bin/litehttpd-audit
+            # Reuse existing :443 SSL listener if shipped in the OLS image, otherwise add one
+            if ! grep -q "address.*:443" /usr/local/lsws/conf/httpd_config.conf; then
+              openssl req -x509 -newkey rsa:2048 -nodes \
+                -keyout /usr/local/lsws/conf/e2e.key -out /usr/local/lsws/conf/e2e.crt \
+                -days 1 -subj "/CN=localhost" >/dev/null 2>&1 || true
+              if [ -f /usr/local/lsws/conf/e2e.crt ]; then
+                printf "%s\n" \
+                  "" \
+                  "listener SSL_E2E {" \
+                  "  address                 *:443" \
+                  "  secure                  1" \
+                  "  keyFile                 /usr/local/lsws/conf/e2e.key" \
+                  "  certFile                /usr/local/lsws/conf/e2e.crt" \
+                  "  map                     localhost *" \
+                  "}" >> /usr/local/lsws/conf/httpd_config.conf
+              fi
+            fi
             printf "\nmodule litehttpd_htaccess {\n  ls_enabled 1\n}\n" >> /usr/local/lsws/conf/httpd_config.conf
             /usr/local/lsws/bin/lswsctrl restart'
           sleep 4
@@ -70,7 +98,7 @@ jobs:
         run: |
           docker exec -d "$CT" sh -c '/usr/local/bin/litehttpd-firewalld > /tmp/fwd.log 2>&1'
           sleep 2
-          docker exec "$CT" sh -c 'grep -q "backend: nftables" /tmp/fwd.log && test -S /var/run/litehttpd/firewall.sock'
+          docker exec "$CT" sh -c 'grep -q "backend: nftables" /tmp/fwd.log && test -S /run/litehttpd-firewalld/firewall.sock && [ "$(stat -c %a /run/litehttpd-firewalld)" = 750 ] && [ "$(stat -c %a /run/litehttpd-firewalld/firewall.sock)" = 660 ]'
 
       # ── Check 1: module processes .htaccess ─────────────────────────
       - name: E2E-1 htaccess Header directive
@@ -200,21 +228,22 @@ jobs:
             echo secret-content > $D/bot/index.html
             printf "BotChallenge On\nBotChallengeTTL 120\nBotChallengeExempt \"(?i)googlebot\"\n" > $D/bot/.htaccess
             chmod 644 $D/bot/.htaccess
-            # provisioning as shipped by packaging (tmpfiles.d / install):
-            # dir present and worker-writable; only the secret is fresh
-            install -d -m 0770 -o nobody -g nogroup /var/run/litehttpd
-            rm -f /var/run/litehttpd/botchallenge.secret
+            # provisioning as shipped by packaging (Scheme A1: root-owned 0750
+            # dir; OLS master init provisions the 0640 secret so workers are
+            # read-only and never hold directory write permissions)
+            install -d -m 0750 -o root -g nogroup /run/litehttpd
+            rm -f /run/litehttpd/botchallenge.secret
             /usr/local/lsws/bin/lswsctrl restart'
           sleep 4
           set -e
           # exempt UA passes straight through
           curl -s -m 8 -A "Googlebot/2.1" http://127.0.0.1:8080/bot/index.html | grep -q secret-content
-          # no cookie -> challenge page with the inline solver
-          curl -s -m 8 -A "curl/8" http://127.0.0.1:8080/bot/index.html | grep -q "function fnv"
-          # solve the PoW like the served JS, answer, replay, tamper
-          python3 tests/e2e/bot_solver.py http://127.0.0.1:8080/bot/index.html
-          # the shared secret was created by the worker with mode 0600
-          docker exec "$CT" sh -c 'test -s /var/run/litehttpd/botchallenge.secret && [ "$(stat -c %a /var/run/litehttpd/botchallenge.secret)" = 600 ]'
+          # no cookie -> challenge page with the Math.imul inline solver
+          curl -s -m 8 -A "curl/8" http://127.0.0.1:8080/bot/index.html | grep -q "Math.imul"
+          # solve the PoW by executing the served inline JS inside real Node.js
+          python3 tests/e2e/bot_solver.py --require-node http://127.0.0.1:8080/bot/index.html
+          # the shared secret was provisioned by OLS master with mode 0640 root:nogroup
+          docker exec "$CT" sh -c 'test -s /run/litehttpd/botchallenge.secret && [ "$(stat -c %a /run/litehttpd/botchallenge.secret)" = 640 ] && [ "$(stat -c %U /run/litehttpd/botchallenge.secret)" = root ]'
 
           # ── v1.1: trusted-proxy XFF, conditional gate, custom template ──
           docker exec "$CT" sh -c '
@@ -236,9 +265,9 @@ jobs:
           curl -s -m 8 -A "curl/8" http://127.0.0.1:8080/ifgate/free/index.html | grep -q "free-secret"
           # custom template: operator page with tokens substituted
           curl -s -m 8 -A "curl/8" http://127.0.0.1:8080/tpl/index.html | grep -q "Brand Gate"
-          curl -s -m 8 -A "curl/8" http://127.0.0.1:8080/tpl/index.html | grep -Eq "SALT=s[0-9]+ DIFF=16 URI=/tpl/index.html"
-          # XFF class binding through the trusted proxy
-          python3 tests/e2e/bot_solver.py --xff http://127.0.0.1:8080/xff/index.html
+          curl -s -m 8 -A "curl/8" http://127.0.0.1:8080/tpl/index.html | grep -Eq "SALT=s[0-9a-f]{16} DIFF=16 URI=/tpl/index.html"
+          # XFF class binding through the trusted proxy (real Node.js solver)
+          python3 tests/e2e/bot_solver.py --require-node --xff http://127.0.0.1:8080/xff/index.html
 
       # ── Check 7: regression — protection strictness under load ──────
       # Guards against two upstream OLS engine bug classes we must not
@@ -287,6 +316,114 @@ jobs:
           denied=$(grep -c "^403$" /tmp/rl_codes.txt || true)
           echo "7b concurrency: successes=$ok denied=$denied (expect exactly 15/25)"
           [ "$ok" -eq 15 ] && [ "$denied" -eq 25 ]
+
+      # ── Check 8: Options -Indexes, Native Rewrite [F], Concurrent Header Isolation ──
+      - name: E2E-8 Options -Indexes, Rewrite [F], and concurrent header isolation
+        run: |
+          docker exec "$CT" sh -c '
+            D=/var/www/vhosts/localhost/html
+            mkdir -p $D/noauto/empty $D/noauto/hasidx $D/forbid $D/iso-a $D/iso-b
+            echo ok > $D/noauto/empty/file.txt
+            echo idx > $D/noauto/hasidx/index.html
+            printf "Options -Indexes\n" > $D/noauto/.htaccess
+            echo secret > $D/forbid/secret.txt
+            printf "RewriteEngine On\nRewriteRule ^/forbid/secret\\.txt$ - [F,L]\n" > $D/forbid/.htaccess
+            echo a > $D/iso-a/index.html
+            echo b > $D/iso-b/index.html
+            printf "Header set X-Tenant-Iso tenant-a\n" > $D/iso-a/.htaccess
+            printf "Header set X-Tenant-Iso tenant-b\n" > $D/iso-b/.htaccess
+            chmod 644 $D/noauto/.htaccess $D/forbid/.htaccess $D/iso-a/.htaccess $D/iso-b/.htaccess'
+          set -e
+          # Options -Indexes: directory without index -> 403; direct file & indexed dir -> 200
+          code=$(curl -s -m 8 -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/noauto/empty/)
+          echo "Options -Indexes empty dir: $code"; [ "$code" = "403" ]
+          code=$(curl -s -m 8 -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/noauto/empty/file.txt)
+          echo "Options -Indexes file: $code"; [ "$code" = "200" ]
+          code=$(curl -s -m 8 -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/noauto/hasidx/)
+          echo "Options -Indexes dir with index: $code"; [ "$code" = "200" ]
+          # Native RewriteRule [F] -> 403 (never fail-open 200)
+          code=$(curl -s -m 8 -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/forbid/secret.txt)
+          echo "RewriteRule [F]: $code"; [ "$code" = "403" ]
+          # Concurrent multi-tenant Header isolation (20 parallel interleaved requests)
+          seq 1 20 | xargs -P20 -I{} sh -c '
+            hdr_a=$(curl -sI -m 8 http://127.0.0.1:8080/iso-a/index.html | tr -d "\r" | grep -i "^x-tenant-iso:")
+            hdr_b=$(curl -sI -m 8 http://127.0.0.1:8080/iso-b/index.html | tr -d "\r" | grep -i "^x-tenant-iso:")
+            echo "$hdr_a" | grep -qi "tenant-a" && ! echo "$hdr_a" | grep -qi "tenant-b"
+            echo "$hdr_b" | grep -qi "tenant-b" && ! echo "$hdr_b" | grep -qi "tenant-a"
+          '
+          echo "E2E-8 passed: Options -Indexes, Rewrite [F], and concurrent header isolation OK"
+
+      # ── Check 9: v2.6.0 Native 5D Defense, Rust ALTCHA v1, CLI & Zstd/ModSec ──
+      - name: E2E-9 v2.6.0 5D triggers, HTTPS ALTCHA v1, firewalld status & litehttpd-audit
+        run: |
+          docker exec "$CT" sh -c '
+            D=/var/www/vhosts/localhost/html
+            mkdir -p $D/v26-rlc $D/v26-fail $D/v26-vc $D/v26-altcha
+            echo rl-protected > $D/v26-rlc/index.html
+            echo fail-ok > $D/v26-fail/index.html
+            echo vc-ok > $D/v26-vc/index.html
+            echo altcha-secret > $D/v26-altcha/index.html
+
+            # 1. RateLimit action=challenge -> on-demand BotChallenge + debug header
+            printf "%s\n" \
+              "BotChallenge On" \
+              "BotChallengeMode on-demand" \
+              "BotChallengeDebugHeader On" \
+              "RateLimit 2/60s action=challenge" > $D/v26-rlc/.htaccess
+
+            # 2. Opt-in FailLimit (404 burst) -> challenge
+            printf "%s\n" \
+              "BotChallenge On" \
+              "BotChallengeMode on-demand" \
+              "BotChallengeFailLimit 2" \
+              "BotChallengeFailWindow 60" \
+              "BotChallengeDebugHeader On" > $D/v26-fail/.htaccess
+
+            # 3. Stock OLS colon-less [E=verifycaptcha] and [E=verifycaptcha:deny]
+            printf "%s\n" \
+              "BotChallenge On" \
+              "BotChallengeMode on-demand" \
+              "BotChallengeDebugHeader On" \
+              "RewriteEngine On" \
+              "RewriteRule ^/v26-vc/deny\$ - [E=verifycaptcha:deny,L]" \
+              "RewriteRule ^/v26-vc/index\\.html\$ - [E=verifycaptcha,L]" > $D/v26-vc/.htaccess
+
+            # 4. Pure-std Rust ALTCHA v1 (HTTPS-only + HTTP fallback)
+            printf "%s\n" \
+              "BotChallenge On" \
+              "BotChallengeProvider altcha" \
+              "AltchaMaxNumber 50000" \
+              "AltchaTTL 120" \
+              "BotChallengeMaxTries 3" \
+              "BotChallengeDebugHeader On" > $D/v26-altcha/.htaccess
+            chmod 644 $D/v26-rlc/.htaccess $D/v26-fail/.htaccess $D/v26-vc/.htaccess $D/v26-altcha/.htaccess'
+          set -e
+          # RateLimit action=challenge: first 2 pass, 3rd challenges with X-LiteHTTPD-Challenge
+          curl -s -m 8 http://127.0.0.1:8080/v26-rlc/index.html | grep -q rl-protected
+          curl -s -m 8 http://127.0.0.1:8080/v26-rlc/index.html | grep -q rl-protected
+          curl -s -D- -m 8 http://127.0.0.1:8080/v26-rlc/index.html | tee /tmp/v26_rlc.out | grep -qi '^x-litehttpd-challenge: rate-limit'
+          grep -q "function fnv" /tmp/v26_rlc.out
+
+          # Opt-in FailLimit: normal 200 passes, 2x 404 triggers challenge on next request
+          curl -s -m 8 http://127.0.0.1:8080/v26-fail/index.html | grep -q fail-ok
+          curl -s -m 8 -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/v26-fail/miss1 | grep -q 404
+          curl -s -m 8 -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/v26-fail/miss2 | grep -q 404
+          curl -s -m 8 http://127.0.0.1:8080/v26-fail/index.html | grep -q "function fnv"
+
+          # [E=verifycaptcha] and [E=verifycaptcha:deny] both trigger challenge with distinct debug reasons
+          curl -s -D- -m 8 http://127.0.0.1:8080/v26-vc/index.html | tr -d '\r' | grep -qi '^x-litehttpd-challenge: verifycaptcha$'
+          curl -s -D- -m 8 http://127.0.0.1:8080/v26-vc/deny | tr -d '\r' | grep -qi '^x-litehttpd-challenge: verifycaptcha:deny$'
+
+          # ALTCHA v1: plain HTTP falls back to builtin; HTTPS solves + rejects bad & replay
+          python3 tests/e2e/bot_solver.py --mode altcha-http http://127.0.0.1:8080/v26-altcha/index.html
+          python3 tests/e2e/bot_solver.py --mode altcha-bad --insecure https://127.0.0.1:8443/v26-altcha/index.html
+          python3 tests/e2e/bot_solver.py --mode altcha-replay --insecure https://127.0.0.1:8443/v26-altcha/index.html
+
+          # firewalld status CLI (JSON + table) and litehttpd-audit CLI
+          docker exec "$CT" /usr/local/bin/litehttpd-firewalld status --json | python3 -m json.tool >/dev/null
+          docker exec "$CT" /usr/local/bin/litehttpd-firewalld status | grep -q "LiteHTTPD Firewalld Status"
+          docker exec "$CT" /usr/local/bin/litehttpd-audit --json /var/www/vhosts/localhost/html/v26-altcha/.htaccess | python3 -m json.tool >/dev/null
+          echo "E2E-9 passed: 5D triggers, HTTPS ALTCHA v1, firewalld status & litehttpd-audit OK"
 
       - name: Collect evidence on failure
         if: failure()

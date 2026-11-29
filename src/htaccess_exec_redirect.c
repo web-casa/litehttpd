@@ -10,6 +10,7 @@
 #include "htaccess_exec_redirect.h"
 
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "htaccess_regex.h"
@@ -39,9 +40,8 @@
  * @param out_size  Size of the output buffer.
  * @return 0 on success, -1 if output would overflow.
  */
-static int substitute_backrefs(const char *tmpl, const char *uri,
-                               const htre_match_t *matches, size_t nmatch,
-                               char *out, size_t out_size)
+static int substitute_backrefs(const char *tmpl, const char *uri, const htre_match_t *matches,
+                               size_t nmatch, char *out, size_t out_size)
 {
     size_t pos = 0;
     const char *p = tmpl;
@@ -75,13 +75,33 @@ static int substitute_backrefs(const char *tmpl, const char *uri,
     return 0;
 }
 
+/**
+ * Collapse multiple leading slashes/backslashes on relative redirect URLs to
+ * prevent protocol-relative open redirects ("//evil.com", "/\evil.com").
+ */
+static void normalize_relative_redirect(char *url_buf, int *url_len)
+{
+    if (!url_buf || !url_len || *url_len < 2)
+        return;
+    if (strncasecmp(url_buf, "http://", 7) == 0 || strncasecmp(url_buf, "https://", 8) == 0)
+        return;
+    if (url_buf[0] == '/' && (url_buf[1] == '/' || url_buf[1] == '\\')) {
+        int skip = 0;
+        while (skip + 1 < *url_len && (url_buf[skip + 1] == '/' || url_buf[skip + 1] == '\\'))
+            skip++;
+        if (skip > 0) {
+            memmove(url_buf, url_buf + skip, (size_t)(*url_len - skip + 1));
+            *url_len -= skip;
+        }
+    }
+}
+
 int exec_redirect(lsi_session_t *session, const htaccess_directive_t *dir)
 {
     int uri_len = 0;
     const char *uri;
     int status;
     int name_len;
-    int val_len;
 
     if (!session || !dir)
         return -1;
@@ -92,8 +112,12 @@ int exec_redirect(lsi_session_t *session, const htaccess_directive_t *dir)
     if (!dir->name)
         return -1;
 
-    /* For non-410 (gone), target URL is required */
-    if (dir->data.redirect.status_code != 410 && !dir->value)
+    status = dir->data.redirect.status_code;
+    if (status == 0)
+        status = 302;
+
+    /* Only 3xx redirects require a target URL; non-3xx (e.g. 403/404/410) may omit it */
+    if (status >= 300 && status < 400 && !dir->value)
         return -1;
 
     /* Get request URI */
@@ -104,27 +128,21 @@ int exec_redirect(lsi_session_t *session, const htaccess_directive_t *dir)
     name_len = (int)strlen(dir->name);
 
     /* Prefix match: URI must start with dir->name at a path segment boundary.
-     * Apache mod_alias matches on path segments: Redirect /foo matches
-     * /foo, /foo/, /foo/bar but NOT /foobar. */
+     * Apache mod_alias: when dir->name ends with '/' (e.g. "Redirect 301 / ..."),
+     * the trailing slash IS the segment boundary so "/about" matches "/". */
     if (uri_len < name_len)
         return 0;
     if (memcmp(uri, dir->name, (size_t)name_len) != 0)
         return 0;
-    /* After the prefix, the next char must be \0, /, or ? (query string) */
-    if (uri_len > name_len) {
+    if (uri_len > name_len && (name_len == 0 || dir->name[name_len - 1] != '/')) {
         char next = uri[name_len];
         if (next != '/' && next != '?' && next != '\0')
             return 0;
     }
 
-    /* Match found — redirect via LSIAPI set_uri_qs (works in URI_MAP phase) */
-    status = dir->data.redirect.status_code;
-    if (status == 0)
-        status = 302;
-
-    /* For 410 (gone), no Location header — just set status */
-    if (status == 410) {
-        lsi_session_set_status(session, 410);
+    /* Non-3xx status (403, 404, 410, etc.) — set status and end response without Location */
+    if (status < 300 || status >= 400) {
+        lsi_session_set_status(session, status);
         lsi_session_end_resp(session);
         return 1;
     }
@@ -139,19 +157,17 @@ int exec_redirect(lsi_session_t *session, const htaccess_directive_t *dir)
         int url_len;
 
         if (tail_len > 0) {
-            /* Find ?query or #fragment in target to insert tail before it */
             const char *target = dir->value;
             const char *qf = strchr(target, '?');
-            if (!qf) qf = strchr(target, '#');
+            if (!qf)
+                qf = strchr(target, '#');
 
             if (qf) {
-                /* Insert tail between path and ?query/#fragment */
                 int path_len = (int)(qf - target);
-                url_len = snprintf(url_buf, sizeof(url_buf), "%.*s%.*s%s",
-                                   path_len, target, tail_len, tail, qf);
+                url_len = snprintf(url_buf, sizeof(url_buf), "%.*s%.*s%s", path_len, target,
+                                   tail_len, tail, qf);
             } else {
-                url_len = snprintf(url_buf, sizeof(url_buf), "%s%.*s",
-                                   target, tail_len, tail);
+                url_len = snprintf(url_buf, sizeof(url_buf), "%s%.*s", target, tail_len, tail);
             }
         } else {
             url_len = snprintf(url_buf, sizeof(url_buf), "%s", dir->value);
@@ -161,8 +177,11 @@ int exec_redirect(lsi_session_t *session, const htaccess_directive_t *dir)
             return -1;
 
         /* Reject URLs containing CR/LF (header injection defense) */
-        if (memchr(url_buf, '\r', url_len) || memchr(url_buf, '\n', url_len))
+        if (memchr(url_buf, '\r', (size_t)url_len) || memchr(url_buf, '\n', (size_t)url_len))
             return -1;
+
+        /* Collapse protocol-relative "//evil.com" on relative redirects */
+        normalize_relative_redirect(url_buf, &url_len);
 
         lsi_session_redirect(session, status, url_buf, url_len);
     }
@@ -177,6 +196,7 @@ int exec_redirect_match(lsi_session_t *session, const htaccess_directive_t *dir)
     const char *pattern;
     htre_match_t matches[MAX_CAPTURES];
     int status;
+    char uri_nul[MAX_URL_LEN];
     char url_buf[MAX_URL_LEN];
     int url_len;
     int rc;
@@ -187,8 +207,12 @@ int exec_redirect_match(lsi_session_t *session, const htaccess_directive_t *dir)
     if (dir->type != DIR_REDIRECT_MATCH)
         return -1;
 
-    /* For non-410 (gone), target URL is required */
-    if (dir->data.redirect.status_code != 410 && !dir->value)
+    status = dir->data.redirect.status_code;
+    if (status == 0)
+        status = 302;
+
+    /* Only 3xx redirects require a target URL */
+    if (status >= 300 && status < 400 && !dir->value)
         return -1;
 
     pattern = dir->data.redirect.pattern;
@@ -199,51 +223,55 @@ int exec_redirect_match(lsi_session_t *session, const htaccess_directive_t *dir)
     if (strlen(pattern) > MAX_REGEX_LEN)
         return -1;
 
-    /* Get request URI */
+    /* Get request URI and copy to NUL-terminated buffer (uri is length-bounded) */
     uri = lsi_session_get_uri(session, &uri_len);
     if (!uri || uri_len <= 0)
         return 0;
+    if ((size_t)uri_len >= sizeof(uri_nul))
+        return 0;
+    memcpy(uri_nul, uri, (size_t)uri_len);
+    uri_nul[uri_len] = '\0';
 
     /* Compile regex (cached, resource-limited PCRE2) */
     htre_regex_t *rep = htre_get_cached(REDIR_REGEX_TAG, pattern, 0, NULL, 0);
     if (!rep)
         return -1; /* Invalid regex */
 
-    /* Match against URI; HIT_LIMIT/ERROR must not look like "no match". */
-    rc = htre_exec(rep, uri, MAX_CAPTURES, matches);
+    /* Match against NUL-terminated URI copy; HIT_LIMIT/ERROR must not look like match. */
+    memset(matches, -1, sizeof(matches));
+    rc = htre_exec(rep, uri_nul, MAX_CAPTURES, matches);
     if (rc == HTRE_HIT_LIMIT || rc == HTRE_ERROR) {
         lsi_log(session, LSI_LOG_WARN,
                 "[htaccess] RedirectMatch: regex resource limit hit for %s, "
-                "rule skipped", pattern);
+                "rule skipped",
+                pattern);
         return 0;
     }
     if (rc != HTRE_MATCH) {
         return 0; /* No match */
     }
 
-    /* Redirect via LSIAPI set_uri_qs */
-    status = dir->data.redirect.status_code;
-    if (status == 0)
-        status = 302;
-
-    /* For 410 (gone), no Location header — just set status */
-    if (status == 410) {
-        lsi_session_set_status(session, 410);
+    /* Non-3xx status (403, 404, 410, etc.) — set status and end response */
+    if (status < 300 || status >= 400) {
+        lsi_session_set_status(session, status);
         lsi_session_end_resp(session);
         return 1;
     }
 
     /* Substitute $N backreferences in the target URL template */
-    if (substitute_backrefs(dir->value, uri, matches, MAX_CAPTURES,
-                            url_buf, sizeof(url_buf)) != 0) {
+    if (substitute_backrefs(dir->value, uri_nul, matches, MAX_CAPTURES, url_buf, sizeof(url_buf)) !=
+        0) {
         return -1; /* URL too long */
     }
 
     url_len = (int)strlen(url_buf);
 
     /* Reject URLs containing CR/LF (header injection defense) */
-    if (memchr(url_buf, '\r', url_len) || memchr(url_buf, '\n', url_len))
+    if (memchr(url_buf, '\r', (size_t)url_len) || memchr(url_buf, '\n', (size_t)url_len))
         return -1;
+
+    /* Collapse protocol-relative "//evil.com" on relative redirects */
+    normalize_relative_redirect(url_buf, &url_len);
 
     lsi_session_redirect(session, status, url_buf, url_len);
 

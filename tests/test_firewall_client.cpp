@@ -28,10 +28,13 @@ extern "C" {
 namespace {
 
 class StubDaemon {
-public:
+  public:
     explicit StubDaemon(std::string reply) : reply_(std::move(reply)) {}
 
-    ~StubDaemon() { stop(); }
+    ~StubDaemon()
+    {
+        stop();
+    }
 
     bool start(const std::string &path)
     {
@@ -43,8 +46,7 @@ public:
         struct sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
         snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path_.c_str());
-        if (::bind(listen_fd_, reinterpret_cast<struct sockaddr *>(&addr),
-                   sizeof(addr)) < 0 ||
+        if (::bind(listen_fd_, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) < 0 ||
             ::listen(listen_fd_, 4) < 0) {
             ::close(listen_fd_);
             listen_fd_ = -1;
@@ -74,7 +76,7 @@ public:
         return last_cmd_;
     }
 
-private:
+  private:
     void accept_loop()
     {
         while (running_) {
@@ -108,7 +110,7 @@ private:
 };
 
 class FirewallClientTest : public ::testing::Test {
-protected:
+  protected:
     void SetUp() override
     {
         char templ[] = "/tmp/litehttpd-fwtest-XXXXXX";
@@ -196,4 +198,28 @@ TEST_F(FirewallClientTest, LongIPTruncatedFormatIsRejected)
      * refuse to send a truncated command rather than block the wrong target. */
     std::string junk(200, '9');
     EXPECT_EQ(fw_client_block(junk.c_str(), 60), -1);
+}
+
+TEST_F(FirewallClientTest, DefaultSocketPathIsIsolatedAndOverlongPathRejected)
+{
+    EXPECT_STREQ(FW_SOCK_PATH, "/run/litehttpd-firewalld/firewall.sock");
+    std::string overlong(256, 'a');
+    setenv("LITEHTTPD_FW_SOCK", ("/" + overlong).c_str(), 1);
+    EXPECT_EQ(fw_client_block("203.0.113.9", 60), -1);
+}
+
+TEST_F(FirewallClientTest, RejectsLoopbackReservedAndInjectionLocally)
+{
+    StubDaemon daemon("ok\n");
+    ASSERT_TRUE(daemon.start(sock_path_));
+
+    EXPECT_EQ(fw_client_block("127.0.0.1", 60), -1);
+    EXPECT_EQ(fw_client_block("::1", 60), -1);
+    EXPECT_EQ(fw_client_block("::ffff:127.0.0.1", 60), -1);
+    EXPECT_EQ(fw_client_block("0.0.0.0", 60), -1);
+    EXPECT_EQ(fw_client_block("169.254.169.254", 60), -1);
+    EXPECT_EQ(fw_client_block("fe80::1", 60), -1);
+    EXPECT_EQ(fw_client_block("224.0.0.1", 60), -1);
+    EXPECT_EQ(fw_client_block("203.0.113.1\nb,1.2.3.4", 60), -1);
+    EXPECT_TRUE(daemon.last_command().empty());
 }

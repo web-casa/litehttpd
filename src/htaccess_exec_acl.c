@@ -66,8 +66,7 @@ static int ip_matches_rule_v6(const char *rule_value, const uint8_t client_v6[16
     return cidr_v6_match(&cidr, client_v6);
 }
 
-int exec_access_control(lsi_session_t *session,
-                        const htaccess_directive_t *directives)
+int exec_access_control(lsi_session_t *session, const htaccess_directive_t *directives)
 {
     const htaccess_directive_t *dir;
     acl_order_t order = ORDER_ALLOW_DENY; /* default */
@@ -81,7 +80,7 @@ int exec_access_control(lsi_session_t *session,
     /* IPv4 path */
     uint32_t client_ip = 0;
     /* IPv6 path */
-    uint8_t  client_v6[16];
+    uint8_t client_v6[16];
 
     if (!session || !directives)
         return LSI_OK;
@@ -125,15 +124,13 @@ int exec_access_control(lsi_session_t *session,
         }
         /* Detect IPv4-mapped IPv6 (::ffff:A.B.C.D) — extract embedded IPv4
          * so IPv4 ACL rules work for mapped clients */
-        if (client_v6[0] == 0 && client_v6[1] == 0 && client_v6[2] == 0 &&
-            client_v6[3] == 0 && client_v6[4] == 0 && client_v6[5] == 0 &&
-            client_v6[6] == 0 && client_v6[7] == 0 && client_v6[8] == 0 &&
-            client_v6[9] == 0 && client_v6[10] == 0xff && client_v6[11] == 0xff) {
+        if (client_v6[0] == 0 && client_v6[1] == 0 && client_v6[2] == 0 && client_v6[3] == 0 &&
+            client_v6[4] == 0 && client_v6[5] == 0 && client_v6[6] == 0 && client_v6[7] == 0 &&
+            client_v6[8] == 0 && client_v6[9] == 0 && client_v6[10] == 0xff &&
+            client_v6[11] == 0xff) {
             /* Extract IPv4 from bytes 12-15 */
-            client_ip = ((uint32_t)client_v6[12] << 24) |
-                        ((uint32_t)client_v6[13] << 16) |
-                        ((uint32_t)client_v6[14] << 8) |
-                        (uint32_t)client_v6[15];
+            client_ip = ((uint32_t)client_v6[12] << 24) | ((uint32_t)client_v6[13] << 16) |
+                        ((uint32_t)client_v6[14] << 8) | (uint32_t)client_v6[15];
             is_ipv6 = 0; /* Treat as IPv4 for ACL matching */
         }
     } else {
@@ -152,11 +149,13 @@ int exec_access_control(lsi_session_t *session,
         if (dir->type == DIR_ALLOW_FROM && dir->value) {
             int m = is_ipv6 ? ip_matches_rule_v6(dir->value, client_v6)
                             : ip_matches_rule_v4(dir->value, client_ip);
-            if (m) allow_matched = 1;
+            if (m)
+                allow_matched = 1;
         } else if (dir->type == DIR_DENY_FROM && dir->value) {
             int m = is_ipv6 ? ip_matches_rule_v6(dir->value, client_v6)
                             : ip_matches_rule_v4(dir->value, client_ip);
-            if (m) deny_matched = 1;
+            if (m)
+                deny_matched = 1;
         }
     }
 

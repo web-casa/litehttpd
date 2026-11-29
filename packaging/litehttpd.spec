@@ -5,33 +5,42 @@
 %global _lto_cflags %{nil}
 
 Name:           litehttpd
-Version:        0.2.2
+Version:        2.6.1
 Release:        1%{?dist}
 Summary:        Apache .htaccess compatibility module for OpenLiteSpeed
 
 License:        GPLv3+
-URL:            https://github.com/web-casa/litehttpd-private
+URL:            https://litehttpd.com/
 Source0:        %{name}-%{version}.tar.gz
 
+BuildRequires:  cargo
 BuildRequires:  cmake >= 3.14
 BuildRequires:  gcc
 BuildRequires:  gcc-c++
 BuildRequires:  git-core
 BuildRequires:  libxcrypt-devel
 BuildRequires:  pcre2-devel
+BuildRequires:  rust
+BuildRequires:  systemd-rpm-macros
 
 Requires:       (openlitespeed >= 1.7.0 or openlitespeed-litehttpd >= 1.7.0)
 
 %description
 Apache .htaccess compatibility module for OpenLiteSpeed.
-Supports 80 directive types including Header, Redirect, SetEnv, Expires,
-php_value/php_flag, RewriteRule/RewriteCond/RewriteOptions/RewriteMap,
+Supports 116 directive types including Header, Redirect, SetEnv, Expires,
+php_value/php_flag, RewriteRule/RewriteCond/RewriteBase/RewriteOptions
+(RewriteMap is intentionally disabled in .htaccess for security; use native OLS
+vhost configuration for RewriteMap),
 If/ElseIf/Else with ap_expr, AddDefaultCharset, DefaultType, Satisfy,
-Options, Require (ip/env/all/valid-user), AuthType Basic, DirectoryIndex,
-FilesMatch, RemoveType, RemoveHandler, Action, AllowOverride filtering,
-and brute-force protection. Includes litehttpd-confconv Apache-to-OLS config converter.
+Options, Require (ip/env/all/valid-user/user), hardened AuthType Basic
+(bcrypt cost cap + HMAC-keyed positive cache), DirectoryIndex, FilesMatch,
+RemoveType, RemoveHandler, Action, AllowOverride filtering, ESI, native 5D
+BotChallenge with pure-std Rust ALTCHA v1, RateLimit (action=challenge|ban),
+and brute-force protection.
+Includes litehttpd-confconv, litehttpd-firewalld (with systemd unit, disabled
+by default), and litehttpd-audit (.htaccess compatibility auditor CLI).
 
-Works with stock OpenLiteSpeed. For php_value/php_flag and RewriteRule
+Works with stock OpenLiteSpeed. For php_value/php_flag and native OLS RewriteRule
 execution, use with openlitespeed-litehttpd (PHPConfig + Rewrite patches).
 
 %prep
@@ -46,6 +55,18 @@ cmake -B build \
     -DCMAKE_CXX_FLAGS="%{optflags}"
 cmake --build build %{?_smp_mflags}
 
+# Build pure-std Rust operational CLIs (zero external crates -> --offline safe)
+cargo build --release --offline --manifest-path rust/Cargo.toml -p litehttpd-audit
+cargo build --release --offline --manifest-path firewalld/Cargo.toml
+
+# Verify litehttpd_htaccess.so carries zero unexpected DT_NEEDED libraries
+NEEDED_OUT="$(readelf -d build/%{module_name}.so | grep -F '(NEEDED)' || true)"
+printf '%s\n' "$NEEDED_OUT"
+if printf '%s\n' "$NEEDED_OUT" | grep -Ev 'lib(pcre2-8|crypt|gcc_s|c|pthread|dl|m|rt)\.so|ld-linux'; then
+    echo "FATAL: unexpected DT_NEEDED library in %{module_name}.so" >&2
+    exit 1
+fi
+
 %check
 echo "RPM build skips FetchContent-based tests; CI runs ctest separately."
 
@@ -54,10 +75,37 @@ install -D -m 755 build/%{module_name}.so \
     %{buildroot}%{install_dir}/modules/%{module_name}.so
 install -D -m 755 build/litehttpd-confconv \
     %{buildroot}%{install_dir}/bin/litehttpd-confconv
+install -D -m 755 firewalld/target/release/litehttpd-firewalld \
+    %{buildroot}%{install_dir}/bin/litehttpd-firewalld
+install -D -m 755 rust/target/release/litehttpd-audit \
+    %{buildroot}%{install_dir}/bin/litehttpd-audit
+
+install -d -m 755 %{buildroot}%{_bindir}
+ln -sf %{install_dir}/bin/litehttpd-confconv %{buildroot}%{_bindir}/litehttpd-confconv
+ln -sf %{install_dir}/bin/litehttpd-firewalld %{buildroot}%{_bindir}/litehttpd-firewalld
+ln -sf %{install_dir}/bin/litehttpd-audit %{buildroot}%{_bindir}/litehttpd-audit
+
+# Install firewalld systemd unit (NOT auto-enabled; operator opts in via systemctl)
+install -D -m 644 firewalld/litehttpd-firewalld.service \
+    %{buildroot}%{_unitdir}/litehttpd-firewalld.service
+
+install -d -m 755 %{buildroot}%{_tmpfilesdir}
+cat > %{buildroot}%{_tmpfilesdir}/litehttpd.conf <<'TMPF'
+# LiteHTTPD BotChallenge runtime directory (Scheme A1: root-owned 0750 so
+# OLS workers can read the 0640 secret without holding directory write access).
+d /run/litehttpd 0750 root nogroup -
+TMPF
+chmod 644 %{buildroot}%{_tmpfilesdir}/litehttpd.conf
+install -d -m 755 %{buildroot}/etc/tmpfiles.d
+touch %{buildroot}/etc/tmpfiles.d/litehttpd.conf
+
+%pre
+getent group nogroup >/dev/null 2>&1 || groupadd -r nogroup || true
+exit 0
 
 %post
 OLS_CONF="%{install_dir}/conf/httpd_config.conf"
-if [ -f "$OLS_CONF" ] && ! grep -q '^module %{module_name}' "$OLS_CONF"; then
+if [ "$1" -eq 1 ] && [ -f "$OLS_CONF" ] && ! grep -Eq '^[[:space:]]*module[[:space:]]+%{module_name}\b' "$OLS_CONF"; then
     cat >> "$OLS_CONF" <<'MODEOF'
 
 module %{module_name} {
@@ -66,20 +114,96 @@ module %{module_name} {
 MODEOF
 fi
 
+# Provision /run/litehttpd as 0750 root:<worker_group> (Scheme A1).
+BCDIR=/run/litehttpd
+BCGROUP=""
+if [ -f "$OLS_CONF" ]; then
+    BCGROUP=$(awk '$1=="group"{print $2; exit}' "$OLS_CONF" 2>/dev/null || true)
+fi
+BCGROUP=${BCGROUP:-nogroup}
+if ! getent group "$BCGROUP" >/dev/null 2>&1; then
+    if getent group nobody >/dev/null 2>&1; then
+        BCGROUP=nobody
+    else
+        BCGROUP=root
+    fi
+fi
+if [ "$BCGROUP" != "nogroup" ] && [ -d /etc/tmpfiles.d ]; then
+    cat > /etc/tmpfiles.d/litehttpd.conf <<TMPF 2>/dev/null || true
+d $BCDIR 0750 root $BCGROUP -
+TMPF
+fi
+if [ -d /run/systemd/system ] && command -v systemd-tmpfiles >/dev/null 2>&1; then
+    systemd-tmpfiles --create %{_tmpfilesdir}/litehttpd.conf >/dev/null 2>&1 || true
+    [ -f /etc/tmpfiles.d/litehttpd.conf ] && \
+        systemd-tmpfiles --create /etc/tmpfiles.d/litehttpd.conf >/dev/null 2>&1 || true
+fi
+if [ ! -L "$BCDIR" ]; then
+    install -d -m 0750 -o root -g "$BCGROUP" "$BCDIR" 2>/dev/null || true
+    chown root:"$BCGROUP" "$BCDIR" 2>/dev/null || true
+    chmod 0750 "$BCDIR" 2>/dev/null || true
+fi
+
+%preun
+%systemd_preun litehttpd-firewalld.service
+
 %postun
+%systemd_postun_with_restart litehttpd-firewalld.service
 if [ "$1" -eq 0 ]; then
     OLS_CONF="%{install_dir}/conf/httpd_config.conf"
     if [ -f "$OLS_CONF" ]; then
-        sed -i '/^module %{module_name}\s*{/,/^}/d' "$OLS_CONF"
+        sed -i '/^[[:space:]]*module[[:space:]]\+%{module_name}[[:space:]]*{/,/^[[:space:]]*}/d' "$OLS_CONF"
     fi
+    rm -f /etc/tmpfiles.d/litehttpd.conf
 fi
 
 %files
 %license LICENSE
 %{install_dir}/modules/%{module_name}.so
 %{install_dir}/bin/litehttpd-confconv
+%{install_dir}/bin/litehttpd-firewalld
+%{install_dir}/bin/litehttpd-audit
+%{_bindir}/litehttpd-confconv
+%{_bindir}/litehttpd-firewalld
+%{_bindir}/litehttpd-audit
+%{_unitdir}/litehttpd-firewalld.service
+%{_tmpfilesdir}/litehttpd.conf
+%ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Sun Nov 29 2026 LiteHTTPD <noreply@litehttpd.com> - 2.6.1-1
+- Maintenance release LiteHTTPD 2.6.1:
+  - Dynamic ESI loopback fetcher upgraded to staggered hedged connections with
+    SO_LINGER(1, 0) TCP RST cleanup for reliable 2-worker SO_REUSEPORT operation
+    while preserving anti-amplification FETCH_FATAL aborts
+  - Added AGENTS.md engineering constitution (Rust vs OLS C/C++ decision gate
+    and Rust 1.75 MSRV / Cargo.lock v3 / GLIBC 2.28 compatibility contract)
+  - Rust CLIs derive --version from CARGO_PKG_VERSION; synchronized public mirror
+
+* Sun Nov 29 2026 LiteHTTPD <noreply@litehttpd.com> - 2.6.0-1
+- Release LiteHTTPD 2.6.0 (116 directives, dual-track pure-std Rust):
+  - Native 5-dimension BotChallenge engine (Mode on-demand, ConnLimit,
+    opt-in FailLimit, MaxTries/BlockTTL, Preset, Escalate firewall, DebugHeader)
+  - Pure-std Rust litehttpd-core ALTCHA v1 statically linked into .so
+  - Hardened AuthType Basic (bcrypt cost cap + HMAC-keyed 256-slot positive cache)
+  - Bundled litehttpd-firewalld (source tags + status [--json] CLI + systemd unit)
+    and litehttpd-audit (.htaccess compatibility auditor CLI)
+
+* Sat Nov 28 2026 LiteHTTPD <noreply@litehttpd.com> - 2.5.0-1
+- Release LiteHTTPD 2.5.0 (OLS 1.9.5 baseline, 98 directives):
+  - FIFO O_NONBLOCK hardening for .htaccess and AuthUserFile reads
+  - .htaccess permission policy: fail-closed HTTP 500 on S_IWOTH (0666),
+    warn+allow on S_IWGRP (0664) with LITEHTTPD_STRICT_GROUP_WRITE=1 opt-in
+  - Server-side doc_root / declaring-file 64-bit scoped RateLimit & BruteForce
+    with SHM v3 schema (ip[72], LHTbf3/LHTrl3), removing Host-header bucketing
+  - Phases 0-5 security/concurrency hardening (LSI_DATA_HTTP, unified ABI
+    handshake, Scheme A1 /run/litehttpd & /run/litehttpd-firewalld)
+
+* Fri Nov 27 2026 LiteHTTPD <noreply@litehttpd.com> - 2.4.0-1
+- Align module package version with LiteHTTPD 2.4.0 (98 directives)
+- Scheme A1 BotChallenge runtime dir (/run/litehttpd 0750 root:<worker_group>)
+- Comprehensive security & concurrency hardening (LSI_DATA_HTTP, unified ABI handshake)
+
 * Thu Jun 11 2026 LiteHTTPD <noreply@web.casa> - 0.2.2-1
 - Security hardening (audit + Codex cross-review):
   - Fix Require user/group auth fail-open; Require user enforced, unknown

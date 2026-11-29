@@ -24,30 +24,30 @@ extern "C" {
 /*  Module signature                                                   */
 /* ------------------------------------------------------------------ */
 
-#define LSIAPI_VERSION_MAJOR    1
-#define LSIAPI_VERSION_MINOR    2
+#define LSIAPI_VERSION_MAJOR 1
+#define LSIAPI_VERSION_MINOR 2
 
-#define LSI_MODULE_SIGNATURE    ((int64_t)0x4C53494D00000000LL + \
-    (int64_t)(LSIAPI_VERSION_MAJOR << 16) + \
-    (int64_t)(LSIAPI_VERSION_MINOR))
+#define LSI_MODULE_SIGNATURE                                                                       \
+    ((int64_t)0x4C53494D00000000LL + (int64_t)(LSIAPI_VERSION_MAJOR << 16) +                       \
+     (int64_t)(LSIAPI_VERSION_MINOR))
 
-#define LSMODULE_EXPORT  __attribute__ ((visibility ("default")))
+#define LSMODULE_EXPORT __attribute__((visibility("default")))
 
 /* ------------------------------------------------------------------ */
 /*  Return codes                                                       */
 /* ------------------------------------------------------------------ */
 
-#define LSI_OK    0
+#define LSI_OK 0
 #define LSI_ERROR (-1)
-#define LSI_DENY  (-2)
+#define LSI_DENY (-2)
 
 /* ------------------------------------------------------------------ */
 /*  Log levels (module-internal simple values)                         */
 /* ------------------------------------------------------------------ */
 
 #define LSI_LOG_DEBUG 0
-#define LSI_LOG_INFO  1
-#define LSI_LOG_WARN  2
+#define LSI_LOG_INFO 1
+#define LSI_LOG_WARN 2
 #define LSI_LOG_ERROR 3
 
 /* ------------------------------------------------------------------ */
@@ -82,31 +82,19 @@ enum {
 };
 
 /* Aliases used by our module code */
-#define LSI_HKPT_RECV_REQ_HEADER  LSI_HKPT_RCVD_REQ_HEADER
+#define LSI_HKPT_RECV_REQ_HEADER LSI_HKPT_RCVD_REQ_HEADER
 
 /* ------------------------------------------------------------------ */
 /*  Data levels                                                        */
 /* ------------------------------------------------------------------ */
 
-enum {
-    LSI_DATA_HTTP = 0,
-    LSI_DATA_FILE,
-    LSI_DATA_IP,
-    LSI_DATA_VHOST,
-    LSI_DATA_L4,
-    LSI_DATA_COUNT
-};
+enum { LSI_DATA_HTTP = 0, LSI_DATA_FILE, LSI_DATA_IP, LSI_DATA_VHOST, LSI_DATA_L4, LSI_DATA_COUNT };
 
 /* ------------------------------------------------------------------ */
 /*  Header operation constants                                         */
 /* ------------------------------------------------------------------ */
 
-enum {
-    LSI_HEADEROP_SET = 0,
-    LSI_HEADEROP_APPEND,
-    LSI_HEADEROP_MERGE,
-    LSI_HEADEROP_ADD
-};
+enum { LSI_HEADEROP_SET = 0, LSI_HEADEROP_APPEND, LSI_HEADEROP_MERGE, LSI_HEADEROP_ADD };
 
 /* ------------------------------------------------------------------ */
 /*  Response header IDs                                                */
@@ -174,18 +162,21 @@ enum {
     LSI_VAR_DOC_ROOT
 };
 
+/* Request header index IDs (subset matching OLS upstream http_req_header_index) */
+enum { LSI_HDR_AUTHORIZATION = 4 };
+
 /* ------------------------------------------------------------------ */
 /*  Opaque / forward-declared types                                    */
 /* ------------------------------------------------------------------ */
 
-typedef struct evtcbhead_s      lsi_session_t;
-typedef struct lsi_module_s     lsi_module_t;
-typedef struct lsi_param_s      lsi_param_t;
-typedef struct lsi_hookinfo_s   lsi_hookchain_t;
+typedef struct evtcbhead_s lsi_session_t;
+typedef struct lsi_module_s lsi_module_t;
+typedef struct lsi_param_s lsi_param_t;
+typedef struct lsi_hookinfo_s lsi_hookchain_t;
 typedef struct lsi_serverhook_s lsi_serverhook_t;
-typedef struct lsi_reqhdlr_s    lsi_reqhdlr_t;
+typedef struct lsi_reqhdlr_s lsi_reqhdlr_t;
 typedef struct lsi_confparser_s lsi_confparser_t;
-typedef struct lsi_api_s        lsi_api_t;
+typedef struct lsi_api_s lsi_api_t;
 
 /* ------------------------------------------------------------------ */
 /*  Callback signatures                                                */
@@ -201,13 +192,23 @@ typedef void (*lsi_timercb_pf)(const void *);
 /* ------------------------------------------------------------------ */
 
 struct lsi_serverhook_s {
-    int             index;
+    int index;
     lsi_callback_pf cb;
-    short           priority;
-    short           flag;
+    short priority;
+    short flag;
 };
 
-#define LSI_HOOK_END    {0, NULL, 0, 0}
+struct lsi_reqhdlr_s {
+    int (*begin_process)(const lsi_session_t *pSession);
+    int (*on_read_req_body)(const lsi_session_t *pSession);
+    int (*on_write_resp)(const lsi_session_t *pSession);
+    int (*on_clean_up)(const lsi_session_t *pSession);
+    void *ts_hdlr_ctx;
+    int (*ts_enqueue_req)(void *ts_hdlr_ctx, const lsi_session_t *pSession);
+    int (*ts_cancel_req)(const lsi_session_t *pSession);
+};
+
+#define LSI_HOOK_END {0, NULL, 0, 0}
 #define LSI_FLAG_ENABLED 8
 
 /* Stream-filter callback flags (LSI_CBFI_* on param->flag_in,
@@ -216,38 +217,38 @@ struct lsi_serverhook_s {
  * returning len1 does NOT forward the data. Returning 0 with
  * LSI_CBFO_BUFFERED set means "I am holding data, re-invoke me". */
 #define LSI_CBFO_BUFFERED 1
-#define LSI_CBFI_FLUSH    1
-#define LSI_CBFI_EOF      2
-#define LSI_CBFI_STATIC   4
+#define LSI_CBFI_FLUSH 1
+#define LSI_CBFI_EOF 2
+#define LSI_CBFI_STATIC 4
 
 /* Hook priorities at a shared hookpoint: lower value runs first
  * (LSI_HOOK_PRIORITY semantics in OLS's ls.h). The modsecurity-ls
  * module registers its URI_MAP hook at LSI_HOOK_NORMAL (10), so any
  * priority below 10 runs ahead of it. */
-#define LSI_HOOK_FIRST  (-10)
-#define LSI_HOOK_EARLY  (0)
+#define LSI_HOOK_FIRST (-10)
+#define LSI_HOOK_EARLY (0)
 #define LSI_HOOK_NORMAL (10)
-#define LSI_HOOK_LATE   (20)
-#define LSI_HOOK_LAST   (30)
+#define LSI_HOOK_LATE (20)
+#define LSI_HOOK_LAST (30)
 
 /* ------------------------------------------------------------------ */
 /*  Module reserved size and descriptor                                */
 /* ------------------------------------------------------------------ */
 
-#define LSI_MODULE_RESERVED_SIZE    ((3 * sizeof(void *)) \
-                                     + ((LSI_HKPT_TOTAL_COUNT + 2) * sizeof(int32_t)) \
-                                     + (LSI_DATA_COUNT * sizeof(int16_t)))
+#define LSI_MODULE_RESERVED_SIZE                                                                   \
+    ((3 * sizeof(void *)) + ((LSI_HKPT_TOTAL_COUNT + 2) * sizeof(int32_t)) +                       \
+     (LSI_DATA_COUNT * sizeof(int16_t)))
 
-#define MODULE_LOG_LEVEL(x)      (*(int32_t *)(x->reserved))
+#define MODULE_LOG_LEVEL(x) (*(int32_t *)(x->reserved))
 
 struct lsi_module_s {
-    int64_t                  signature;
-    int                    (*init_pf)(lsi_module_t *module);
-    lsi_reqhdlr_t           *reqhandler;
-    lsi_confparser_t        *config_parser;
-    const char              *about;
-    lsi_serverhook_t        *serverhook;
-    int32_t                  reserved[(LSI_MODULE_RESERVED_SIZE + 3) / 4];
+    int64_t signature;
+    int (*init_pf)(lsi_module_t *module);
+    lsi_reqhdlr_t *reqhandler;
+    lsi_confparser_t *config_parser;
+    const char *about;
+    lsi_serverhook_t *serverhook;
+    int32_t reserved[(LSI_MODULE_RESERVED_SIZE + 3) / 4];
 };
 
 /* ------------------------------------------------------------------ */
@@ -255,13 +256,13 @@ struct lsi_module_s {
 /* ------------------------------------------------------------------ */
 
 struct lsi_param_s {
-    const lsi_session_t      *session;
-    const lsi_hookchain_t    *hook_chain;
-    const void               *cur_hook;
-    const void               *ptr1;
-    int                       len1;
-    int                      *flag_out;
-    int                       flag_in;
+    const lsi_session_t *session;
+    const lsi_hookchain_t *hook_chain;
+    const void *cur_hook;
+    const void *ptr1;
+    int len1;
+    int *flag_out;
+    int flag_in;
 };
 
 struct lsi_api_s {
@@ -342,10 +343,13 @@ struct lsi_api_s {
     int (*flush)(const lsi_session_t *);
     void (*end_resp)(const lsi_session_t *);
     int (*set_resp_content_length)(const lsi_session_t *, int64_t);
-    int (*set_resp_header)(const lsi_session_t *, unsigned int, const char *, int, const char *, int, int);
+    int (*set_resp_header)(const lsi_session_t *, unsigned int, const char *, int, const char *,
+                           int, int);
     int (*set_resp_header2)(const lsi_session_t *, const char *, int, int);
-    int (*set_resp_cookies)(const lsi_session_t *, const char *, const char *, const char *, const char *, int, int, int);
-    int (*get_resp_header)(const lsi_session_t *, unsigned int, const char *, int, struct iovec *, int);
+    int (*set_resp_cookies)(const lsi_session_t *, const char *, const char *, const char *,
+                            const char *, int, int, int);
+    int (*get_resp_header)(const lsi_session_t *, unsigned int, const char *, int, struct iovec *,
+                           int);
     int (*get_resp_headers_count)(const lsi_session_t *);
     unsigned int (*get_resp_header_id)(const lsi_session_t *, const char *);
     int (*get_resp_headers)(const lsi_session_t *, struct iovec *, struct iovec *, int);
@@ -408,40 +412,37 @@ struct lsi_api_s {
      * API matches CyberPanel's custom OLS:
      *   type: 2=PHP_INI_PERDIR (php_value/php_flag),
      *         4=PHP_INI_SYSTEM (php_admin_value/php_admin_flag) */
-    int (*set_php_config_value)(const lsi_session_t *session,
-                                const char *name, const char *value,
+    int (*set_php_config_value)(const lsi_session_t *session, const char *name, const char *value,
                                 int type);
-    int (*set_php_config_flag)(const lsi_session_t *session,
-                               const char *name, int value,
-                               int type);
-    int (*get_php_config)(const lsi_session_t *session,
-                          const char *name, char *buf, int buf_len);
-    int (*set_req_header)(const lsi_session_t *session,
-                          const char *name, int name_len,
-                          const char *value, int value_len,
-                          int op);
+    int (*set_php_config_flag)(const lsi_session_t *session, const char *name, int value, int type);
+    int (*get_php_config)(const lsi_session_t *session, const char *name, char *buf, int buf_len);
+    int (*set_req_header)(const lsi_session_t *session, const char *name, int name_len,
+                          const char *value, int value_len, int op);
 
     /* Rewrite engine API (requires custom OLS with rewrite patch) */
     void *(*parse_rewrite_rules)(const char *rules_text, int text_len);
-    int (*exec_rewrite_rules)(const lsi_session_t *session, void *handle,
-                              const char *base, int base_len);
+    int (*exec_rewrite_rules)(const lsi_session_t *session, void *handle, const char *base,
+                              int base_len);
     void (*free_rewrite_rules)(void *handle);
 };
 
 /* litehttpd ABI version handshake */
-#define LITEHTTPD_ABI_MAGIC     0x4C485444  /* "LHTD" */
-#define LITEHTTPD_ABI_VERSION_1 1
+#define LITEHTTPD_ABI_MAGIC 0x4C485444u /* "LHTD" */
+#define LITEHTTPD_ABI_VERSION_1 1u
 
-#define LITEHTTPD_FEAT_PHP_CONFIG   (1u << 0)
-#define LITEHTTPD_FEAT_REWRITE      (1u << 1)
-#define LITEHTTPD_FEAT_REQ_HEADER   (1u << 2)
+#define LITEHTTPD_FEAT_PHP_CONFIG (1u << 0)
+#define LITEHTTPD_FEAT_REWRITE (1u << 1)
+#define LITEHTTPD_FEAT_REQ_HEADER (1u << 2)
 
-typedef struct {
+#ifndef LITEHTTPD_ABI_INFO_DEFINED
+#define LITEHTTPD_ABI_INFO_DEFINED
+typedef struct litehttpd_abi_info_s {
     uint32_t magic;
     uint32_t version;
     uint32_t api_struct_size;
     uint32_t feature_bitmap;
 } litehttpd_abi_info_t;
+#endif
 
 extern const litehttpd_abi_info_t *litehttpd_get_abi_info(void);
 
@@ -453,50 +454,38 @@ extern __thread const lsi_api_t *g_api;
 /* ------------------------------------------------------------------ */
 
 /* Request headers */
-const char *lsi_session_get_req_header_by_name(lsi_session_t *session,
-                                                const char *name, int name_len,
-                                                int *val_len);
-int         lsi_session_set_req_header(lsi_session_t *session,
-                                       const char *name, int name_len,
-                                       const char *val, int val_len);
-int         lsi_session_remove_req_header(lsi_session_t *session,
-                                          const char *name, int name_len);
+const char *lsi_session_get_req_header_by_name(lsi_session_t *session, const char *name,
+                                               int name_len, int *val_len);
+int lsi_session_set_req_header(lsi_session_t *session, const char *name, int name_len,
+                               const char *val, int val_len);
+int lsi_session_remove_req_header(lsi_session_t *session, const char *name, int name_len);
 
 /* Response headers */
-const char *lsi_session_get_resp_header_by_name(lsi_session_t *session,
-                                                 const char *name, int name_len,
-                                                 int *val_len);
-int         lsi_session_set_resp_header(lsi_session_t *session,
-                                        const char *name, int name_len,
-                                        const char *val, int val_len);
-int         lsi_session_set_resp_content_type(lsi_session_t *session,
-                                               const char *val, int val_len);
-const char *lsi_session_get_resp_content_type(lsi_session_t *session,
-                                               int *val_len);
-int         lsi_session_add_resp_header(lsi_session_t *session,
-                                        const char *name, int name_len,
-                                        const char *val, int val_len);
-int         lsi_session_append_resp_header(lsi_session_t *session,
-                                           const char *name, int name_len,
-                                           const char *val, int val_len);
-int         lsi_session_remove_resp_header(lsi_session_t *session,
-                                           const char *name, int name_len);
-int         lsi_session_get_resp_header_count(lsi_session_t *session,
-                                               const char *name, int name_len);
+const char *lsi_session_get_resp_header_by_name(lsi_session_t *session, const char *name,
+                                                int name_len, int *val_len);
+int lsi_session_set_resp_header(lsi_session_t *session, const char *name, int name_len,
+                                const char *val, int val_len);
+int lsi_session_set_resp_content_type(lsi_session_t *session, const char *val, int val_len);
+const char *lsi_session_get_resp_content_type(lsi_session_t *session, int *val_len);
+int lsi_session_add_resp_header(lsi_session_t *session, const char *name, int name_len,
+                                const char *val, int val_len);
+int lsi_session_append_resp_header(lsi_session_t *session, const char *name, int name_len,
+                                   const char *val, int val_len);
+int lsi_session_remove_resp_header(lsi_session_t *session, const char *name, int name_len);
+int lsi_session_get_resp_header_count(lsi_session_t *session, const char *name, int name_len);
 
 /* Environment variables */
-const char *lsi_session_get_env(lsi_session_t *session,
-                                const char *name, int name_len, int *val_len);
-int         lsi_session_set_env(lsi_session_t *session,
-                                const char *name, int name_len,
-                                const char *val, int val_len);
+const char *lsi_session_get_env(lsi_session_t *session, const char *name, int name_len,
+                                int *val_len);
+int lsi_session_set_env(lsi_session_t *session, const char *name, int name_len, const char *val,
+                        int val_len);
 
 /* Response status */
-int         lsi_session_get_status(lsi_session_t *session);
-int         lsi_session_set_status(lsi_session_t *session, int code);
+int lsi_session_get_status(lsi_session_t *session);
+int lsi_session_set_status(lsi_session_t *session, int code);
 
 /* End response — tell OLS to finalize and send the response */
-void        lsi_session_end_resp(lsi_session_t *session);
+void lsi_session_end_resp(lsi_session_t *session);
 
 /* Request URI */
 const char *lsi_session_get_uri(lsi_session_t *session, int *uri_len);
@@ -508,73 +497,69 @@ const char *lsi_session_get_doc_root(lsi_session_t *session, int *len);
 const char *lsi_session_get_client_ip(lsi_session_t *session, int *len);
 
 /* URL redirect action codes for g_api->set_uri_qs() */
-#define LSI_URL_REDIRECT_INTERNAL  2
-#define LSI_URL_REDIRECT_301       3
-#define LSI_URL_REDIRECT_302       4
-#define LSI_URL_REDIRECT_303       5
-#define LSI_URL_REDIRECT_307       6
+#define LSI_URL_REDIRECT_INTERNAL 2
+#define LSI_URL_REDIRECT_301 3
+#define LSI_URL_REDIRECT_302 4
+#define LSI_URL_REDIRECT_303 5
+#define LSI_URL_REDIRECT_307 6
 
 /* External redirect via g_api->set_uri_qs — works in URI_MAP phase */
-int         lsi_session_redirect(lsi_session_t *session,
-                                 int status_code,
-                                 const char *url, int url_len);
+int lsi_session_redirect(lsi_session_t *session, int status_code, const char *url, int url_len);
 
 /* PHP configuration
  * type: 0 = php_value (PHP_INI_PERDIR),
  *       1 = php_flag (PHP_INI_PERDIR),
  *       2 = php_admin_value (PHP_INI_SYSTEM),
  *       3 = php_admin_flag (PHP_INI_SYSTEM)  */
-#define PHP_INI_TYPE_VALUE       0
-#define PHP_INI_TYPE_FLAG        1
+#define PHP_INI_TYPE_VALUE 0
+#define PHP_INI_TYPE_FLAG 1
 #define PHP_INI_TYPE_ADMIN_VALUE 2
-#define PHP_INI_TYPE_ADMIN_FLAG  3
-int         lsi_session_set_php_ini(lsi_session_t *session,
-                                    const char *name, const char *val,
-                                    int type);
+#define PHP_INI_TYPE_ADMIN_FLAG 3
+int lsi_session_set_php_ini(lsi_session_t *session, const char *name, const char *val, int type);
 
 /* Response body */
-int         lsi_session_set_resp_body(lsi_session_t *session,
-                                      const char *buf, int len);
+int lsi_session_set_resp_body(lsi_session_t *session, const char *buf, int len);
 
 /* Hook registration */
-int         lsi_register_hook(int hook_point, lsi_hook_cb cb, int priority);
+int lsi_register_hook(int hook_point, lsi_hook_cb cb, int priority);
+
+/* Per-session module data (LSI_DATA_HTTP, etc.) */
+int lsi_init_module_data(const lsi_module_t *module, lsi_datarelease_pf release_cb, int level);
+void *lsi_session_get_module_data(lsi_session_t *session, const lsi_module_t *module, int level);
+int lsi_session_set_module_data(lsi_session_t *session, const lsi_module_t *module, int level,
+                                void *data);
+void lsi_session_free_module_data(lsi_session_t *session, const lsi_module_t *module, int level,
+                                  lsi_datarelease_pf release_cb);
 
 /* Logging */
-void        lsi_log(lsi_session_t *session, int level, const char *fmt, ...);
+void lsi_log(lsi_session_t *session, int level, const char *fmt, ...);
 
 /* v2 extensions */
-int         lsi_session_set_dir_option(lsi_session_t *session,
-                                       const char *option, int enabled);
-int         lsi_session_get_dir_option(lsi_session_t *session,
-                                       const char *option);
-int         lsi_session_redirect_uri_qs(lsi_session_t *session,
-                                    const char *uri, int uri_len,
-                                    const char *qs, int qs_len,
-                                    int delete_qs);
-int         lsi_session_rewrite_uri_qs(lsi_session_t *session,
-                                    const char *uri, int uri_len,
-                                    const char *qs, int qs_len,
-                                    int delete_qs);
-int         lsi_session_set_uri_internal(lsi_session_t *session,
-                                         const char *uri, int uri_len);
-int         lsi_session_file_exists(lsi_session_t *session, const char *path);
+int lsi_session_set_dir_option(lsi_session_t *session, const char *option, int enabled);
+int lsi_session_get_dir_option(lsi_session_t *session, const char *option);
+int lsi_session_redirect_uri_qs(lsi_session_t *session, const char *uri, int uri_len,
+                                const char *qs, int qs_len, int delete_qs);
+int lsi_session_rewrite_uri_qs(lsi_session_t *session, const char *uri, int uri_len, const char *qs,
+                               int qs_len, int delete_qs);
+int lsi_session_set_uri_internal(lsi_session_t *session, const char *uri, int uri_len);
+int lsi_session_file_exists(lsi_session_t *session, const char *path);
 const char *lsi_session_get_method(lsi_session_t *session, int *len);
 const char *lsi_session_get_auth_header(lsi_session_t *session, int *len);
 const char *lsi_session_get_query_string(lsi_session_t *session, int *len);
-int         lsi_session_set_www_authenticate(lsi_session_t *session,
-                                             const char *realm, int realm_len);
+int lsi_session_set_www_authenticate(lsi_session_t *session, const char *realm, int realm_len);
 
 /* litehttpd private LSIAPI extension helpers.
  * These must be used instead of reading appended lsi_api_t fields directly:
  * stock OLS exposes a shorter lsi_api_t, so direct reads past the public
  * struct are undefined behavior. */
-int         lsiapi_has_custom_extensions(void);
-int         lsiapi_has_php_config_extensions(void);
-int         lsiapi_has_rewrite_extensions(void);
-void       *lsiapi_parse_rewrite_rules(const char *rules_text, int text_len);
-int         lsiapi_exec_rewrite_rules(lsi_session_t *session, void *handle,
-                                      const char *base, int base_len);
-void        lsiapi_free_rewrite_rules(void *handle);
+int lsiapi_has_custom_extensions(void);
+uint32_t lsiapi_feature_bitmap(void);
+int lsiapi_has_php_config_extensions(void);
+int lsiapi_has_req_header_extensions(void);
+int lsiapi_has_rewrite_extensions(void);
+void *lsiapi_parse_rewrite_rules(const char *rules_text, int text_len);
+int lsiapi_exec_rewrite_rules(lsi_session_t *session, void *handle, const char *base, int base_len);
+void lsiapi_free_rewrite_rules(void *handle);
 
 #ifdef __cplusplus
 } /* extern "C" */

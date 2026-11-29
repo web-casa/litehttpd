@@ -12,8 +12,9 @@ extern "C" {
 }
 
 class EncodingTest : public ::testing::Test {
-protected:
-    void SetUp() override {
+  protected:
+    void SetUp() override
+    {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
@@ -22,7 +23,8 @@ protected:
 
 /* --- Parsing --- */
 
-TEST_F(EncodingTest, ParseAddEncoding) {
+TEST_F(EncodingTest, ParseAddEncoding)
+{
     const char *input = "AddEncoding gzip .gz .tgz\n";
     auto *d = htaccess_parse(input, strlen(input), "test");
     ASSERT_NE(d, nullptr);
@@ -32,7 +34,8 @@ TEST_F(EncodingTest, ParseAddEncoding) {
     htaccess_directives_free(d);
 }
 
-TEST_F(EncodingTest, ParseAddCharset) {
+TEST_F(EncodingTest, ParseAddCharset)
+{
     const char *input = "AddCharset UTF-8 .html .txt\n";
     auto *d = htaccess_parse(input, strlen(input), "test");
     ASSERT_NE(d, nullptr);
@@ -44,7 +47,8 @@ TEST_F(EncodingTest, ParseAddCharset) {
 
 /* --- Execution --- */
 
-TEST_F(EncodingTest, AddEncodingSetsHeader) {
+TEST_F(EncodingTest, AddEncodingSetsHeader)
+{
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_ADD_ENCODING;
     d->name = strdup("gzip");
@@ -55,7 +59,8 @@ TEST_F(EncodingTest, AddEncodingSetsHeader) {
     htaccess_directives_free(d);
 }
 
-TEST_F(EncodingTest, AddEncodingNoMatch) {
+TEST_F(EncodingTest, AddEncodingNoMatch)
+{
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_ADD_ENCODING;
     d->name = strdup("gzip");
@@ -66,7 +71,8 @@ TEST_F(EncodingTest, AddEncodingNoMatch) {
     htaccess_directives_free(d);
 }
 
-TEST_F(EncodingTest, AddCharsetAppendsToContentType) {
+TEST_F(EncodingTest, AddCharsetAppendsToContentType)
+{
     session_.add_response_header("Content-Type", "text/html");
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_ADD_CHARSET;
@@ -74,12 +80,12 @@ TEST_F(EncodingTest, AddCharsetAppendsToContentType) {
     d->value = strdup(".html");
 
     EXPECT_EQ(exec_add_charset(session_.handle(), d, "page.html"), LSI_OK);
-    EXPECT_EQ(session_.get_response_header("Content-Type"),
-              "text/html; charset=UTF-8");
+    EXPECT_EQ(session_.get_response_header("Content-Type"), "text/html; charset=UTF-8");
     htaccess_directives_free(d);
 }
 
-TEST_F(EncodingTest, AddCharsetNoMatch) {
+TEST_F(EncodingTest, AddCharsetNoMatch)
+{
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_ADD_CHARSET;
     d->name = strdup("UTF-8");

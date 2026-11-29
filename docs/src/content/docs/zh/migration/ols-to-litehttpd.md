@@ -17,7 +17,7 @@ description: 为现有 OpenLiteSpeed 安装添加 .htaccess 支持
 | `Require all denied` | 返回 200（失效） | 返回 403 |
 | `Header set` | 被忽略 | 正常生效 |
 | `RewriteRule [R=301]` | 404 | 301 重定向 |
-| `Options -Indexes` | 404 | 403（需 patch 0004） |
+| `Options -Indexes` | 404 | 403（Thin 与 Full 均由模块侧执行） |
 | `FilesMatch` ACL | 被忽略 | 正常执行 |
 | `AuthType Basic` | 不支持 | 完整支持 |
 | PHP `php_value` | 不支持 | 支持（Full 模式） |
@@ -41,7 +41,7 @@ systemctl restart lsws
 RPM 安装 Full 模式：打补丁的 OLS 二进制 + `litehttpd_htaccess.so` 模块 + 自动配置。RPM 使用 `Conflicts: openlitespeed` 替换原版包。
 
 RPM 在首次安装时自动：
-- 将 OLS 二进制替换为打补丁版本（4 个 patch）
+- 将 OLS 二进制替换为打补丁的 OLS 1.9.5 版本（3 个 patch + 静态 `zstd 1.5.7` + `libmodsecurity 3.0.17`）
 - 安装 `litehttpd_htaccess.so` 到 `/usr/local/lsws/modules/`
 - 在 `httpd_config.conf` 中添加模块配置
 - 在 Example vhost 中启用 rewrite
@@ -70,10 +70,9 @@ systemctl restart lsws
 ```
 
 Thin 模式限制：
-- `RewriteRule` / `RewriteCond` 会被解析但**不执行**
-- `php_value` / `php_flag` 会被解析但**不传递给 lsphp**
-- `Options -Indexes` 不会返回 403
-- `readApacheConf` 不可用
+- `RewriteRule` / `RewriteCond` 通过模块内置 PCRE2 引擎执行（而非 OLS 原生 `RewriteEngine`）
+- `php_value` / `php_flag` 仅通过环境变量降级，不经过 OLS 逐请求 `PHPConfig`
+- `readApacheConf` 不可用（可改用 `litehttpd-confconv` 命令行工具）
 
 之后可以通过安装 RPM 升级到 Full 模式。
 
@@ -81,12 +80,13 @@ Thin 模式限制：
 
 ```bash
 # 克隆 OLS，应用补丁，构建
-git clone --branch v1.8.5 https://github.com/litespeedtech/openlitespeed.git
+git clone --branch v1.9.5 https://github.com/litespeedtech/openlitespeed.git
 cd openlitespeed
+cp /path/to/litehttpd/tools/apacheconf_parser.{c,h} \
+   /path/to/litehttpd/tools/ols_config_writer.{c,h} src/main/
 patch -p1 < /path/to/patches/0001-lsiapi-phpconfig.patch
 patch -p1 < /path/to/patches/0002-lsiapi-rewrite.patch
 patch -p1 < /path/to/patches/0003-readapacheconf.patch
-patch -p1 < /path/to/patches/0004-autoindex-403.patch
 bash build.sh
 
 # 构建模块

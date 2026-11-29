@@ -25,8 +25,7 @@ extern "C" {
 /*  Helpers                                                            */
 /* ------------------------------------------------------------------ */
 
-static htaccess_directive_t *make_error_doc_dir(int error_code,
-                                                const std::string &value)
+static htaccess_directive_t *make_error_doc_dir(int error_code, const std::string &value)
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_ERROR_DOCUMENT;
@@ -40,7 +39,8 @@ static htaccess_directive_t *make_error_doc_dir(int error_code,
 
 static void free_dir(htaccess_directive_t *d)
 {
-    if (!d) return;
+    if (!d)
+        return;
     free(d->name);
     free(d->value);
     free(d);
@@ -55,60 +55,42 @@ namespace gen {
 /** Generate a valid HTTP error code (4xx or 5xx). */
 inline rc::Gen<int> errorCode()
 {
-    return rc::gen::elementOf(std::vector<int>{
-        400, 401, 403, 404, 405, 408, 410, 413, 414, 429,
-        500, 501, 502, 503, 504});
+    return rc::gen::elementOf(std::vector<int>{400, 401, 403, 404, 405, 408, 410, 413, 414, 429,
+                                               500, 501, 502, 503, 504});
 }
 
 /** Generate a URI path segment (alphanumeric, 1-8 chars). */
 inline rc::Gen<std::string> pathSegment()
 {
-    static const std::string kPathChars =
-        "abcdefghijklmnopqrstuvwxyz0123456789";
-    return rc::gen::mapcat(
-        rc::gen::inRange(1, 9),
-        [](int len) {
-            return rc::gen::map(
-                rc::gen::container<std::vector<char>>(
-                    (std::size_t)len,
-                    rc::gen::elementOf(kPathChars)),
-                [](const std::vector<char> &v) {
-                    return std::string(v.begin(), v.end());
-                });
-        });
+    static const std::string kPathChars = "abcdefghijklmnopqrstuvwxyz0123456789";
+    return rc::gen::mapcat(rc::gen::inRange(1, 9), [](int len) {
+        return rc::gen::map(
+            rc::gen::container<std::vector<char>>((std::size_t)len, rc::gen::elementOf(kPathChars)),
+            [](const std::vector<char> &v) { return std::string(v.begin(), v.end()); });
+    });
 }
 
 /** Generate an external URL (http:// or https://). */
 inline rc::Gen<std::string> externalUrl()
 {
     return rc::gen::map(
-        rc::gen::tuple(
-            rc::gen::elementOf(std::vector<std::string>{"http://", "https://"}),
-            pathSegment(),
-            pathSegment()),
+        rc::gen::tuple(rc::gen::elementOf(std::vector<std::string>{"http://", "https://"}),
+                       pathSegment(), pathSegment()),
         [](const std::tuple<std::string, std::string, std::string> &t) {
-            return std::get<0>(t) + std::get<1>(t) + ".example.com/" +
-                   std::get<2>(t);
+            return std::get<0>(t) + std::get<1>(t) + ".example.com/" + std::get<2>(t);
         });
 }
 
 /** Generate a text message (printable ASCII, no quotes, 1-50 chars). */
 inline rc::Gen<std::string> textMessage()
 {
-    static const std::string kTextChars =
-        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-        "0123456789 !#$%&()*+,-./:;<=>?@[]^_{|}~";
-    return rc::gen::mapcat(
-        rc::gen::inRange(1, 51),
-        [](int len) {
-            return rc::gen::map(
-                rc::gen::container<std::vector<char>>(
-                    (std::size_t)len,
-                    rc::gen::elementOf(kTextChars)),
-                [](const std::vector<char> &v) {
-                    return std::string(v.begin(), v.end());
-                });
-        });
+    static const std::string kTextChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                          "0123456789 !#$%&()*+,-./:;<=>?@[]^_{|}~";
+    return rc::gen::mapcat(rc::gen::inRange(1, 51), [](int len) {
+        return rc::gen::map(
+            rc::gen::container<std::vector<char>>((std::size_t)len, rc::gen::elementOf(kTextChars)),
+            [](const std::vector<char> &v) { return std::string(v.begin(), v.end()); });
+    });
 }
 
 } /* namespace gen */
@@ -118,14 +100,14 @@ inline rc::Gen<std::string> textMessage()
 /* ------------------------------------------------------------------ */
 
 class ErrorDocPropertyFixture : public ::testing::Test {
-public:
+  public:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
 
-protected:
+  protected:
     MockSession session_;
 };
 
@@ -138,9 +120,7 @@ protected:
 /*  **Validates: Requirement 8.2**                                     */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(ErrorDocPropertyFixture,
-                      ExternalUrlProduces302Redirect,
-                      ())
+RC_GTEST_FIXTURE_PROP(ErrorDocPropertyFixture, ExternalUrlProduces302Redirect, ())
 {
     auto errorCode = *gen::errorCode();
     auto url = *gen::externalUrl();
@@ -163,9 +143,7 @@ RC_GTEST_FIXTURE_PROP(ErrorDocPropertyFixture,
 }
 
 /* Verify no action when status doesn't match */
-RC_GTEST_FIXTURE_PROP(ErrorDocPropertyFixture,
-                      ExternalUrlNoActionOnMismatch,
-                      ())
+RC_GTEST_FIXTURE_PROP(ErrorDocPropertyFixture, ExternalUrlNoActionOnMismatch, ())
 {
     auto errorCode = *gen::errorCode();
     auto url = *gen::externalUrl();
@@ -193,9 +171,7 @@ RC_GTEST_FIXTURE_PROP(ErrorDocPropertyFixture,
 /*  **Validates: Requirement 8.3**                                     */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(ErrorDocPropertyFixture,
-                      QuotedTextSetAsResponseBody,
-                      ())
+RC_GTEST_FIXTURE_PROP(ErrorDocPropertyFixture, QuotedTextSetAsResponseBody, ())
 {
     auto errorCode = *gen::errorCode();
     auto text = *gen::textMessage();
@@ -220,9 +196,7 @@ RC_GTEST_FIXTURE_PROP(ErrorDocPropertyFixture,
 }
 
 /* Verify no action when status doesn't match for text message */
-RC_GTEST_FIXTURE_PROP(ErrorDocPropertyFixture,
-                      QuotedTextNoActionOnMismatch,
-                      ())
+RC_GTEST_FIXTURE_PROP(ErrorDocPropertyFixture, QuotedTextNoActionOnMismatch, ())
 {
     auto errorCode = *gen::errorCode();
     auto text = *gen::textMessage();

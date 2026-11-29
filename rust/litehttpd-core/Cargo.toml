@@ -1,0 +1,12 @@
+[package]
+name = "litehttpd-core"
+version = "2.6.1"
+edition = "2021"
+description = "Zero-dependency pure-std Rust security core (ALTCHA v1 engine) for litehttpd_htaccess.so"
+
+[lib]
+name = "litehttpd_core"
+crate-type = ["staticlib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]

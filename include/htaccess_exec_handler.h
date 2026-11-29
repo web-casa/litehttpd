@@ -22,8 +22,7 @@ int exec_set_handler(lsi_session_t *session, const htaccess_directive_t *dir);
  * Execute AddType directive — set Content-Type for matching file extension.
  * @param filename  The request filename (basename) to match extensions against.
  */
-int exec_add_type(lsi_session_t *session, const htaccess_directive_t *dir,
-                  const char *filename);
+int exec_add_type(lsi_session_t *session, const htaccess_directive_t *dir, const char *filename);
 
 #ifdef __cplusplus
 }

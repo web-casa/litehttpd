@@ -10,7 +10,8 @@ static int has_ext(const char *filename, const char *ext)
     if (!filename || !ext)
         return 0;
     const char *e = ext;
-    if (*e == '.') e++;
+    if (*e == '.')
+        e++;
     size_t elen = strlen(e);
     size_t flen = strlen(filename);
     if (elen == 0 || flen <= elen)
@@ -23,9 +24,11 @@ static int has_ext(const char *filename, const char *ext)
 
 static int match_extensions(const char *filename, const char *ext_list)
 {
-    if (!ext_list) return 0;
+    if (!ext_list)
+        return 0;
     char *copy = strdup(ext_list);
-    if (!copy) return 0;
+    if (!copy)
+        return 0;
     char *saveptr = NULL;
     char *tok = strtok_r(copy, " \t", &saveptr);
     while (tok) {
@@ -39,22 +42,18 @@ static int match_extensions(const char *filename, const char *ext_list)
     return 0;
 }
 
-int exec_add_encoding(lsi_session_t *session, const htaccess_directive_t *dir,
-                      const char *filename)
+int exec_add_encoding(lsi_session_t *session, const htaccess_directive_t *dir, const char *filename)
 {
     if (!session || !dir || !dir->name || !filename)
         return LSI_OK;
     if (!match_extensions(filename, dir->value))
         return LSI_OK;
 
-    lsi_session_set_resp_header(session,
-                                "Content-Encoding", 16,
-                                dir->name, (int)strlen(dir->name));
+    lsi_session_set_resp_header(session, "Content-Encoding", 16, dir->name, (int)strlen(dir->name));
     return LSI_OK;
 }
 
-int exec_add_charset(lsi_session_t *session, const htaccess_directive_t *dir,
-                     const char *filename)
+int exec_add_charset(lsi_session_t *session, const htaccess_directive_t *dir, const char *filename)
 {
     if (!session || !dir || !dir->name || !filename)
         return LSI_OK;
@@ -69,7 +68,8 @@ int exec_add_charset(lsi_session_t *session, const htaccess_directive_t *dir,
     if (ct && ct_len > 0) {
         /* Strip existing charset if present to avoid duplication */
         const char *semi = strstr(ct, "; charset=");
-        if (!semi) semi = strstr(ct, ";charset=");
+        if (!semi)
+            semi = strstr(ct, ";charset=");
         int base_len = semi ? (int)(semi - ct) : ct_len;
         snprintf(buf, sizeof(buf), "%.*s; charset=%s", base_len, ct, dir->name);
     } else {

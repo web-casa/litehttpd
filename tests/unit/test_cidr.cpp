@@ -12,8 +12,7 @@ extern "C" {
 /* ---- Helper: build a host-order IP from four octets ---- */
 static uint32_t make_ip(uint8_t a, uint8_t b, uint8_t c, uint8_t d)
 {
-    return ((uint32_t)a << 24) | ((uint32_t)b << 16) |
-           ((uint32_t)c << 8)  | (uint32_t)d;
+    return ((uint32_t)a << 24) | ((uint32_t)b << 16) | ((uint32_t)c << 8) | (uint32_t)d;
 }
 
 /* ==================================================================
@@ -376,7 +375,10 @@ TEST(CidrV6Match, InRange_Slash64)
     cidr_v6_t c;
     cidr_v6_parse("2001:db8::/64", &c);
     uint8_t addr[16] = {};
-    addr[0] = 0x20; addr[1] = 0x01; addr[2] = 0x0d; addr[3] = 0xb8;
+    addr[0] = 0x20;
+    addr[1] = 0x01;
+    addr[2] = 0x0d;
+    addr[3] = 0xb8;
     addr[15] = 0x42;
     EXPECT_EQ(cidr_v6_match(&c, addr), 1);
 }
@@ -386,7 +388,10 @@ TEST(CidrV6Match, OutOfRange_Slash64)
     cidr_v6_t c;
     cidr_v6_parse("2001:db8::/64", &c);
     uint8_t addr[16] = {};
-    addr[0] = 0x20; addr[1] = 0x01; addr[2] = 0x0d; addr[3] = 0xb9;
+    addr[0] = 0x20;
+    addr[1] = 0x01;
+    addr[2] = 0x0d;
+    addr[3] = 0xb9;
     EXPECT_EQ(cidr_v6_match(&c, addr), 0);
 }
 

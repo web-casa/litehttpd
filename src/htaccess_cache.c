@@ -104,6 +104,19 @@ static size_t estimate_directives_memory(const htaccess_directive_t *head)
             /* Recursively estimate conditions */
             total += estimate_directives_memory(d->data.rewrite_rule.conditions);
             break;
+        case DIR_REWRITE_MAP:
+            if (d->data.rewrite_map.map_name)
+                total += strlen(d->data.rewrite_map.map_name) + 1;
+            if (d->data.rewrite_map.map_type)
+                total += strlen(d->data.rewrite_map.map_type) + 1;
+            if (d->data.rewrite_map.map_source)
+                total += strlen(d->data.rewrite_map.map_source) + 1;
+            break;
+        case DIR_IF:
+        case DIR_ELSEIF:
+        case DIR_ELSE:
+            total += estimate_directives_memory(d->data.if_block.children);
+            break;
         default:
             break;
         }
@@ -129,6 +142,9 @@ static void cache_entry_free(cache_entry_t *entry)
 
 static ls_hash_t g_native_cache = NULL;
 static cache_entry_t *g_native_entry_list = NULL; /* side-list for cleanup */
+static size_t g_native_entry_count = 0;
+
+static void native_cache_destroy(void);
 
 static int native_cache_init(size_t initial_buckets)
 {
@@ -137,6 +153,7 @@ static int native_cache_init(size_t initial_buckets)
         return -1;
 
     g_native_cache = api->hash_new((int)initial_buckets, api->hash_hfstring, api->hash_cmpstring);
+    g_native_entry_count = 0;
     return g_native_cache ? 0 : -1;
 }
 
@@ -166,7 +183,9 @@ static int native_cache_put(const char *filepath, time_t mtime, off_t file_size,
                             htaccess_directive_t *directives)
 {
     const ols_native_api_t *api = ols_native_api_get();
-    if (!g_native_cache || !api || !filepath)
+    if (!api || !filepath)
+        return -1;
+    if (!g_native_cache && native_cache_init(64) != 0)
         return -1;
 
     /* Check for existing entry */
@@ -174,8 +193,10 @@ static int native_cache_put(const char *filepath, time_t mtime, off_t file_size,
     if (existing) {
         cache_entry_t *ce = (cache_entry_t *)api->hash_getdata(existing);
         if (ce) {
-            htaccess_directives_free(ce->directives);
-            ce->directives = directives;
+            if (ce->directives != directives) {
+                htaccess_directives_free(ce->directives);
+                ce->directives = directives;
+            }
             ce->mtime = mtime;
             ce->file_size = file_size;
             ce->inode = inode;
@@ -183,6 +204,15 @@ static int native_cache_put(const char *filepath, time_t mtime, off_t file_size,
                                estimate_directives_memory(directives);
             return 0;
         }
+    }
+
+    /* Enforce entry cap in native mode: ls_hash has no single-key remove, so
+     * reset the whole table cleanly when the cap is reached (prevents
+     * unbounded per-worker heap growth without leaking or dangling pointers). */
+    if (g_native_entry_count >= CACHE_MAX_ENTRIES) {
+        native_cache_destroy();
+        if (native_cache_init(64) != 0)
+            return -1;
     }
 
     /* New entry */
@@ -204,18 +234,29 @@ static int native_cache_put(const char *filepath, time_t mtime, off_t file_size,
 
     ls_hashentry_t inserted = api->hash_insert(g_native_cache, ce->filepath, ce);
     if (!inserted) {
+        /* Ownership contract: on error (-1) we MUST NOT free caller's directives
+         * (caller retains ownership and may use or free them — prevents UAF). */
+        ce->directives = NULL;
         cache_entry_free(ce);
         return -1;
     }
     /* Track for cleanup since ls_hash_delete doesn't free values */
     ce->chain_next = g_native_entry_list;
     g_native_entry_list = ce;
+    g_native_entry_count++;
     return 0;
 }
 
 static void native_cache_destroy(void)
 {
-    /* Free all tracked entries before deleting the hash table */
+    /* Delete the hash table FIRST while ce->filepath keys are still valid
+     * (ls_hash_delete may inspect key pointers during teardown). */
+    const ols_native_api_t *api = ols_native_api_get();
+    if (g_native_cache && api && api->hash_delete) {
+        api->hash_delete(g_native_cache);
+    }
+    g_native_cache = NULL;
+
     cache_entry_t *cur = g_native_entry_list;
     while (cur) {
         cache_entry_t *next = cur->chain_next;
@@ -223,12 +264,7 @@ static void native_cache_destroy(void)
         cur = next;
     }
     g_native_entry_list = NULL;
-
-    const ols_native_api_t *api = ols_native_api_get();
-    if (g_native_cache && api && api->hash_delete) {
-        api->hash_delete(g_native_cache);
-    }
-    g_native_cache = NULL;
+    g_native_entry_count = 0;
 }
 
 /* ================================================================== */
@@ -303,8 +339,10 @@ static int builtin_cache_put(const char *filepath, time_t mtime, off_t file_size
 
     while (entry) {
         if (strcmp(entry->filepath, filepath) == 0) {
-            htaccess_directives_free(entry->directives);
-            entry->directives = directives;
+            if (entry->directives != directives) {
+                htaccess_directives_free(entry->directives);
+                entry->directives = directives;
+            }
             entry->mtime = mtime;
             entry->file_size = file_size;
             entry->inode = inode;
@@ -315,8 +353,28 @@ static int builtin_cache_put(const char *filepath, time_t mtime, off_t file_size
         entry = entry->chain_next;
     }
 
-    if (g_cache->num_entries >= CACHE_MAX_ENTRIES)
-        return -1;
+    if (g_cache->num_entries >= CACHE_MAX_ENTRIES) {
+        /* Evict one existing entry (rotating bucket cursor) so the cache stays
+         * bounded and callers never leak uncached ASTs once full. */
+        static size_t evict_cursor = 0;
+        for (size_t step = 0; step < g_cache->num_buckets; step++) {
+            size_t b = (evict_cursor + step) % g_cache->num_buckets;
+            if (g_cache->buckets[b]) {
+                /* Remove the tail (oldest inserted in this bucket) */
+                cache_entry_t **pp = &g_cache->buckets[b];
+                while ((*pp)->chain_next)
+                    pp = &(*pp)->chain_next;
+                cache_entry_t *victim = *pp;
+                *pp = NULL;
+                cache_entry_free(victim);
+                g_cache->num_entries--;
+                evict_cursor = (b + 1) % g_cache->num_buckets;
+                break;
+            }
+        }
+        if (g_cache->num_entries >= CACHE_MAX_ENTRIES)
+            return -1;
+    }
 
     cache_entry_t *new_entry = calloc(1, sizeof(cache_entry_t));
     if (!new_entry)

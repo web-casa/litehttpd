@@ -103,7 +103,7 @@ dnf install lsphp83 lsphp84
 ```apacheconf
 extprocessor lsphp83 {
   type                    lsapi
-  address                 uds://tmp/lshttpd/lsphp83.sock
+  address                 uds://usr/local/lsws/extapp-sock/lsphp83.sock
   maxConns                10
   env                     PHP_LSAPI_CHILDREN=10
   initTimeout             60

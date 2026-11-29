@@ -27,7 +27,8 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 
-extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
+{
     /* Null-terminate the input */
     char *buf = (char *)malloc(size + 1);
     if (!buf)
@@ -48,13 +49,17 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 #ifndef __AFL_FUZZ_TESTCASE_LEN
 #ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
 #include <stdio.h>
-int main(int argc, char **argv) {
+int main(int argc, char **argv)
+{
     if (argc < 2) {
         fprintf(stderr, "Usage: %s <input_file>\n", argv[0]);
         return 1;
     }
     FILE *f = fopen(argv[1], "rb");
-    if (!f) { perror("fopen"); return 1; }
+    if (!f) {
+        perror("fopen");
+        return 1;
+    }
     fseek(f, 0, SEEK_END);
     long len = ftell(f);
     fseek(f, 0, SEEK_SET);

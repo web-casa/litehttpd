@@ -15,10 +15,9 @@ set -euo pipefail
 
 VPS_IP="${1:?Usage: $0 <VPS_IP>}"
 SSH="ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 root@${VPS_IP}"
-SCP="scp -o StrictHostKeyChecking=no"
 PROJECT_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 
-RED='\033[0;31m'; GREEN='\033[0;32m'; CYAN='\033[0;36m'; NC='\033[0m'
+GREEN='\033[0;32m'; CYAN='\033[0;36m'; NC='\033[0m'
 
 echo -e "${CYAN}[1/6] Installing Docker on VPS ...${NC}"
 $SSH 'dnf -y install docker git && systemctl enable --now docker && docker --version' 2>&1 | tail -3
@@ -62,7 +61,7 @@ services:
       bash -c "
         CONF=/usr/local/lsws/conf/httpd_config.conf &&
         grep -q litehttpd_htaccess $$CONF 2>/dev/null ||
-        printf '\nmodule litehttpd_htaccess {\n  ls_enabled 1\n}\n' >> $$CONF &&
+        printf '\''\nmodule litehttpd_htaccess {\n  ls_enabled 1\n}\n'\'' >> $$CONF &&
         /usr/local/lsws/bin/openlitespeed -d"
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost:8088/"]

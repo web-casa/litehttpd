@@ -17,7 +17,7 @@ ARG OLS_RUNTIME_IMAGE=litespeedtech/openlitespeed:1.9.1-lsphp82
 
 FROM ${RPM_BASE_IMAGE} AS ols-builder
 
-ARG OLS_VERSION=1.9.1
+ARG OLS_VERSION=1.9.5
 ARG RPM_DIST=.el8
 ARG OLS_BUILD_JOBS=2
 ARG OLS_RPM_BUILD_MODE=build
@@ -37,7 +37,7 @@ RUN set -eux; \
       dnf -y --setopt=install_weak_deps=False install \
         rpm-build gcc gcc-c++ cmake make bison autoconf automake libtool \
         systemd-rpm-macros which git wget ca-certificates clang patch perl \
-        golang tar gzip findutils binutils libcap-devel libaio-devel \
+        golang cargo rust tar gzip findutils binutils libcap-devel libaio-devel \
         expat-devel libxml2-devel zlib-devel libstdc++-devel libxcrypt-devel; \
       extra_repos=""; \
       for repo in powertools crb; do \
@@ -51,7 +51,7 @@ RUN set -eux; \
       yum -y --setopt=install_weak_deps=False install \
         rpm-build gcc gcc-c++ cmake3 make bison autoconf automake libtool \
         systemd-rpm-macros which git wget ca-certificates clang patch perl \
-        tar gzip findutils binutils libcap-devel libaio-devel expat-devel \
+        cargo rust tar gzip findutils binutils libcap-devel libaio-devel expat-devel \
         libxml2-devel zlib-devel libstdc++-devel libxcrypt-devel; \
       extra_repos=""; \
       for repo in powertools crb; do \
@@ -86,6 +86,8 @@ RUN set -eux; \
 COPY CMakeLists.txt ./
 COPY include/ include/
 COPY src/ src/
+COPY rust/ rust/
+COPY firewalld/ firewalld/
 COPY tools/ tools/
 COPY patches/ patches/
 COPY packaging/ packaging/
@@ -94,6 +96,7 @@ RUN set -eux; \
     tar czf /tmp/litehttpd-module-src.tar.gz \
       --transform="flags=r;s,^\.,litehttpd-module," \
       --exclude=.git --exclude=build --exclude=node_modules \
+      --exclude=rust/target --exclude=firewalld/target \
       -C /src/litehttpd .
 
 RUN set -eux; \
@@ -103,7 +106,6 @@ RUN set -eux; \
     cp /src/litehttpd/patches/0001-lsiapi-phpconfig.patch /root/rpmbuild/SOURCES/; \
     cp /src/litehttpd/patches/0002-lsiapi-rewrite.patch /root/rpmbuild/SOURCES/; \
     cp /src/litehttpd/patches/0003-readapacheconf.patch /root/rpmbuild/SOURCES/; \
-    cp /src/litehttpd/patches/0004-autoindex-403.patch /root/rpmbuild/SOURCES/; \
     cp /src/litehttpd/tools/apacheconf_parser.c /root/rpmbuild/SOURCES/; \
     cp /src/litehttpd/tools/apacheconf_parser.h /root/rpmbuild/SOURCES/; \
     cp /src/litehttpd/tools/ols_config_writer.c /root/rpmbuild/SOURCES/; \
@@ -142,11 +144,14 @@ RUN set -eux; \
     fi; \
     test -x "$PB"; \
     test -f "$MOD"; \
+    strings "$PB" | grep -q 'litehttpd_get_abi_info'; \
     strings "$PB" | grep -q 'litehttpd_lsiapi_extensions_v1'; \
     strings "$PB" | grep -q 'set_php_config_value'; \
     strings "$PB" | grep -q 'parse_rewrite_rules'; \
     strings "$PB" | grep -q 'readApacheConf'; \
-    strings "$PB" | grep -q 'indexes_disabled'; \
+    strings "$PB" | grep -q 'zstdCompressLevel'; \
+    NEEDED_OUT="$(readelf -d "$PB")"; \
+    ! printf "%s\n" "$NEEDED_OUT" | grep -F "(NEEDED)" | grep -iq "libzstd"; \
     if [ "${OLS_RPM_BUILD_MODE}" = package ]; then \
       ADMINPHP="$LSWS/admin/fcgi-bin/admin_php"; \
       LSPHP5="$LSWS/fcgi-bin/lsphp5"; \

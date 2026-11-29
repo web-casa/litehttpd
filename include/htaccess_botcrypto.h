@@ -20,8 +20,8 @@ extern "C" {
 typedef struct {
     uint32_t state[8];
     uint64_t bitlen;
-    uint8_t  data[64];
-    size_t   datalen;
+    uint8_t data[64];
+    size_t datalen;
 } bc_sha256_ctx;
 
 void bc_sha256_init(bc_sha256_ctx *ctx);
@@ -30,8 +30,8 @@ void bc_sha256_final(bc_sha256_ctx *ctx, uint8_t out[32]);
 void bc_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
 
 /* HMAC-SHA256(key, keylen, msg, msglen, out[32]) */
-void bc_hmac_sha256(const uint8_t *key, size_t keylen,
-                    const uint8_t *msg, size_t msglen, uint8_t out[32]);
+void bc_hmac_sha256(const uint8_t *key, size_t keylen, const uint8_t *msg, size_t msglen,
+                    uint8_t out[32]);
 
 /* FNV-1a 32-bit over a NUL-terminated string */
 uint32_t bc_fnv1a(const char *s);

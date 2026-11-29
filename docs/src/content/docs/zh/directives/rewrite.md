@@ -16,7 +16,7 @@ Apache mod_rewrite 子集——无需补丁。
 | `RewriteCond` | `RewriteCond TestString Pattern [flags]` |
 | `RewriteRule` | `RewriteRule Pattern Substitution [flags]` |
 | `RewriteOptions` | `RewriteOptions inherit\|IgnoreInherit` |
-| `RewriteMap` | `RewriteMap name txt\|rnd\|int:/path` |
+| `RewriteMap` | 仅解析识别——出于安全防御在 `.htaccess` 模块引擎中禁用（请改用 OLS 原生 vhost 配置） |
 
 :::note[引擎选择]
 补丁版 OLS 通过 ABI 标记自动识别并优先使用。原版 OLS 运行内置引擎。

@@ -246,3 +246,20 @@ TEST(CacheDoubleDestroy, DestroyWithoutInitIsSafe)
     /* Calling destroy when init was never called should not crash */
     htaccess_cache_destroy();
 }
+
+TEST_F(CacheTest, EvictsWhenFullWithoutLeaking)
+{
+    for (int i = 0; i < CACHE_MAX_ENTRIES + 50; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/evict/site-%d/.htaccess", i);
+        htaccess_directive_t *d = make_directive(DIR_HEADER_SET, "X-K", "V", 1);
+        ASSERT_EQ(htaccess_cache_put(path, 1000 + i, 10, (ino_t)i, d), 0);
+    }
+    htaccess_directive_t *out = nullptr;
+    char last_path[64];
+    int last = CACHE_MAX_ENTRIES + 49;
+    snprintf(last_path, sizeof(last_path), "/evict/site-%d/.htaccess", last);
+    EXPECT_EQ(htaccess_cache_get(last_path, 1000 + last, 10, (ino_t)last, &out), 0);
+    ASSERT_NE(out, nullptr);
+    EXPECT_STREQ(out->name, "X-K");
+}

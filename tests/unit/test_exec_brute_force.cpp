@@ -8,6 +8,7 @@
  */
 #include <gtest/gtest.h>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <cstdlib>
 #include <mutex>
@@ -54,9 +55,8 @@ static void free_dir_list(htaccess_directive_t *head)
 /**
  * Build a brute force directive chain with given parameters.
  */
-static htaccess_directive_t *build_bf_directives(
-    int enabled, int allowed_attempts, int window_sec,
-    bf_action_t action, int throttle_ms)
+static htaccess_directive_t *build_bf_directives(int enabled, int allowed_attempts, int window_sec,
+                                                 bf_action_t action, int throttle_ms)
 {
     auto *d1 = make_bf_dir(DIR_BRUTE_FORCE_PROTECTION);
     d1->data.brute_force.enabled = enabled;
@@ -86,12 +86,13 @@ static htaccess_directive_t *build_bf_directives(
 /* ------------------------------------------------------------------ */
 
 class ExecBruteForceTest : public ::testing::Test {
-protected:
+  protected:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();
         session_.reset();
         session_.set_method("POST"); /* BF only counts POST requests */
+        session_.set_doc_root("/var/www/site-a");
         shm_destroy();
         shm_init(nullptr, 1024);
     }
@@ -314,7 +315,9 @@ TEST_F(ExecBruteForceTest, WindowExpiryResetsCount)
     exec_brute_force(session_.handle(), dirs, "10.0.0.1", 1);
 
     /* Expire the window by manipulating the record */
-    brute_force_record_t *rec = shm_get_record("b:10.0.0.1");
+    char key[72];
+    ASSERT_EQ(bf_format_shm_key("/var/www/site-a", 15, "10.0.0.1", key, sizeof(key)), 0);
+    brute_force_record_t *rec = shm_get_record(key);
     ASSERT_NE(rec, nullptr);
     rec->first_attempt = time(nullptr) - 61; /* Past the 60s window */
 
@@ -324,7 +327,7 @@ TEST_F(ExecBruteForceTest, WindowExpiryResetsCount)
     EXPECT_EQ(session_.get_status_code(), 200);
 
     /* Verify count was reset */
-    rec = shm_get_record("b:10.0.0.1");
+    rec = shm_get_record(key);
     ASSERT_NE(rec, nullptr);
     EXPECT_EQ(rec->attempt_count, 1);
 
@@ -418,7 +421,6 @@ TEST_F(ExecBruteForceTest, NoBruteForceDirectivesReturnsOk)
     free_dir_list(d);
 }
 
-
 /* ------------------------------------------------------------------ */
 /*  Firewall escalation: exactly one UDS send per attacker per window  */
 /* ------------------------------------------------------------------ */
@@ -426,8 +428,11 @@ TEST_F(ExecBruteForceTest, NoBruteForceDirectivesReturnsOk)
 namespace {
 
 class CountingStubDaemon {
-public:
-    ~CountingStubDaemon() { stop(); }
+  public:
+    ~CountingStubDaemon()
+    {
+        stop();
+    }
 
     bool start(const std::string &path)
     {
@@ -439,8 +444,7 @@ public:
         struct sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
         snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path_.c_str());
-        if (::bind(listen_fd_, reinterpret_cast<struct sockaddr *>(&addr),
-                   sizeof(addr)) < 0 ||
+        if (::bind(listen_fd_, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) < 0 ||
             ::listen(listen_fd_, 8) < 0) {
             ::close(listen_fd_);
             listen_fd_ = -1;
@@ -463,9 +467,12 @@ public:
             ::unlink(path_.c_str());
     }
 
-    int connections() const { return conns_.load(); }
+    int connections() const
+    {
+        return conns_.load();
+    }
 
-private:
+  private:
     void loop()
     {
         while (running_) {
@@ -521,4 +528,194 @@ TEST_F(ExecBruteForceTest, FirewallEscalationSentOncePerWindow)
     else
         unsetenv("LITEHTTPD_FW_SOCK");
     rmdir(templ);
+}
+
+TEST_F(ExecBruteForceTest, ThrottleSetsRetryAfterWithoutBlockingEventLoop)
+{
+    auto *dirs = build_bf_directives(1, 1, 300, BF_ACTION_THROTTLE, 30000);
+    session_.set_client_ip("10.1.2.3");
+
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "10.1.2.3", 1), LSI_OK);
+    auto t0 = std::chrono::steady_clock::now();
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "10.1.2.3", 1), LSI_ERROR);
+    auto ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    EXPECT_LT(ms, 500);
+    EXPECT_EQ(session_.get_status_code(), 429);
+    EXPECT_EQ(session_.get_response_header("Retry-After"), "30");
+    EXPECT_EQ(session_.get_env_var("BF_THROTTLE_MS"), "30000");
+
+    free_dir_list(dirs);
+}
+
+TEST_F(ExecBruteForceTest, AuthFailureCountsEvenOnGetMethod)
+{
+    auto *dirs = build_bf_directives(1, 2, 300, BF_ACTION_BLOCK, 1000);
+    session_.set_method("GET");
+    session_.set_client_ip("10.9.8.7");
+
+    /* count_attempt == 2 (failed HTTP Basic Auth) must count even for GET */
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "10.9.8.7", 2), LSI_OK);
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "10.9.8.7", 2), LSI_OK);
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "10.9.8.7", 2), LSI_ERROR);
+    EXPECT_EQ(session_.get_status_code(), 403);
+
+    free_dir_list(dirs);
+}
+
+TEST_F(ExecBruteForceTest, Ipv6AndMappedIpv4TrustedProxyAndWhitelist)
+{
+    auto *dirs = build_bf_directives(1, 1, 300, BF_ACTION_BLOCK, 1000);
+    auto *xff = make_bf_dir(DIR_BRUTE_FORCE_X_FORWARDED_FOR);
+    xff->data.brute_force.enabled = 1;
+    auto *tp = make_bf_dir(DIR_BRUTE_FORCE_TRUSTED_PROXY);
+    tp->value = strdup("10.0.0.0/8 fd00::/8");
+    auto *wl = make_bf_dir(DIR_BRUTE_FORCE_WHITELIST);
+    wl->value = strdup("2001:db8:abcd::/48");
+    auto *tail = dirs;
+    while (tail->next)
+        tail = tail->next;
+    tail->next = xff;
+    xff->next = tp;
+    tp->next = wl;
+
+    /* Dual-stack ::ffff:10.0.0.2 trusted proxy carrying whitelisted IPv6 client */
+    session_.add_request_header("X-Forwarded-For", "2001:db8:abcd::42");
+    for (int i = 0; i < 5; i++) {
+        EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "::ffff:10.0.0.2", 1), LSI_OK);
+    }
+
+    /* Non-whitelisted IPv6 client behind IPv6 proxy fd00::1 IS tracked and blocked */
+    session_.add_request_header("X-Forwarded-For", "2001:db8:9999::1");
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "fd00::1", 1), LSI_OK);
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "fd00::1", 1), LSI_ERROR);
+    EXPECT_EQ(session_.get_status_code(), 403);
+
+    free_dir_list(dirs);
+}
+
+TEST_F(ExecBruteForceTest, ReadOnlyCheckMatchesThresholdAndDocRootScopeIsolates)
+{
+    auto *dirs = build_bf_directives(1, 2, 300, BF_ACTION_BLOCK, 1000);
+    session_.set_doc_root("/var/www/site-a");
+    session_.add_request_header("Host", "site-a.example");
+    session_.set_client_ip("198.51.100.10");
+
+    /* Exactly allowed_attempts (2) POSTs pass; read-only GET must NOT 403 early */
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "198.51.100.10", BF_COUNT_POST), LSI_OK);
+    /* Trailing slash normalizes to the same doc_root bucket */
+    session_.set_doc_root("/var/www/site-a/");
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "198.51.100.10", BF_COUNT_POST), LSI_OK);
+    session_.set_method("GET");
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "198.51.100.10", BF_COUNT_POST), LSI_OK);
+
+    /* 3rd POST with a spoofed random Host header STILL hits site-a's bucket -> blocked */
+    session_.reset();
+    session_.set_doc_root("/var/www/site-a");
+    session_.set_method("POST");
+    session_.add_request_header("Host", "spoofed-random-host-1.invalid");
+    session_.set_client_ip("198.51.100.10");
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "198.51.100.10", BF_COUNT_POST), LSI_ERROR);
+
+    /* Read-only GET with another spoofed Host header is also blocked */
+    session_.reset();
+    session_.set_doc_root("/var/www/site-a");
+    session_.set_method("GET");
+    session_.add_request_header("Host", "spoofed-random-host-2.invalid");
+    session_.set_client_ip("198.51.100.10");
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "198.51.100.10", BF_COUNT_POST), LSI_ERROR);
+
+    /* Different server-side doc_root (site-b) for the same IP is isolated even with same Host */
+    session_.reset();
+    session_.set_doc_root("/var/www/site-b");
+    session_.set_method("POST");
+    session_.add_request_header("Host", "site-a.example");
+    session_.set_client_ip("198.51.100.10");
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "198.51.100.10", BF_COUNT_POST), LSI_OK);
+
+    /* Missing doc_root fails open rather than falling back to a shared global bucket */
+    session_.reset();
+    session_.set_method("POST");
+    session_.set_client_ip("198.51.100.10");
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "198.51.100.10", BF_COUNT_POST), LSI_OK);
+
+    free_dir_list(dirs);
+}
+
+TEST_F(ExecBruteForceTest, FullLengthIpv6KeysDoNotTruncateOrCollide)
+{
+    auto *dirs = build_bf_directives(1, 1, 300, BF_ACTION_BLOCK, 1000);
+    /* Maximum canonical 39-char RFC 5952 IPv6 literals differing only in the last nibble */
+    const char *ip_a = "2001:db8:85a3:1234:5678:8a2e:3701:7334";
+    const char *ip_b = "2001:db8:85a3:1234:5678:8a2e:3701:7335";
+
+    char key_a[72], key_b[72];
+    ASSERT_EQ(bf_format_shm_key("/var/www/site-a", 15, ip_a, key_a, sizeof(key_a)), 0);
+    ASSERT_EQ(bf_format_shm_key("/var/www/site-a", 15, ip_b, key_b, sizeof(key_b)), 0);
+    EXPECT_STRNE(key_a, key_b);
+    EXPECT_NE(strstr(key_a, ip_a), nullptr);
+    EXPECT_NE(strstr(key_b, ip_b), nullptr);
+
+    session_.set_doc_root("/var/www/site-a");
+    session_.set_client_ip(ip_a);
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, ip_a, BF_COUNT_POST), LSI_OK);
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, ip_a, BF_COUNT_POST), LSI_ERROR);
+
+    /* Adjacent last-digit full IPv6 address must remain unaffected */
+    session_.set_status_code(200);
+    session_.set_client_ip(ip_b);
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, ip_b, BF_COUNT_POST), LSI_OK);
+
+    /* Equivalent IPv6 textual forms must canonicalize to the SAME bucket */
+    char k1[72], k2[72], k3[72];
+    ASSERT_EQ(bf_format_shm_key("/var/www/site-a", 15, "2001:db8::1", k1, sizeof(k1)), 0);
+    ASSERT_EQ(bf_format_shm_key("/var/www/site-a", 15, "2001:0db8:0:0:0:0:0:1", k2, sizeof(k2)), 0);
+    ASSERT_EQ(bf_format_shm_key("/var/www/site-a", 15, "2001:DB8::1", k3, sizeof(k3)), 0);
+    EXPECT_STREQ(k1, k2);
+    EXPECT_STREQ(k1, k3);
+
+    session_.set_status_code(200);
+    session_.set_client_ip("2001:db8::1");
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "2001:db8::1", BF_COUNT_POST), LSI_OK);
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "2001:0db8:0:0:0:0:0:1", BF_COUNT_POST),
+              LSI_ERROR);
+
+    free_dir_list(dirs);
+}
+
+TEST_F(ExecBruteForceTest, ActiveBanSurvivesWindowBoundaryOnPost)
+{
+    auto *dirs = build_bf_directives(1, 2, 60, BF_ACTION_BLOCK, 1000);
+    session_.set_doc_root("/var/www/site-a");
+    session_.set_client_ip("198.51.100.42");
+
+    /* Trigger ban on 3rd POST -> sets blocked_until = now + 60 */
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "198.51.100.42", BF_COUNT_POST), LSI_OK);
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "198.51.100.42", BF_COUNT_POST), LSI_OK);
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "198.51.100.42", BF_COUNT_POST), LSI_ERROR);
+
+    /* Simulate first_attempt aging past the 60s window while blocked_until is still active */
+    char key[72];
+    ASSERT_EQ(bf_format_shm_key("/var/www/site-a", 15, "198.51.100.42", key, sizeof(key)), 0);
+    brute_force_record_t *rec = shm_get_record(key);
+    ASSERT_NE(rec, nullptr);
+    ASSERT_GT(rec->blocked_until, time(nullptr));
+    rec->first_attempt = time(nullptr) - 61;
+
+    /* Next POST MUST stay blocked and must NOT clear blocked_until */
+    session_.set_status_code(200);
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "198.51.100.42", BF_COUNT_POST), LSI_ERROR);
+    EXPECT_EQ(session_.get_status_code(), 403);
+    rec = shm_get_record(key);
+    ASSERT_NE(rec, nullptr);
+    EXPECT_GT(rec->blocked_until, time(nullptr));
+
+    /* Once blocked_until actually expires, window resets cleanly */
+    rec->blocked_until = time(nullptr) - 1;
+    session_.set_status_code(200);
+    EXPECT_EQ(exec_brute_force(session_.handle(), dirs, "198.51.100.42", BF_COUNT_POST), LSI_OK);
+    EXPECT_EQ(session_.get_status_code(), 200);
+
+    free_dir_list(dirs);
 }

@@ -23,32 +23,33 @@ extern "C" {
 
 static rc::Gen<std::string> genFilename()
 {
-    auto names = std::vector<std::string>{
-        "index.html", "index.php", "default.htm", "home.html",
-        "main.php", "app.html", "start.htm", "welcome.html"};
+    auto names = std::vector<std::string>{"index.html", "index.php", "default.htm", "home.html",
+                                          "main.php",   "app.html",  "start.htm",   "welcome.html"};
     return rc::gen::elementOf(names);
 }
 
 class DirIndexPropFixture : public ::testing::Test {
-public:
-    void SetUp() override {
+  public:
+    void SetUp() override
+    {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
-protected:
+
+  protected:
     MockSession session_;
 };
 
 RC_GTEST_FIXTURE_PROP(DirIndexPropFixture, SelectsFirstExistingFile, ())
 {
     /* Use a fixed set of filenames and pick a subset */
-    std::vector<std::string> allFiles = {
-        "index.html", "index.php", "default.htm", "home.html"};
+    std::vector<std::string> allFiles = {"index.html", "index.php", "default.htm", "home.html"};
     auto mask = *rc::gen::container<std::vector<bool>>(4, rc::gen::arbitrary<bool>());
 
     std::vector<std::string> files;
     for (size_t i = 0; i < 4; i++) {
-        if (mask[i]) files.push_back(allFiles[i]);
+        if (mask[i])
+            files.push_back(allFiles[i]);
     }
     RC_PRE(files.size() >= 2);
 
@@ -63,7 +64,8 @@ RC_GTEST_FIXTURE_PROP(DirIndexPropFixture, SelectsFirstExistingFile, ())
     /* Build space-separated list */
     std::string list;
     for (size_t i = 0; i < files.size(); i++) {
-        if (i > 0) list += " ";
+        if (i > 0)
+            list += " ";
         list += files[i];
     }
 
@@ -83,13 +85,13 @@ RC_GTEST_FIXTURE_PROP(DirIndexPropFixture, SelectsFirstExistingFile, ())
 
 RC_GTEST_FIXTURE_PROP(DirIndexPropFixture, NoExistingFileFallsBack, ())
 {
-    std::vector<std::string> allFiles = {
-        "index.html", "index.php", "default.htm"};
+    std::vector<std::string> allFiles = {"index.html", "index.php", "default.htm"};
     auto count = *rc::gen::inRange(1, 4);
 
     std::string list;
     for (int i = 0; i < count; i++) {
-        if (i > 0) list += " ";
+        if (i > 0)
+            list += " ";
         list += allFiles[i];
     }
 

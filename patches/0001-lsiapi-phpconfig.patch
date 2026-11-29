@@ -1,6 +1,6 @@
 --- a/include/ls.h
 +++ b/include/ls.h
-@@ -3981,6 +3981,20 @@
+@@ -3982,8 +3982,39 @@
      void (*register_thread_cleanup)(const lsi_module_t *module,
                                      void (*routine)(void *), void * arg);
  
@@ -20,33 +20,192 @@
 +
  };
  
++/* litehttpd ABI version handshake */
++#define LITEHTTPD_ABI_MAGIC       0x4C485444u
++#define LITEHTTPD_ABI_VERSION_1   1u
++#define LITEHTTPD_FEAT_PHP_CONFIG (1u << 0)
++#define LITEHTTPD_FEAT_REWRITE    (1u << 1)
++#define LITEHTTPD_FEAT_REQ_HEADER (1u << 2)
++#ifndef LITEHTTPD_ABI_INFO_DEFINED
++#define LITEHTTPD_ABI_INFO_DEFINED
++typedef struct litehttpd_abi_info_s {
++    uint32_t magic;
++    uint32_t version;
++    uint32_t api_struct_size;
++    uint32_t feature_bitmap;
++} litehttpd_abi_info_t;
++#endif
++extern const litehttpd_abi_info_t *litehttpd_get_abi_info(void);
++
  /**
+  * @brief  g_api single export to support all LSIAPI functions being globally
+  * available.
+--- a/src/http/httpreq.h
++++ b/src/http/httpreq.h
+@@ -38,6 +38,7 @@
+ #include <time.h>
+ 
+ class SslConnection;
++class PHPConfig;
+ enum
+ {
+     REQ_BODY_UNKNOWN,
+@@ -317,6 +318,7 @@
+ 
+     static_file_data_t *m_pUrlStaticFileData;
+     const char         *m_pEncodedURI;
++    PHPConfig          *m_pReqPHPConfig;
+ 
+ 
+ 
+@@ -804,6 +806,8 @@
+     }
+     const HttpContext *getContext() const   {   return m_pContext;          }
+     const HttpContext *getFMContext() const {   return m_pFMContext;        }
++    PHPConfig *getReqPHPConfig() const      {   return m_pReqPHPConfig;     }
++    void setReqPHPConfig(PHPConfig *pCfg);
+ 
+     void incRedirects()                     {   ++m_iRedirects;             }
+     short getRedirects() const              {   return m_iRedirects;        }
+--- a/src/http/httpreq.cpp
++++ b/src/http/httpreq.cpp
+@@ -32,6 +32,7 @@
+ #include <http/httpstatuscode.h>
+ #include <http/httpver.h>
+ #include <http/httpvhost.h>
++#include <http/phpconfig.h>
+ #include <http/recaptcha.h>
+ #include <http/requestvars.h>
+ #include <http/serverprocessconfig.h>
+@@ -804,6 +805,7 @@
+     m_cookies.init();
+     m_pUrlStaticFileData = NULL;
+     m_pEncodedURI = NULL;
++    m_pReqPHPConfig = NULL;
+     m_pLogSession = NULL;
+     m_pILog = NULL;
+ }
+@@ -828,6 +830,11 @@
+     m_pRange = NULL;
+     m_cookies.clear();
+     m_pUrlStaticFileData = NULL;
++    if (m_pReqPHPConfig)
++    {
++        delete m_pReqPHPConfig;
++        m_pReqPHPConfig = NULL;
++    }
+ }
+ 
+ 
+@@ -869,10 +876,22 @@
+     m_lastStatPath.setStr("");
+     m_pUrlStaticFileData = NULL;
+     m_pEncodedURI = NULL;
++    if (m_pReqPHPConfig)
++    {
++        delete m_pReqPHPConfig;
++        m_pReqPHPConfig = NULL;
++    }
+     m_iBodyType = REQ_BODY_UNKNOWN;
+     m_multipartBodyGuard.reset();
+ }
+ 
++void HttpReq::setReqPHPConfig(PHPConfig *pCfg)
++{
++    if (m_pReqPHPConfig && m_pReqPHPConfig != pCfg)
++        delete m_pReqPHPConfig;
++    m_pReqPHPConfig = pCfg;
++}
++
+ 
+ 
+ void HttpReq::resetHeaderBuf(int discard)
+--- a/src/extensions/lsapi/lsapireq.cpp
++++ b/src/extensions/lsapi/lsapireq.cpp
+@@ -146,7 +146,9 @@
+ {
+     //pHeader->m_cntSpecialEnv = 1;
+     //pEnv->add( "\001\004safe_mode", 11, "1", 1 );
+-    PHPConfig *pConfig = pSession->getReq()->getContext()->getPHPConfig();
++    PHPConfig *pConfig = pSession->getReq()->getReqPHPConfig();
++    if (!pConfig)
++        pConfig = pSession->getReq()->getContext()->getPHPConfig();
+     if (pConfig)
+     {
+         pHeader->m_cntSpecialEnv = pConfig->getCount();
 --- a/src/lsiapi/lsiapilib.cpp
 +++ b/src/lsiapi/lsiapilib.cpp
-@@ -0,0 +1,5 @@
+@@ -1,3 +1,30 @@
++#include <stdint.h>
++#include <new>
++#ifndef LITEHTTPD_ABI_INFO_DEFINED
++#define LITEHTTPD_ABI_INFO_DEFINED
++typedef struct litehttpd_abi_info_s {
++    uint32_t magic;
++    uint32_t version;
++    uint32_t api_struct_size;
++    uint32_t feature_bitmap;
++} litehttpd_abi_info_t;
++#endif
++
++static litehttpd_abi_info_t g_litehttpd_abi_info = {
++    0x4C485444u, 1u, 0u, 0u
++};
++
 +extern "C" __attribute__((visibility("default")))
-+int litehttpd_lsiapi_extensions_v1()
++const litehttpd_abi_info_t *litehttpd_get_abi_info(void)
++{
++    return &g_litehttpd_abi_info;
++}
++
++extern "C" __attribute__((visibility("default")))
++int litehttpd_lsiapi_extensions_v1(void)
 +{
 +    return 1;
 +}
-@@ -3792,6 +3792,43 @@
+ /*****************************************************************************
+ *    Open LiteSpeed is an open source HTTP server.                           *
+ *    Copyright (C) 2013 - 2022  LiteSpeed Technologies, Inc.                 *
+@@ -3836,6 +3863,117 @@
      pApi->schedule_remove_session_cbs_event = schedule_remove_session_cbs_event;
      pApi->register_thread_cleanup = register_thread_cleanup_ts;
  
-+    /* litehttpd: PHPConfig LSIAPI extensions */
++    /* litehttpd: populate versioned ABI handshake descriptor */
++    g_litehttpd_abi_info.api_struct_size = (uint32_t)sizeof(lsi_api_t);
++    g_litehttpd_abi_info.feature_bitmap |=
++        (LITEHTTPD_FEAT_PHP_CONFIG | LITEHTTPD_FEAT_REQ_HEADER);
++
++    /* litehttpd: per-request PHPConfig LSIAPI extensions (never mutates shared HttpContext) */
 +    pApi->set_php_config_value = [](const lsi_session_t *session,
 +                                    const char *name, const char *value,
 +                                    int type) -> int {
 +        if (!session || !name || !name[0]) return -1;
-+        HttpSession *pSess = (HttpSession *)session;
++        if (type < PHP_VALUE || type > PHP_ADMIN_FLAG) return -1;
++        if (strchr(name, '\r') || strchr(name, '\n')) return -1;
++        if (value && (strchr(value, '\r') || strchr(value, '\n'))) return -1;
++        HttpSession *pSess = (HttpSession *)((LsiSession *)session);
 +        HttpReq *pReq = pSess->getReq();
 +        if (!pReq) return -1;
-+        HttpContext *pCtx = (HttpContext *)pReq->getContext();
-+        if (!pCtx) return -1;
-+        PHPConfig *pCfg = pCtx->getPHPConfig();
++        const HttpContext *pCtx = pReq->getContext();
++        PHPConfig *pCfg = pReq->getReqPHPConfig();
 +        if (!pCfg) {
-+            pCfg = new PHPConfig();
-+            pCtx->setPHPConfig(pCfg);
++            const PHPConfig *pBase = pCtx ? pCtx->getPHPConfig() : NULL;
++            pCfg = pBase ? new (std::nothrow) PHPConfig(*pBase) : new (std::nothrow) PHPConfig();
++            if (!pCfg) return -1;
++            pReq->setReqPHPConfig(pCfg);
++        }
++        /* Protect PHP_CONF_SYSTEM (php_admin_value/flag) against non-admin overrides */
++        char lowerKey[256];
++        size_t nlen = strlen(name);
++        if (nlen >= sizeof(lowerKey)) return -1;
++        for (size_t i = 0; i < nlen; ++i)
++            lowerKey[i] = (char)tolower((unsigned char)name[i]);
++        lowerKey[nlen] = '\0';
++        PHPConfig::iterator it = pCfg->find(lowerKey);
++        if (it != pCfg->end() && it.second() &&
++            it.second()->getType() == PHP_CONF_SYSTEM &&
++            (type == PHP_VALUE || type == PHP_FLAG)) {
++            return -1;
 +        }
 +        char buf[1024];
 +        int n = snprintf(buf, sizeof(buf), "%s %s", name, value ? value : "");
@@ -67,8 +226,60 @@
 +            return g_lsiapi.set_php_config_value(session, name, v, type);
 +        return -1;
 +    };
-+    pApi->get_php_config = nullptr;
-+    pApi->set_req_header = nullptr;
++    pApi->get_php_config = [](const lsi_session_t *session,
++                              const char *name, char *buf, int buf_len) -> int {
++        if (!session || !name || !name[0] || !buf || buf_len <= 0) return -1;
++        HttpSession *pSess = (HttpSession *)((LsiSession *)session);
++        HttpReq *pReq = pSess->getReq();
++        if (!pReq) return -1;
++        const PHPConfig *pCfg = pReq->getReqPHPConfig();
++        if (!pCfg && pReq->getContext())
++            pCfg = pReq->getContext()->getPHPConfig();
++        if (!pCfg) return -1;
++        char lowerKey[256];
++        size_t nlen = strlen(name);
++        if (nlen >= sizeof(lowerKey)) return -1;
++        for (size_t i = 0; i < nlen; ++i)
++            lowerKey[i] = (char)tolower((unsigned char)name[i]);
++        lowerKey[nlen] = '\0';
++        PHPConfig::iterator it = ((PHPConfig *)pCfg)->find(lowerKey);
++        if (it == pCfg->end() || !it.second()) return -1;
++        int vlen = it.second()->getValLen();
++        if (vlen >= buf_len) vlen = buf_len - 1;
++        if (vlen > 0)
++            memcpy(buf, it.second()->getValue(), (size_t)vlen);
++        buf[vlen] = '\0';
++        return vlen;
++    };
++    pApi->set_req_header = [](const lsi_session_t *session,
++                              const char *name, int name_len,
++                              const char *value, int value_len,
++                              int op) -> int {
++        (void)op;
++        if (!session || !name || name_len <= 0 || value_len < 0 ||
++            (value_len > 0 && !value))
++            return -1;
++        if (name_len > 480) return -1;
++        char envKey[512];
++        memcpy(envKey, "HTTP_", 5);
++        for (int i = 0; i < name_len; ++i) {
++            unsigned char c = (unsigned char)name[i];
++            if (c == '-') c = '_';
++            else if (c >= 'a' && c <= 'z') c = (unsigned char)(c - ('a' - 'A'));
++            else if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
++                return -1;
++            envKey[5 + i] = (char)c;
++        }
++        envKey[5 + name_len] = '\0';
++        for (int i = 0; i < value_len; ++i) {
++            if (value[i] == '\r' || value[i] == '\n' || value[i] == '\0')
++                return -1;
++        }
++        HttpSession *pSess = (HttpSession *)((LsiSession *)session);
++        RequestVars::setEnv(pSess, envKey, (unsigned int)(5 + name_len),
++                            value ? value : "", value_len);
++        return 0;
++    };
 +
      g_lsiapi_ts = g_lsiapi;
  

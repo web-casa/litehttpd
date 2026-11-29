@@ -23,8 +23,8 @@ extern "C" {
 /*  Helper                                                             */
 /* ------------------------------------------------------------------ */
 
-static htaccess_directive_t *make_options(int indexes, int follow_symlinks,
-                                          int multiviews = 0, int exec_cgi = 0)
+static htaccess_directive_t *make_options(int indexes, int follow_symlinks, int multiviews = 0,
+                                          int exec_cgi = 0)
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_OPTIONS;
@@ -41,7 +41,8 @@ static htaccess_directive_t *make_options(int indexes, int follow_symlinks,
 
 static void free_dir(htaccess_directive_t *d)
 {
-    if (!d) return;
+    if (!d)
+        return;
     free(d->name);
     free(d->value);
     free(d);
@@ -52,7 +53,7 @@ static void free_dir(htaccess_directive_t *d)
 /* ------------------------------------------------------------------ */
 
 class ExecOptionsTest : public ::testing::Test {
-protected:
+  protected:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();
@@ -160,8 +161,7 @@ TEST_F(ExecOptionsTest, UnknownFlagsIgnoredWithWarn)
     const auto &logs = mock_lsiapi::get_log_records();
     bool found_warn = false;
     for (const auto &rec : logs) {
-        if (rec.level == LSI_LOG_WARN &&
-            rec.message.find("UnknownFlag") != std::string::npos) {
+        if (rec.level == LSI_LOG_WARN && rec.message.find("UnknownFlag") != std::string::npos) {
             found_warn = true;
             break;
         }

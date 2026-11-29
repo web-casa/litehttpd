@@ -20,7 +20,8 @@ extern "C" {
 #include "mock_lsiapi.h"
 
 /* ---- Helper: parse a string ---- */
-static htaccess_directive_t *parse(const char *input) {
+static htaccess_directive_t *parse(const char *input)
+{
     return htaccess_parse(input, strlen(input), "test");
 }
 
@@ -29,11 +30,11 @@ static htaccess_directive_t *parse(const char *input) {
  * ================================================================== */
 
 /* Positive condition: <IfModule mod_rewrite.c> parses children */
-TEST(ParserV2IfModule, PositiveConditionParsesChildren) {
-    const char *input =
-        "<IfModule mod_rewrite.c>\n"
-        "Header set X-Powered-By OLS\n"
-        "</IfModule>\n";
+TEST(ParserV2IfModule, PositiveConditionParsesChildren)
+{
+    const char *input = "<IfModule mod_rewrite.c>\n"
+                        "Header set X-Powered-By OLS\n"
+                        "</IfModule>\n";
 
     htaccess_directive_t *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
@@ -56,11 +57,11 @@ TEST(ParserV2IfModule, PositiveConditionParsesChildren) {
 }
 
 /* Negated condition: <IfModule !mod_xxx.c> sets negated flag, still parses children */
-TEST(ParserV2IfModule, NegatedConditionSetsFlag) {
-    const char *input =
-        "<IfModule !mod_xxx.c>\n"
-        "php_value memory_limit 256M\n"
-        "</IfModule>\n";
+TEST(ParserV2IfModule, NegatedConditionSetsFlag)
+{
+    const char *input = "<IfModule !mod_xxx.c>\n"
+                        "php_value memory_limit 256M\n"
+                        "</IfModule>\n";
 
     htaccess_directive_t *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
@@ -79,14 +80,14 @@ TEST(ParserV2IfModule, NegatedConditionSetsFlag) {
 }
 
 /* Nested IfModule blocks */
-TEST(ParserV2IfModule, NestedIfModuleBlocks) {
-    const char *input =
-        "<IfModule mod_expires.c>\n"
-        "ExpiresActive On\n"
-        "<IfModule mod_headers.c>\n"
-        "Header set Cache-Control public\n"
-        "</IfModule>\n"
-        "</IfModule>\n";
+TEST(ParserV2IfModule, NestedIfModuleBlocks)
+{
+    const char *input = "<IfModule mod_expires.c>\n"
+                        "ExpiresActive On\n"
+                        "<IfModule mod_headers.c>\n"
+                        "Header set Cache-Control public\n"
+                        "</IfModule>\n"
+                        "</IfModule>\n";
 
     htaccess_directive_t *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
@@ -116,12 +117,12 @@ TEST(ParserV2IfModule, NestedIfModuleBlocks) {
 }
 
 /* Unclosed IfModule block should be discarded with WARN log */
-TEST(ParserV2IfModule, UnclosedBlockDiscardedWithWarn) {
+TEST(ParserV2IfModule, UnclosedBlockDiscardedWithWarn)
+{
     mock_lsiapi::reset_global_state();
 
-    const char *input =
-        "<IfModule mod_rewrite.c>\n"
-        "Header set X-Test value\n";
+    const char *input = "<IfModule mod_rewrite.c>\n"
+                        "Header set X-Test value\n";
     /* No </IfModule> closing tag */
 
     htaccess_directive_t *dirs = parse(input);
@@ -144,14 +145,14 @@ TEST(ParserV2IfModule, UnclosedBlockDiscardedWithWarn) {
 }
 
 /* IfModule with various directives inside (Header, php_value, etc.) */
-TEST(ParserV2IfModule, VariousDirectivesInside) {
-    const char *input =
-        "<IfModule mod_rewrite.c>\n"
-        "Header set X-Frame-Options DENY\n"
-        "php_value upload_max_filesize 64M\n"
-        "php_flag display_errors on\n"
-        "SetEnv APP_ENV production\n"
-        "</IfModule>\n";
+TEST(ParserV2IfModule, VariousDirectivesInside)
+{
+    const char *input = "<IfModule mod_rewrite.c>\n"
+                        "Header set X-Frame-Options DENY\n"
+                        "php_value upload_max_filesize 64M\n"
+                        "php_flag display_errors on\n"
+                        "SetEnv APP_ENV production\n"
+                        "</IfModule>\n";
 
     htaccess_directive_t *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
@@ -183,13 +184,13 @@ TEST(ParserV2IfModule, VariousDirectivesInside) {
 }
 
 /* IfModule with FilesMatch nested inside */
-TEST(ParserV2IfModule, FilesMatchInsideIfModule) {
-    const char *input =
-        "<IfModule mod_headers.c>\n"
-        "<FilesMatch \"\\.php$\">\n"
-        "Header set X-Content-Type-Options nosniff\n"
-        "</FilesMatch>\n"
-        "</IfModule>\n";
+TEST(ParserV2IfModule, FilesMatchInsideIfModule)
+{
+    const char *input = "<IfModule mod_headers.c>\n"
+                        "<FilesMatch \"\\.php$\">\n"
+                        "Header set X-Content-Type-Options nosniff\n"
+                        "</FilesMatch>\n"
+                        "</IfModule>\n";
 
     htaccess_directive_t *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
@@ -210,14 +211,14 @@ TEST(ParserV2IfModule, FilesMatchInsideIfModule) {
 }
 
 /* Multiple IfModule blocks at top level */
-TEST(ParserV2IfModule, MultipleTopLevelIfModules) {
-    const char *input =
-        "<IfModule mod_expires.c>\n"
-        "ExpiresActive On\n"
-        "</IfModule>\n"
-        "<IfModule mod_headers.c>\n"
-        "Header set X-Test value\n"
-        "</IfModule>\n";
+TEST(ParserV2IfModule, MultipleTopLevelIfModules)
+{
+    const char *input = "<IfModule mod_expires.c>\n"
+                        "ExpiresActive On\n"
+                        "</IfModule>\n"
+                        "<IfModule mod_headers.c>\n"
+                        "Header set X-Test value\n"
+                        "</IfModule>\n";
 
     htaccess_directive_t *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
@@ -235,10 +236,10 @@ TEST(ParserV2IfModule, MultipleTopLevelIfModules) {
 }
 
 /* IfModule with empty body */
-TEST(ParserV2IfModule, EmptyBody) {
-    const char *input =
-        "<IfModule mod_rewrite.c>\n"
-        "</IfModule>\n";
+TEST(ParserV2IfModule, EmptyBody)
+{
+    const char *input = "<IfModule mod_rewrite.c>\n"
+                        "</IfModule>\n";
 
     htaccess_directive_t *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
@@ -249,13 +250,13 @@ TEST(ParserV2IfModule, EmptyBody) {
 }
 
 /* IfModule mixed with top-level directives */
-TEST(ParserV2IfModule, MixedWithTopLevelDirectives) {
-    const char *input =
-        "Header set X-Before before\n"
-        "<IfModule mod_rewrite.c>\n"
-        "Header set X-Inside inside\n"
-        "</IfModule>\n"
-        "Header set X-After after\n";
+TEST(ParserV2IfModule, MixedWithTopLevelDirectives)
+{
+    const char *input = "Header set X-Before before\n"
+                        "<IfModule mod_rewrite.c>\n"
+                        "Header set X-Inside inside\n"
+                        "</IfModule>\n"
+                        "Header set X-After after\n";
 
     htaccess_directive_t *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
@@ -283,11 +284,11 @@ TEST(ParserV2IfModule, MixedWithTopLevelDirectives) {
  * ================================================================== */
 
 /* Parse <Files wp-config.php> with children */
-TEST(ParserV2Files, ParseFilesWithChildren) {
-    const char *input =
-        "<Files wp-config.php>\n"
-        "Header set X-Protected true\n"
-        "</Files>\n";
+TEST(ParserV2Files, ParseFilesWithChildren)
+{
+    const char *input = "<Files wp-config.php>\n"
+                        "Header set X-Protected true\n"
+                        "</Files>\n";
 
     htaccess_directive_t *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
@@ -309,11 +310,11 @@ TEST(ParserV2Files, ParseFilesWithChildren) {
 }
 
 /* Parse <Files> with quoted filename */
-TEST(ParserV2Files, ParseFilesQuotedFilename) {
-    const char *input =
-        "<Files \"wp-config.php\">\n"
-        "Header set X-Secure yes\n"
-        "</Files>\n";
+TEST(ParserV2Files, ParseFilesQuotedFilename)
+{
+    const char *input = "<Files \"wp-config.php\">\n"
+                        "Header set X-Secure yes\n"
+                        "</Files>\n";
 
     htaccess_directive_t *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
@@ -328,13 +329,13 @@ TEST(ParserV2Files, ParseFilesQuotedFilename) {
 }
 
 /* Parse Files block with multiple children */
-TEST(ParserV2Files, ParseFilesMultipleChildren) {
-    const char *input =
-        "<Files .htaccess>\n"
-        "Header set X-First one\n"
-        "Header set X-Second two\n"
-        "Header set X-Third three\n"
-        "</Files>\n";
+TEST(ParserV2Files, ParseFilesMultipleChildren)
+{
+    const char *input = "<Files .htaccess>\n"
+                        "Header set X-First one\n"
+                        "Header set X-Second two\n"
+                        "Header set X-Third three\n"
+                        "</Files>\n";
 
     htaccess_directive_t *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
@@ -351,13 +352,13 @@ TEST(ParserV2Files, ParseFilesMultipleChildren) {
 }
 
 /* Files block inside IfModule */
-TEST(ParserV2Files, FilesInsideIfModule) {
-    const char *input =
-        "<IfModule mod_headers.c>\n"
-        "<Files wp-config.php>\n"
-        "Header set X-Deny true\n"
-        "</Files>\n"
-        "</IfModule>\n";
+TEST(ParserV2Files, FilesInsideIfModule)
+{
+    const char *input = "<IfModule mod_headers.c>\n"
+                        "<Files wp-config.php>\n"
+                        "Header set X-Deny true\n"
+                        "</Files>\n"
+                        "</IfModule>\n";
 
     htaccess_directive_t *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
@@ -380,12 +381,12 @@ TEST(ParserV2Files, FilesInsideIfModule) {
 }
 
 /* Unclosed Files block should be discarded with WARN */
-TEST(ParserV2Files, UnclosedFilesBlockDiscardedWithWarn) {
+TEST(ParserV2Files, UnclosedFilesBlockDiscardedWithWarn)
+{
     mock_lsiapi::reset_global_state();
 
-    const char *input =
-        "<Files secret.txt>\n"
-        "Header set X-Test value\n";
+    const char *input = "<Files secret.txt>\n"
+                        "Header set X-Test value\n";
     /* No </Files> closing tag */
 
     htaccess_directive_t *dirs = parse(input);
@@ -408,10 +409,10 @@ TEST(ParserV2Files, UnclosedFilesBlockDiscardedWithWarn) {
 }
 
 /* Empty Files block */
-TEST(ParserV2Files, EmptyFilesBlock) {
-    const char *input =
-        "<Files empty.txt>\n"
-        "</Files>\n";
+TEST(ParserV2Files, EmptyFilesBlock)
+{
+    const char *input = "<Files empty.txt>\n"
+                        "</Files>\n";
 
     htaccess_directive_t *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
@@ -423,13 +424,13 @@ TEST(ParserV2Files, EmptyFilesBlock) {
 }
 
 /* Files block mixed with top-level directives */
-TEST(ParserV2Files, MixedWithTopLevelDirectives) {
-    const char *input =
-        "Header set X-Before before\n"
-        "<Files wp-config.php>\n"
-        "Header set X-Inside inside\n"
-        "</Files>\n"
-        "Header set X-After after\n";
+TEST(ParserV2Files, MixedWithTopLevelDirectives)
+{
+    const char *input = "Header set X-Before before\n"
+                        "<Files wp-config.php>\n"
+                        "Header set X-Inside inside\n"
+                        "</Files>\n"
+                        "Header set X-After after\n";
 
     htaccess_directive_t *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
@@ -501,10 +502,9 @@ TEST(ParserV2ExpiresDefault, RoundTrip)
 TEST(ParserV2ExpiresDefault, FallbackBehavior)
 {
     /* ExpiresDefault should be used when no ExpiresByType matches */
-    const char *input =
-        "ExpiresActive On\n"
-        "ExpiresByType text/html \"access plus 1 hour\"\n"
-        "ExpiresDefault \"access plus 1 month\"\n";
+    const char *input = "ExpiresActive On\n"
+                        "ExpiresByType text/html \"access plus 1 hour\"\n"
+                        "ExpiresDefault \"access plus 1 month\"\n";
     htaccess_directive_t *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
 
@@ -523,13 +523,13 @@ TEST(ParserV2ExpiresDefault, FallbackBehavior)
 /* ------------------------------------------------------------------ */
 
 /* Unclosed <If> block should be discarded with WARN log */
-TEST(ParserV2If, UnclosedIfBlockDiscardedWithWarn) {
+TEST(ParserV2If, UnclosedIfBlockDiscardedWithWarn)
+{
     mock_lsiapi::reset_global_state();
 
-    const char *input =
-        "<If \"%{HTTPS} == 'on'\">\n"
-        "Header set X-Inside \"yes\"\n";
-        /* No </If> close tag */
+    const char *input = "<If \"%{HTTPS} == 'on'\">\n"
+                        "Header set X-Inside \"yes\"\n";
+    /* No </If> close tag */
 
     htaccess_directive_t *dirs = parse(input);
     /* Unclosed block should be discarded — no directives returned */
@@ -538,8 +538,7 @@ TEST(ParserV2If, UnclosedIfBlockDiscardedWithWarn) {
     bool found_warn = false;
     const auto &logs = mock_lsiapi::get_log_records();
     for (const auto &rec : logs) {
-        if (rec.level == LSI_LOG_WARN &&
-            rec.message.find("unclosed <If>") != std::string::npos) {
+        if (rec.level == LSI_LOG_WARN && rec.message.find("unclosed <If>") != std::string::npos) {
             found_warn = true;
             break;
         }
@@ -550,16 +549,16 @@ TEST(ParserV2If, UnclosedIfBlockDiscardedWithWarn) {
 }
 
 /* Unclosed <ElseIf> should also be cleaned up */
-TEST(ParserV2If, UnclosedElseIfBlockDiscardedWithWarn) {
+TEST(ParserV2If, UnclosedElseIfBlockDiscardedWithWarn)
+{
     mock_lsiapi::reset_global_state();
 
-    const char *input =
-        "<If \"%{HTTPS} == 'on'\">\n"
-        "Header set X-SSL \"yes\"\n"
-        "</If>\n"
-        "<ElseIf \"%{HTTPS} == 'off'\">\n"
-        "Header set X-NoSSL \"yes\"\n";
-        /* No </ElseIf> close tag */
+    const char *input = "<If \"%{HTTPS} == 'on'\">\n"
+                        "Header set X-SSL \"yes\"\n"
+                        "</If>\n"
+                        "<ElseIf \"%{HTTPS} == 'off'\">\n"
+                        "Header set X-NoSSL \"yes\"\n";
+    /* No </ElseIf> close tag */
 
     htaccess_directive_t *dirs = parse(input);
     /* The closed <If> should be returned; the unclosed <ElseIf> discarded */
@@ -569,8 +568,7 @@ TEST(ParserV2If, UnclosedElseIfBlockDiscardedWithWarn) {
     bool found_warn = false;
     const auto &logs2 = mock_lsiapi::get_log_records();
     for (const auto &rec : logs2) {
-        if (rec.level == LSI_LOG_WARN &&
-            rec.message.find("unclosed <If>") != std::string::npos) {
+        if (rec.level == LSI_LOG_WARN && rec.message.find("unclosed <If>") != std::string::npos) {
             found_warn = true;
             break;
         }
@@ -584,12 +582,12 @@ TEST(ParserV2If, UnclosedElseIfBlockDiscardedWithWarn) {
 /*  Orphaned ElseIf/Else rejection tests                               */
 /* ------------------------------------------------------------------ */
 
-TEST(ParserV2If, OrphanedElseIfRejectedWithWarn) {
+TEST(ParserV2If, OrphanedElseIfRejectedWithWarn)
+{
     mock_lsiapi::reset_global_state();
-    const char *input =
-        "<ElseIf \"%{HTTPS} == 'on'\">\n"
-        "Header set X-Bad yes\n"
-        "</ElseIf>\n";
+    const char *input = "<ElseIf \"%{HTTPS} == 'on'\">\n"
+                        "Header set X-Bad yes\n"
+                        "</ElseIf>\n";
     htaccess_directive_t *dirs = parse(input);
     /* Orphaned ElseIf should be discarded */
     EXPECT_EQ(dirs, nullptr);
@@ -607,12 +605,12 @@ TEST(ParserV2If, OrphanedElseIfRejectedWithWarn) {
     htaccess_directives_free(dirs);
 }
 
-TEST(ParserV2If, OrphanedElseRejectedWithWarn) {
+TEST(ParserV2If, OrphanedElseRejectedWithWarn)
+{
     mock_lsiapi::reset_global_state();
-    const char *input =
-        "<Else>\n"
-        "Header set X-Bad yes\n"
-        "</Else>\n";
+    const char *input = "<Else>\n"
+                        "Header set X-Bad yes\n"
+                        "</Else>\n";
     htaccess_directive_t *dirs = parse(input);
     EXPECT_EQ(dirs, nullptr);
 
@@ -633,12 +631,12 @@ TEST(ParserV2If, OrphanedElseRejectedWithWarn) {
 /*  Close-tag mismatch rejection tests                                 */
 /* ------------------------------------------------------------------ */
 
-TEST(ParserV2If, CloseTagMismatchRejected) {
+TEST(ParserV2If, CloseTagMismatchRejected)
+{
     mock_lsiapi::reset_global_state();
-    const char *input =
-        "<If \"%{HTTPS} == 'on'\">\n"
-        "Header set X-SSL yes\n"
-        "</ElseIf>\n";
+    const char *input = "<If \"%{HTTPS} == 'on'\">\n"
+                        "Header set X-SSL yes\n"
+                        "</ElseIf>\n";
     htaccess_directive_t *dirs = parse(input);
     /* Mismatched close tag should discard the block */
 

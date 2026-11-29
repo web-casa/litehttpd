@@ -15,8 +15,9 @@ extern "C" {
 }
 
 class HandlerTest : public ::testing::Test {
-protected:
-    void SetUp() override {
+  protected:
+    void SetUp() override
+    {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
@@ -25,7 +26,8 @@ protected:
 
 /* --- Parsing tests --- */
 
-TEST_F(HandlerTest, ParseAddHandler) {
+TEST_F(HandlerTest, ParseAddHandler)
+{
     const char *input = "AddHandler cgi-script .cgi .pl\n";
     htaccess_directive_t *d = htaccess_parse(input, strlen(input), "test");
     ASSERT_NE(d, nullptr);
@@ -35,7 +37,8 @@ TEST_F(HandlerTest, ParseAddHandler) {
     htaccess_directives_free(d);
 }
 
-TEST_F(HandlerTest, ParseSetHandler) {
+TEST_F(HandlerTest, ParseSetHandler)
+{
     const char *input = "SetHandler proxy:fcgi://localhost:9000\n";
     htaccess_directive_t *d = htaccess_parse(input, strlen(input), "test");
     ASSERT_NE(d, nullptr);
@@ -44,7 +47,8 @@ TEST_F(HandlerTest, ParseSetHandler) {
     htaccess_directives_free(d);
 }
 
-TEST_F(HandlerTest, ParseAddType) {
+TEST_F(HandlerTest, ParseAddType)
+{
     const char *input = "AddType application/x-httpd-php .php .phtml\n";
     htaccess_directive_t *d = htaccess_parse(input, strlen(input), "test");
     ASSERT_NE(d, nullptr);
@@ -54,7 +58,8 @@ TEST_F(HandlerTest, ParseAddType) {
     htaccess_directives_free(d);
 }
 
-TEST_F(HandlerTest, ParseDirectoryIndex) {
+TEST_F(HandlerTest, ParseDirectoryIndex)
+{
     const char *input = "DirectoryIndex index.html index.php default.htm\n";
     htaccess_directive_t *d = htaccess_parse(input, strlen(input), "test");
     ASSERT_NE(d, nullptr);
@@ -65,7 +70,8 @@ TEST_F(HandlerTest, ParseDirectoryIndex) {
 
 /* --- Execution tests --- */
 
-TEST_F(HandlerTest, AddTypeMatchesExtension) {
+TEST_F(HandlerTest, AddTypeMatchesExtension)
+{
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_ADD_TYPE;
     d->name = strdup("text/css");
@@ -77,7 +83,8 @@ TEST_F(HandlerTest, AddTypeMatchesExtension) {
     htaccess_directives_free(d);
 }
 
-TEST_F(HandlerTest, AddTypeNoMatchSkips) {
+TEST_F(HandlerTest, AddTypeNoMatchSkips)
+{
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_ADD_TYPE;
     d->name = strdup("text/css");
@@ -89,7 +96,8 @@ TEST_F(HandlerTest, AddTypeNoMatchSkips) {
     htaccess_directives_free(d);
 }
 
-TEST_F(HandlerTest, AddTypeMultipleExtensions) {
+TEST_F(HandlerTest, AddTypeMultipleExtensions)
+{
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_ADD_TYPE;
     d->name = strdup("application/x-httpd-php");
@@ -97,12 +105,12 @@ TEST_F(HandlerTest, AddTypeMultipleExtensions) {
 
     int rc = exec_add_type(session_.handle(), d, "index.phtml");
     EXPECT_EQ(rc, LSI_OK);
-    EXPECT_STREQ(session_.get_response_header("Content-Type").c_str(),
-                 "application/x-httpd-php");
+    EXPECT_STREQ(session_.get_response_header("Content-Type").c_str(), "application/x-httpd-php");
     htaccess_directives_free(d);
 }
 
-TEST_F(HandlerTest, AddHandlerReturnsOk) {
+TEST_F(HandlerTest, AddHandlerReturnsOk)
+{
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_ADD_HANDLER;
     d->name = strdup("cgi-script");
@@ -111,7 +119,8 @@ TEST_F(HandlerTest, AddHandlerReturnsOk) {
     htaccess_directives_free(d);
 }
 
-TEST_F(HandlerTest, SetHandlerReturnsOk) {
+TEST_F(HandlerTest, SetHandlerReturnsOk)
+{
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_SET_HANDLER;
     d->value = strdup("proxy:fcgi://localhost:9000");

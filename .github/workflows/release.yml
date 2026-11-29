@@ -24,7 +24,9 @@ jobs:
         id: gate
         # secrets are only readable at STEP level, not in job-level if:
         # export the verdict as a job output consumers can gate on
-        run: '[ -n "${{ secrets.GPG_PRIVATE_KEY }}" ] && echo can_publish=true >> "$GITHUB_OUTPUT" || echo can_publish=false >> "$GITHUB_OUTPUT"'
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: '[ -n "${GPG_PRIVATE_KEY:-}" ] && echo can_publish=true >> "$GITHUB_OUTPUT" || echo can_publish=false >> "$GITHUB_OUTPUT"'
 
       - uses: actions/checkout@v5
         with:
@@ -70,7 +72,7 @@ jobs:
           cat > /tmp/notes.md <<'NOTES'
           ## litehttpd v__VERSION__
 
-          Apache .htaccess compatibility module for OpenLiteSpeed (98 directive types, full CI/release-gate coverage).
+          Apache .htaccess compatibility module for OpenLiteSpeed (116 directive types, full CI/release-gate coverage).
 
           ### RPM Packages (x86_64)
 
@@ -127,12 +129,11 @@ jobs:
 
           | Patch | Description |
           |-------|-------------|
-          | `0001-lsiapi-phpconfig.patch` | PHPConfig + set_req_header LSIAPI extensions |
+          | `0001-lsiapi-phpconfig.patch` | Per-request PHPConfig + set_req_header + ABI handshake LSIAPI extensions |
           | `0002-lsiapi-rewrite.patch` | RewriteRule engine LSIAPI extensions |
           | `0003-readapacheconf.patch` | readApacheConf startup integration |
-          | `0004-autoindex-403.patch` | Options -Indexes returns 403 (match LSWS) |
 
-          Apply in order: `patch -p1 < 0001-*.patch && patch -p1 < 0002-*.patch && patch -p1 < 0003-*.patch && patch -p1 < 0004-*.patch`
+          Apply in order: `patch -p1 < 0001-*.patch && patch -p1 < 0002-*.patch && patch -p1 < 0003-*.patch`
 
           ### Requirements
           - OpenLiteSpeed >= 1.7.0
@@ -158,24 +159,25 @@ jobs:
   build-module:
     needs: [create-release]
     strategy:
+      fail-fast: false
       matrix:
         include:
           - container: almalinux:8
             suffix: el8-x86_64
             platform: linux/amd64
-            pkg_cmd: "yum -y install cmake3 gcc gcc-c++ git libxcrypt-devel pcre2-devel && (command -v cmake >/dev/null 2>&1 || ln -sf /usr/bin/cmake3 /usr/bin/cmake)"
+            pkg_cmd: "yum -y install cmake3 gcc gcc-c++ git cargo rust libxcrypt-devel pcre2-devel && (command -v cmake >/dev/null 2>&1 || ln -sf /usr/bin/cmake3 /usr/bin/cmake)"
           - container: almalinux:9
             suffix: el9-x86_64
             platform: linux/amd64
-            pkg_cmd: "dnf -y install cmake gcc gcc-c++ git-core libxcrypt-devel pcre2-devel"
+            pkg_cmd: "dnf -y install cmake gcc gcc-c++ git-core cargo rust libxcrypt-devel pcre2-devel"
           - container: almalinux:10
             suffix: el10-x86_64
             platform: linux/amd64
-            pkg_cmd: "dnf -y install cmake gcc gcc-c++ git-core libxcrypt-devel pcre2-devel"
+            pkg_cmd: "dnf -y install cmake gcc gcc-c++ git-core cargo rust libxcrypt-devel pcre2-devel"
           - container: ubuntu:22.04
             suffix: ubuntu22-x86_64
             platform: linux/amd64
-            pkg_cmd: "apt-get update && apt-get install -y cmake gcc g++ git libcrypt-dev libpcre2-dev"
+            pkg_cmd: "apt-get update && apt-get install -y cmake gcc g++ git cargo rustc libcrypt-dev libpcre2-dev"
 
     runs-on: ubuntu-22.04
     env:
@@ -239,10 +241,9 @@ jobs:
         env:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
+          rc=0
           mkdir -p output
-          tar czf "/tmp/litehttpd-${VERSION}.tar.gz" \
-            --transform="s,^\.,litehttpd-${VERSION}," \
-            --exclude=build --exclude=.git .
+          git archive --format=tar.gz --prefix="litehttpd-${VERSION}/" HEAD -o "/tmp/litehttpd-${VERSION}.tar.gz"
 
           docker run --rm \
             --platform ${{ matrix.platform }} \
@@ -253,7 +254,7 @@ jobs:
             ${{ matrix.container }} \
             bash -c '
               set -e
-              dnf -y install rpm-build cmake gcc gcc-c++ git-core libxcrypt-devel pcre2-devel 2>&1 | tail -2
+              dnf -y install rpm-build cmake gcc gcc-c++ git-core cargo rust systemd-rpm-macros libxcrypt-devel pcre2-devel 2>&1 | tail -2
               mkdir -p /root/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
               cp /tmp/litehttpd-${VERSION}.tar.gz /root/rpmbuild/SOURCES/
               rpmbuild -bb --define "_topdir /root/rpmbuild" /src/packaging/litehttpd.spec
@@ -322,17 +323,15 @@ jobs:
           git config --global http.version HTTP/1.1 || true
           git config --global http.lowSpeedLimit 32768 || true
           git config --global http.lowSpeedTime 120 || true
-          git clone --depth 1 --recurse-submodules --shallow-submodules --branch v1.9.4 \
+          git clone --depth 1 --recurse-submodules --shallow-submodules --branch v1.9.5 \
             https://github.com/litespeedtech/openlitespeed.git /tmp/ols-src
-          cd /tmp/ols-src && tar czf /tmp/v1.9.4.tar.gz --exclude=.git --transform="flags=r;s,^\.,openlitespeed-1.9.4," .
+          cd /tmp/ols-src && tar czf /tmp/v1.9.5.tar.gz --exclude=.git --transform="flags=r;s,^\.,openlitespeed-1.9.5," .
 
       - name: Create module source tarball
         run: |
-          # Package the litehttpd repo as tarball for Source9 (no git clone inside Docker)
-          tar czf /tmp/litehttpd-module-src.tar.gz \
-            --transform="flags=r;s,^\.,litehttpd-module," \
-            --exclude=.git --exclude=build --exclude=node_modules \
-            -C ${{ github.workspace }} .
+          # Package tracked source tree cleanly via git archive (never leaks untracked secrets)
+          git -C "${{ github.workspace }}" archive --format=tar.gz --prefix="litehttpd-module/" HEAD \
+            -o /tmp/litehttpd-module-src.tar.gz
 
       - name: Create pinned source cache
         run: bash scripts/create-release-source-cache.sh /tmp
@@ -349,7 +348,7 @@ jobs:
           docker run --rm \
             --platform ${{ matrix.platform }} \
             -v ${{ github.workspace }}:/src:ro \
-            -v /tmp/v1.9.4.tar.gz:/tmp/v1.9.4.tar.gz:ro \
+            -v /tmp/v1.9.5.tar.gz:/tmp/v1.9.5.tar.gz:ro \
             -v /tmp/litehttpd-module-src.tar.gz:/tmp/litehttpd-module-src.tar.gz:ro \
             -v /tmp/third-party-src.tar.gz:/tmp/third-party-src.tar.gz:ro \
             -v /tmp/third-party-deps-src.tar.gz:/tmp/third-party-deps-src.tar.gz:ro \
@@ -376,22 +375,38 @@ jobs:
                   echo "WARNING: glibc versionlock failed — binary may require newer glibc"
                 fi
                 dnf -y install rpm-build gcc gcc-c++ cmake make bison autoconf automake libtool \
-                  systemd-rpm-macros which git wget clang patch perl golang binutils \
-                  libcap-devel libaio-devel expat-devel libxml2-devel zlib-devel 2>&1 | tail -2
+                  systemd-rpm-macros which git wget clang patch perl golang cargo rust binutils \
+                  libcap-devel libaio-devel expat-devel libxml2-devel zlib-devel \
+                  libstdc++-devel libxcrypt-devel 2>&1 | tail -2
+                extra_repos=""
+                for repo in powertools crb; do
+                  if dnf repolist all | awk "{print \$1}" | grep -qx "$repo"; then
+                    extra_repos="${extra_repos} --enablerepo=${repo}"
+                  fi
+                done
+                dnf -y ${extra_repos} install libstdc++-static 2>&1 | tail -2
               else
                 yum -y install rpm-build gcc gcc-c++ cmake3 make bison autoconf automake libtool \
-                  systemd-rpm-macros which git wget clang patch perl binutils \
-                  libcap-devel libaio-devel expat-devel libxml2-devel zlib-devel 2>&1 | tail -2
+                  systemd-rpm-macros which git wget clang patch perl cargo rust binutils \
+                  libcap-devel libaio-devel expat-devel libxml2-devel zlib-devel \
+                  libstdc++-devel libxcrypt-devel 2>&1 | tail -2
+                extra_repos=""
+                for repo in powertools crb; do
+                  if yum repolist all | awk "{print \$1}" | grep -qx "$repo"; then
+                    extra_repos="${extra_repos} --enablerepo=${repo}"
+                  fi
+                done
+                yum -y ${extra_repos} install libstdc++-static 2>&1 | tail -2
                 yum -y install golang 2>&1 | tail -1 || true
                 command -v cmake || ln -s /usr/bin/cmake3 /usr/bin/cmake 2>/dev/null || true
               fi
 
+              cmake --version
               mkdir -p /root/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
-              cp /tmp/v1.9.4.tar.gz /root/rpmbuild/SOURCES/
+              cp /tmp/v1.9.5.tar.gz /root/rpmbuild/SOURCES/
               cp /src/patches/0001-lsiapi-phpconfig.patch /root/rpmbuild/SOURCES/
               cp /src/patches/0002-lsiapi-rewrite.patch /root/rpmbuild/SOURCES/
               cp /src/patches/0003-readapacheconf.patch /root/rpmbuild/SOURCES/
-              cp /src/patches/0004-autoindex-403.patch /root/rpmbuild/SOURCES/
               cp /src/tools/apacheconf_parser.c /root/rpmbuild/SOURCES/
               cp /src/tools/apacheconf_parser.h /root/rpmbuild/SOURCES/
               cp /src/tools/ols_config_writer.c /root/rpmbuild/SOURCES/
@@ -417,15 +432,25 @@ jobs:
               ADMINPHP="$LSWS/admin/fcgi-bin/admin_php"
               LSPHP5="$LSWS/fcgi-bin/lsphp5"
               [ -x "$BIN" ] || { echo "FATAL: openlitespeed binary missing from BUILDROOT"; exit 1; }
-              P1=$(strings "$BIN" | grep -c "set_php_config_value")
+              P1=$(strings "$BIN" | grep -c "litehttpd_get_abi_info")
               P2=$(strings "$BIN" | grep -c "parse_rewrite_rules")
               P3=$(strings "$BIN" | grep -c "readApacheConf")
-              P4=$(strings "$BIN" | grep -c "indexes_disabled")
-              echo "Patch verification: P1=$P1 P2=$P2 P3=$P3 P4=$P4"
-              [ "$P1" -ge 1 ] && [ "$P2" -ge 1 ] && [ "$P3" -ge 1 ] && [ "$P4" -ge 1 ] || \
+              ZSTD_CFG=$(strings "$BIN" | grep -c "zstdCompressLevel")
+              echo "Patch verification: P1=$P1 P2=$P2 P3=$P3 ZSTD_CFG=$ZSTD_CFG"
+              [ "$P1" -ge 1 ] && [ "$P2" -ge 1 ] && [ "$P3" -ge 1 ] || \
                 { echo "FATAL: Patches missing from RPM binary!"; exit 1; }
+              [ "$ZSTD_CFG" -ge 1 ] || \
+                { echo "FATAL: Static zstd support (USE_ZSTD / zstdCompressLevel) missing from RPM binary!"; exit 1; }
+              NEEDED_OUT="$(readelf -d "$BIN")"
+              if printf "%s\n" "$NEEDED_OUT" | grep -F "(NEEDED)" | grep -iq "libzstd"; then
+                echo "FATAL: openlitespeed dynamically links libzstd instead of static libzstd.a!"
+                printf "%s\n" "$NEEDED_OUT" | grep -F "(NEEDED)"
+                exit 1
+              fi
               [ -x "$ADMINPHP" ] || { echo "FATAL: admin_php missing"; exit 1; }
               [ -x "$LSPHP5" ] || { echo "FATAL: lsphp5 missing"; exit 1; }
+              [ -s "$LSWS/modules/mod_security.so" ] || \
+                { echo "FATAL: mod_security.so missing from BUILDROOT"; exit 1; }
               "$ADMINPHP" -v 2>&1 | grep -q "PHP 7.4.33 (litespeed)" || \
                 { echo "FATAL: admin_php is not the locally built litespeed PHP"; exit 1; }
               "$LSPHP5" -v >/dev/null 2>&1 || \
@@ -514,7 +539,10 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Install deps
-        run: sudo apt-get update && sudo apt-get install -y cmake g++ ninja-build
+        run: sudo apt-get update && sudo apt-get install -y cmake g++ libpcre2-dev ninja-build pkg-config
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Build and test
         run: |
@@ -556,11 +584,14 @@ jobs:
         run: REPO_REQUIRE_FULL_MATRIX=1 bash scripts/check-rpm-repo-dry-run.sh artifacts
 
       - name: Import GPG key and configure signing
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           # Import key into isolated GNUPGHOME
           GNUPGHOME="$(mktemp -d)"
           export GNUPGHOME
-          echo "${{ secrets.GPG_PRIVATE_KEY }}" | gpg --batch --import
+          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
 
           # Configure gpg-agent for passphrase (avoids command-line exposure)
           echo "allow-loopback-pinentry" >> "$GNUPGHOME/gpg-agent.conf"
@@ -570,7 +601,7 @@ jobs:
           echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
 
           # Write passphrase to a temp file for gpg (avoids command-line exposure)
-          echo "${{ secrets.GPG_PASSPHRASE }}" > "$GNUPGHOME/passphrase"
+          printf '%s\n' "$GPG_PASSPHRASE" > "$GNUPGHOME/passphrase"
           chmod 600 "$GNUPGHOME/passphrase"
 
           # RPM signing macros
@@ -580,11 +611,13 @@ jobs:
           MACROS
 
       - name: Build repository structure
+        env:
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
 
           # Feed passphrase to gpg-agent (once, not per-file)
-          echo "${{ secrets.GPG_PASSPHRASE }}" | gpg --batch --pinentry-mode loopback --passphrase-fd 0 --sign --detach-sign /dev/null 2>/dev/null || true
+          printf '%s\n' "$GPG_PASSPHRASE" | gpg --batch --pinentry-mode loopback --passphrase-fd 0 --sign --detach-sign /dev/null 2>/dev/null || true
 
           # Collect all RPMs
           mkdir -p repo-staging
@@ -644,10 +677,12 @@ jobs:
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
         run: |
           # Sync to R2 (S3-compatible API)
-          aws s3 sync repo/ "s3://${{ secrets.R2_BUCKET }}/" \
-            --endpoint-url "${{ secrets.R2_ENDPOINT }}" \
+          aws s3 sync repo/ "s3://${R2_BUCKET}/" \
+            --endpoint-url "${R2_ENDPOINT}" \
             --delete
 
           echo "=== Published to https://rpms.litehttpd.com/ ==="
@@ -656,7 +691,7 @@ jobs:
   # ── Attach patches + checksums, then publish the release ───────────
   finalize-release:
     needs: [build-module, build-rpm-module, build-rpm-ols, publish-rpm-repo, test]
-    if: ${{ always() && !cancelled() && (needs.publish-rpm-repo.result == 'success' || needs.publish-rpm-repo.result == 'skipped') }}
+    if: ${{ always() && !cancelled() && needs.build-module.result == 'success' && needs.build-rpm-module.result == 'success' && needs.build-rpm-ols.result == 'success' && needs.test.result == 'success' && (needs.publish-rpm-repo.result == 'success' || needs.publish-rpm-repo.result == 'skipped') }}
     runs-on: ubuntu-22.04
     env:
       GH_TOKEN: ${{ github.token }}
@@ -674,8 +709,7 @@ jobs:
             if gh release upload "$GITHUB_REF_NAME" \
               patches/0001-lsiapi-phpconfig.patch \
               patches/0002-lsiapi-rewrite.patch \
-              patches/0003-readapacheconf.patch \
-              patches/0004-autoindex-403.patch --clobber; then
+              patches/0003-readapacheconf.patch --clobber; then
               uploaded=1
               break
             fi

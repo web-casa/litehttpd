@@ -97,6 +97,46 @@ function(litehttpd_link_pcre2 target_name)
     endif()
 endfunction()
 
+# ---------------------------------------------------------------------------
+# Pure-std Rust security core (rust/litehttpd-core -> liblitehttpd_core.a)
+# Zero external crates, edition 2021, catch_unwind FFI boundary, statically linked into .so
+# ---------------------------------------------------------------------------
+find_program(CARGO_EXECUTABLE cargo REQUIRED)
+set(LITEHTTPD_RUST_TARGET_DIR "${CMAKE_BINARY_DIR}/rust-target")
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(LITEHTTPD_RUST_PROFILE_DIR "debug")
+    set(LITEHTTPD_CARGO_FLAGS "")
+else()
+    set(LITEHTTPD_RUST_PROFILE_DIR "release")
+    set(LITEHTTPD_CARGO_FLAGS "--release")
+endif()
+set(LITEHTTPD_RUST_CORE_LIB
+    "${LITEHTTPD_RUST_TARGET_DIR}/${LITEHTTPD_RUST_PROFILE_DIR}/liblitehttpd_core.a")
+
+file(GLOB LITEHTTPD_RUST_CORE_SOURCES
+    "${CMAKE_SOURCE_DIR}/rust/Cargo.toml"
+    "${CMAKE_SOURCE_DIR}/rust/litehttpd-core/Cargo.toml"
+    "${CMAKE_SOURCE_DIR}/rust/litehttpd-core/src/*.rs"
+)
+
+add_custom_command(
+    OUTPUT "${LITEHTTPD_RUST_CORE_LIB}"
+    COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${LITEHTTPD_RUST_TARGET_DIR}"
+            ${CARGO_EXECUTABLE} build --offline
+            --manifest-path "${CMAKE_SOURCE_DIR}/rust/Cargo.toml"
+            -p litehttpd-core
+            ${LITEHTTPD_CARGO_FLAGS}
+    DEPENDS ${LITEHTTPD_RUST_CORE_SOURCES}
+    COMMENT "Building pure-std Rust staticlib litehttpd-core (${LITEHTTPD_RUST_PROFILE_DIR})"
+    VERBATIM
+)
+add_custom_target(litehttpd_rust_core ALL DEPENDS "${LITEHTTPD_RUST_CORE_LIB}")
+
+function(litehttpd_link_rust_core target_name)
+    add_dependencies(${target_name} litehttpd_rust_core)
+    target_link_libraries(${target_name} "${LITEHTTPD_RUST_CORE_LIB}" pthread dl m)
+endfunction()
+
 # Explicitly list all C source files (preferred over GLOB for reliable builds)
 set(MODULE_SOURCES
     src/htaccess_cache.c
@@ -104,6 +144,7 @@ set(MODULE_SOURCES
     src/htaccess_directive.c
     src/htaccess_dirwalker.c
     src/htaccess_exec_acl.c
+    src/htaccess_exec_altcha.c
     src/htaccess_exec_auth.c
     src/htaccess_exec_brute_force.c
     src/htaccess_exec_dirindex.c
@@ -137,6 +178,7 @@ set(MODULE_SOURCES
     src/htaccess_cidr_table.c
     src/htaccess_regex.c
     src/htaccess_printer.c
+    src/htaccess_req_ctx.c
     src/htaccess_shm.c
     src/lsiapi_shim.c
     src/mod_htaccess.c
@@ -148,7 +190,9 @@ if(MODULE_SOURCES)
     add_library(litehttpd_htaccess SHARED ${MODULE_SOURCES})
     target_include_directories(litehttpd_htaccess PUBLIC ${CMAKE_SOURCE_DIR}/include)
     target_compile_definitions(litehttpd_htaccess PRIVATE MNAME=litehttpd_htaccess)
+    target_compile_options(litehttpd_htaccess PRIVATE -Wall -Wextra -Wshadow -Wformat=2)
     litehttpd_link_pcre2(litehttpd_htaccess)
+    litehttpd_link_rust_core(litehttpd_htaccess)
     target_link_libraries(litehttpd_htaccess crypt dl)
     set_target_properties(litehttpd_htaccess PROPERTIES
         OUTPUT_NAME "litehttpd_htaccess"
@@ -167,13 +211,13 @@ if(BUILD_TESTING)
     FetchContent_Declare(
         googletest
         GIT_REPOSITORY https://github.com/google/googletest.git
-        GIT_TAG v1.14.0
+        GIT_TAG f8d7d77c06936315286eb55f8de22cd23c188571  # v1.14.0 pinned commit
     )
 
     FetchContent_Declare(
         rapidcheck
         GIT_REPOSITORY https://github.com/emil-e/rapidcheck.git
-        GIT_TAG master  # rapidcheck has no tagged releases
+        GIT_TAG 2c3c4365aca21ef4e612768fdc95b1ce8b39a651  # pinned commit (rapidcheck has no tagged releases)
     )
 
     # Prevent GoogleTest from overriding compiler/linker settings on Windows
@@ -198,4 +242,5 @@ add_executable(litehttpd-confconv
     tools/ols_config_writer.c
 )
 target_include_directories(litehttpd-confconv PRIVATE ${CMAKE_SOURCE_DIR}/tools)
+target_compile_options(litehttpd-confconv PRIVATE -Wall -Wextra -Wshadow -Wformat=2)
 install(TARGETS litehttpd-confconv DESTINATION bin)

@@ -21,8 +21,8 @@ extern "C" {
  * IPv4 CIDR range — network address and subnet mask in host byte order.
  */
 typedef struct {
-    uint32_t network;   /* Network address (host byte order) */
-    uint32_t mask;      /* Subnet mask (host byte order)     */
+    uint32_t network; /* Network address (host byte order) */
+    uint32_t mask;    /* Subnet mask (host byte order)     */
 } cidr_v4_t;
 
 /**
@@ -69,8 +69,8 @@ int ip_parse(const char *ip_str, uint32_t *out_ip);
  * IPv6 CIDR range — 128-bit network address and prefix length.
  */
 typedef struct {
-    uint8_t addr[16];   /* Network address (network byte order) */
-    int     prefix_len; /* Prefix length [0..128] */
+    uint8_t addr[16]; /* Network address (network byte order) */
+    int prefix_len;   /* Prefix length [0..128] */
 } cidr_v6_t;
 
 /**
@@ -105,6 +105,20 @@ int cidr_v6_parse(const char *text, cidr_v6_t *out);
  * @return 1 if the address matches, 0 otherwise.
  */
 int cidr_v6_match(const cidr_v6_t *cidr, const uint8_t addr[16]);
+
+/**
+ * Unwrap an IPv4-mapped IPv6 address (::ffff:A.B.C.D / ::ffff:XXYY:ZZWW)
+ * to host-byte-order IPv4 uint32_t.
+ * @return 1 if mapped (and *out_v4 written), 0 otherwise.
+ */
+int cidr_unwrap_v4_mapped(const uint8_t v6[16], uint32_t *out_v4);
+
+/**
+ * Normalize an IP string: unwraps ::ffff: mapped IPv6 to dotted-quad IPv4
+ * and canonicalizes IPv4/IPv6 text.
+ * @return 0 on success (out written), -1 if not a valid IP literal.
+ */
+int cidr_normalize_ip(const char *raw, char *out, unsigned long out_sz);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -21,8 +21,9 @@ extern "C" {
 /* ---- Helper: write a temp file and return its path ---- */
 
 class TempFile {
-public:
-    explicit TempFile(const std::string &content) {
+  public:
+    explicit TempFile(const std::string &content)
+    {
         char tmpl[] = "/tmp/litehttpd-confconv-test-XXXXXX";
         int fd = mkstemp(tmpl);
         EXPECT_GE(fd, 0);
@@ -30,31 +31,45 @@ public:
         write(fd, content.c_str(), content.size());
         close(fd);
     }
-    ~TempFile() { unlink(path_.c_str()); }
-    const char *path() const { return path_.c_str(); }
-private:
+    ~TempFile()
+    {
+        unlink(path_.c_str());
+    }
+    const char *path() const
+    {
+        return path_.c_str();
+    }
+
+  private:
     std::string path_;
 };
 
 class TempDir {
-public:
-    TempDir() {
+  public:
+    TempDir()
+    {
         char tmpl[] = "/tmp/litehttpd-confconv-out-XXXXXX";
         char *d = mkdtemp(tmpl);
         EXPECT_NE(d, nullptr);
         path_ = d;
     }
-    ~TempDir() {
+    ~TempDir()
+    {
         /* rm -rf */
         std::string cmd = "rm -rf " + path_;
         system(cmd.c_str());
     }
-    const char *path() const { return path_.c_str(); }
-private:
+    const char *path() const
+    {
+        return path_.c_str();
+    }
+
+  private:
     std::string path_;
 };
 
-static std::string read_file(const std::string &path) {
+static std::string read_file(const std::string &path)
+{
     std::ifstream f(path);
     std::stringstream ss;
     ss << f.rdbuf();
@@ -63,20 +78,19 @@ static std::string read_file(const std::string &path) {
 
 /* ---- Test: parse simple config with 1 VirtualHost ---- */
 
-TEST(ApacheConfParser, SimpleVirtualHost) {
-    TempFile conf(
-        "ServerRoot \"/etc/httpd\"\n"
-        "Listen 80\n"
-        "ServerAdmin admin@example.com\n"
-        "User www-data\n"
-        "Group www-data\n"
-        "\n"
-        "<VirtualHost *:80>\n"
-        "  ServerName example.com\n"
-        "  DocumentRoot /var/www/example\n"
-        "  DirectoryIndex index.html index.php\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, SimpleVirtualHost)
+{
+    TempFile conf("ServerRoot \"/etc/httpd\"\n"
+                  "Listen 80\n"
+                  "ServerAdmin admin@example.com\n"
+                  "User www-data\n"
+                  "Group www-data\n"
+                  "\n"
+                  "<VirtualHost *:80>\n"
+                  "  ServerName example.com\n"
+                  "  DocumentRoot /var/www/example\n"
+                  "  DirectoryIndex index.html index.php\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -100,29 +114,28 @@ TEST(ApacheConfParser, SimpleVirtualHost) {
 
 /* ---- Test: multiple VirtualHosts ---- */
 
-TEST(ApacheConfParser, MultipleVirtualHosts) {
-    TempFile conf(
-        "Listen 80\n"
-        "Listen 443\n"
-        "\n"
-        "<VirtualHost *:80>\n"
-        "  ServerName site1.com\n"
-        "  DocumentRoot /var/www/site1\n"
-        "</VirtualHost>\n"
-        "\n"
-        "<VirtualHost *:80>\n"
-        "  ServerName site2.com\n"
-        "  DocumentRoot /var/www/site2\n"
-        "</VirtualHost>\n"
-        "\n"
-        "<VirtualHost *:443>\n"
-        "  ServerName site1.com\n"
-        "  DocumentRoot /var/www/site1\n"
-        "  SSLEngine on\n"
-        "  SSLCertificateFile /etc/ssl/cert.pem\n"
-        "  SSLCertificateKeyFile /etc/ssl/key.pem\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, MultipleVirtualHosts)
+{
+    TempFile conf("Listen 80\n"
+                  "Listen 443\n"
+                  "\n"
+                  "<VirtualHost *:80>\n"
+                  "  ServerName site1.com\n"
+                  "  DocumentRoot /var/www/site1\n"
+                  "</VirtualHost>\n"
+                  "\n"
+                  "<VirtualHost *:80>\n"
+                  "  ServerName site2.com\n"
+                  "  DocumentRoot /var/www/site2\n"
+                  "</VirtualHost>\n"
+                  "\n"
+                  "<VirtualHost *:443>\n"
+                  "  ServerName site1.com\n"
+                  "  DocumentRoot /var/www/site1\n"
+                  "  SSLEngine on\n"
+                  "  SSLCertificateFile /etc/ssl/cert.pem\n"
+                  "  SSLCertificateKeyFile /etc/ssl/key.pem\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -138,17 +151,16 @@ TEST(ApacheConfParser, MultipleVirtualHosts) {
 
 /* ---- Test: SSL VirtualHost ---- */
 
-TEST(ApacheConfParser, SSLVirtualHost) {
-    TempFile conf(
-        "<VirtualHost *:443>\n"
-        "  ServerName secure.example.com\n"
-        "  DocumentRoot /var/www/secure\n"
-        "  SSLEngine on\n"
-        "  SSLCertificateFile /etc/ssl/certs/server.crt\n"
-        "  SSLCertificateKeyFile /etc/ssl/private/server.key\n"
-        "  SSLCertificateChainFile /etc/ssl/certs/chain.crt\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, SSLVirtualHost)
+{
+    TempFile conf("<VirtualHost *:443>\n"
+                  "  ServerName secure.example.com\n"
+                  "  DocumentRoot /var/www/secure\n"
+                  "  SSLEngine on\n"
+                  "  SSLCertificateFile /etc/ssl/certs/server.crt\n"
+                  "  SSLCertificateKeyFile /etc/ssl/private/server.key\n"
+                  "  SSLCertificateChainFile /etc/ssl/certs/chain.crt\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -163,17 +175,16 @@ TEST(ApacheConfParser, SSLVirtualHost) {
 
 /* ---- Test: Include directive ---- */
 
-TEST(ApacheConfParser, IncludeDirective) {
-    TempFile included(
-        "<VirtualHost *:80>\n"
-        "  ServerName included.com\n"
-        "  DocumentRoot /var/www/included\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, IncludeDirective)
+{
+    TempFile included("<VirtualHost *:80>\n"
+                      "  ServerName included.com\n"
+                      "  DocumentRoot /var/www/included\n"
+                      "</VirtualHost>\n");
 
-    std::string main_conf =
-        "ServerRoot \"/etc/httpd\"\n"
-        "Include " + std::string(included.path()) + "\n";
+    std::string main_conf = "ServerRoot \"/etc/httpd\"\n"
+                            "Include " +
+                            std::string(included.path()) + "\n";
 
     TempFile conf(main_conf);
 
@@ -187,14 +198,13 @@ TEST(ApacheConfParser, IncludeDirective) {
 
 /* ---- Test: IncludeOptional with missing file ---- */
 
-TEST(ApacheConfParser, IncludeOptionalMissing) {
-    TempFile conf(
-        "IncludeOptional /nonexistent/path/*.conf\n"
-        "<VirtualHost *:80>\n"
-        "  ServerName main.com\n"
-        "  DocumentRoot /var/www/main\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, IncludeOptionalMissing)
+{
+    TempFile conf("IncludeOptional /nonexistent/path/*.conf\n"
+                  "<VirtualHost *:80>\n"
+                  "  ServerName main.com\n"
+                  "  DocumentRoot /var/www/main\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -206,51 +216,49 @@ TEST(ApacheConfParser, IncludeOptionalMissing) {
 
 /* ---- Test: Rewrite rules accumulation ---- */
 
-TEST(ApacheConfParser, RewriteRules) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName rewrite.com\n"
-        "  DocumentRoot /var/www/rewrite\n"
-        "  RewriteEngine On\n"
-        "  RewriteCond %{REQUEST_FILENAME} !-f\n"
-        "  RewriteCond %{REQUEST_FILENAME} !-d\n"
-        "  RewriteRule ^(.*)$ /index.php [L,QSA]\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, RewriteRules)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName rewrite.com\n"
+                  "  DocumentRoot /var/www/rewrite\n"
+                  "  RewriteEngine On\n"
+                  "  RewriteCond %{REQUEST_FILENAME} !-f\n"
+                  "  RewriteCond %{REQUEST_FILENAME} !-d\n"
+                  "  RewriteRule ^(.*)$ /index.php [L,QSA]\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
     EXPECT_EQ(config.vhost_count, 1);
     EXPECT_EQ(config.vhosts[0].rewrite_enabled, 1);
     ASSERT_NE(config.vhosts[0].rewrite_rules, nullptr);
-    EXPECT_NE(strstr(config.vhosts[0].rewrite_rules,
-                     "RewriteCond %{REQUEST_FILENAME} !-f"), nullptr);
-    EXPECT_NE(strstr(config.vhosts[0].rewrite_rules,
-                     "RewriteRule ^(.*)$ /index.php [L,QSA]"), nullptr);
+    EXPECT_NE(strstr(config.vhosts[0].rewrite_rules, "RewriteCond %{REQUEST_FILENAME} !-f"),
+              nullptr);
+    EXPECT_NE(strstr(config.vhosts[0].rewrite_rules, "RewriteRule ^(.*)$ /index.php [L,QSA]"),
+              nullptr);
 
     ap_config_free(&config);
 }
 
 /* ---- Test: Directory block parsing ---- */
 
-TEST(ApacheConfParser, DirectoryBlock) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName dir.com\n"
-        "  DocumentRoot /var/www/dir\n"
-        "  <Directory /var/www/dir>\n"
-        "    Options +Indexes +FollowSymLinks\n"
-        "    AllowOverride All\n"
-        "    DirectoryIndex index.html\n"
-        "    Require all granted\n"
-        "  </Directory>\n"
-        "  <Directory /var/www/dir/private>\n"
-        "    Options -Indexes\n"
-        "    AllowOverride None\n"
-        "    Require all denied\n"
-        "  </Directory>\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, DirectoryBlock)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName dir.com\n"
+                  "  DocumentRoot /var/www/dir\n"
+                  "  <Directory /var/www/dir>\n"
+                  "    Options +Indexes +FollowSymLinks\n"
+                  "    AllowOverride All\n"
+                  "    DirectoryIndex index.html\n"
+                  "    Require all granted\n"
+                  "  </Directory>\n"
+                  "  <Directory /var/www/dir/private>\n"
+                  "    Options -Indexes\n"
+                  "    AllowOverride None\n"
+                  "    Require all denied\n"
+                  "  </Directory>\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -276,14 +284,13 @@ TEST(ApacheConfParser, DirectoryBlock) {
 
 /* ---- Test: Options parsing ---- */
 
-TEST(ApacheConfParser, OptionsParsingVhost) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName opt.com\n"
-        "  DocumentRoot /var/www/opt\n"
-        "  Options -Indexes +FollowSymLinks\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, OptionsParsingVhost)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName opt.com\n"
+                  "  DocumentRoot /var/www/opt\n"
+                  "  Options -Indexes +FollowSymLinks\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -295,16 +302,15 @@ TEST(ApacheConfParser, OptionsParsingVhost) {
 
 /* ---- Test: PHP handler detection ---- */
 
-TEST(ApacheConfParser, PHPHandlerSetHandler) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName php.com\n"
-        "  DocumentRoot /var/www/php\n"
-        "  <Directory /var/www/php>\n"
-        "    SetHandler application/x-httpd-php\n"
-        "  </Directory>\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, PHPHandlerSetHandler)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName php.com\n"
+                  "  DocumentRoot /var/www/php\n"
+                  "  <Directory /var/www/php>\n"
+                  "    SetHandler application/x-httpd-php\n"
+                  "  </Directory>\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -314,14 +320,13 @@ TEST(ApacheConfParser, PHPHandlerSetHandler) {
     ap_config_free(&config);
 }
 
-TEST(ApacheConfParser, PHPHandlerAddHandler) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName php2.com\n"
-        "  DocumentRoot /var/www/php2\n"
-        "  AddHandler application/x-httpd-ea-php83 .php\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, PHPHandlerAddHandler)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName php2.com\n"
+                  "  DocumentRoot /var/www/php2\n"
+                  "  AddHandler application/x-httpd-ea-php83 .php\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -331,14 +336,13 @@ TEST(ApacheConfParser, PHPHandlerAddHandler) {
     ap_config_free(&config);
 }
 
-TEST(ApacheConfParser, PHPHandlerFcgidWrapper) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName php3.com\n"
-        "  DocumentRoot /var/www/php3\n"
-        "  FcgidWrapper /usr/local/cpanel/cgi-sys/ea-php83 .php\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, PHPHandlerFcgidWrapper)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName php3.com\n"
+                  "  DocumentRoot /var/www/php3\n"
+                  "  FcgidWrapper /usr/local/cpanel/cgi-sys/ea-php83 .php\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -350,7 +354,8 @@ TEST(ApacheConfParser, PHPHandlerFcgidWrapper) {
 
 /* ---- Test: Portmap parsing ---- */
 
-TEST(ApacheConfParser, PortmapParsing) {
+TEST(ApacheConfParser, PortmapParsing)
+{
     ap_config_t config;
     memset(&config, 0, sizeof(config));
 
@@ -380,14 +385,13 @@ TEST(ApacheConfParser, PortmapParsing) {
 
 /* ---- Test: AllowOverride mapping ---- */
 
-TEST(ApacheConfParser, AllowOverrideMapping) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName ao.com\n"
-        "  DocumentRoot /var/www/ao\n"
-        "  AllowOverride AuthConfig FileInfo\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, AllowOverrideMapping)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName ao.com\n"
+                  "  DocumentRoot /var/www/ao\n"
+                  "  AllowOverride AuthConfig FileInfo\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -400,14 +404,16 @@ TEST(ApacheConfParser, AllowOverrideMapping) {
 
 /* ---- Test: Error handling - missing file ---- */
 
-TEST(ApacheConfParser, MissingFile) {
+TEST(ApacheConfParser, MissingFile)
+{
     ap_config_t config;
     EXPECT_NE(ap_parse_config("/nonexistent/httpd.conf", &config), 0);
 }
 
 /* ---- Test: Error handling - null args ---- */
 
-TEST(ApacheConfParser, NullArgs) {
+TEST(ApacheConfParser, NullArgs)
+{
     ap_config_t config;
     EXPECT_NE(ap_parse_config(NULL, &config), 0);
     EXPECT_NE(ap_parse_config("/tmp/x", NULL), 0);
@@ -415,7 +421,8 @@ TEST(ApacheConfParser, NullArgs) {
 
 /* ---- Test: Empty config ---- */
 
-TEST(ApacheConfParser, EmptyConfig) {
+TEST(ApacheConfParser, EmptyConfig)
+{
     TempFile conf("# just a comment\n\n\n");
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -425,19 +432,18 @@ TEST(ApacheConfParser, EmptyConfig) {
 
 /* ---- Test: Comments and empty lines ---- */
 
-TEST(ApacheConfParser, CommentsAndEmptyLines) {
-    TempFile conf(
-        "# This is a comment\n"
-        "\n"
-        "  # indented comment\n"
-        "Listen 80\n"
-        "\n"
-        "<VirtualHost *:80>\n"
-        "  # comment in vhost\n"
-        "  ServerName test.com\n"
-        "  DocumentRoot /var/www/test\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, CommentsAndEmptyLines)
+{
+    TempFile conf("# This is a comment\n"
+                  "\n"
+                  "  # indented comment\n"
+                  "Listen 80\n"
+                  "\n"
+                  "<VirtualHost *:80>\n"
+                  "  # comment in vhost\n"
+                  "  ServerName test.com\n"
+                  "  DocumentRoot /var/www/test\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -448,17 +454,16 @@ TEST(ApacheConfParser, CommentsAndEmptyLines) {
 
 /* ---- Test: IfModule transparent processing ---- */
 
-TEST(ApacheConfParser, IfModuleTransparent) {
-    TempFile conf(
-        "<IfModule mod_rewrite.c>\n"
-        "  <VirtualHost *:80>\n"
-        "    ServerName ifmod.com\n"
-        "    DocumentRoot /var/www/ifmod\n"
-        "    RewriteEngine On\n"
-        "    RewriteRule ^/old$ /new [R=301,L]\n"
-        "  </VirtualHost>\n"
-        "</IfModule>\n"
-    );
+TEST(ApacheConfParser, IfModuleTransparent)
+{
+    TempFile conf("<IfModule mod_rewrite.c>\n"
+                  "  <VirtualHost *:80>\n"
+                  "    ServerName ifmod.com\n"
+                  "    DocumentRoot /var/www/ifmod\n"
+                  "    RewriteEngine On\n"
+                  "    RewriteRule ^/old$ /new [R=301,L]\n"
+                  "  </VirtualHost>\n"
+                  "</IfModule>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -470,37 +475,33 @@ TEST(ApacheConfParser, IfModuleTransparent) {
 
 /* ---- Test: ServerAlias ---- */
 
-TEST(ApacheConfParser, ServerAlias) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName primary.com\n"
-        "  ServerAlias www.primary.com\n"
-        "  ServerAlias alias.primary.com\n"
-        "  DocumentRoot /var/www/primary\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, ServerAlias)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName primary.com\n"
+                  "  ServerAlias www.primary.com\n"
+                  "  ServerAlias alias.primary.com\n"
+                  "  DocumentRoot /var/www/primary\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
     ASSERT_NE(config.vhosts[0].server_aliases, nullptr);
-    EXPECT_NE(strstr(config.vhosts[0].server_aliases, "www.primary.com"),
-              nullptr);
-    EXPECT_NE(strstr(config.vhosts[0].server_aliases, "alias.primary.com"),
-              nullptr);
+    EXPECT_NE(strstr(config.vhosts[0].server_aliases, "www.primary.com"), nullptr);
+    EXPECT_NE(strstr(config.vhosts[0].server_aliases, "alias.primary.com"), nullptr);
     ap_config_free(&config);
 }
 
 /* ---- Test: ErrorDocument ---- */
 
-TEST(ApacheConfParser, ErrorDocument) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName err.com\n"
-        "  DocumentRoot /var/www/err\n"
-        "  ErrorDocument 404 /custom404.html\n"
-        "  ErrorDocument 500 /custom500.html\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, ErrorDocument)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName err.com\n"
+                  "  DocumentRoot /var/www/err\n"
+                  "  ErrorDocument 404 /custom404.html\n"
+                  "  ErrorDocument 500 /custom500.html\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -512,38 +513,34 @@ TEST(ApacheConfParser, ErrorDocument) {
 
 /* ---- Test: Header/RequestHeader ---- */
 
-TEST(ApacheConfParser, ExtraHeaders) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName hdr.com\n"
-        "  DocumentRoot /var/www/hdr\n"
-        "  Header set X-Frame-Options SAMEORIGIN\n"
-        "  RequestHeader set X-Forwarded-Proto https\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, ExtraHeaders)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName hdr.com\n"
+                  "  DocumentRoot /var/www/hdr\n"
+                  "  Header set X-Frame-Options SAMEORIGIN\n"
+                  "  RequestHeader set X-Forwarded-Proto https\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
     ASSERT_NE(config.vhosts[0].extra_headers, nullptr);
-    EXPECT_NE(strstr(config.vhosts[0].extra_headers, "X-Frame-Options"),
-              nullptr);
-    EXPECT_NE(strstr(config.vhosts[0].extra_headers, "X-Forwarded-Proto"),
-              nullptr);
+    EXPECT_NE(strstr(config.vhosts[0].extra_headers, "X-Frame-Options"), nullptr);
+    EXPECT_NE(strstr(config.vhosts[0].extra_headers, "X-Forwarded-Proto"), nullptr);
     ap_config_free(&config);
 }
 
 /* ---- Test: OLS config writer ---- */
 
-TEST(OLSConfigWriter, WriteVhost) {
+TEST(OLSConfigWriter, WriteVhost)
+{
     ap_vhost_t vh;
     memset(&vh, 0, sizeof(vh));
     vh.server_name = strdup("writer.com");
     vh.doc_root = strdup("/var/www/writer");
     vh.rewrite_enabled = 1;
-    vh.rewrite_rules = strdup(
-        "RewriteCond %{REQUEST_FILENAME} !-f\n"
-        "RewriteRule ^(.*)$ /index.php [L,QSA]"
-    );
+    vh.rewrite_rules = strdup("RewriteCond %{REQUEST_FILENAME} !-f\n"
+                              "RewriteRule ^(.*)$ /index.php [L,QSA]");
     vh.dir_index = strdup("index.php index.html");
     vh.allow_override = strdup("All");
 
@@ -571,17 +568,16 @@ TEST(OLSConfigWriter, WriteVhost) {
 
 /* ---- Test: full pipeline parse + write ---- */
 
-TEST(OLSConfigWriter, FullPipeline) {
-    TempFile conf(
-        "Listen 80\n"
-        "<VirtualHost *:80>\n"
-        "  ServerName pipeline.com\n"
-        "  DocumentRoot /var/www/pipeline\n"
-        "  RewriteEngine On\n"
-        "  RewriteRule ^/(.*)$ /index.php/$1 [L]\n"
-        "  ErrorDocument 404 /404.html\n"
-        "</VirtualHost>\n"
-    );
+TEST(OLSConfigWriter, FullPipeline)
+{
+    TempFile conf("Listen 80\n"
+                  "<VirtualHost *:80>\n"
+                  "  ServerName pipeline.com\n"
+                  "  DocumentRoot /var/www/pipeline\n"
+                  "  RewriteEngine On\n"
+                  "  RewriteRule ^/(.*)$ /index.php/$1 [L]\n"
+                  "  ErrorDocument 404 /404.html\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -596,8 +592,7 @@ TEST(OLSConfigWriter, FullPipeline) {
     EXPECT_NE(content.find("virtualhost"), std::string::npos);
 
     /* Check vhconf.conf exists */
-    std::string vhconf = std::string(outdir.path()) +
-                         "/vhosts/pipeline.com/vhconf.conf";
+    std::string vhconf = std::string(outdir.path()) + "/vhosts/pipeline.com/vhconf.conf";
     content = read_file(vhconf);
     EXPECT_NE(content.find("docRoot"), std::string::npos);
     EXPECT_NE(content.find("enableRewrite             1"), std::string::npos);
@@ -613,35 +608,32 @@ TEST(OLSConfigWriter, FullPipeline) {
 
 /* ---- Test: Redirect/RedirectMatch ---- */
 
-TEST(ApacheConfParser, RedirectDirectives) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName redir.com\n"
-        "  DocumentRoot /var/www/redir\n"
-        "  Redirect 301 /old /new\n"
-        "  RedirectMatch ^/archive/(.*)$ /blog/$1\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, RedirectDirectives)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName redir.com\n"
+                  "  DocumentRoot /var/www/redir\n"
+                  "  Redirect 301 /old /new\n"
+                  "  RedirectMatch ^/archive/(.*)$ /blog/$1\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
     ASSERT_NE(config.vhosts[0].redirect_rules, nullptr);
     EXPECT_NE(strstr(config.vhosts[0].redirect_rules, "Redirect"), nullptr);
-    EXPECT_NE(strstr(config.vhosts[0].redirect_rules, "RedirectMatch"),
-              nullptr);
+    EXPECT_NE(strstr(config.vhosts[0].redirect_rules, "RedirectMatch"), nullptr);
     ap_config_free(&config);
 }
 
 /* ---- Test: Alias directive ---- */
 
-TEST(ApacheConfParser, AliasDirective) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName alias.com\n"
-        "  DocumentRoot /var/www/alias\n"
-        "  Alias /icons /usr/share/icons\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, AliasDirective)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName alias.com\n"
+                  "  DocumentRoot /var/www/alias\n"
+                  "  Alias /icons /usr/share/icons\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -652,16 +644,15 @@ TEST(ApacheConfParser, AliasDirective) {
 
 /* ---- Test: Location block ---- */
 
-TEST(ApacheConfParser, LocationBlock) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName loc.com\n"
-        "  DocumentRoot /var/www/loc\n"
-        "  <Location /admin>\n"
-        "    Require all denied\n"
-        "  </Location>\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, LocationBlock)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName loc.com\n"
+                  "  DocumentRoot /var/www/loc\n"
+                  "  <Location /admin>\n"
+                  "    Require all denied\n"
+                  "  </Location>\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -674,38 +665,35 @@ TEST(ApacheConfParser, LocationBlock) {
 
 /* ---- Test: Access control directives ---- */
 
-TEST(ApacheConfParser, AccessControl) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName acl.com\n"
-        "  DocumentRoot /var/www/acl\n"
-        "  <Directory /var/www/acl>\n"
-        "    Order deny,allow\n"
-        "    Deny from all\n"
-        "    Allow from 192.168.1.0/24\n"
-        "  </Directory>\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, AccessControl)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName acl.com\n"
+                  "  DocumentRoot /var/www/acl\n"
+                  "  <Directory /var/www/acl>\n"
+                  "    Order deny,allow\n"
+                  "    Deny from all\n"
+                  "    Allow from 192.168.1.0/24\n"
+                  "  </Directory>\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
     EXPECT_EQ(config.vhosts[0].context_count, 1);
     EXPECT_EQ(config.vhosts[0].contexts[0].order, 1);
     EXPECT_STREQ(config.vhosts[0].contexts[0].access_deny, "all");
-    EXPECT_STREQ(config.vhosts[0].contexts[0].access_allow,
-                 "192.168.1.0/24");
+    EXPECT_STREQ(config.vhosts[0].contexts[0].access_allow, "192.168.1.0/24");
     ap_config_free(&config);
 }
 
 /* ---- Test: DocumentRoot with quotes ---- */
 
-TEST(ApacheConfParser, QuotedDocumentRoot) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName q.com\n"
-        "  DocumentRoot \"/var/www/quoted dir\"\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, QuotedDocumentRoot)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName q.com\n"
+                  "  DocumentRoot \"/var/www/quoted dir\"\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -715,32 +703,29 @@ TEST(ApacheConfParser, QuotedDocumentRoot) {
 
 /* ---- Test: RewriteBase ---- */
 
-TEST(ApacheConfParser, RewriteBase) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName rwb.com\n"
-        "  DocumentRoot /var/www/rwb\n"
-        "  RewriteEngine On\n"
-        "  RewriteBase /app\n"
-        "  RewriteRule ^index\\.html$ - [L]\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, RewriteBase)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName rwb.com\n"
+                  "  DocumentRoot /var/www/rwb\n"
+                  "  RewriteEngine On\n"
+                  "  RewriteBase /app\n"
+                  "  RewriteRule ^index\\.html$ - [L]\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
     ASSERT_NE(config.vhosts[0].rewrite_rules, nullptr);
-    EXPECT_NE(strstr(config.vhosts[0].rewrite_rules, "RewriteBase /app"),
-              nullptr);
+    EXPECT_NE(strstr(config.vhosts[0].rewrite_rules, "RewriteBase /app"), nullptr);
     ap_config_free(&config);
 }
 
 /* ---- Test: Listen with HTTPS ---- */
 
-TEST(ApacheConfParser, ListenHTTPS) {
-    TempFile conf(
-        "Listen 80\n"
-        "Listen 443 https\n"
-    );
+TEST(ApacheConfParser, ListenHTTPS)
+{
+    TempFile conf("Listen 80\n"
+                  "Listen 443 https\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -760,28 +745,28 @@ TEST(ApacheConfParser, ListenHTTPS) {
 
 /* ---- Test: ap_config_free on zeroed config ---- */
 
-TEST(ApacheConfParser, FreeZeroedConfig) {
+TEST(ApacheConfParser, FreeZeroedConfig)
+{
     ap_config_t config;
     memset(&config, 0, sizeof(config));
-    ap_config_free(&config);  /* should not crash */
+    ap_config_free(&config); /* should not crash */
 }
 
 /* ======== Phase 11: New directive tests ======== */
 
 /* ---- Test: php_value and php_flag parsing ---- */
 
-TEST(ApacheConfParser, PHPValueAndFlag) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName phpini.com\n"
-        "  DocumentRoot /var/www/phpini\n"
-        "  php_value memory_limit 256M\n"
-        "  php_value upload_max_filesize 64M\n"
-        "  php_flag display_errors Off\n"
-        "  php_admin_value open_basedir /var/www\n"
-        "  php_admin_flag log_errors On\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, PHPValueAndFlag)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName phpini.com\n"
+                  "  DocumentRoot /var/www/phpini\n"
+                  "  php_value memory_limit 256M\n"
+                  "  php_value upload_max_filesize 64M\n"
+                  "  php_flag display_errors Off\n"
+                  "  php_admin_value open_basedir /var/www\n"
+                  "  php_admin_flag log_errors On\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -805,7 +790,8 @@ TEST(ApacheConfParser, PHPValueAndFlag) {
 
 /* ---- Test: PHP INI override OLS output ---- */
 
-TEST(OLSConfigWriter, PHPIniOverride) {
+TEST(OLSConfigWriter, PHPIniOverride)
+{
     ap_vhost_t vh;
     memset(&vh, 0, sizeof(vh));
     vh.server_name = strdup("phpout.com");
@@ -831,19 +817,18 @@ TEST(OLSConfigWriter, PHPIniOverride) {
 
 /* ---- Test: SSLProtocol parsing ---- */
 
-TEST(ApacheConfParser, SSLProtocol) {
-    TempFile conf(
-        "<VirtualHost *:443>\n"
-        "  ServerName sslp.com\n"
-        "  DocumentRoot /var/www/sslp\n"
-        "  SSLEngine on\n"
-        "  SSLCertificateFile /etc/ssl/cert.pem\n"
-        "  SSLCertificateKeyFile /etc/ssl/key.pem\n"
-        "  SSLProtocol all -SSLv3 -TLSv1 -TLSv1.1\n"
-        "  SSLCipherSuite ECDHE-RSA-AES256-GCM-SHA384:HIGH:!aNULL\n"
-        "  SSLUseStapling On\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, SSLProtocol)
+{
+    TempFile conf("<VirtualHost *:443>\n"
+                  "  ServerName sslp.com\n"
+                  "  DocumentRoot /var/www/sslp\n"
+                  "  SSLEngine on\n"
+                  "  SSLCertificateFile /etc/ssl/cert.pem\n"
+                  "  SSLCertificateKeyFile /etc/ssl/key.pem\n"
+                  "  SSLProtocol all -SSLv3 -TLSv1 -TLSv1.1\n"
+                  "  SSLCipherSuite ECDHE-RSA-AES256-GCM-SHA384:HIGH:!aNULL\n"
+                  "  SSLUseStapling On\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -863,7 +848,8 @@ TEST(ApacheConfParser, SSLProtocol) {
 
 /* ---- Test: SSL protocol bitmask mapping ---- */
 
-TEST(OLSConfigWriter, SSLProtocolBitmask) {
+TEST(OLSConfigWriter, SSLProtocolBitmask)
+{
     /* "all -SSLv3 -TLSv1 -TLSv1.1" should be TLSv1.2+TLSv1.3 = 8+16=24 */
     EXPECT_EQ(ols_map_ssl_protocol("all -SSLv3 -TLSv1 -TLSv1.1"), 24);
 
@@ -888,7 +874,8 @@ TEST(OLSConfigWriter, SSLProtocolBitmask) {
 
 /* ---- Test: SSL extended OLS output ---- */
 
-TEST(OLSConfigWriter, SSLExtendedOutput) {
+TEST(OLSConfigWriter, SSLExtendedOutput)
+{
     ap_vhost_t vh;
     memset(&vh, 0, sizeof(vh));
     vh.server_name = strdup("sslout.com");
@@ -920,15 +907,14 @@ TEST(OLSConfigWriter, SSLExtendedOutput) {
 
 /* ---- Test: ProxyPass parsing ---- */
 
-TEST(ApacheConfParser, ProxyPass) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName proxy.com\n"
-        "  DocumentRoot /var/www/proxy\n"
-        "  ProxyPass /api/ http://127.0.0.1:3000/\n"
-        "  ProxyPassReverse /api/ http://127.0.0.1:3000/\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, ProxyPass)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName proxy.com\n"
+                  "  DocumentRoot /var/www/proxy\n"
+                  "  ProxyPass /api/ http://127.0.0.1:3000/\n"
+                  "  ProxyPassReverse /api/ http://127.0.0.1:3000/\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -945,7 +931,8 @@ TEST(ApacheConfParser, ProxyPass) {
 
 /* ---- Test: Proxy OLS output ---- */
 
-TEST(OLSConfigWriter, ProxyOutput) {
+TEST(OLSConfigWriter, ProxyOutput)
+{
     ap_vhost_t vh;
     memset(&vh, 0, sizeof(vh));
     vh.server_name = strdup("proxyout.com");
@@ -970,7 +957,8 @@ TEST(OLSConfigWriter, ProxyOutput) {
 
 /* ---- Test: Expires duration parsing ---- */
 
-TEST(ApacheConfParser, ExpiresDuration) {
+TEST(ApacheConfParser, ExpiresDuration)
+{
     /* 7 days = 604800 */
     EXPECT_EQ(ap_parse_expires_duration("\"access plus 7 days\""), 604800);
 
@@ -1002,16 +990,15 @@ TEST(ApacheConfParser, ExpiresDuration) {
 
 /* ---- Test: ExpiresByType parsing ---- */
 
-TEST(ApacheConfParser, ExpiresByType) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName expires.com\n"
-        "  DocumentRoot /var/www/expires\n"
-        "  ExpiresActive On\n"
-        "  ExpiresByType text/css \"access plus 7 days\"\n"
-        "  ExpiresByType image/jpeg \"access plus 30 days\"\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, ExpiresByType)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName expires.com\n"
+                  "  DocumentRoot /var/www/expires\n"
+                  "  ExpiresActive On\n"
+                  "  ExpiresByType text/css \"access plus 7 days\"\n"
+                  "  ExpiresByType image/jpeg \"access plus 30 days\"\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -1027,17 +1014,16 @@ TEST(ApacheConfParser, ExpiresByType) {
 
 /* ---- Test: ExpiresByType with modification prefix ---- */
 
-TEST(ApacheConfParser, ExpiresByTypeModification) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName expmod.com\n"
-        "  DocumentRoot /var/www/expmod\n"
-        "  ExpiresActive On\n"
-        "  ExpiresByType text/html \"modification plus 1 hour\"\n"
-        "  ExpiresByType image/png \"access plus 30 days\"\n"
-        "  ExpiresByType application/json \"M3600\"\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, ExpiresByTypeModification)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName expmod.com\n"
+                  "  DocumentRoot /var/www/expmod\n"
+                  "  ExpiresActive On\n"
+                  "  ExpiresByType text/html \"modification plus 1 hour\"\n"
+                  "  ExpiresByType image/png \"access plus 30 days\"\n"
+                  "  ExpiresByType application/json \"M3600\"\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -1057,17 +1043,16 @@ TEST(ApacheConfParser, ExpiresByTypeModification) {
 
 /* ---- Test: ProxyPass URL scheme validation ---- */
 
-TEST(ApacheConfParser, ProxyPassSchemeValidation) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName proxyval.com\n"
-        "  DocumentRoot /var/www/proxyval\n"
-        "  ProxyPass /api/ http://127.0.0.1:3000/\n"
-        "  ProxyPass /ws/ ws://127.0.0.1:3001/\n"
-        "  ProxyPass /bad/ ftp://example.com/\n"
-        "  ProxyPass /ajp/ ajp://127.0.0.1:8009/\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, ProxyPassSchemeValidation)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName proxyval.com\n"
+                  "  DocumentRoot /var/www/proxyval\n"
+                  "  ProxyPass /api/ http://127.0.0.1:3000/\n"
+                  "  ProxyPass /ws/ ws://127.0.0.1:3001/\n"
+                  "  ProxyPass /bad/ ftp://example.com/\n"
+                  "  ProxyPass /ajp/ ajp://127.0.0.1:8009/\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -1086,7 +1071,8 @@ TEST(ApacheConfParser, ProxyPassSchemeValidation) {
 
 /* ---- Test: Expires OLS output ---- */
 
-TEST(OLSConfigWriter, ExpiresOutput) {
+TEST(OLSConfigWriter, ExpiresOutput)
+{
     ap_vhost_t vh;
     memset(&vh, 0, sizeof(vh));
     vh.server_name = strdup("expout.com");
@@ -1110,14 +1096,13 @@ TEST(OLSConfigWriter, ExpiresOutput) {
 
 /* ---- Test: SuexecUserGroup parsing ---- */
 
-TEST(ApacheConfParser, SuexecUserGroup) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName suexec.com\n"
-        "  DocumentRoot /var/www/suexec\n"
-        "  SuexecUserGroup webuser webgroup\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, SuexecUserGroup)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName suexec.com\n"
+                  "  DocumentRoot /var/www/suexec\n"
+                  "  SuexecUserGroup webuser webgroup\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -1133,7 +1118,8 @@ TEST(ApacheConfParser, SuexecUserGroup) {
 
 /* ---- Test: Suexec OLS output ---- */
 
-TEST(OLSConfigWriter, SuexecOutput) {
+TEST(OLSConfigWriter, SuexecOutput)
+{
     ap_vhost_t vh;
     memset(&vh, 0, sizeof(vh));
     vh.server_name = strdup("suexecout.com");
@@ -1158,14 +1144,13 @@ TEST(OLSConfigWriter, SuexecOutput) {
 
 /* ---- Test: SecRuleEngine parsing ---- */
 
-TEST(ApacheConfParser, SecRuleEngine) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName modsec.com\n"
-        "  DocumentRoot /var/www/modsec\n"
-        "  SecRuleEngine On\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, SecRuleEngine)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName modsec.com\n"
+                  "  DocumentRoot /var/www/modsec\n"
+                  "  SecRuleEngine On\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -1173,14 +1158,13 @@ TEST(ApacheConfParser, SecRuleEngine) {
     ap_config_free(&config);
 }
 
-TEST(ApacheConfParser, SecRuleEngineDetectionOnly) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName modsec2.com\n"
-        "  DocumentRoot /var/www/modsec2\n"
-        "  SecRuleEngine DetectionOnly\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, SecRuleEngineDetectionOnly)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName modsec2.com\n"
+                  "  DocumentRoot /var/www/modsec2\n"
+                  "  SecRuleEngine DetectionOnly\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -1190,14 +1174,13 @@ TEST(ApacheConfParser, SecRuleEngineDetectionOnly) {
 
 /* ---- Test: LimitRequestBody ---- */
 
-TEST(ApacheConfParser, LimitRequestBody) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName limit.com\n"
-        "  DocumentRoot /var/www/limit\n"
-        "  LimitRequestBody 10485760\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, LimitRequestBody)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName limit.com\n"
+                  "  DocumentRoot /var/www/limit\n"
+                  "  LimitRequestBody 10485760\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -1207,7 +1190,8 @@ TEST(ApacheConfParser, LimitRequestBody) {
 
 /* ---- Test: LimitRequestBody OLS output ---- */
 
-TEST(OLSConfigWriter, LimitRequestBodyOutput) {
+TEST(OLSConfigWriter, LimitRequestBodyOutput)
+{
     ap_vhost_t vh;
     memset(&vh, 0, sizeof(vh));
     vh.server_name = strdup("limitout.com");
@@ -1227,15 +1211,14 @@ TEST(OLSConfigWriter, LimitRequestBodyOutput) {
 
 /* ---- Test: SetEnv parsing ---- */
 
-TEST(ApacheConfParser, SetEnvParsing) {
-    TempFile conf(
-        "<VirtualHost *:80>\n"
-        "  ServerName env.com\n"
-        "  DocumentRoot /var/www/env\n"
-        "  SetEnv APP_ENV production\n"
-        "  SetEnv DB_HOST localhost\n"
-        "</VirtualHost>\n"
-    );
+TEST(ApacheConfParser, SetEnvParsing)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName env.com\n"
+                  "  DocumentRoot /var/www/env\n"
+                  "  SetEnv APP_ENV production\n"
+                  "  SetEnv DB_HOST localhost\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -1250,7 +1233,8 @@ TEST(ApacheConfParser, SetEnvParsing) {
 
 /* ---- Test: Panel detection (basic callable test) ---- */
 
-TEST(ApacheConfParser, PanelDetection) {
+TEST(ApacheConfParser, PanelDetection)
+{
     /* Just verify the function is callable and returns a valid enum.
      * In CI environments, no panel dirs will exist. */
     panel_type_t panel = ap_detect_panel(NULL);
@@ -1260,7 +1244,8 @@ TEST(ApacheConfParser, PanelDetection) {
 
 /* ---- Test: Hot reload state check ---- */
 
-TEST(ApacheConfParser, HotReloadCheck) {
+TEST(ApacheConfParser, HotReloadCheck)
+{
     /* Create a temp config file */
     TempFile conf("Listen 80\n");
     TempDir statedir;
@@ -1287,7 +1272,8 @@ TEST(ApacheConfParser, HotReloadCheck) {
 
 /* ---- Test: ModSecurity OLS output ---- */
 
-TEST(OLSConfigWriter, ModSecurityOutput) {
+TEST(OLSConfigWriter, ModSecurityOutput)
+{
     ap_vhost_t vh;
     memset(&vh, 0, sizeof(vh));
     vh.server_name = strdup("modsecout.com");
@@ -1308,33 +1294,32 @@ TEST(OLSConfigWriter, ModSecurityOutput) {
 
 /* ---- Test: Full pipeline with new directives ---- */
 
-TEST(OLSConfigWriter, FullPipelineExtended) {
-    TempFile conf(
-        "Listen 80\n"
-        "Listen 443 https\n"
-        "<VirtualHost *:443>\n"
-        "  ServerName full.com\n"
-        "  DocumentRoot /var/www/full\n"
-        "  SSLEngine on\n"
-        "  SSLCertificateFile /etc/ssl/cert.pem\n"
-        "  SSLCertificateKeyFile /etc/ssl/key.pem\n"
-        "  SSLProtocol all -SSLv3 -TLSv1 -TLSv1.1\n"
-        "  SSLCipherSuite HIGH:!aNULL\n"
-        "  SSLUseStapling On\n"
-        "  RewriteEngine On\n"
-        "  RewriteRule ^/(.*)$ /index.php/$1 [L]\n"
-        "  php_value memory_limit 512M\n"
-        "  php_flag display_errors Off\n"
-        "  ExpiresActive On\n"
-        "  ExpiresByType text/css \"access plus 7 days\"\n"
-        "  ProxyPass /api/ http://127.0.0.1:3000/\n"
-        "  ProxyPassReverse /api/ http://127.0.0.1:3000/\n"
-        "  SuexecUserGroup www www\n"
-        "  SecRuleEngine DetectionOnly\n"
-        "  LimitRequestBody 52428800\n"
-        "  SetEnv APP_ENV production\n"
-        "</VirtualHost>\n"
-    );
+TEST(OLSConfigWriter, FullPipelineExtended)
+{
+    TempFile conf("Listen 80\n"
+                  "Listen 443 https\n"
+                  "<VirtualHost *:443>\n"
+                  "  ServerName full.com\n"
+                  "  DocumentRoot /var/www/full\n"
+                  "  SSLEngine on\n"
+                  "  SSLCertificateFile /etc/ssl/cert.pem\n"
+                  "  SSLCertificateKeyFile /etc/ssl/key.pem\n"
+                  "  SSLProtocol all -SSLv3 -TLSv1 -TLSv1.1\n"
+                  "  SSLCipherSuite HIGH:!aNULL\n"
+                  "  SSLUseStapling On\n"
+                  "  RewriteEngine On\n"
+                  "  RewriteRule ^/(.*)$ /index.php/$1 [L]\n"
+                  "  php_value memory_limit 512M\n"
+                  "  php_flag display_errors Off\n"
+                  "  ExpiresActive On\n"
+                  "  ExpiresByType text/css \"access plus 7 days\"\n"
+                  "  ProxyPass /api/ http://127.0.0.1:3000/\n"
+                  "  ProxyPassReverse /api/ http://127.0.0.1:3000/\n"
+                  "  SuexecUserGroup www www\n"
+                  "  SecRuleEngine DetectionOnly\n"
+                  "  LimitRequestBody 52428800\n"
+                  "  SetEnv APP_ENV production\n"
+                  "</VirtualHost>\n");
 
     ap_config_t config;
     ASSERT_EQ(ap_parse_config(conf.path(), &config), 0);
@@ -1344,8 +1329,7 @@ TEST(OLSConfigWriter, FullPipelineExtended) {
     ASSERT_EQ(ols_write_config(&config, outdir.path()), 0);
 
     /* Check vhconf.conf */
-    std::string vhconf = std::string(outdir.path()) +
-                         "/vhosts/full.com/vhconf.conf";
+    std::string vhconf = std::string(outdir.path()) + "/vhosts/full.com/vhconf.conf";
     std::string content = read_file(vhconf);
 
     EXPECT_NE(content.find("docRoot"), std::string::npos);
@@ -1362,7 +1346,8 @@ TEST(OLSConfigWriter, FullPipelineExtended) {
 
 /* ---- Test: Free zeroed vhost with new fields doesn't crash ---- */
 
-TEST(ApacheConfParser, FreeZeroedConfigWithNewFields) {
+TEST(ApacheConfParser, FreeZeroedConfigWithNewFields)
+{
     ap_config_t config;
     memset(&config, 0, sizeof(config));
 
@@ -1370,5 +1355,300 @@ TEST(ApacheConfParser, FreeZeroedConfigWithNewFields) {
     config.vhost_count = 1;
     memset(&config.vhosts[0], 0, sizeof(ap_vhost_t));
 
-    ap_config_free(&config);  /* should not crash */
+    ap_config_free(&config); /* should not crash */
+}
+
+/* ======== Phase 4 Security & Correctness Regression Tests ======== */
+
+TEST(ApacheConfParser, RejectsNestedVirtualHostSafely)
+{
+    TempFile conf("<VirtualHost *:80>\n"
+                  "  ServerName outer.com\n"
+                  "  DocumentRoot /var/www/outer\n"
+                  "  <VirtualHost *:80>\n"
+                  "    ServerName inner.com\n"
+                  "    DocumentRoot /var/www/inner\n"
+                  "  </VirtualHost>\n"
+                  "</VirtualHost>\n");
+
+    auto *config = static_cast<ap_config_t *>(calloc(1, sizeof(ap_config_t)));
+    ASSERT_NE(config, nullptr);
+    EXPECT_NE(ap_parse_config(conf.path(), config), 0);
+    /* Must free cleanly with zero OOB free or leak under ASan+LSan */
+    ap_config_free(config);
+    free(config);
+}
+TEST(ApacheConfParser, MultiLineServerAliasSpaceSeparatedAndInjectionBlocked)
+{
+    TempFile conf("Listen 80\n"
+                  "<VirtualHost *:80>\n"
+                  "  ServerName safe.example.com\n"
+                  "  ServerAlias www.safe.example.com\n"
+                  "  ServerAlias api.safe.example.com evil{inject}\n"
+                  "  DocumentRoot /var/www/safe\n"
+                  "  RewriteEngine On\n"
+                  "  RewriteRule ^/ok$ /dest [L]\n"
+                  "</VirtualHost>\n");
+
+    auto *config = static_cast<ap_config_t *>(calloc(1, sizeof(ap_config_t)));
+    ASSERT_EQ(ap_parse_config(conf.path(), config), 0);
+    ASSERT_NE(config->vhosts[0].server_aliases, nullptr);
+    /* Must be space-separated, NEVER newline-separated */
+    EXPECT_EQ(strchr(config->vhosts[0].server_aliases, '\n'), nullptr);
+    EXPECT_NE(strstr(config->vhosts[0].server_aliases, "www.safe.example.com"), nullptr);
+    EXPECT_NE(strstr(config->vhosts[0].server_aliases, "api.safe.example.com"), nullptr);
+
+    TempDir outdir;
+    ASSERT_EQ(ols_write_config(config, outdir.path()), 0);
+    std::string listeners = read_file(std::string(outdir.path()) + "/listeners.conf");
+    /* Active map directive inside listener block */
+    EXPECT_NE(listeners.find("  map                     safe.example.com safe.example.com, "
+                             "www.safe.example.com, api.safe.example.com"),
+              std::string::npos);
+    /* Token with braces must be filtered out */
+    EXPECT_EQ(listeners.find("evil{inject}"), std::string::npos);
+
+    ap_config_free(config);
+    free(config);
+}
+TEST(OLSConfigWriter, RejectsHeredocAndBraceInjection)
+{
+    ap_vhost_t vh;
+    memset(&vh, 0, sizeof(vh));
+    vh.server_name = strdup("inj.com");
+    vh.doc_root = strdup("/var/www/inj");
+    vh.rewrite_enabled = 1;
+    vh.rewrite_rules = strdup("RewriteRule ^/a$ /b\nEND_RULES\nextprocessor pwn {\n}\n");
+    vh.php_values = strdup("memory_limit 128M\nevil } { <<<END");
+
+    TempDir outdir;
+    std::string vhconf = std::string(outdir.path()) + "/vhconf.conf";
+    ASSERT_EQ(ols_write_vhost(&vh, vhconf.c_str()), 0);
+
+    std::string content = read_file(vhconf);
+    EXPECT_EQ(content.find("extprocessor pwn"), std::string::npos);
+    EXPECT_EQ(content.find("<<<END"), std::string::npos);
+    EXPECT_NE(content.find("php_value memory_limit 128M"), std::string::npos);
+
+    free(vh.server_name);
+    free(vh.doc_root);
+    free(vh.rewrite_rules);
+    free(vh.php_values);
+}
+
+TEST(ApacheConfParser, BlocksRecursiveMacroCycleAndBomb)
+{
+    TempFile conf("<Macro SelfLoop $x>\n"
+                  "  Use SelfLoop $x\n"
+                  "</Macro>\n"
+                  "Use SelfLoop foo\n");
+
+    auto *config = static_cast<ap_config_t *>(calloc(1, sizeof(ap_config_t)));
+    EXPECT_NE(ap_parse_config(conf.path(), config), 0);
+    ap_config_free(config);
+    free(config);
+
+    /* Mutual recursion A -> B -> A */
+    TempFile mutual("<Macro MacA>\n"
+                    "  Use MacB\n"
+                    "</Macro>\n"
+                    "<Macro MacB>\n"
+                    "  Use MacA\n"
+                    "</Macro>\n"
+                    "Use MacA\n");
+    config = static_cast<ap_config_t *>(calloc(1, sizeof(ap_config_t)));
+    EXPECT_NE(ap_parse_config(mutual.path(), config), 0);
+    ap_config_free(config);
+    free(config);
+}
+TEST(ApacheConfParser, BlocksIncludeCycleAndDrainsOverlongComment)
+{
+    TempDir dir;
+    std::string file_a = std::string(dir.path()) + "/a.conf";
+    std::string file_b = std::string(dir.path()) + "/b.conf";
+    {
+        std::ofstream fa(file_a);
+        fa << "ServerRoot \"" << dir.path() << "\"\n";
+        fa << "Include " << file_b << "\n";
+    }
+    {
+        std::ofstream fb(file_b);
+        fb << "Include " << file_a << "\n";
+    }
+    auto *config = static_cast<ap_config_t *>(calloc(1, sizeof(ap_config_t)));
+    EXPECT_NE(ap_parse_config(file_a.c_str(), config), 0);
+    ap_config_free(config);
+    free(config);
+
+    /* Overlong >4095 byte comment must be drained, not split into Listen 9999 */
+    std::string long_comment = "# " + std::string(5000, 'x') + " Listen 9999\nListen 80\n";
+    TempFile long_conf(long_comment);
+    config = static_cast<ap_config_t *>(calloc(1, sizeof(ap_config_t)));
+    ASSERT_EQ(ap_parse_config(long_conf.path(), config), 0);
+    EXPECT_EQ(config->listen_count, 1);
+    EXPECT_EQ(config->listen_ports[0], 80);
+    ap_config_free(config);
+    free(config);
+}
+TEST(OLSConfigWriter, DirectorySecurityEmptyPathRootFsAndAutoIndex)
+{
+    TempFile conf("Listen 80\n"
+                  "<VirtualHost *:80>\n"
+                  "  ServerName dirsec.com\n"
+                  "  DocumentRoot /var/www/dirsec\n"
+                  "  <Directory \"\">\n"
+                  "    Require all denied\n"
+                  "  </Directory>\n"
+                  "  <Directory />\n"
+                  "    Options -Indexes\n"
+                  "    Require all denied\n"
+                  "  </Directory>\n"
+                  "  <Directory /var/www/dirsec>\n"
+                  "    Options -Indexes\n"
+                  "    Require all granted\n"
+                  "  </Directory>\n"
+                  "  <Directory /var/www/dirsec/assets>\n"
+                  "    Options -Indexes\n"
+                  "    Require all granted\n"
+                  "  </Directory>\n"
+                  "</VirtualHost>\n");
+
+    auto *config = static_cast<ap_config_t *>(calloc(1, sizeof(ap_config_t)));
+    ASSERT_EQ(ap_parse_config(conf.path(), config), 0);
+
+    TempDir outdir;
+    ASSERT_EQ(ols_write_config(config, outdir.path()), 0);
+    std::string vhconf = read_file(std::string(outdir.path()) + "/vhosts/dirsec.com/vhconf.conf");
+
+    /* Must NOT expose host root filesystem as `location /` */
+    EXPECT_EQ(vhconf.find("location                /\n"), std::string::npos);
+    /* Options -Indexes must emit autoIndex 0 and keep allowBrowse 1 (never site-wide 403) */
+    EXPECT_EQ(vhconf.find("allowBrowse             0"), std::string::npos);
+    EXPECT_NE(vhconf.find("allowBrowse             1"), std::string::npos);
+    EXPECT_NE(vhconf.find("autoIndex               0"), std::string::npos);
+    EXPECT_NE(vhconf.find("context /assets {"), std::string::npos);
+
+    ap_config_free(config);
+    free(config);
+}
+TEST(OLSConfigWriter, MergesHttpAndHttpsSameNameVhostsWithVhsslAndNon443Ssl)
+{
+    TempFile conf("Listen 80\n"
+                  "Listen 8443\n"
+                  "<VirtualHost *:80>\n"
+                  "  ServerName dual.example.com\n"
+                  "  ServerAlias www.dual.example.com\n"
+                  "  DocumentRoot /var/www/dual\n"
+                  "</VirtualHost>\n"
+                  "<VirtualHost *:8443>\n"
+                  "  ServerName dual.example.com\n"
+                  "  DocumentRoot /var/www/dual\n"
+                  "  SSLEngine on\n"
+                  "  SSLCertificateFile /etc/ssl/dual.crt\n"
+                  "  SSLCertificateKeyFile /etc/ssl/dual.key\n"
+                  "  SSLProtocol all -SSLv3 -TLSv1 -TLSv1.1\n"
+                  "  SSLVerifyClient require\n"
+                  "</VirtualHost>\n");
+
+    auto *config = static_cast<ap_config_t *>(calloc(1, sizeof(ap_config_t)));
+    ASSERT_EQ(ap_parse_config(conf.path(), config), 0);
+    ASSERT_EQ(ap_apply_portmap("80:8088,8443:9443", config), 0);
+
+    TempDir outdir;
+    ASSERT_EQ(ols_write_config(config, outdir.path()), 0);
+
+    /* vhosts.conf must register dual.example.com ONCE (merged, not duplicated) */
+    std::string vhosts = read_file(std::string(outdir.path()) + "/vhosts.conf");
+    size_t first_pos = vhosts.find("virtualhost dual.example.com {");
+    ASSERT_NE(first_pos, std::string::npos);
+    EXPECT_EQ(vhosts.find("virtualhost dual.example.com {", first_pos + 1), std::string::npos);
+
+    /* vhconf.conf must wrap SSL directives inside vhssl { ... } */
+    std::string vhconf =
+        read_file(std::string(outdir.path()) + "/vhosts/dual.example.com/vhconf.conf");
+    EXPECT_NE(vhconf.find("vhssl {"), std::string::npos);
+    EXPECT_NE(vhconf.find("certFile                /etc/ssl/dual.crt"), std::string::npos);
+    EXPECT_NE(vhconf.find("keyFile                 /etc/ssl/dual.key"), std::string::npos);
+    EXPECT_NE(vhconf.find("clientVerify            2"), std::string::npos);
+
+    /* listeners.conf must mark port 8443 secure=1 with portmap 9443 and map dual.example.com */
+    std::string listeners = read_file(std::string(outdir.path()) + "/listeners.conf");
+    EXPECT_NE(listeners.find("listener Default80 {"), std::string::npos);
+    EXPECT_NE(listeners.find("address                 *:8088"), std::string::npos);
+    EXPECT_NE(listeners.find("listener SSL8443 {"), std::string::npos);
+    EXPECT_NE(listeners.find("address                 *:9443"), std::string::npos);
+    EXPECT_NE(listeners.find("secure                  1"), std::string::npos);
+    EXPECT_NE(
+        listeners.find(
+            "map                     dual.example.com dual.example.com, www.dual.example.com"),
+        std::string::npos);
+
+    ap_config_free(config);
+    free(config);
+}
+
+TEST(OLSConfigWriter, PiClosureOptionsSymlinksDeepDenyAndConflictingDocRoot)
+{
+    TempFile conf("Listen 80\n"
+                  "Listen 443 https\n"
+                  "<VirtualHost *:80>\n"
+                  "  ServerName split.example.com\n"
+                  "  DocumentRoot /var/www/v1\n"
+                  "  Options +Indexes -Indexes -FollowSymLinks\n"
+                  "  <Directory />\n"
+                  "    Require all denied\n"
+                  "  </Directory>\n"
+                  "  <Directory /var/www/v1>\n"
+                  "    Require all granted\n"
+                  "  </Directory>\n"
+                  "  <Directory /var/www/v1/secret>\n"
+                  "    Require all denied\n"
+                  "  </Directory>\n"
+                  "  <Directory /var/www/v1/secret/level2>\n"
+                  "    AllowOverride None\n"
+                  "  </Directory>\n"
+                  "  <Directory /var/www/v1/secret/level2/level3>\n"
+                  "    AllowOverride None\n"
+                  "  </Directory>\n"
+                  "</VirtualHost>\n"
+                  "<VirtualHost *:443>\n"
+                  "  ServerName split.example.com\n"
+                  "  DocumentRoot /var/www/v2\n"
+                  "  SSLEngine on\n"
+                  "  SSLCertificateFile /etc/ssl/v2.crt\n"
+                  "  SSLCertificateKeyFile /etc/ssl/v2.key\n"
+                  "</VirtualHost>\n");
+
+    auto *config = static_cast<ap_config_t *>(calloc(1, sizeof(ap_config_t)));
+    ASSERT_EQ(ap_parse_config(conf.path(), config), 0);
+
+    /* Strict portmap validation rejects trailing garbage */
+    EXPECT_NE(ap_apply_portmap("80:8088xyz", config), 0);
+    EXPECT_EQ(ap_apply_portmap("80:8080", config), 0);
+
+    TempDir outdir;
+    ASSERT_EQ(ols_write_config(config, outdir.path()), 0);
+
+    std::string vhosts = read_file(std::string(outdir.path()) + "/vhosts.conf");
+    /* Options -FollowSymLinks must emit allowSymbolLink 0 (and restrained 1) */
+    EXPECT_NE(vhosts.find("allowSymbolLink         0"), std::string::npos);
+    EXPECT_NE(vhosts.find("restrained              1"), std::string::npos);
+    /* Conflicting DocumentRoots on port 80 vs 443 must NOT be merged */
+    EXPECT_NE(vhosts.find("virtualhost split.example.com {"), std::string::npos);
+    EXPECT_NE(vhosts.find("virtualhost split.example.com_443 {"), std::string::npos);
+
+    std::string vhconf =
+        read_file(std::string(outdir.path()) + "/vhosts/split.example.com/vhconf.conf");
+    /* Left-to-right Options +Indexes -Indexes -> autoIndex 0 */
+    EXPECT_NE(vhconf.find("autoIndex                 0"), std::string::npos);
+    /* 3-level deep descendant must inherit `deny *` from /var/www/v1/secret */
+    size_t l3_pos = vhconf.find("context /secret/level2/level3 {");
+    ASSERT_NE(l3_pos, std::string::npos);
+    size_t l3_end = vhconf.find("\n}\n", l3_pos);
+    ASSERT_NE(l3_end, std::string::npos);
+    std::string l3_block = vhconf.substr(l3_pos, l3_end - l3_pos);
+    EXPECT_NE(l3_block.find("deny                  *"), std::string::npos);
+
+    ap_config_free(config);
+    free(config);
 }

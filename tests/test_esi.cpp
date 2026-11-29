@@ -10,52 +10,68 @@ extern "C" {
 #include <stdlib.h>
 
 class EsiTest : public ::testing::Test {
-protected:
+  protected:
     esi_ctx_t ctx;
     char *out;
     size_t out_len;
-    void SetUp() override { esi_ctx_init(&ctx, NULL, 0); out = NULL; out_len = 0; }
-    void TearDown() override { esi_ctx_free(&ctx); }
-    std::string process(const std::string& input) {
+    void SetUp() override
+    {
+        esi_ctx_init(&ctx, NULL, 0);
+        out = NULL;
+        out_len = 0;
+    }
+    void TearDown() override
+    {
+        esi_ctx_free(&ctx);
+    }
+    std::string process(const std::string &input)
+    {
         size_t consumed = esi_process(&ctx, input.c_str(), input.size(), &out, &out_len);
         (void)consumed;
         return std::string(out ? out : "", out_len);
     }
 };
 
-TEST_F(EsiTest, PassthroughNoEsi) {
+TEST_F(EsiTest, PassthroughNoEsi)
+{
     auto r = process("Hello World <p>No ESI here</p>");
     EXPECT_EQ(r, "Hello World <p>No ESI here</p>");
 }
 
-TEST_F(EsiTest, RemoveTag) {
+TEST_F(EsiTest, RemoveTag)
+{
     auto r = process("Before<esi:remove>SECRET</esi:remove>After");
     EXPECT_EQ(r, "BeforeAfter");
 }
 
-TEST_F(EsiTest, CommentTag) {
+TEST_F(EsiTest, CommentTag)
+{
     auto r = process("A<esi:comment>hidden</esi:comment>B");
     EXPECT_EQ(r, "AB");
 }
 
-TEST_F(EsiTest, MultipleRemoveTags) {
+TEST_F(EsiTest, MultipleRemoveTags)
+{
     auto r = process("A<esi:remove>x</esi:remove>B<esi:remove>y</esi:remove>C");
     EXPECT_EQ(r, "ABC");
 }
 
-TEST_F(EsiTest, VarsTagPassthrough) {
+TEST_F(EsiTest, VarsTagPassthrough)
+{
     auto r = process("A<esi:vars>content</esi:vars>B");
     /* v1: vars content passes through unchanged (substitution in v1.1) */
     EXPECT_EQ(r, "AcontentB");
 }
 
-TEST_F(EsiTest, HasTagsDetection) {
+TEST_F(EsiTest, HasTagsDetection)
+{
     EXPECT_EQ(esi_content_has_tags("<esi:remove>", 12), 1);
     EXPECT_EQ(esi_content_has_tags("no tags here", 12), 0);
     EXPECT_EQ(esi_content_has_tags("<ESI:remove>", 12), 0); /* case-sensitive check */
 }
 
-TEST_F(EsiTest, ChunkedRemoveTag) {
+TEST_F(EsiTest, ChunkedRemoveTag)
+{
     /* Tag split across chunks — v1 limitation: state machine processes
      * each chunk independently; cross-chunk tags need buffer unification
      * (planned for v1.1). For now, verify no crash and partial output. */
@@ -66,14 +82,16 @@ TEST_F(EsiTest, ChunkedRemoveTag) {
     EXPECT_NE(r1 + r2, ""); /* must produce some output, not crash */
 }
 
-TEST_F(EsiTest, UnknownTagPassthrough) {
+TEST_F(EsiTest, UnknownTagPassthrough)
+{
     auto r = process("A<esi:unknown attr=\"x\"/>B");
     /* Unknown tags pass through as-is in v1 */
     EXPECT_NE(r.find("B"), std::string::npos);
 }
 
 /* ---- P8 v2: Variable substitution ---- */
-TEST(EsiVarsTest, SubstituteUserAgent) {
+TEST(EsiVarsTest, SubstituteUserAgent)
+{
     esi_vars_t vars = {};
     vars.user_agent = "Mozilla/5.0 Test";
     char out[256];
@@ -82,17 +100,20 @@ TEST(EsiVarsTest, SubstituteUserAgent) {
     EXPECT_STREQ(out, "UA: Mozilla/5.0 Test");
 }
 
-TEST(EsiVarsTest, SubstituteMultiple) {
+TEST(EsiVarsTest, SubstituteMultiple)
+{
     esi_vars_t vars = {};
     vars.user_agent = "Firefox";
     vars.remote_addr = "10.0.0.1";
     char out[256];
     size_t out_len;
-    esi_substitute_vars("from $(REMOTE_ADDR) with $(HTTP_USER_AGENT)", 43, &vars, out, sizeof(out), &out_len);
+    esi_substitute_vars("from $(REMOTE_ADDR) with $(HTTP_USER_AGENT)", 43, &vars, out, sizeof(out),
+                        &out_len);
     EXPECT_STREQ(out, "from 10.0.0.1 with Firefox");
 }
 
-TEST(EsiVarsTest, UnknownVarEmpty) {
+TEST(EsiVarsTest, UnknownVarEmpty)
+{
     esi_vars_t vars = {};
     char out[256];
     size_t out_len;
@@ -100,7 +121,8 @@ TEST(EsiVarsTest, UnknownVarEmpty) {
     EXPECT_STREQ(out, "AB");
 }
 
-TEST(EsiVarsTest, NoVars) {
+TEST(EsiVarsTest, NoVars)
+{
     esi_vars_t vars = {};
     char out[256];
     size_t out_len;
@@ -108,7 +130,8 @@ TEST(EsiVarsTest, NoVars) {
     EXPECT_STREQ(out, "plain text");
 }
 
-TEST(EsiVarsTest, UnclosedParen) {
+TEST(EsiVarsTest, UnclosedParen)
+{
     esi_vars_t vars = {};
     vars.user_agent = "X";
     char out[256];
@@ -119,44 +142,45 @@ TEST(EsiVarsTest, UnclosedParen) {
 }
 
 /* ---- P8 v2: Header gating ---- */
-TEST(EsiGateTest, HtmlEnabled) {
+TEST(EsiGateTest, HtmlEnabled)
+{
     EXPECT_EQ(esi_should_process("text/html", 9, NULL, 0), 1);
     EXPECT_EQ(esi_should_process("text/html; charset=utf-8", 24, NULL, 0), 1);
 }
 
-TEST(EsiGateTest, XhtmlEnabled) {
+TEST(EsiGateTest, XhtmlEnabled)
+{
     EXPECT_EQ(esi_should_process("application/xhtml+xml", 21, NULL, 0), 1);
 }
 
-TEST(EsiGateTest, OtherBypassed) {
+TEST(EsiGateTest, OtherBypassed)
+{
     EXPECT_EQ(esi_should_process("application/json", 16, NULL, 0), 0);
     EXPECT_EQ(esi_should_process("image/png", 9, NULL, 0), 0);
     EXPECT_EQ(esi_should_process(NULL, 0, NULL, 0), 0);
 }
 
 /* ---- ESI include tests ---- */
-TEST(EsiIncludeTest, ExtractSrc) {
-    /* Missing static + valid URI -> dynamic path: an 8-byte placeholder is
-     * emitted (\x01LHE<idx>\x02) and the URI recorded for the EOF join. */
+TEST(EsiIncludeTest, ExtractSrc)
+{
+    /* Missing static + valid URI -> dynamic path: a 16-byte nonce-authenticated
+     * placeholder is emitted (\x01LHE<8B nonce><3B idx>\x02) and the URI is
+     * recorded for the EOF join. */
     esi_ctx_t ctx;
     esi_ctx_init(&ctx, NULL, 0);
     char *out;
     size_t out_len;
     esi_process(&ctx, "<esi:include src=\"/nonexistent.html\"/>rest", 42, &out, &out_len);
-    /* placeholder bytes contain NULs (LE index) — memcmp, not strstr */
     EXPECT_EQ(ctx.dyn_count, 1);
-    EXPECT_EQ(out_len, 8U + strlen("rest")); /* placeholder + tail */
-    EXPECT_EQ((unsigned char)out[0], 0x01);
-    EXPECT_EQ(out[1], 'L'); EXPECT_EQ(out[2], 'H'); EXPECT_EQ(out[3], 'E');
-    EXPECT_EQ((unsigned char)out[7], 0x02);
-    EXPECT_EQ(memcmp(out + 8, "rest", 4), 0);
-    free(ctx.dyn_uri[0]);
-    ctx.dyn_uri[0] = NULL;
-    ctx.dyn_count = 0;
+    EXPECT_EQ(out_len, (size_t)ESI_PH_LEN + strlen("rest"));
+    EXPECT_EQ(esi_dyn_match_placeholder(&ctx, out), 0);
+    EXPECT_EQ(memcmp(out + ESI_PH_LEN, "rest", 4), 0);
+    /* esi_ctx_free now owns and frees dyn_uri[] automatically (verified under LSan) */
     esi_ctx_free(&ctx);
 }
 
-TEST(EsiIncludeTest, MissingSrcAttr) {
+TEST(EsiIncludeTest, MissingSrcAttr)
+{
     esi_ctx_t ctx;
     esi_ctx_init(&ctx, NULL, 0);
     char *out;
@@ -167,7 +191,6 @@ TEST(EsiIncludeTest, MissingSrcAttr) {
     EXPECT_NE(strstr(out, "B"), nullptr);
     esi_ctx_free(&ctx);
 }
-
 
 /* ==================================================================
  *  Security: <esi:include> containment
@@ -241,31 +264,24 @@ TEST_F(EsiTest, Include_TraversalRefused)
 
 TEST_F(EsiTest, Process_IncludeWithoutDocrootBecomesDynamicInclude)
 {
-    /* Contract change (dynamic ESI): the docroot bounds STATIC file reads
-     * only. A missing static + valid URI records a dynamic include and
-     * emits a placeholder — the loopback fetch is a normal request,
-     * subject to the server's own ACLs, so no docroot requirement. */
     const char *in = "A<esi:include src=\"/etc/hostname\"/>B";
     esi_process(&ctx, in, strlen(in), &out, &out_len);
     ASSERT_NE(out, nullptr);
     EXPECT_EQ(ctx.dyn_count, 1);
     EXPECT_EQ(ctx.dyn_holding, 1);
     EXPECT_STREQ(ctx.dyn_uri[0], "/etc/hostname");
-    EXPECT_EQ(out_len, 2U + 8U); /* A + placeholder + B */
+    EXPECT_EQ(out_len, 2U + (size_t)ESI_PH_LEN); /* A + placeholder + B */
     EXPECT_EQ(out[0], 'A');
-    EXPECT_EQ(out[9], 'B');
-    free(ctx.dyn_uri[0]);
-    ctx.dyn_uri[0] = NULL;
-    ctx.dyn_count = 0;
+    EXPECT_EQ(esi_dyn_match_placeholder(&ctx, out + 1), 0);
+    EXPECT_EQ(out[1 + ESI_PH_LEN], 'B');
 }
-
 
 /* ==================================================================
  *  Chunk-boundary reassembly (split-tag holdback)
  * ================================================================== */
 
-static std::string process_all(esi_ctx_t &c, const char *in, size_t len,
-                               char **out, size_t *out_len)
+static std::string process_all(esi_ctx_t &c, const char *in, size_t len, char **out,
+                               size_t *out_len)
 {
     std::string acc;
     size_t off = 0;
@@ -289,17 +305,20 @@ TEST_F(EsiTest, SplitIncludeTagReassemblesAcrossChunks)
     ASSERT_NE(f, nullptr);
     fputs("SPLITFRAG", f);
     fclose(f);
+    esi_ctx_free(&ctx);
     esi_ctx_init(&ctx, docroot, strlen(docroot));
 
     const char part1[] = "A<esi:inc";
     const char part2[] = "lude src=\"/esi-split-frag.txt\"/>B";
 
     std::string acc;
-    char *out = nullptr; size_t out_len = 0;
+    char *out = nullptr;
+    size_t out_len = 0;
     acc += process_all(ctx, part1, strlen(part1), &out, &out_len);
     acc += process_all(ctx, part2, strlen(part2), &out, &out_len);
     esi_finish(&ctx, &out, &out_len);
-    if (out_len) acc.append(out, out_len);
+    if (out_len)
+        acc.append(out, out_len);
 
     unlink("/tmp/esi-split-frag.txt");
     EXPECT_EQ(acc, "ASPLITFRAGB");
@@ -308,34 +327,39 @@ TEST_F(EsiTest, SplitIncludeTagReassemblesAcrossChunks)
 TEST_F(EsiTest, PartialPrefixTailHeldAcrossChunks)
 {
     /* Chunk ends mid "<esi:" — the tail must be held, not emitted. */
+    esi_ctx_free(&ctx);
     esi_ctx_init(&ctx, NULL, 0);
     const char part1[] = "hello<es";
     const char part2[] = "i:comment>x</esi:comment>bye";
 
-    char *out = nullptr; size_t out_len = 0;
+    char *out = nullptr;
+    size_t out_len = 0;
     std::string acc;
     acc += process_all(ctx, part1, strlen(part1), &out, &out_len);
     EXPECT_EQ(acc, "hello"); /* nothing past 'hello' may leak yet */
     acc += process_all(ctx, part2, strlen(part2), &out, &out_len);
     esi_finish(&ctx, &out, &out_len);
-    if (out_len) acc.append(out, out_len);
+    if (out_len)
+        acc.append(out, out_len);
     EXPECT_EQ(acc, "hellobye"); /* comment stripped across the boundary */
 }
 
 TEST_F(EsiTest, StreamEndFlushesHeldPartialLiterally)
 {
+    esi_ctx_free(&ctx);
     esi_ctx_init(&ctx, NULL, 0);
     const char part1[] = "done<esi";
 
-    char *out = nullptr; size_t out_len = 0;
+    char *out = nullptr;
+    size_t out_len = 0;
     std::string acc;
     acc += process_all(ctx, part1, strlen(part1), &out, &out_len);
     esi_finish(&ctx, &out, &out_len);
-    if (out_len) acc.append(out, out_len);
+    if (out_len)
+        acc.append(out, out_len);
     /* Never-completed tag: fail open, bytes preserved for the client. */
     EXPECT_EQ(acc, "done<esi");
 }
-
 
 /* ==================================================================
  *  Dynamic includes: URI validation + splice + strip + subrequest guard
@@ -346,19 +370,25 @@ TEST(EsiDynTest, UriValidation)
     EXPECT_EQ(esi_dyn_uri_valid("/index.php"), 1);
     EXPECT_EQ(esi_dyn_uri_valid("/frag.php?x=1&y=2"), 1);
     EXPECT_EQ(esi_dyn_uri_valid("//evil.example.com/x"), 0); /* scheme-relative */
-    EXPECT_EQ(esi_dyn_uri_valid("http://evil/"), 0);          /* not '/'-rooted */
-    EXPECT_EQ(esi_dyn_uri_valid("/a b"), 0);                  /* space */
-    EXPECT_EQ(esi_dyn_uri_valid("/a\rb"), 0);                 /* CR */
-    EXPECT_EQ(esi_dyn_uri_valid("/a\nb"), 0);                 /* LF */
+    EXPECT_EQ(esi_dyn_uri_valid("http://evil/"), 0);         /* not '/'-rooted */
+    EXPECT_EQ(esi_dyn_uri_valid("/a b"), 0);                 /* space */
+    EXPECT_EQ(esi_dyn_uri_valid("/a\rb"), 0);                /* CR */
+    EXPECT_EQ(esi_dyn_uri_valid("/a\nb"), 0);                /* LF */
+    EXPECT_EQ(esi_dyn_uri_valid("/.env"), 0);                /* hidden dotfile */
+    EXPECT_EQ(esi_dyn_uri_valid("/.git/config"), 0);         /* hidden dir */
+    EXPECT_EQ(esi_dyn_uri_valid("/a/../b"), 0);              /* traversal */
+    EXPECT_EQ(esi_dyn_uri_valid("/%2eenv"), 0);              /* encoded dot */
+    EXPECT_EQ(esi_dyn_uri_valid("/%2e%2e/etc/passwd"), 0);   /* encoded traversal */
+    EXPECT_EQ(esi_dyn_uri_valid("/a%2fb"), 0);               /* encoded slash */
+    EXPECT_EQ(esi_dyn_uri_valid("/a\\b"), 0);                /* raw backslash */
     EXPECT_EQ(esi_dyn_uri_valid(""), 0);
     EXPECT_EQ(esi_dyn_uri_valid(nullptr), 0);
 }
 
-static int ph_find(const char *buf, size_t len)
+static int ph_find(const esi_ctx_t *ctx, const char *buf, size_t len)
 {
-    for (size_t i = 0; i + 8 <= len; i++)
-        if ((unsigned char)buf[i] == 0x01 && buf[i+1]=='L' && buf[i+2]=='H' &&
-            buf[i+3]=='E' && (unsigned char)buf[i+7] == 0x02)
+    for (size_t i = 0; i + ESI_PH_LEN <= len; i++)
+        if (esi_dyn_match_placeholder(ctx, buf + i) >= 0)
             return (int)i;
     return -1;
 }
@@ -367,35 +397,141 @@ TEST(EsiDynTest, SpliceReplacesOwnIndexOnly)
 {
     esi_ctx_t ctx;
     esi_ctx_init(&ctx, NULL, 0);
-    char *out; size_t out_len;
+    char *out;
+    size_t out_len;
     esi_process(&ctx, "A<esi:include src=\"/one.php\"/>M<esi:include src=\"/two.php\"/>Z",
-                strlen("A<esi:include src=\"/one.php\"/>M<esi:include src=\"/two.php\"/>Z"),
-                &out, &out_len);
+                strlen("A<esi:include src=\"/one.php\"/>M<esi:include src=\"/two.php\"/>Z"), &out,
+                &out_len);
     ASSERT_EQ(ctx.dyn_count, 2);
 
-    /* build a dyn_hold manually mirroring the hook: hold the output */
-    ctx.dyn_hold = (char*)malloc(out_len + 1);
+    ctx.dyn_hold = (char *)malloc(out_len + 1);
     memcpy(ctx.dyn_hold, out, out_len);
-    ctx.dyn_hold_len = out_len; ctx.dyn_hold_cap = out_len + 1;
+    ctx.dyn_hold_len = out_len;
+    ctx.dyn_hold_cap = out_len + 1;
 
-    /* splice body into index 0 only */
     esi_dyn_splice(&ctx, 0, "FRAG1", 5);
-    /* index-0 placeholder gone; index-1 still present */
-    int p1 = ph_find(ctx.dyn_hold, ctx.dyn_hold_len);
+    int p1 = ph_find(&ctx, ctx.dyn_hold, ctx.dyn_hold_len);
     ASSERT_GE(p1, 0);
     EXPECT_EQ(memcmp(ctx.dyn_hold, "A", 1), 0);
     EXPECT_EQ(memcmp(ctx.dyn_hold + 1, "FRAG1", 5), 0);
 
-    esi_dyn_splice(&ctx, 1, NULL, 0); /* failed fetch -> removed */
-    EXPECT_EQ(ph_find(ctx.dyn_hold, ctx.dyn_hold_len), -1);
-
-    /* the trailing Z survived both splices */
+    esi_dyn_splice(&ctx, 1, NULL, 0);
+    EXPECT_EQ(ph_find(&ctx, ctx.dyn_hold, ctx.dyn_hold_len), -1);
     EXPECT_EQ(ctx.dyn_hold[ctx.dyn_hold_len - 1], 'Z');
 
-    free(ctx.dyn_uri[0]); free(ctx.dyn_uri[1]);
-    ctx.dyn_uri[0] = ctx.dyn_uri[1] = NULL; ctx.dyn_count = 0;
-    free(ctx.dyn_hold); ctx.dyn_hold = NULL; ctx.dyn_hold_len = 0;
+    /* Verify esi_ctx_free cleans up dyn_hold and dyn_uri[] with zero leaks */
     esi_ctx_free(&ctx);
+}
+
+TEST(EsiDynTest, SpliceMultipleMatchesNoHeapOverflowAndForgedPlaceholderIgnored)
+{
+    esi_ctx_t ctx;
+    esi_ctx_init(&ctx, NULL, 0);
+    char *out;
+    size_t out_len;
+    /* Include a forged legacy 8-byte sequence plus a real dynamic tag */
+    const char forged_legacy[8] = {0x01, 'L', 'H', 'E', 0, 0, 0, 0x02};
+    std::string input;
+    input.append(forged_legacy, 8);
+    input.append("<esi:include src=\"/dyn.php\"/>");
+    esi_process(&ctx, input.data(), input.size(), &out, &out_len);
+    ASSERT_EQ(ctx.dyn_count, 1);
+
+    /* Duplicate the real placeholder 4 times inside dyn_hold to test multi-match
+     * capacity calculation (previously caused a heap buffer overflow). */
+    std::string hold;
+    hold.append(out, out_len);
+    hold.append(out + 8, ESI_PH_LEN);
+    hold.append(out + 8, ESI_PH_LEN);
+    hold.append(out + 8, ESI_PH_LEN);
+    ctx.dyn_hold = (char *)malloc(hold.size() + 1);
+    memcpy(ctx.dyn_hold, hold.data(), hold.size());
+    ctx.dyn_hold_len = hold.size();
+    ctx.dyn_hold_cap = hold.size() + 1;
+
+    std::string big_frag(4096, 'X');
+    esi_dyn_splice(&ctx, 0, big_frag.data(), big_frag.size());
+
+    /* Forged legacy 8-byte sequence must remain untouched, and all 4 real
+     * placeholders spliced cleanly without overflowing heap memory. */
+    ASSERT_EQ(ctx.dyn_hold_len, 8U + 4U * 4096U);
+    EXPECT_EQ(memcmp(ctx.dyn_hold, forged_legacy, 8), 0);
+    EXPECT_EQ(ctx.dyn_hold_cap, ctx.dyn_hold_len + 1);
+    esi_ctx_free(&ctx);
+}
+
+TEST_F(EsiTest, SelfClosingCommentAndSplitClosingTagsAcrossChunks)
+{
+    /* Self-closing <esi:comment text="..."/> must not swallow subsequent body */
+    EXPECT_EQ(process("A<esi:comment text=\"hello\"/>B"), "AB");
+
+    /* Closing </esi:remove> split across chunk boundary */
+    esi_ctx_free(&ctx);
+    esi_ctx_init(&ctx, NULL, 0);
+    std::string acc;
+    acc += process("1<esi:remove>secret</esi:rem");
+    acc += process("ove>2<esi:vars>val</esi:va");
+    acc += process("rs>3");
+    esi_finish(&ctx, &out, &out_len);
+    if (out_len)
+        acc.append(out, out_len);
+    EXPECT_EQ(acc, "12val3");
+}
+
+TEST(EsiGateTest, CompressedContentEncodingBypassed)
+{
+    EXPECT_EQ(esi_should_process("text/html", 9, "gzip", 4), 0);
+    EXPECT_EQ(esi_should_process("text/html", 9, "br", 2), 0);
+    EXPECT_EQ(esi_should_process("text/html", 9, "identity", 8), 1);
+    EXPECT_EQ(esi_should_process("text/html", 9, "  identity  ", 12), 1);
+    EXPECT_EQ(esi_should_process("text/html-evil", 14, NULL, 0), 0);
+}
+
+TEST_F(EsiTest, NestedRemoveAndDotfileNeverBecomesDynamicInclude)
+{
+    EXPECT_EQ(process("1<esi:remove>a<esi:remove>b</esi:remove>c</esi:remove>2"), "12");
+
+    esi_ctx_free(&ctx);
+    esi_ctx_init(&ctx, "/tmp", 4);
+    const char *in = "A<esi:include src=\"/.env\"/>B";
+    esi_process(&ctx, in, strlen(in), &out, &out_len);
+    EXPECT_EQ(ctx.dyn_count, 0);
+    EXPECT_EQ(ctx.dyn_holding, 0);
+    EXPECT_EQ(std::string(out, out_len), "AB");
+}
+
+TEST(EsiVarsTest, ZeroOutputBufferNoUnderflow)
+{
+    esi_vars_t vars = {};
+    vars.host = "example.com";
+    char sentinel = 'Z';
+    size_t out_len = 99;
+    esi_substitute_vars("$(HTTP_HOST)", 12, &vars, &sentinel, 0, &out_len);
+    EXPECT_EQ(out_len, 0U);
+    EXPECT_EQ(sentinel, 'Z');
+}
+
+TEST_F(EsiTest, Include_HiddenDotfilesRefused)
+{
+    mkdir("/tmp/esi-hidden-doc", 0755);
+    mkdir("/tmp/esi-hidden-doc/.git", 0755);
+    FILE *f1 = fopen("/tmp/esi-hidden-doc/.env", "w");
+    ASSERT_NE(f1, nullptr);
+    fputs("DB_PASS=secret", f1);
+    fclose(f1);
+    FILE *f2 = fopen("/tmp/esi-hidden-doc/.git/config", "w");
+    ASSERT_NE(f2, nullptr);
+    fputs("[core]", f2);
+    fclose(f2);
+
+    size_t len = 0;
+    EXPECT_EQ(esi_include_read("/.env", "/tmp/esi-hidden-doc", 19, &len), nullptr);
+    EXPECT_EQ(esi_include_read("/.git/config", "/tmp/esi-hidden-doc", 19, &len), nullptr);
+
+    unlink("/tmp/esi-hidden-doc/.env");
+    unlink("/tmp/esi-hidden-doc/.git/config");
+    rmdir("/tmp/esi-hidden-doc/.git");
+    rmdir("/tmp/esi-hidden-doc");
 }
 
 TEST(EsiDynTest, SubrequestGuardDropsDynamicTag)
@@ -403,12 +539,13 @@ TEST(EsiDynTest, SubrequestGuardDropsDynamicTag)
     esi_ctx_t ctx;
     esi_ctx_init(&ctx, NULL, 0);
     ctx.subrequest = 1; /* loop guard: fragment fetching a fragment */
-    char *out; size_t out_len;
+    char *out;
+    size_t out_len;
     const char *in = "x<esi:include src=\"/nested.php\"/>y";
     esi_process(&ctx, in, strlen(in), &out, &out_len);
-    EXPECT_EQ(ctx.dyn_count, 0);       /* not recorded */
-    EXPECT_EQ(ctx.dyn_holding, 0);     /* no hold */
-    EXPECT_EQ(out_len, 2U);            /* tag removed, x + y */
+    EXPECT_EQ(ctx.dyn_count, 0);   /* not recorded */
+    EXPECT_EQ(ctx.dyn_holding, 0); /* no hold */
+    EXPECT_EQ(out_len, 2U);        /* tag removed, x + y */
     esi_ctx_free(&ctx);
 }
 
@@ -416,18 +553,25 @@ TEST(EsiDynTest, StripRemainingRemovesAllPlaceholders)
 {
     esi_ctx_t ctx;
     esi_ctx_init(&ctx, NULL, 0);
-    char *out; size_t out_len;
+    char *out;
+    size_t out_len;
     const char *in = "a<esi:include src=\"/slow.php\"/>b<esi:include src=\"/x.php\"/>c";
     esi_process(&ctx, in, strlen(in), &out, &out_len);
-    ctx.dyn_hold = (char*)malloc(out_len + 1);
+    ctx.dyn_hold = (char *)malloc(out_len + 1);
     memcpy(ctx.dyn_hold, out, out_len);
-    ctx.dyn_hold_len = out_len; ctx.dyn_hold_cap = out_len + 1;
+    ctx.dyn_hold_len = out_len;
+    ctx.dyn_hold_cap = out_len + 1;
 
     esi_dyn_strip_remaining(&ctx); /* join deadline passed: fail-open */
     EXPECT_EQ(ctx.dyn_hold_len, 3U);
     EXPECT_EQ(memcmp(ctx.dyn_hold, "abc", 3), 0);
-    for (int i = 0; i < ctx.dyn_count; i++) { free(ctx.dyn_uri[i]); ctx.dyn_uri[i] = NULL; }
+    for (int i = 0; i < ctx.dyn_count; i++) {
+        free(ctx.dyn_uri[i]);
+        ctx.dyn_uri[i] = NULL;
+    }
     ctx.dyn_count = 0;
-    free(ctx.dyn_hold); ctx.dyn_hold = NULL; ctx.dyn_hold_len = 0;
+    free(ctx.dyn_hold);
+    ctx.dyn_hold = NULL;
+    ctx.dyn_hold_len = 0;
     esi_ctx_free(&ctx);
 }

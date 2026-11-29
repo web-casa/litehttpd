@@ -15,6 +15,8 @@
  *    fires once per blocked attacker, not per request.
  */
 #include "htaccess_firewall_client.h"
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/time.h>
@@ -25,6 +27,47 @@
 #include <unistd.h>
 #include <string.h>
 #include <stdio.h>
+
+static int fw_v4_is_reserved(uint32_t h)
+{
+    /* Reject unspecified (0.0.0.0/8), loopback (127.0.0.0/8), link-local
+     * (169.254.0.0/16), multicast (224.0.0.0/4), broadcast/reserved (240/4). */
+    uint8_t first = (uint8_t)(h >> 24);
+    uint8_t second = (uint8_t)((h >> 16) & 0xFFu);
+    if (first == 0 || first == 127 || first >= 224)
+        return 1;
+    if (first == 169 && second == 254)
+        return 1;
+    return 0;
+}
+
+static int fw_ip_is_valid_target(const char *ip, int reject_reserved)
+{
+    if (!ip || !ip[0])
+        return 0;
+    struct in_addr a4;
+    if (inet_pton(AF_INET, ip, &a4) == 1) {
+        if (reject_reserved && fw_v4_is_reserved(ntohl(a4.s_addr)))
+            return 0;
+        return 1;
+    }
+    struct in6_addr a6;
+    if (inet_pton(AF_INET6, ip, &a6) == 1) {
+        if (reject_reserved) {
+            if (IN6_IS_ADDR_UNSPECIFIED(&a6) || IN6_IS_ADDR_LOOPBACK(&a6) ||
+                IN6_IS_ADDR_LINKLOCAL(&a6) || IN6_IS_ADDR_MULTICAST(&a6))
+                return 0;
+            if (IN6_IS_ADDR_V4MAPPED(&a6)) {
+                uint32_t v4 = ((uint32_t)a6.s6_addr[12] << 24) | ((uint32_t)a6.s6_addr[13] << 16) |
+                              ((uint32_t)a6.s6_addr[14] << 8) | (uint32_t)a6.s6_addr[15];
+                if (fw_v4_is_reserved(v4))
+                    return 0;
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
 
 #define FW_IO_TIMEOUT_MS 100
 
@@ -41,7 +84,10 @@ static int fw_connect_once(void)
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", fw_sock_path());
+    const char *path = fw_sock_path();
+    int pn = snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+    if (pn <= 0 || (size_t)pn >= sizeof(addr.sun_path))
+        return -1;
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0)
@@ -73,8 +119,7 @@ static int fw_connect_once(void)
         }
         int soerr = 0;
         socklen_t slen = sizeof(soerr);
-        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) < 0 ||
-            soerr != 0) {
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) < 0 || soerr != 0) {
             close(fd);
             return -1;
         }
@@ -119,7 +164,11 @@ static int fw_send(const char *cmd, size_t cmd_len)
         return -1;
 
     int rc = -1;
+#ifdef MSG_NOSIGNAL
+    ssize_t sent = send(fd, cmd, cmd_len, MSG_NOSIGNAL);
+#else
     ssize_t sent = write(fd, cmd, cmd_len);
+#endif
     if (sent == (ssize_t)cmd_len) {
         char resp[64];
         ssize_t r = read(fd, resp, sizeof(resp) - 1);
@@ -132,9 +181,17 @@ static int fw_send(const char *cmd, size_t cmd_len)
     return rc;
 }
 
+static int fw_valid_source(const char *source)
+{
+    if (!source || !source[0])
+        return 0;
+    return strcmp(source, "brute-force") == 0 || strcmp(source, "rate-limit") == 0 ||
+           strcmp(source, "bot-challenge") == 0 || strcmp(source, "manual") == 0;
+}
+
 int fw_client_block(const char *ip, int ttl_seconds)
 {
-    if (!ip || !ip[0])
+    if (!fw_ip_is_valid_target(ip, 1))
         return -1;
 
     char cmd[FW_CMD_MAX];
@@ -150,9 +207,28 @@ int fw_client_block(const char *ip, int ttl_seconds)
     return fw_send(cmd, (size_t)n);
 }
 
+int fw_client_block_with_source(const char *ip, int ttl_seconds, const char *source)
+{
+    if (!fw_ip_is_valid_target(ip, 1))
+        return -1;
+
+    if (fw_valid_source(source)) {
+        char cmd[FW_CMD_MAX];
+        int n;
+        if (ttl_seconds > 0)
+            n = snprintf(cmd, sizeof(cmd), "b,%s,%d,%s\n", ip, ttl_seconds, source);
+        else
+            n = snprintf(cmd, sizeof(cmd), "b,%s,0,%s\n", ip, source);
+        if (n > 0 && n < (int)sizeof(cmd) && fw_send(cmd, (size_t)n) == 0)
+            return 0;
+    }
+    /* Graceful fallback to 3-arg protocol for older daemons */
+    return fw_client_block(ip, ttl_seconds);
+}
+
 int fw_client_unblock(const char *ip)
 {
-    if (!ip || !ip[0])
+    if (!fw_ip_is_valid_target(ip, 0))
         return -1;
 
     char cmd[FW_CMD_MAX];

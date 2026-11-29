@@ -31,8 +31,7 @@ extern "C" {
  *          0 = no match or engine off
  *         -1 = error or unsupported (stock OLS)
  */
-int exec_rewrite_rules(lsi_session_t *session,
-                       const htaccess_directive_t *directives);
+int exec_rewrite_rules(lsi_session_t *session, const htaccess_directive_t *directives);
 
 /**
  * Rebuild rewrite directive text from parsed directives.

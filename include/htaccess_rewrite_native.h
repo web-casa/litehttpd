@@ -50,8 +50,7 @@ extern "C" {
  *   301..308         — external redirect status (Location set)
  *   403 / 410        — forbidden / gone ([F] / [G])
  */
-int rewrite_native_exec(lsi_session_t *session,
-                        const htaccess_directive_t *directives,
+int rewrite_native_exec(lsi_session_t *session, const htaccess_directive_t *directives,
                         const char *rewrite_base);
 
 #ifdef __cplusplus

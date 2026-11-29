@@ -1790,12 +1790,11 @@ HLEOF
 test_hotlink_valid_referer() {
     local tmp_headers
     tmp_headers=$(mktemp)
-    local body
-    body=$(curl -s -H "Referer: http://localhost:8088/wordpress/" \
+    curl -s -H "Referer: http://localhost:8088/wordpress/" \
         --max-time 10 \
         -D "$tmp_headers" \
-        -o - \
-        "${OLS_HOST}/wordpress/wp-content/uploads/hotlink-test.jpg") || true
+        -o /dev/null \
+        "${OLS_HOST}/wordpress/wp-content/uploads/hotlink-test.jpg" || true
     local status
     status=$(head -1 "$tmp_headers" | grep -oP '\d{3}' | head -1)
     rm -f "$tmp_headers"

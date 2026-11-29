@@ -13,8 +13,17 @@
  */
 #include <gtest/gtest.h>
 
+#include <arpa/inet.h>
+#include <atomic>
+#include <chrono>
 #include <cstring>
+#include <netinet/in.h>
+#include <poll.h>
+#include <stdlib.h>
 #include <string>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include "mock_lsiapi.h"
@@ -82,7 +91,7 @@ void free_dirs(htaccess_directive_t *h)
 }
 
 class EsiStreamHookTest : public ::testing::Test {
-protected:
+  protected:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();
@@ -95,7 +104,7 @@ protected:
     }
     void TearDown() override
     {
-        esi_dyn_fetch_fn = NULL;
+        esi_dyn_fetch_fn = esi_dyn_fetch_default;
         ht_stream_write_test_fn = NULL;
         /* release any context the hooks created */
         lsi_param_t fin{};
@@ -241,16 +250,16 @@ TEST_F(EsiStreamHookTest, AbortedResponseFlushesOnceViaSafetyNet)
     EXPECT_EQ(g_writes.size(), before);
 }
 
-
 /* ------------------------------------------------------------------ */
 /*  Dynamic includes: EOF join through the real hook (stub fetcher)    */
 /* ------------------------------------------------------------------ */
 
 static int g_dyn_calls;
-static char *stub_fetch(const char *uri, const char *host,
-                        const char *cookie, int deadline_ms)
+static char *stub_fetch(const char *uri, const char *host, const char *cookie, int deadline_ms)
 {
-    (void)host; (void)cookie; (void)deadline_ms;
+    (void)host;
+    (void)cookie;
+    (void)deadline_ms;
     g_dyn_calls++;
     if (strcmp(uri, "/frag.php?n=7") == 0)
         return strdup("DYNAMIC-7");
@@ -304,4 +313,250 @@ TEST_F(EsiStreamHookTest, DynamicIncludeFetchFailureFailsOpen)
 
     EXPECT_EQ(g_dyn_calls, 1);
     EXPECT_EQ(all_data(), "AB"); /* tag removed, page completes */
+}
+
+TEST_F(EsiStreamHookTest, SubrequestMarker26BytesBlocksLoopAndResetsNextRequest)
+{
+    /* Request 1: carries X-LiteHttpd-Esi-Subrequest (26 bytes) -> dynamic tag dropped */
+    mod_htaccess_test_prime(session_.handle(), make_esi_enable("on"));
+    lsi_session_set_resp_content_type(session_.handle(), "text/html", 9);
+    session_.add_request_header(ESI_SUBREQ_MARKER, "1");
+    esi_dyn_fetch_fn = stub_fetch;
+    g_dyn_calls = 0;
+
+    const char body[] = "A<esi:include src=\"/frag.php?n=7\"/>B";
+    auto p1 = make_param(body, (int)strlen(body), LSI_CBFI_EOF);
+    on_recv_resp_body_esi_hook(&p1);
+    EXPECT_EQ(g_dyn_calls, 0);
+    EXPECT_EQ(all_data(), "AB");
+
+    /* Request 2: fresh request WITHOUT marker -> subrequest flag MUST have reset */
+    g_writes.clear();
+    session_.reset();
+    session_.set_doc_root("/tmp");
+    mod_htaccess_test_prime(session_.handle(), make_esi_enable("on"));
+    lsi_session_set_resp_content_type(session_.handle(), "text/html", 9);
+    auto p2 = make_param(body, (int)strlen(body), LSI_CBFI_EOF);
+    on_recv_resp_body_esi_hook(&p2);
+    EXPECT_EQ(g_dyn_calls, 1);
+    EXPECT_EQ(all_data(), "ADYNAMIC-7B");
+}
+
+TEST_F(EsiStreamHookTest, DynHoldingEmptyMiddleChunkDoesNotDropBody)
+{
+    mod_htaccess_test_prime(session_.handle(), make_esi_enable("on"));
+    lsi_session_set_resp_content_type(session_.handle(), "text/html", 9);
+    esi_dyn_fetch_fn = stub_fetch;
+    g_dyn_calls = 0;
+
+    const char c1[] = "A<esi:include src=\"/frag.php?n=7\"/>";
+    auto p1 = make_param(c1, (int)strlen(c1));
+    on_recv_resp_body_esi_hook(&p1);
+
+    /* Middle chunk produces 0 output bytes (pure comment) — must stay held */
+    const char c2[] = "<esi:comment>invisible</esi:comment>";
+    auto p2 = make_param(c2, (int)strlen(c2));
+    on_recv_resp_body_esi_hook(&p2);
+
+    const char c3[] = "Z";
+    auto p3 = make_param(c3, (int)strlen(c3), LSI_CBFI_EOF);
+    on_recv_resp_body_esi_hook(&p3);
+
+    EXPECT_EQ(g_dyn_calls, 1);
+    EXPECT_EQ(all_data(), "ADYNAMIC-7Z");
+}
+
+/* ------------------------------------------------------------------ */
+/*  Real loopback hedged fetcher (SO_REUSEPORT self-land + anti-DoS)   */
+/* ------------------------------------------------------------------ */
+
+namespace {
+
+struct ScopedLoopbackEnv {
+    explicit ScopedLoopbackEnv(uint16_t port)
+    {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "127.0.0.1:%u", (unsigned)port);
+        setenv("LITEHTTPD_ESI_LOOPBACK", buf, 1);
+    }
+    ~ScopedLoopbackEnv()
+    {
+        unsetenv("LITEHTTPD_ESI_LOOPBACK");
+    }
+};
+
+static int bind_ephemeral_loopback(uint16_t *port_out)
+{
+    int lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (lfd < 0)
+        return -1;
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in sin{};
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = 0;
+    if (bind(lfd, reinterpret_cast<struct sockaddr *>(&sin), sizeof(sin)) != 0 ||
+        listen(lfd, 32) != 0) {
+        close(lfd);
+        return -1;
+    }
+    socklen_t slen = sizeof(sin);
+    if (getsockname(lfd, reinterpret_cast<struct sockaddr *>(&sin), &slen) != 0) {
+        close(lfd);
+        return -1;
+    }
+    *port_out = ntohs(sin.sin_port);
+    return lfd;
+}
+
+} // namespace
+
+TEST(EsiDynFetchRealTest, HedgedFetchSurvivesFourSelfLandBlackholes)
+{
+    uint16_t port = 0;
+    int lfd = bind_ephemeral_loopback(&port);
+    ASSERT_GE(lfd, 0);
+    ScopedLoopbackEnv env(port);
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> accepted{0};
+    std::thread srv([&]() {
+        std::vector<int> held;
+        while (!stop.load()) {
+            struct pollfd pfd = {lfd, POLLIN, 0};
+            if (poll(&pfd, 1, 50) <= 0)
+                continue;
+            int cfd = accept(lfd, nullptr, nullptr);
+            if (cfd < 0)
+                continue;
+            int idx = accepted.fetch_add(1) + 1;
+            if (idx <= 4) {
+                /* Simulate SO_REUSEPORT self-landing: never send bytes */
+                held.push_back(cfd);
+            } else {
+                char req[1024];
+                (void)recv(cfd, req, sizeof(req), 0);
+                const char resp[] = "HTTP/1.1 200 OK\r\n"
+                                    "Content-Length: 9\r\n"
+                                    "Connection: close\r\n"
+                                    "\r\n"
+                                    "HEDGED-OK";
+                (void)send(cfd, resp, sizeof(resp) - 1, MSG_NOSIGNAL);
+                close(cfd);
+            }
+        }
+        for (int fd : held)
+            close(fd);
+    });
+
+    char *body = esi_dyn_fetch_default("/frag.php?n=5", "localhost", nullptr, 3000);
+    stop.store(true);
+    srv.join();
+    close(lfd);
+
+    ASSERT_NE(body, nullptr);
+    EXPECT_STREQ(body, "HEDGED-OK");
+    EXPECT_GE(accepted.load(), 5);
+    free(body);
+}
+
+TEST(EsiDynFetchRealTest, Deterministic404DoesNotAmplify)
+{
+    uint16_t port = 0;
+    int lfd = bind_ephemeral_loopback(&port);
+    ASSERT_GE(lfd, 0);
+    ScopedLoopbackEnv env(port);
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> accepted{0};
+    std::thread srv([&]() {
+        while (!stop.load()) {
+            struct pollfd pfd = {lfd, POLLIN, 0};
+            if (poll(&pfd, 1, 50) <= 0)
+                continue;
+            int cfd = accept(lfd, nullptr, nullptr);
+            if (cfd < 0)
+                continue;
+            accepted.fetch_add(1);
+            char req[1024];
+            (void)recv(cfd, req, sizeof(req), 0);
+            const char resp[] = "HTTP/1.1 404 Not Found\r\n"
+                                "Content-Length: 4\r\n"
+                                "Connection: close\r\n"
+                                "\r\n"
+                                "nope";
+            (void)send(cfd, resp, sizeof(resp) - 1, MSG_NOSIGNAL);
+            close(cfd);
+        }
+    });
+
+    char *body = esi_dyn_fetch_default("/missing.php", "localhost", nullptr, 3000);
+    stop.store(true);
+    srv.join();
+    close(lfd);
+
+    EXPECT_EQ(body, nullptr);
+    EXPECT_EQ(accepted.load(), 1);
+}
+
+TEST(EsiDynFetchRealTest, SlowFirstAttemptPreservedWhileHedgesBlackhole)
+{
+    uint16_t port = 0;
+    int lfd = bind_ephemeral_loopback(&port);
+    ASSERT_GE(lfd, 0);
+    ScopedLoopbackEnv env(port);
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> accepted{0};
+    std::thread srv([&]() {
+        std::vector<int> held;
+        std::thread slow_worker;
+        while (!stop.load()) {
+            struct pollfd pfd = {lfd, POLLIN, 0};
+            if (poll(&pfd, 1, 50) <= 0)
+                continue;
+            int cfd = accept(lfd, nullptr, nullptr);
+            if (cfd < 0)
+                continue;
+            int idx = accepted.fetch_add(1) + 1;
+            if (idx == 1) {
+                /* First attempt is a slow 320ms PHP page (> 120ms hedge interval) */
+                slow_worker = std::thread([cfd]() {
+                    char req[1024];
+                    (void)recv(cfd, req, sizeof(req), 0);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(320));
+                    const char resp[] = "HTTP/1.1 200 OK\r\n"
+                                        "Content-Length: 7\r\n"
+                                        "Connection: close\r\n"
+                                        "\r\n"
+                                        "SLOW-OK";
+                    (void)send(cfd, resp, sizeof(resp) - 1, MSG_NOSIGNAL);
+                    close(cfd);
+                });
+            } else {
+                /* All hedge attempts simulate self-landing blackholes */
+                held.push_back(cfd);
+            }
+        }
+        if (slow_worker.joinable())
+            slow_worker.join();
+        for (int fd : held)
+            close(fd);
+    });
+
+    auto t0 = std::chrono::steady_clock::now();
+    char *body = esi_dyn_fetch_default("/slow.php", "localhost", nullptr, 3000);
+    auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    stop.store(true);
+    srv.join();
+    close(lfd);
+
+    ASSERT_NE(body, nullptr);
+    EXPECT_STREQ(body, "SLOW-OK");
+    EXPECT_LT(elapsed_ms, 1500);
+    EXPECT_GE(accepted.load(), 2);
+    free(body);
 }

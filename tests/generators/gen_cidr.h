@@ -41,16 +41,14 @@ inline rc::Gen<int> cidrPrefix()
  */
 inline rc::Gen<cidr_v4_t> cidrRange()
 {
-    return rc::gen::map(
-        rc::gen::pair(ipv4Address(), cidrPrefix()),
-        [](const std::pair<uint32_t, int> &p) {
-            cidr_v4_t cidr;
-            uint32_t mask = (p.second == 0) ? 0 :
-                            (~(uint32_t)0) << (32 - p.second);
-            cidr.mask = mask;
-            cidr.network = p.first & mask;
-            return cidr;
-        });
+    return rc::gen::map(rc::gen::pair(ipv4Address(), cidrPrefix()),
+                        [](const std::pair<uint32_t, int> &p) {
+                            cidr_v4_t cidr;
+                            uint32_t mask = (p.second == 0) ? 0 : (~(uint32_t)0) << (32 - p.second);
+                            cidr.mask = mask;
+                            cidr.network = p.first & mask;
+                            return cidr;
+                        });
 }
 
 /**
@@ -59,19 +57,13 @@ inline rc::Gen<cidr_v4_t> cidrRange()
 inline rc::Gen<std::string> cidrString()
 {
     return rc::gen::map(
-        rc::gen::pair(
-            rc::gen::tuple(
-                rc::gen::inRange(0, 256),
-                rc::gen::inRange(0, 256),
-                rc::gen::inRange(0, 256),
-                rc::gen::inRange(0, 256)),
-            rc::gen::inRange(8, 33)),
-        [](const std::pair<std::tuple<int,int,int,int>, int> &p) {
+        rc::gen::pair(rc::gen::tuple(rc::gen::inRange(0, 256), rc::gen::inRange(0, 256),
+                                     rc::gen::inRange(0, 256), rc::gen::inRange(0, 256)),
+                      rc::gen::inRange(8, 33)),
+        [](const std::pair<std::tuple<int, int, int, int>, int> &p) {
             auto &t = p.first;
-            return std::to_string(std::get<0>(t)) + "." +
-                   std::to_string(std::get<1>(t)) + "." +
-                   std::to_string(std::get<2>(t)) + "." +
-                   std::to_string(std::get<3>(t)) + "/" +
+            return std::to_string(std::get<0>(t)) + "." + std::to_string(std::get<1>(t)) + "." +
+                   std::to_string(std::get<2>(t)) + "." + std::to_string(std::get<3>(t)) + "/" +
                    std::to_string(p.second);
         });
 }
@@ -81,10 +73,7 @@ inline rc::Gen<std::string> cidrString()
  */
 inline rc::Gen<std::string> cidrOrAll()
 {
-    return rc::gen::oneOf(
-        rc::gen::just(std::string("all")),
-        cidrString()
-    );
+    return rc::gen::oneOf(rc::gen::just(std::string("all")), cidrString());
 }
 
 /**
@@ -92,18 +81,14 @@ inline rc::Gen<std::string> cidrOrAll()
  */
 inline rc::Gen<std::string> ipv4String()
 {
-    return rc::gen::map(
-        rc::gen::tuple(
-            rc::gen::inRange(0, 256),
-            rc::gen::inRange(0, 256),
-            rc::gen::inRange(0, 256),
-            rc::gen::inRange(0, 256)),
-        [](const std::tuple<int,int,int,int> &t) {
-            return std::to_string(std::get<0>(t)) + "." +
-                   std::to_string(std::get<1>(t)) + "." +
-                   std::to_string(std::get<2>(t)) + "." +
-                   std::to_string(std::get<3>(t));
-        });
+    return rc::gen::map(rc::gen::tuple(rc::gen::inRange(0, 256), rc::gen::inRange(0, 256),
+                                       rc::gen::inRange(0, 256), rc::gen::inRange(0, 256)),
+                        [](const std::tuple<int, int, int, int> &t) {
+                            return std::to_string(std::get<0>(t)) + "." +
+                                   std::to_string(std::get<1>(t)) + "." +
+                                   std::to_string(std::get<2>(t)) + "." +
+                                   std::to_string(std::get<3>(t));
+                        });
 }
 
 /**
@@ -116,11 +101,9 @@ inline rc::Gen<uint32_t> ipInCidr(const cidr_v4_t &cidr)
         return ipv4Address();
     }
     uint32_t host_bits = ~cidr.mask;
-    return rc::gen::map(
-        rc::gen::arbitrary<uint32_t>(),
-        [=](uint32_t rand_val) -> uint32_t {
-            return cidr.network | (rand_val & host_bits);
-        });
+    return rc::gen::map(rc::gen::arbitrary<uint32_t>(), [=](uint32_t rand_val) -> uint32_t {
+        return cidr.network | (rand_val & host_bits);
+    });
 }
 
 /**
@@ -129,11 +112,8 @@ inline rc::Gen<uint32_t> ipInCidr(const cidr_v4_t &cidr)
  */
 inline rc::Gen<uint32_t> ipOutsideCidr(const cidr_v4_t &cidr)
 {
-    return rc::gen::suchThat(
-        ipv4Address(),
-        [=](uint32_t ip) {
-            return (ip & cidr.mask) != cidr.network;
-        });
+    return rc::gen::suchThat(ipv4Address(),
+                             [=](uint32_t ip) { return (ip & cidr.mask) != cidr.network; });
 }
 
 } /* namespace gen */

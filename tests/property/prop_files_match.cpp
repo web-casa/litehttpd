@@ -67,7 +67,8 @@ static htaccess_directive_t *make_files_match_dir(const std::string &pattern,
  */
 static void free_files_match_dir(htaccess_directive_t *d)
 {
-    if (!d) return;
+    if (!d)
+        return;
     /* Free children */
     htaccess_directive_t *child = d->data.files_match.children;
     while (child) {
@@ -95,11 +96,7 @@ namespace gen {
  */
 inline rc::Gen<std::string> filenameWithExt(const std::string &ext)
 {
-    return rc::gen::map(
-        alphaIdent(),
-        [ext](const std::string &base) {
-            return base + "." + ext;
-        });
+    return rc::gen::map(alphaIdent(), [ext](const std::string &base) { return base + "." + ext; });
 }
 
 /**
@@ -109,13 +106,10 @@ inline rc::Gen<std::string> filenameWithExt(const std::string &ext)
 inline rc::Gen<std::string> filenameWithoutExt(const std::string &ext)
 {
     /* Pick an extension that differs from the target */
-    auto otherExts = std::vector<std::string>{
-        "bak", "tmp", "log", "dat", "bin", "old"};
+    auto otherExts = std::vector<std::string>{"bak", "tmp", "log", "dat", "bin", "old"};
     return rc::gen::map(
         rc::gen::pair(alphaIdent(), rc::gen::elementOf(otherExts)),
-        [](const std::pair<std::string, std::string> &p) {
-            return p.first + "." + p.second;
-        });
+        [](const std::pair<std::string, std::string> &p) { return p.first + "." + p.second; });
 }
 
 } /* namespace gen */
@@ -125,14 +119,14 @@ inline rc::Gen<std::string> filenameWithoutExt(const std::string &ext)
 /* ------------------------------------------------------------------ */
 
 class FilesMatchPropertyFixture : public ::testing::Test {
-public:
+  public:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
 
-protected:
+  protected:
     MockSession session_;
 };
 
@@ -150,13 +144,11 @@ protected:
  * When filename matches the pattern, the nested Header set directive
  * should be applied (header appears in response).
  */
-RC_GTEST_FIXTURE_PROP(FilesMatchPropertyFixture,
-                      MatchingFilenameAppliesNestedDirectives,
-                      ())
+RC_GTEST_FIXTURE_PROP(FilesMatchPropertyFixture, MatchingFilenameAppliesNestedDirectives, ())
 {
     /* Pick a random extension and generate a matching filename */
-    auto extensions = std::vector<std::string>{
-        "php", "html", "css", "js", "png", "jpg", "gif", "txt"};
+    auto extensions =
+        std::vector<std::string>{"php", "html", "css", "js", "png", "jpg", "gif", "txt"};
     auto ext = *rc::gen::elementOf(extensions);
     auto filename = *gen::filenameWithExt(ext);
     auto hdrName = *gen::headerName();
@@ -182,13 +174,11 @@ RC_GTEST_FIXTURE_PROP(FilesMatchPropertyFixture,
  * When filename does NOT match the pattern, the nested Header set
  * directive should NOT be applied (header absent from response).
  */
-RC_GTEST_FIXTURE_PROP(FilesMatchPropertyFixture,
-                      NonMatchingFilenameSkipsNestedDirectives,
-                      ())
+RC_GTEST_FIXTURE_PROP(FilesMatchPropertyFixture, NonMatchingFilenameSkipsNestedDirectives, ())
 {
     /* Pick a random extension for the pattern */
-    auto extensions = std::vector<std::string>{
-        "php", "html", "css", "js", "png", "jpg", "gif", "txt"};
+    auto extensions =
+        std::vector<std::string>{"php", "html", "css", "js", "png", "jpg", "gif", "txt"};
     auto ext = *rc::gen::elementOf(extensions);
     /* Generate a filename that does NOT have this extension */
     auto filename = *gen::filenameWithoutExt(ext);

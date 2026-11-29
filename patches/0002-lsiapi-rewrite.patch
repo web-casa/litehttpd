@@ -1,67 +1,130 @@
 --- a/include/ls.h
 +++ b/include/ls.h
-@@ -3995,6 +3995,12 @@
+@@ -3996,6 +3996,12 @@
                            const char *value, int value_len,
                            int op);
  
-+
 +    /* litehttpd: Rewrite engine LSIAPI extensions */
 +    void *(*parse_rewrite_rules)(const char *rules_text, int text_len);
 +    int (*exec_rewrite_rules)(const lsi_session_t *session, void *handle,
 +                              const char *base, int base_len);
 +    void (*free_rewrite_rules)(void *handle);
++
  };
  
- /**
+ /* litehttpd ABI version handshake */
 --- a/src/http/rewriteengine.h
 +++ b/src/http/rewriteengine.h
-@@ -113,6 +113,7 @@
-                        const HttpContext *pContext, const HttpContext *pRootContext);
+@@ -110,9 +110,11 @@
+     static int parseRules(char *&pRules, RewriteRuleList *pRuleList,
+                           const RewriteMapList *pMapList, HttpContext *pContext);
+     int processRuleSet(const RewriteRuleList *pRuleList, HttpSession *pSession,
+-                       const HttpContext *pContext, const HttpContext *pRootContext);
++                       const HttpContext *pContext, const HttpContext *pRootContext,
++                       const char *pOverrideBase = NULL, int overrideBaseLen = 0);
      const char *getResultURI()     {   return m_pSourceURL;    }
      int          getResultURILen()  {   return m_sourceURLLen;  }
 +    int          getStatusCode()    {   return m_statusCode;    }
  
      void clearUnparsedRuleBuf()     {   m_qsLen = 0;            }
      int appendUnparsedRule(AutoStr2 &sDirective, char *pBegin,
+--- a/src/http/rewriteengine.cpp
++++ b/src/http/rewriteengine.cpp
+@@ -1442,7 +1442,8 @@
+ 
+ int RewriteEngine::processRuleSet(const RewriteRuleList *pRuleList,
+                                   HttpSession *pSession,
+-                                  const HttpContext *pContext, const HttpContext *pRootContext)
++                                  const HttpContext *pContext, const HttpContext *pRootContext,
++                                  const char *pOverrideBase, int overrideBaseLen)
+ {
+     const RewriteRule *pRule = NULL;
+     int loopCount = 0;
+@@ -1458,6 +1459,7 @@
+     HttpReq *pReq = pSession->getReq();
+     const AutoStr2 *pBase = NULL;
+     AutoStr2    sStrip;
++    AutoStr2    sOverrideBase;
+     m_rewritten = 0;
+     //initialize rewrite engine
+     //strip prefix aka. RewriteBase
+@@ -1467,7 +1469,18 @@
+     m_pStrip = m_pBase = NULL;
+     m_iScriptLen = -1;
+     m_iPathInfoLen = 0;
+-    if (m_pContext)
++    if (pOverrideBase && overrideBaseLen > 0)
++    {
++        sOverrideBase.setStr(pOverrideBase, overrideBaseLen);
++        m_pBase = &sOverrideBase;
++        if (strncmp(m_pSourceURL, sOverrideBase.c_str(), sOverrideBase.len()) == 0)
++        {
++            m_pStrip = &sOverrideBase;
++            m_pSourceURL += m_pStrip->len();
++            m_sourceURLLen -= m_pStrip->len();
++        }
++    }
++    else if (m_pContext)
+     {
+         pBase = m_pContext->getContextURI();
+         if ((pBase) &&
 --- a/src/lsiapi/lsiapilib.cpp
 +++ b/src/lsiapi/lsiapilib.cpp
-@@ -43,6 +43,8 @@
+@@ -65,6 +65,14 @@
  #include <http/reqparser.h>
  #include <http/clientinfo.h>
  #include <http/ntwkiolink.h>
 +#include <http/rewriteengine.h>
 +#include <http/rewriterulelist.h>
++
++struct LiteHttpdRewriteHandle
++{
++    RewriteRuleList rules;
++    AutoStr2        rewriteBase;
++};
  
  #include <log4cxx/logger.h>
  #include <lsiapi/envmanager.h>
-@@ -3829,6 +3831,96 @@
-     pApi->get_php_config = nullptr;
-     pApi->set_req_header = nullptr;
+@@ -3974,6 +3982,112 @@
+         return 0;
+     };
  
 +    /* litehttpd: Rewrite engine LSIAPI extensions */
++    g_litehttpd_abi_info.api_struct_size = (uint32_t)sizeof(lsi_api_t);
++    g_litehttpd_abi_info.feature_bitmap |= LITEHTTPD_FEAT_REWRITE;
++
 +    pApi->parse_rewrite_rules = [](const char *rules_text,
 +                                    int text_len) -> void * {
-+        if (!rules_text || text_len <= 0)
++        if (!rules_text || text_len <= 0) {
 +            return NULL;
-+        if (text_len > 1024 * 1024)
++        }
++        if (text_len > 1024 * 1024) {
 +            return NULL;
-+        char *buf = (char *)malloc(text_len + 1);
++        }
++        char *buf = (char *)malloc((size_t)text_len + 1);
 +        if (!buf) return NULL;
-+        memcpy(buf, rules_text, text_len);
++        memcpy(buf, rules_text, (size_t)text_len);
 +        buf[text_len] = 0x00;
 +
-+        /* Create a temporary HttpContext for parseRules.
-+         * parseRules needs context for RewriteEngine On/Off and
-+         * RewriteBase — we provide a throwaway context. */
++        /* Temporary HttpContext required by RewriteEngine::parseRules for
++         * RewriteEngine/RewriteBase; capture any explicit RewriteBase onto the
++         * heap-owned handle so it outlives tmpCtx safely. */
 +        HttpContext tmpCtx;
-+        RewriteRuleList *pList = new RewriteRuleList();
-+        char *p = buf;
-+        if (RewriteEngine::parseRules(p, pList, NULL, &tmpCtx) == 0
-+            && pList->begin()) {
++        LiteHttpdRewriteHandle *pHandle = new (std::nothrow) LiteHttpdRewriteHandle();
++        if (!pHandle) {
 +            free(buf);
-+            return (void *)pList;
++            return NULL;
 +        }
-+        delete pList;
++        char *p = buf;
++        if (RewriteEngine::parseRules(p, &pHandle->rules, NULL, &tmpCtx) == 0
++            && pHandle->rules.begin()) {
++            const AutoStr2 *pParsedBase = tmpCtx.getRewriteBase();
++            if (pParsedBase && pParsedBase->len() > 0)
++                pHandle->rewriteBase.setStr(pParsedBase->c_str(), pParsedBase->len());
++            free(buf);
++            return (void *)pHandle;
++        }
++        delete pHandle;
 +        free(buf);
 +        return NULL;
 +    };
@@ -72,31 +135,39 @@
 +                                   int base_len) -> int {
 +        if (!session || !handle)
 +            return -1;
-+        HttpSession *pSession = (HttpSession *)session;
++        HttpSession *pSession = (HttpSession *)((LsiSession *)session);
 +        HttpReq *pReq = pSession->getReq();
 +        if (!pReq) return -1;
-+        RewriteRuleList *pList = (RewriteRuleList *)handle;
++        LiteHttpdRewriteHandle *pHandle = (LiteHttpdRewriteHandle *)handle;
 +
-+        /* Get context from the current request */
 +        const HttpContext *pCtx = pReq->getContext();
 +        if (!pCtx) return -1;
 +
-+        /* processRuleSet returns:
-+         *   -3  = URL rewritten internally
-+         *    0  = redirect set on pReq (or no match)
-+         *  403  = forbidden
-+         *  410  = gone
-+         *  500  = error
-+         * For redirect, it returns 0 but sets REWRITE_REDIR on pReq */
++        /* Clear any stale redirect bit from an earlier rewrite pass */
++        pReq->clearContextState(REWRITE_REDIR);
++
++        const char *effBase = NULL;
++        int effBaseLen = 0;
++        if (pHandle->rewriteBase.len() > 0) {
++            effBase = pHandle->rewriteBase.c_str();
++            effBaseLen = pHandle->rewriteBase.len();
++        } else if (base && base_len > 0) {
++            effBase = base;
++            effBaseLen = base_len;
++        }
++
++        /* Note: RewriteEngine::getInstance() is a per-process singleton; OLS
++         * executes URI_MAP hooks sequentially on its single-threaded worker
++         * event loop. */
 +        RewriteEngine &rwe = RewriteEngine::getInstance();
 +        int ret = rwe.processRuleSet(
-+            pList, pSession, pCtx, pCtx);
++            &pHandle->rules, pSession, pCtx, pCtx, effBase, effBaseLen);
 +
 +        if (ret == -3) {
-+            /* Internal rewrite — call postRewriteProcess */
-+            pReq->postRewriteProcess(
-+                rwe.getResultURI(),
-+                rwe.getResultURILen());
++            if (pReq->postRewriteProcess(
++                    rwe.getResultURI(),
++                    rwe.getResultURILen()) < 0)
++                return -1;
 +            return 1;
 +        }
 +        if (ret == SC_403 || ret == SC_410 || ret == SC_500) {
@@ -106,26 +177,22 @@
 +            g_lsiapi.end_resp(session);
 +            return httpCode;
 +        }
-+        /* Check if redirect was set on pReq */
 +        if (pReq->getContextState(REWRITE_REDIR)) {
 +            int sc = rwe.getStatusCode();
 +            if (sc < SC_301 || sc >= SC_400)
 +                sc = SC_302;
 +            int httpCode = HttpStatusCode::getInstance().indexToCode(sc);
 +            if (httpCode < 300 || httpCode >= 400) httpCode = 302;
-+
-+            /* OLS rewrite engine already set Location via setRewriteLocation.
-+             * Just set status code and end response to prevent 404 fallthrough. */
 +            g_lsiapi.set_status_code(session, httpCode);
 +            g_lsiapi.end_resp(session);
 +            return httpCode;
 +        }
-+        return 0;      /* No match */
++        return 0;
 +    };
 +
 +    pApi->free_rewrite_rules = [](void *handle) {
 +        if (handle)
-+            delete (RewriteRuleList *)handle;
++            delete (LiteHttpdRewriteHandle *)handle;
 +    };
 +
      g_lsiapi_ts = g_lsiapi;

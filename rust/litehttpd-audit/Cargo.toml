@@ -1,0 +1,11 @@
+[package]
+name = "litehttpd-audit"
+version = "2.6.1"
+edition = "2021"
+description = "Read-only .htaccess compatibility auditor for LiteHTTPD"
+
+[[bin]]
+name = "litehttpd-audit"
+path = "src/main.rs"
+
+[dependencies]

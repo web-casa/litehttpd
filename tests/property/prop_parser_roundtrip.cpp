@@ -27,8 +27,7 @@ extern "C" {
 /*  Inline generators for simple alphanumeric strings                  */
 /* ------------------------------------------------------------------ */
 
-static const std::string kAlphaChars =
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+static const std::string kAlphaChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 static const std::string kAlnumChars =
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 static const std::string kValueChars =
@@ -40,20 +39,15 @@ static const std::string kValueChars =
  */
 static rc::Gen<std::string> genAlphaIdent()
 {
-    return rc::gen::mapcat(
-        rc::gen::inRange(1, 12),
-        [](int len) {
-            return rc::gen::map(
-                rc::gen::pair(
-                    rc::gen::elementOf(kAlphaChars),
-                    rc::gen::container<std::vector<char>>(
-                        (std::size_t)(len - 1),
-                        rc::gen::elementOf(kAlnumChars))),
-                [](const std::pair<char, std::vector<char>> &p) {
-                    return std::string(1, p.first) +
-                           std::string(p.second.begin(), p.second.end());
-                });
-        });
+    return rc::gen::mapcat(rc::gen::inRange(1, 12), [](int len) {
+        return rc::gen::map(
+            rc::gen::pair(rc::gen::elementOf(kAlphaChars),
+                          rc::gen::container<std::vector<char>>((std::size_t)(len - 1),
+                                                                rc::gen::elementOf(kAlnumChars))),
+            [](const std::pair<char, std::vector<char>> &p) {
+                return std::string(1, p.first) + std::string(p.second.begin(), p.second.end());
+            });
+    });
 }
 
 /**
@@ -61,17 +55,12 @@ static rc::Gen<std::string> genAlphaIdent()
  */
 static rc::Gen<std::string> genSimpleValue()
 {
-    return rc::gen::mapcat(
-        rc::gen::inRange(1, 21),
-        [](int len) {
-            return rc::gen::map(
-                rc::gen::container<std::vector<char>>(
-                    (std::size_t)len,
-                    rc::gen::elementOf(kValueChars)),
-                [](const std::vector<char> &v) {
-                    return std::string(v.begin(), v.end());
-                });
-        });
+    return rc::gen::mapcat(rc::gen::inRange(1, 21), [](int len) {
+        return rc::gen::map(
+            rc::gen::container<std::vector<char>>((std::size_t)len,
+                                                  rc::gen::elementOf(kValueChars)),
+            [](const std::vector<char> &v) { return std::string(v.begin(), v.end()); });
+    });
 }
 
 /**
@@ -81,12 +70,8 @@ static rc::Gen<std::string> genHeaderName()
 {
     auto prefixes = std::vector<std::string>{"X", "Content", "Cache", "Accept"};
     return rc::gen::map(
-        rc::gen::pair(
-            rc::gen::elementOf(prefixes),
-            genAlphaIdent()),
-        [](const std::pair<std::string, std::string> &p) {
-            return p.first + "-" + p.second;
-        });
+        rc::gen::pair(rc::gen::elementOf(prefixes), genAlphaIdent()),
+        [](const std::pair<std::string, std::string> &p) { return p.first + "-" + p.second; });
 }
 
 /**
@@ -96,20 +81,16 @@ static rc::Gen<std::string> genCidrOrAll()
 {
     return rc::gen::oneOf(
         rc::gen::just(std::string("all")),
-        rc::gen::map(
-            rc::gen::tuple(
-                rc::gen::inRange(0, 256),
-                rc::gen::inRange(0, 256),
-                rc::gen::inRange(0, 256),
-                rc::gen::inRange(0, 256),
-                rc::gen::inRange(8, 33)),
-            [](const std::tuple<int,int,int,int,int> &t) {
-                return std::to_string(std::get<0>(t)) + "." +
-                       std::to_string(std::get<1>(t)) + "." +
-                       std::to_string(std::get<2>(t)) + "." +
-                       std::to_string(std::get<3>(t)) + "/" +
-                       std::to_string(std::get<4>(t));
-            }));
+        rc::gen::map(rc::gen::tuple(rc::gen::inRange(0, 256), rc::gen::inRange(0, 256),
+                                    rc::gen::inRange(0, 256), rc::gen::inRange(0, 256),
+                                    rc::gen::inRange(8, 33)),
+                     [](const std::tuple<int, int, int, int, int> &t) {
+                         return std::to_string(std::get<0>(t)) + "." +
+                                std::to_string(std::get<1>(t)) + "." +
+                                std::to_string(std::get<2>(t)) + "." +
+                                std::to_string(std::get<3>(t)) + "/" +
+                                std::to_string(std::get<4>(t));
+                     }));
 }
 
 /* ------------------------------------------------------------------ */
@@ -124,75 +105,54 @@ static rc::Gen<std::string> genDirectiveLine()
 {
     return rc::gen::oneOf(
         /* Header set <name> <value> */
-        rc::gen::map(
-            rc::gen::pair(genHeaderName(), genSimpleValue()),
-            [](const std::pair<std::string, std::string> &p) {
-                return "Header set " + p.first + " " + p.second;
-            }),
+        rc::gen::map(rc::gen::pair(genHeaderName(), genSimpleValue()),
+                     [](const std::pair<std::string, std::string> &p) {
+                         return "Header set " + p.first + " " + p.second;
+                     }),
         /* Header unset <name> */
-        rc::gen::map(genHeaderName(),
-            [](const std::string &n) {
-                return "Header unset " + n;
-            }),
+        rc::gen::map(genHeaderName(), [](const std::string &n) { return "Header unset " + n; }),
         /* Header append <name> <value> */
-        rc::gen::map(
-            rc::gen::pair(genHeaderName(), genSimpleValue()),
-            [](const std::pair<std::string, std::string> &p) {
-                return "Header append " + p.first + " " + p.second;
-            }),
+        rc::gen::map(rc::gen::pair(genHeaderName(), genSimpleValue()),
+                     [](const std::pair<std::string, std::string> &p) {
+                         return "Header append " + p.first + " " + p.second;
+                     }),
         /* Header merge <name> <value> */
-        rc::gen::map(
-            rc::gen::pair(genHeaderName(), genSimpleValue()),
-            [](const std::pair<std::string, std::string> &p) {
-                return "Header merge " + p.first + " " + p.second;
-            }),
+        rc::gen::map(rc::gen::pair(genHeaderName(), genSimpleValue()),
+                     [](const std::pair<std::string, std::string> &p) {
+                         return "Header merge " + p.first + " " + p.second;
+                     }),
         /* Header add <name> <value> */
-        rc::gen::map(
-            rc::gen::pair(genHeaderName(), genSimpleValue()),
-            [](const std::pair<std::string, std::string> &p) {
-                return "Header add " + p.first + " " + p.second;
-            }),
+        rc::gen::map(rc::gen::pair(genHeaderName(), genSimpleValue()),
+                     [](const std::pair<std::string, std::string> &p) {
+                         return "Header add " + p.first + " " + p.second;
+                     }),
         /* php_value <name> <value> */
-        rc::gen::map(
-            rc::gen::pair(genAlphaIdent(), genSimpleValue()),
-            [](const std::pair<std::string, std::string> &p) {
-                return "php_value " + p.first + " " + p.second;
-            }),
+        rc::gen::map(rc::gen::pair(genAlphaIdent(), genSimpleValue()),
+                     [](const std::pair<std::string, std::string> &p) {
+                         return "php_value " + p.first + " " + p.second;
+                     }),
         /* Order Allow,Deny / Deny,Allow */
-        rc::gen::map(
-            rc::gen::arbitrary<bool>(),
-            [](bool allowDeny) -> std::string {
-                return allowDeny ? "Order Allow,Deny" : "Order Deny,Allow";
-            }),
+        rc::gen::map(rc::gen::arbitrary<bool>(),
+                     [](bool allowDeny) -> std::string {
+                         return allowDeny ? "Order Allow,Deny" : "Order Deny,Allow";
+                     }),
         /* Allow from <cidr|all> */
-        rc::gen::map(genCidrOrAll(),
-            [](const std::string &v) {
-                return "Allow from " + v;
-            }),
+        rc::gen::map(genCidrOrAll(), [](const std::string &v) { return "Allow from " + v; }),
         /* Deny from <cidr|all> */
-        rc::gen::map(genCidrOrAll(),
-            [](const std::string &v) {
-                return "Deny from " + v;
-            }),
+        rc::gen::map(genCidrOrAll(), [](const std::string &v) { return "Deny from " + v; }),
         /* SetEnv <name> <value> */
-        rc::gen::map(
-            rc::gen::pair(genAlphaIdent(), genSimpleValue()),
-            [](const std::pair<std::string, std::string> &p) {
-                return "SetEnv " + p.first + " " + p.second;
-            }),
+        rc::gen::map(rc::gen::pair(genAlphaIdent(), genSimpleValue()),
+                     [](const std::pair<std::string, std::string> &p) {
+                         return "SetEnv " + p.first + " " + p.second;
+                     }),
         /* ExpiresActive On/Off */
         rc::gen::map(
             rc::gen::arbitrary<bool>(),
-            [](bool on) -> std::string {
-                return on ? "ExpiresActive On" : "ExpiresActive Off";
-            }),
+            [](bool on) -> std::string { return on ? "ExpiresActive On" : "ExpiresActive Off"; }),
         /* BruteForceProtection On/Off */
-        rc::gen::map(
-            rc::gen::arbitrary<bool>(),
-            [](bool on) -> std::string {
-                return on ? "BruteForceProtection On" : "BruteForceProtection Off";
-            })
-    );
+        rc::gen::map(rc::gen::arbitrary<bool>(), [](bool on) -> std::string {
+            return on ? "BruteForceProtection On" : "BruteForceProtection Off";
+        }));
 }
 
 /* ------------------------------------------------------------------ */
@@ -204,8 +164,7 @@ static rc::Gen<std::string> genDirectiveLine()
  * Checks type, name, value, and type-specific fields.
  * Returns true if equivalent, false otherwise.
  */
-static bool directives_equivalent(const htaccess_directive_t *a,
-                                  const htaccess_directive_t *b)
+static bool directives_equivalent(const htaccess_directive_t *a, const htaccess_directive_t *b)
 {
     while (a && b) {
         if (a->type != b->type)
@@ -243,12 +202,10 @@ static bool directives_equivalent(const htaccess_directive_t *a,
                 (b->data.files_match.pattern == nullptr))
                 return false;
             if (a->data.files_match.pattern && b->data.files_match.pattern &&
-                strcmp(a->data.files_match.pattern,
-                       b->data.files_match.pattern) != 0)
+                strcmp(a->data.files_match.pattern, b->data.files_match.pattern) != 0)
                 return false;
             /* Recursively compare children */
-            if (!directives_equivalent(a->data.files_match.children,
-                                       b->data.files_match.children))
+            if (!directives_equivalent(a->data.files_match.children, b->data.files_match.children))
                 return false;
             break;
         default:
@@ -279,8 +236,8 @@ RC_GTEST_PROP(ParserRoundTrip, ParsePrintParseProducesEquivalentDirectives, ())
 {
     /* Generate 1-10 random directive lines */
     auto numDirectives = *rc::gen::inRange(1, 11);
-    auto lines = *rc::gen::container<std::vector<std::string>>(
-        (std::size_t)numDirectives, genDirectiveLine());
+    auto lines = *rc::gen::container<std::vector<std::string>>((std::size_t)numDirectives,
+                                                               genDirectiveLine());
 
     /* Join into .htaccess content */
     std::string content;
@@ -289,8 +246,8 @@ RC_GTEST_PROP(ParserRoundTrip, ParsePrintParseProducesEquivalentDirectives, ())
     }
 
     /* Step 1: Parse the generated content */
-    htaccess_directive_t *parsed1 = htaccess_parse(
-        content.c_str(), content.size(), "roundtrip_test");
+    htaccess_directive_t *parsed1 =
+        htaccess_parse(content.c_str(), content.size(), "roundtrip_test");
 
     /* Must produce at least one directive */
     RC_ASSERT(parsed1 != nullptr);
@@ -300,8 +257,8 @@ RC_GTEST_PROP(ParserRoundTrip, ParsePrintParseProducesEquivalentDirectives, ())
     RC_ASSERT(printed != nullptr);
 
     /* Step 3: Re-parse the printed output */
-    htaccess_directive_t *parsed2 = htaccess_parse(
-        printed, strlen(printed), "roundtrip_test_reparse");
+    htaccess_directive_t *parsed2 =
+        htaccess_parse(printed, strlen(printed), "roundtrip_test_reparse");
     RC_ASSERT(parsed2 != nullptr);
 
     /* Step 4: Compare the two directive lists for equivalence */

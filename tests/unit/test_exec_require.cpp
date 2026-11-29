@@ -21,17 +21,20 @@ extern "C" {
 
 /* ---- Helpers ---- */
 
-static htaccess_directive_t *parse(const char *input) {
+static htaccess_directive_t *parse(const char *input)
+{
     return htaccess_parse(input, strlen(input), "test");
 }
 
 class RequireExecTest : public ::testing::Test {
-public:
-    void SetUp() override {
+  public:
+    void SetUp() override
+    {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
-protected:
+
+  protected:
     MockSession session_;
 };
 
@@ -104,15 +107,17 @@ TEST_F(RequireExecTest, NotIpMatchDenies)
     htaccess_directives_free(dirs);
 }
 
-/* Require not ip — non-matching CIDR grants */
-TEST_F(RequireExecTest, NotIpNoMatchGrants)
+/* Standalone Require not ip — Apache 2.4 negated directive returns NEUTRAL
+ * (never grants without an explicit positive grant such as Require all granted) */
+TEST_F(RequireExecTest, NotIpAloneCannotGrant)
 {
     const char *input = "Require not ip 10.0.0.0/8\n";
     auto *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
 
     int rc = exec_require(session_.handle(), dirs, "192.168.1.1", 0);
-    EXPECT_EQ(rc, LSI_OK);
+    EXPECT_EQ(rc, LSI_ERROR);
+    EXPECT_EQ(session_.get_status_code(), 403);
 
     htaccess_directives_free(dirs);
 }
@@ -120,11 +125,10 @@ TEST_F(RequireExecTest, NotIpNoMatchGrants)
 /* RequireAny — OR logic: one match grants */
 TEST_F(RequireExecTest, RequireAnyOrLogic)
 {
-    const char *input =
-        "<RequireAny>\n"
-        "Require ip 192.168.1.0/24\n"
-        "Require ip 10.0.0.0/8\n"
-        "</RequireAny>\n";
+    const char *input = "<RequireAny>\n"
+                        "Require ip 192.168.1.0/24\n"
+                        "Require ip 10.0.0.0/8\n"
+                        "</RequireAny>\n";
     auto *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
 
@@ -138,11 +142,10 @@ TEST_F(RequireExecTest, RequireAnyOrLogic)
 /* RequireAny — no match denies */
 TEST_F(RequireExecTest, RequireAnyNoMatchDenies)
 {
-    const char *input =
-        "<RequireAny>\n"
-        "Require ip 192.168.1.0/24\n"
-        "Require ip 10.0.0.0/8\n"
-        "</RequireAny>\n";
+    const char *input = "<RequireAny>\n"
+                        "Require ip 192.168.1.0/24\n"
+                        "Require ip 10.0.0.0/8\n"
+                        "</RequireAny>\n";
     auto *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
 
@@ -155,11 +158,10 @@ TEST_F(RequireExecTest, RequireAnyNoMatchDenies)
 /* RequireAll — AND logic: all must match */
 TEST_F(RequireExecTest, RequireAllAndLogic)
 {
-    const char *input =
-        "<RequireAll>\n"
-        "Require all granted\n"
-        "Require not ip 10.0.0.0/8\n"
-        "</RequireAll>\n";
+    const char *input = "<RequireAll>\n"
+                        "Require all granted\n"
+                        "Require not ip 10.0.0.0/8\n"
+                        "</RequireAll>\n";
     auto *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
 
@@ -173,11 +175,10 @@ TEST_F(RequireExecTest, RequireAllAndLogic)
 /* RequireAll — one fails denies */
 TEST_F(RequireExecTest, RequireAllOneFailDenies)
 {
-    const char *input =
-        "<RequireAll>\n"
-        "Require all granted\n"
-        "Require not ip 10.0.0.0/8\n"
-        "</RequireAll>\n";
+    const char *input = "<RequireAll>\n"
+                        "Require all granted\n"
+                        "Require not ip 10.0.0.0/8\n"
+                        "</RequireAll>\n";
     auto *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
 
@@ -191,10 +192,9 @@ TEST_F(RequireExecTest, RequireAllOneFailDenies)
 /* Require takes precedence over Order/Allow/Deny */
 TEST_F(RequireExecTest, RequirePrecedenceOverOrderAllowDeny)
 {
-    const char *input =
-        "Order Deny,Allow\n"
-        "Deny from all\n"
-        "Require all granted\n";
+    const char *input = "Order Deny,Allow\n"
+                        "Deny from all\n"
+                        "Require all granted\n";
     auto *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
 
@@ -380,10 +380,13 @@ TEST_F(RequireExecTest, RequireIpV6NoMatch)
     htaccess_directives_free(dirs);
 }
 
-/* Require not ip — IPv6 */
+/* Require not ip — IPv6 inside <RequireAll> with positive grant */
 TEST_F(RequireExecTest, RequireNotIpV6)
 {
-    const char *input = "Require not ip ::1/128\n";
+    const char *input = "<RequireAll>\n"
+                        "Require all granted\n"
+                        "Require not ip ::1/128\n"
+                        "</RequireAll>\n";
     auto *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
 
@@ -403,11 +406,10 @@ TEST_F(RequireExecTest, RequireNotIpV6)
 
 TEST_F(RequireExecTest, RequireAnyValidUserGrantsWhenAuthenticated)
 {
-    const char *input =
-        "<RequireAny>\n"
-        "Require ip 192.168.1.0/24\n"
-        "Require valid-user\n"
-        "</RequireAny>\n";
+    const char *input = "<RequireAny>\n"
+                        "Require ip 192.168.1.0/24\n"
+                        "Require valid-user\n"
+                        "</RequireAny>\n";
     auto *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
 
@@ -419,11 +421,10 @@ TEST_F(RequireExecTest, RequireAnyValidUserGrantsWhenAuthenticated)
 
 TEST_F(RequireExecTest, RequireAnyValidUserDefersWhenNotAuthenticated)
 {
-    const char *input =
-        "<RequireAny>\n"
-        "Require ip 192.168.1.0/24\n"
-        "Require valid-user\n"
-        "</RequireAny>\n";
+    const char *input = "<RequireAny>\n"
+                        "Require ip 192.168.1.0/24\n"
+                        "Require valid-user\n"
+                        "</RequireAny>\n";
     auto *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
 
@@ -435,11 +436,10 @@ TEST_F(RequireExecTest, RequireAnyValidUserDefersWhenNotAuthenticated)
 
 TEST_F(RequireExecTest, RequireAllValidUserGrantsWhenBothMet)
 {
-    const char *input =
-        "<RequireAll>\n"
-        "Require ip 10.0.0.0/8\n"
-        "Require valid-user\n"
-        "</RequireAll>\n";
+    const char *input = "<RequireAll>\n"
+                        "Require ip 10.0.0.0/8\n"
+                        "Require valid-user\n"
+                        "</RequireAll>\n";
     auto *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
 
@@ -451,11 +451,10 @@ TEST_F(RequireExecTest, RequireAllValidUserGrantsWhenBothMet)
 
 TEST_F(RequireExecTest, RequireAllValidUserDeniesWhenNotAuthenticated)
 {
-    const char *input =
-        "<RequireAll>\n"
-        "Require ip 10.0.0.0/8\n"
-        "Require valid-user\n"
-        "</RequireAll>\n";
+    const char *input = "<RequireAll>\n"
+                        "Require ip 10.0.0.0/8\n"
+                        "Require valid-user\n"
+                        "</RequireAll>\n";
     auto *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
 
@@ -469,11 +468,10 @@ TEST_F(RequireExecTest, RequireAllValidUserDeniesWhenNotAuthenticated)
 TEST_F(RequireExecTest, RequireAnyRejectsNonRequireChildren)
 {
     mock_lsiapi::reset_global_state();
-    const char *input =
-        "<RequireAny>\n"
-        "Require ip 10.0.0.0/8\n"
-        "Header set X-Bad value\n"
-        "</RequireAny>\n";
+    const char *input = "<RequireAny>\n"
+                        "Require ip 10.0.0.0/8\n"
+                        "Header set X-Bad value\n"
+                        "</RequireAny>\n";
     auto *dirs = parse(input);
     ASSERT_NE(dirs, nullptr);
 
@@ -482,8 +480,7 @@ TEST_F(RequireExecTest, RequireAnyRejectsNonRequireChildren)
     bool found_warn = false;
     const auto &logs = mock_lsiapi::get_log_records();
     for (const auto &rec : logs) {
-        if (rec.level == LSI_LOG_WARN &&
-            rec.message.find("non-Require") != std::string::npos) {
+        if (rec.level == LSI_LOG_WARN && rec.message.find("non-Require") != std::string::npos) {
             found_warn = true;
             break;
         }

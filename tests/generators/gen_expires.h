@@ -26,12 +26,8 @@ struct ExpiresUnit {
 };
 
 static const ExpiresUnit kExpiresUnits[] = {
-    {"second",  "seconds",  1L},
-    {"minute",  "minutes",  60L},
-    {"hour",    "hours",    3600L},
-    {"day",     "days",     86400L},
-    {"month",   "months",   2592000L},
-    {"year",    "years",    31536000L},
+    {"second", "seconds", 1L}, {"minute", "minutes", 60L},    {"hour", "hours", 3600L},
+    {"day", "days", 86400L},   {"month", "months", 2592000L}, {"year", "years", 31536000L},
 };
 static const int kNumExpiresUnits = 6;
 
@@ -46,9 +42,7 @@ using ExpiresResult = std::pair<std::string, long>;
 inline rc::Gen<ExpiresResult> expiresComponent()
 {
     return rc::gen::map(
-        rc::gen::pair(
-            rc::gen::inRange(1, 100),
-            rc::gen::inRange(0, kNumExpiresUnits)),
+        rc::gen::pair(rc::gen::inRange(1, 100), rc::gen::inRange(0, kNumExpiresUnits)),
         [](const std::pair<int, int> &p) -> ExpiresResult {
             int n = p.first;
             const auto &unit = kExpiresUnits[p.second];
@@ -65,23 +59,19 @@ inline rc::Gen<ExpiresResult> expiresComponent()
  */
 inline rc::Gen<ExpiresResult> expiresDuration()
 {
-    return rc::gen::mapcat(
-        rc::gen::inRange(1, 4),
-        [](int count) {
-            return rc::gen::map(
-                rc::gen::container<std::vector<ExpiresResult>>(
-                    (std::size_t)count,
-                    expiresComponent()),
-                [](const std::vector<ExpiresResult> &components) -> ExpiresResult {
-                    std::string result = "access plus";
-                    long total_secs = 0;
-                    for (const auto &c : components) {
-                        result += " " + c.first;
-                        total_secs += c.second;
-                    }
-                    return {result, total_secs};
-                });
-        });
+    return rc::gen::mapcat(rc::gen::inRange(1, 4), [](int count) {
+        return rc::gen::map(
+            rc::gen::container<std::vector<ExpiresResult>>((std::size_t)count, expiresComponent()),
+            [](const std::vector<ExpiresResult> &components) -> ExpiresResult {
+                std::string result = "access plus";
+                long total_secs = 0;
+                for (const auto &c : components) {
+                    result += " " + c.first;
+                    total_secs += c.second;
+                }
+                return {result, total_secs};
+            });
+    });
 }
 
 /**
@@ -89,9 +79,7 @@ inline rc::Gen<ExpiresResult> expiresDuration()
  */
 inline rc::Gen<std::string> expiresDurationString()
 {
-    return rc::gen::map(
-        expiresDuration(),
-        [](const ExpiresResult &r) { return r.first; });
+    return rc::gen::map(expiresDuration(), [](const ExpiresResult &r) { return r.first; });
 }
 
 } /* namespace gen */

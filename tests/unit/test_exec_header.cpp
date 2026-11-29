@@ -22,8 +22,7 @@ extern "C" {
 /*  Helper                                                             */
 /* ------------------------------------------------------------------ */
 
-static htaccess_directive_t *make_dir(directive_type_t type,
-                                      const char *name,
+static htaccess_directive_t *make_dir(directive_type_t type, const char *name,
                                       const char *value = nullptr)
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
@@ -37,7 +36,8 @@ static htaccess_directive_t *make_dir(directive_type_t type,
 
 static void free_dir(htaccess_directive_t *d)
 {
-    if (!d) return;
+    if (!d)
+        return;
     free(d->name);
     free(d->value);
     free(d);
@@ -48,7 +48,7 @@ static void free_dir(htaccess_directive_t *d)
 /* ------------------------------------------------------------------ */
 
 class ExecHeaderTest : public ::testing::Test {
-protected:
+  protected:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();
@@ -276,11 +276,9 @@ TEST_F(ExecHeaderTest, HeaderSetSpecialCharacters)
 
 TEST_F(ExecHeaderTest, HeaderAlwaysSetBasic)
 {
-    auto *dir = make_dir(DIR_HEADER_ALWAYS_SET, "Strict-Transport-Security",
-                         "max-age=31536000");
+    auto *dir = make_dir(DIR_HEADER_ALWAYS_SET, "Strict-Transport-Security", "max-age=31536000");
     EXPECT_EQ(exec_header(session_.handle(), dir), LSI_OK);
-    EXPECT_EQ(session_.get_response_header("Strict-Transport-Security"),
-              "max-age=31536000");
+    EXPECT_EQ(session_.get_response_header("Strict-Transport-Security"), "max-age=31536000");
     EXPECT_EQ(session_.count_response_headers("Strict-Transport-Security"), 1);
     free_dir(dir);
 }
@@ -299,8 +297,7 @@ TEST_F(ExecHeaderTest, HeaderAlwaysSetOnErrorResponse)
 {
     /* Simulate a 403 error response */
     session_.set_status_code(403);
-    auto *dir = make_dir(DIR_HEADER_ALWAYS_SET, "X-Content-Type-Options",
-                         "nosniff");
+    auto *dir = make_dir(DIR_HEADER_ALWAYS_SET, "X-Content-Type-Options", "nosniff");
     EXPECT_EQ(exec_header(session_.handle(), dir), LSI_OK);
     EXPECT_EQ(session_.get_response_header("X-Content-Type-Options"), "nosniff");
     free_dir(dir);
@@ -354,8 +351,7 @@ TEST_F(ExecHeaderTest, HeaderAlwaysAppendToExisting)
     session_.add_response_header("Cache-Control", "no-cache");
     auto *dir = make_dir(DIR_HEADER_ALWAYS_APPEND, "Cache-Control", "no-store");
     EXPECT_EQ(exec_header(session_.handle(), dir), LSI_OK);
-    EXPECT_EQ(session_.get_response_header("Cache-Control"),
-              "no-cache, no-store");
+    EXPECT_EQ(session_.get_response_header("Cache-Control"), "no-cache, no-store");
     free_dir(dir);
 }
 
@@ -377,8 +373,7 @@ TEST_F(ExecHeaderTest, HeaderAlwaysMergeNewValue)
     session_.add_response_header("Vary", "Accept");
     auto *dir = make_dir(DIR_HEADER_ALWAYS_MERGE, "Vary", "Accept-Encoding");
     EXPECT_EQ(exec_header(session_.handle(), dir), LSI_OK);
-    EXPECT_EQ(session_.get_response_header("Vary"),
-              "Accept, Accept-Encoding");
+    EXPECT_EQ(session_.get_response_header("Vary"), "Accept, Accept-Encoding");
     free_dir(dir);
 }
 
@@ -728,10 +723,8 @@ TEST_F(ExecHeaderTest, ParseHeaderEditWithEnvCondition)
 /*  Execution tests for edit/edit*                                     */
 /* ------------------------------------------------------------------ */
 
-static htaccess_directive_t *make_edit_dir(directive_type_t type,
-                                           const char *name,
-                                           const char *pattern,
-                                           const char *replacement)
+static htaccess_directive_t *make_edit_dir(directive_type_t type, const char *name,
+                                           const char *pattern, const char *replacement)
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = type;
@@ -995,8 +988,7 @@ TEST_F(ExecHeaderTest, RequestHeaderUnsetRejectsCRLFInName)
 
 TEST_F(ExecHeaderTest, HeaderEditRejectsCRLFInReplacement)
 {
-    const char *input =
-        "Header edit X-Val \"^(.*)$\" \"injected\\r\\nEvil: header\"\n";
+    const char *input = "Header edit X-Val \"^(.*)$\" \"injected\\r\\nEvil: header\"\n";
     htaccess_directive_t *dirs = htaccess_parse(input, strlen(input), "test");
     if (dirs && dirs->type == DIR_HEADER_EDIT) {
         session_.add_response_header("X-Val", "original");

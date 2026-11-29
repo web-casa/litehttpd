@@ -4,16 +4,24 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/litehttpd-firewalld
-Environment=LITEHTTPD_FW_SOCK=/var/run/litehttpd/firewall.sock
-# The socket is chgrp'd to this group (default: nobody) so the OLS worker
-# can connect while the daemon stays root for nftables. Override with
-# LITEHTTPD_FW_SOCK_GID=<numeric gid> if your worker uses another group.
-Environment=LITEHTTPD_FW_SOCK_GROUP=nobody
+ExecStart=/usr/local/lsws/bin/litehttpd-firewalld
+Environment=LITEHTTPD_FW_SOCK=/run/litehttpd-firewalld/firewall.sock
+# By default the daemon resolves the OLS worker group from "nogroup,nobody"
+# (covering both Debian/Ubuntu and RHEL/Rocky). Override below only if your
+# OLS worker uses a custom group or numeric GID:
+# Environment=LITEHTTPD_FW_SOCK_GROUP=www-data
+# Environment=LITEHTTPD_FW_SOCK_GID=33
 Environment=LITEHTTPD_FW_DB=/var/lib/litehttpd/firewall.db
 Restart=always
 RestartSec=5
-RuntimeDirectory=litehttpd
+RuntimeDirectory=litehttpd-firewalld
+RuntimeDirectoryMode=0750
+StateDirectory=litehttpd
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
 
 [Install]
 WantedBy=multi-user.target

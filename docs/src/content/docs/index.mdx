@@ -72,7 +72,7 @@ Stock OpenLiteSpeed ignores most `.htaccess` directives -- `Require all denied` 
 LiteHTTPD comes in two editions:
 
 - **LiteHTTPD-Thin** -- the `.so` module alone on stock OLS. Adds security headers, ACL, authentication, caching, conditionals, and redirects. Ideal for quick deployment.
-- **LiteHTTPD-Full** -- module + patched OLS. Adds full RewriteRule execution, `php_value`/`php_flag`, and engine-level `Options -Indexes`. Required for complete Apache migration.
+- **LiteHTTPD-Full** -- module + patched OLS 1.9.5. Adds OLS native `RewriteEngine`, per-request `php_value`/`php_flag`, `readApacheConf`, static `zstd 1.5.7`, and `libmodsecurity 3.0.17`. Required for complete Apache migration.
 
 <LinkCard title="Compare editions" href="/getting-started/editions/" description="See exactly which directives work in Thin vs Full, and how to choose." />
 
@@ -87,7 +87,7 @@ LiteHTTPD comes in two editions:
   </Card>
   <Card title="URL Rewriting" icon="random">
     RewriteEngine, RewriteCond, RewriteRule with [R=301,L,QSA,F,G] flags,
-    RewriteBase, RewriteOptions, RewriteMap.
+    RewriteBase, RewriteOptions (RewriteMap is restricted to OLS vhost config).
   </Card>
   <Card title="Response Headers" icon="list-format">
     Header set/unset/append/merge/add/edit, env=VAR conditionals,

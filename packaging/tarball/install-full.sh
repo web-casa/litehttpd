@@ -137,19 +137,28 @@ UNIT
     echo "systemd unit installed: systemctl enable --now lshttpd"
 fi
 
-# ── BotChallenge runtime dir (matches RPM %post + tmpfiles.d) ──
-# The module creates the 0600 HMAC secret inside on first use; it only
-# needs a writable directory owned by the OLS worker user.
+# ── BotChallenge runtime dir (Scheme A1: matches RPM %post + tmpfiles.d) ──
+# Root owns /run/litehttpd (0750 root:<worker_group>); OLS master init or
+# tools/rotate-botsecret.sh provisions the 0640 secret so workers are read-only.
 BCDIR=/run/litehttpd
-BCUSER=$(awk '$1=="user"{print $2; exit}' "$PREFIX/conf/httpd_config.conf" 2>/dev/null)
-BCGROUP=$(awk '$1=="group"{print $2; exit}' "$PREFIX/conf/httpd_config.conf" 2>/dev/null)
-BCUSER=${BCUSER:-nobody}
+BCGROUP=$(awk '$1=="group"{print $2; exit}' "$PREFIX/conf/httpd_config.conf" 2>/dev/null || true)
 BCGROUP=${BCGROUP:-nogroup}
-[ -d "$BCDIR" ] || install -d -m 0770 "$BCDIR"
-chown "$BCUSER:$BCGROUP" "$BCDIR" 2>/dev/null || chown "$BCUSER" "$BCDIR" 2>/dev/null || true
-if [ -d /run/systemd/system ] && [ -d /usr/lib/tmpfiles.d ] || [ -d /etc/tmpfiles.d ]; then
+if ! getent group "$BCGROUP" >/dev/null 2>&1; then
+    if getent group nobody >/dev/null 2>&1; then
+        BCGROUP=nobody
+    else
+        BCGROUP=root
+    fi
+fi
+if [ ! -L "$BCDIR" ]; then
+    install -d -m 0750 -o root -g "$BCGROUP" "$BCDIR"
+    chown root:"$BCGROUP" "$BCDIR" 2>/dev/null || true
+    chmod 0750 "$BCDIR" 2>/dev/null || true
+fi
+if [ -d /etc/tmpfiles.d ] || [ -d /run/systemd/system ]; then
+    mkdir -p /etc/tmpfiles.d 2>/dev/null || true
     cat > /etc/tmpfiles.d/litehttpd.conf <<TMPF 2>/dev/null || true
-d $BCDIR 0770 $BCUSER $BCGROUP -
+d $BCDIR 0750 root $BCGROUP -
 TMPF
 fi
 

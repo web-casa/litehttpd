@@ -4,7 +4,7 @@
 
 > **RPM 仓库**: [rpms.litehttpd.com](https://rpms.litehttpd.com/) · **文档**: [docs.litehttpd.com](https://docs.litehttpd.com/) · **源代码**: [GitHub](https://github.com/web-casa/litehttpd)
 
-为 OpenLiteSpeed 提供完整的 Apache .htaccess 兼容支持。83 种指令类型，100% WordPress 兼容，静态文件性能比 Apache 快 2.5 倍。
+为 OpenLiteSpeed 提供完整的 Apache .htaccess 兼容支持。**116 种指令类型**，原生 5 维人机防御 + 纯 `std` Rust ALTCHA v1 引擎，100% WordPress 兼容，静态文件性能比 Apache 快 2.5 倍。
 
 ## 快速安装
 
@@ -14,15 +14,16 @@ curl -s https://rpms.litehttpd.com/setup.sh | bash
 dnf install openlitespeed-litehttpd
 ```
 
-RPM 包含：打补丁的 OLS 二进制 + litehttpd 模块 + 自动配置。浏览安装包请访问 [rpms.litehttpd.com](https://rpms.litehttpd.com/)。
+RPM 包含：基于 OLS 1.9.5 的打补丁二进制（含静态链接 `zstd 1.5.7` 与 `libmodsecurity 3.0.17`）+ 静态链接 Rust `litehttpd-core` 的 `litehttpd_htaccess.so` + `litehttpd-confconv` + `litehttpd-firewalld` + `litehttpd-audit` + 自动配置。浏览安装包请访问 [rpms.litehttpd.com](https://rpms.litehttpd.com/)。
 
 ## 功能特性
 
-- **83 种 .htaccess 指令类型** — Header、Redirect、RewriteRule/RewriteCond、SetEnv、Expires、php_value/php_flag、Options、Require、AuthType Basic、DirectoryIndex、FilesMatch 等
+- **116 种 .htaccess 指令类型** — Header、Redirect、RewriteRule/RewriteCond（含 `[E=verifycaptcha]`）、SetEnv、Expires、php_value/php_flag、Options（含 `-Indexes` / `-FollowSymLinks`）、Require、加固版 AuthType Basic（bcrypt cost 上限 + 正向 HMAC 缓存）、DirectoryIndex、FilesMatch、ESI、5 维 BotChallenge + ALTCHA v1、RateLimit（`action=challenge|ban`）、LSCache、ModSecurity 桥接等
+- **原生 5 维人机防御与纯 `std` Rust ALTCHA v1** — `BotChallengeMode on-demand`、`RateLimit action=challenge|ban`、可选 `BotChallengeFailLimit`、`BotChallengeConnLimit`、`BruteForceAction challenge|challenge-drop`、`BotChallengePreset`、`BotChallengeEscalate firewall`、`BotChallengeDebugHeader`，以及零 CDN 的 SHA-256 `BotChallengeProvider altcha`
+- **Rust 运维与迁移工具链** — `litehttpd-firewalld status [--json]`（按来源分类的内核封禁观测）与 `litehttpd-audit [--json] [--strict]`（只读 `.htaccess` 兼容性审计器）
 - **If/ElseIf/Else** 条件块 + 完整 **ap_expr** 表达式引擎
-- **RewriteOptions** inherit/IgnoreInherit 和 **RewriteMap** txt/rnd/int
-- **IPv6 CIDR** 访问控制，支持 `Require ip` 前缀匹配
-- **WordPress 暴力破解防护**（9 种指令）
+- **RewriteOptions** inherit/IgnoreInherit（`RewriteMap` 出于安全防御在 `.htaccess` 模块引擎中禁用，请改用 OLS 原生 vhost 配置）
+- **IPv4/IPv6 CIDR** 访问控制，支持 `::ffff:` 映射解包与 `Require ip`/`Require not ip` 前缀匹配
 - **AllowOverride** 分类过滤（AuthConfig、FileInfo、Indexes、Limit、Options）
 - **readApacheConf**：OLS 二进制内嵌 Apache 配置解析器（类似 CyberPanel/LSWS）
 - **litehttpd-confconv**：Apache httpd.conf 到 OLS 配置转换器（65+ 指令）
@@ -33,8 +34,8 @@ RPM 包含：打补丁的 OLS 二进制 + litehttpd 模块 + 自动配置。浏�
 
 | | LiteHTTPD-Full | LiteHTTPD-Thin |
 |-|----------------|---------------|
-| **安装方式** | `dnf install openlitespeed-litehttpd` | 将 `.so` 复制到原版 OLS |
-| **指令数** | 83 个已解析类型 | 83 个已解析类型；不执行 RewriteRule，也不透传 php_value |
+| **安装方式** | `dnf install openlitespeed-litehttpd`（OLS 1.9.5） | 将 `.so` 复制到原版 OLS |
+| **指令数** | 116 个指令类型（含 OLS 原生 RewriteEngine、逐请求 `php_value`、`readApacheConf`） | 116 个指令类型（内置 PCRE2 引擎执行 `RewriteRule`，模块直接执行 `Options -Indexes`；`php_value` 降级） |
 | **适用场景** | 生产环境、完整 Apache 迁移 | 快速评估、Docker |
 
 ## 性能
@@ -52,18 +53,17 @@ WordPress 插件兼容性：**9/9 与 Apache 结果一致**（Wordfence、Yoast 
 
 ## 与 CyberPanel .htaccess 模块对比
 
-LiteHTTPD 支持 **83 种指令类型**，CyberPanel 约 29 种。CyberPanel 的所有功能均已覆盖，并提供更多能力，包括 RewriteRule 执行、If/ElseIf/Else 条件块、ap_expr 引擎、Require 指令、AuthType Basic、Options、AllowOverride 和 readApacheConf。
+LiteHTTPD 支持 **116 种指令类型**，CyberPanel 约 29 种。CyberPanel 的所有功能均已覆盖，并提供更多能力，包括 RewriteRule 执行、If/ElseIf/Else 条件块、ap_expr 引擎、Require 指令、AuthType Basic、Options、AllowOverride、ESI、BotChallenge、RateLimit、ModSecurity 桥接和 readApacheConf。
 
 ## OLS 补丁
 
-4 个补丁扩展 OLS 以实现完整功能：
+3 个补丁扩展 OpenLiteSpeed 1.9.5 以实现完整功能（`Options -Indexes` 返回 403 已由 `litehttpd_htaccess.so` 在模块侧直接执行，无论原版还是补丁版 OLS 均生效）：
 
 | 补丁 | 功能 |
 |------|------|
-| 0001 | PHPConfig LSIAPI（php_value/php_flag 传递给 lsphp） |
-| 0002 | RewriteRule 引擎（parse/exec/free） |
-| 0003 | 内嵌 Apache 配置解析器（readApacheConf） |
-| 0004 | Options -Indexes 返回 403 |
+| 0001 | 逐请求 PHPConfig LSIAPI（`php_value`/`php_flag` 传递给 lsphp）、`set_req_header` 与版本化 ABI 握手 |
+| 0002 | RewriteRule 引擎（parse/exec/free 与 `RewriteBase` 覆盖） |
+| 0003 | 内嵌 Apache 配置解析器（`readApacheConf`） |
 
 ## 从源码构建
 

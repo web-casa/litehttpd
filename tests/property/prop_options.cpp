@@ -58,8 +58,8 @@ inline rc::Gen<std::tuple<int, int, int, int>> optionsFlagCombo()
 /* ------------------------------------------------------------------ */
 
 /** Create an Options directive from tri-state flag values. */
-static htaccess_directive_t *make_options(int indexes, int follow_symlinks,
-                                          int multiviews, int exec_cgi)
+static htaccess_directive_t *make_options(int indexes, int follow_symlinks, int multiviews,
+                                          int exec_cgi)
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_OPTIONS;
@@ -76,7 +76,8 @@ static htaccess_directive_t *make_options(int indexes, int follow_symlinks,
 
 static void free_dir(htaccess_directive_t *d)
 {
-    if (!d) return;
+    if (!d)
+        return;
     free(d->name);
     free(d->value);
     free(d);
@@ -86,18 +87,25 @@ static void free_dir(htaccess_directive_t *d)
  * Build an Options directive text string from tri-state flags.
  * Returns empty string if all flags are 0 (unchanged).
  */
-static std::string buildOptionsText(int indexes, int follow_symlinks,
-                                    int multiviews, int exec_cgi)
+static std::string buildOptionsText(int indexes, int follow_symlinks, int multiviews, int exec_cgi)
 {
     std::string flags;
-    if (indexes == 1)          flags += " +Indexes";
-    else if (indexes == -1)    flags += " -Indexes";
-    if (follow_symlinks == 1)  flags += " +FollowSymLinks";
-    else if (follow_symlinks == -1) flags += " -FollowSymLinks";
-    if (multiviews == 1)       flags += " +MultiViews";
-    else if (multiviews == -1) flags += " -MultiViews";
-    if (exec_cgi == 1)         flags += " +ExecCGI";
-    else if (exec_cgi == -1)   flags += " -ExecCGI";
+    if (indexes == 1)
+        flags += " +Indexes";
+    else if (indexes == -1)
+        flags += " -Indexes";
+    if (follow_symlinks == 1)
+        flags += " +FollowSymLinks";
+    else if (follow_symlinks == -1)
+        flags += " -FollowSymLinks";
+    if (multiviews == 1)
+        flags += " +MultiViews";
+    else if (multiviews == -1)
+        flags += " -MultiViews";
+    if (exec_cgi == 1)
+        flags += " +ExecCGI";
+    else if (exec_cgi == -1)
+        flags += " -ExecCGI";
 
     if (flags.empty())
         return "";
@@ -112,8 +120,10 @@ static std::string buildOptionsText(int indexes, int follow_symlinks,
  */
 static int expectedDirOption(int tri_state)
 {
-    if (tri_state > 0)  return 1;
-    if (tri_state < 0)  return 0;
+    if (tri_state > 0)
+        return 1;
+    if (tri_state < 0)
+        return 0;
     return -1; /* unchanged → not set in mock */
 }
 
@@ -122,14 +132,14 @@ static int expectedDirOption(int tri_state)
 /* ------------------------------------------------------------------ */
 
 class OptionsPropertyFixture : public ::testing::Test {
-public:
+  public:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
 
-protected:
+  protected:
     MockSession session_;
 };
 
@@ -143,12 +153,9 @@ protected:
 /*  **Validates: Requirements 4.1, 4.2, 4.3, 4.4**                    */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(OptionsPropertyFixture,
-                      FlagCombinationMatchesLSIAPI,
-                      ())
+RC_GTEST_FIXTURE_PROP(OptionsPropertyFixture, FlagCombinationMatchesLSIAPI, ())
 {
-    auto [indexes, follow_symlinks, multiviews, exec_cgi] =
-        *gen::optionsFlagCombo();
+    auto [indexes, follow_symlinks, multiviews, exec_cgi] = *gen::optionsFlagCombo();
 
     auto *dir = make_options(indexes, follow_symlinks, multiviews, exec_cgi);
 
@@ -172,19 +179,14 @@ RC_GTEST_FIXTURE_PROP(OptionsPropertyFixture,
 /*  **Validates: Requirements 4.1, 4.2, 4.3, 4.4**                    */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(OptionsPropertyFixture,
-                      ParsedFlagCombinationMatchesLSIAPI,
-                      ())
+RC_GTEST_FIXTURE_PROP(OptionsPropertyFixture, ParsedFlagCombinationMatchesLSIAPI, ())
 {
-    auto [indexes, follow_symlinks, multiviews, exec_cgi] =
-        *gen::optionsFlagCombo();
+    auto [indexes, follow_symlinks, multiviews, exec_cgi] = *gen::optionsFlagCombo();
 
     /* Skip all-zero combos since they produce no Options directive text */
-    RC_PRE(indexes != 0 || follow_symlinks != 0 ||
-           multiviews != 0 || exec_cgi != 0);
+    RC_PRE(indexes != 0 || follow_symlinks != 0 || multiviews != 0 || exec_cgi != 0);
 
-    std::string text = buildOptionsText(indexes, follow_symlinks,
-                                        multiviews, exec_cgi);
+    std::string text = buildOptionsText(indexes, follow_symlinks, multiviews, exec_cgi);
     RC_ASSERT(!text.empty());
 
     htaccess_directive_t *dirs = htaccess_parse(text.c_str(), text.size(), "test");
@@ -218,18 +220,13 @@ RC_GTEST_FIXTURE_PROP(OptionsPropertyFixture,
 /*  **Validates: Requirements 4.1, 4.2, 4.3, 4.4**                    */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(OptionsPropertyFixture,
-                      RoundTripPreservesFlags,
-                      ())
+RC_GTEST_FIXTURE_PROP(OptionsPropertyFixture, RoundTripPreservesFlags, ())
 {
-    auto [indexes, follow_symlinks, multiviews, exec_cgi] =
-        *gen::optionsFlagCombo();
+    auto [indexes, follow_symlinks, multiviews, exec_cgi] = *gen::optionsFlagCombo();
 
-    RC_PRE(indexes != 0 || follow_symlinks != 0 ||
-           multiviews != 0 || exec_cgi != 0);
+    RC_PRE(indexes != 0 || follow_symlinks != 0 || multiviews != 0 || exec_cgi != 0);
 
-    std::string text = buildOptionsText(indexes, follow_symlinks,
-                                        multiviews, exec_cgi);
+    std::string text = buildOptionsText(indexes, follow_symlinks, multiviews, exec_cgi);
 
     /* First parse */
     htaccess_directive_t *d1 = htaccess_parse(text.c_str(), text.size(), "test");

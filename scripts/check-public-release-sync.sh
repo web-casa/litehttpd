@@ -66,11 +66,27 @@ trap 'rm -rf "$tmpdir"' EXIT
 mkdir -p "$tmpdir/private" "$tmpdir/before" "$tmpdir/after"
 git archive --format=tar "$REF_SHA" | tar xf - -C "$tmpdir/private"
 
-[ -d "$tmpdir/private/public-repo/litehttpd" ] || fail "public-repo/litehttpd missing at $REF_SHA"
+if [ ! -d "$tmpdir/private/public-repo/litehttpd" ]; then
+    if [ "$STRICT" = "1" ]; then
+        fail "public-repo/litehttpd missing at $REF_SHA"
+    fi
+    if [ -n "$MANIFEST_DIR" ]; then
+        mkdir -p "$MANIFEST_DIR"
+        : >"$MANIFEST_DIR/public-sync.patch"
+        {
+            printf 'release_ref=%q\n' "$REF"
+            printf 'release_sha=%s\n' "$REF_SHA"
+            printf 'sync_needed=0\n'
+            printf 'changed_paths=0\n'
+        } >"$MANIFEST_DIR/summary.env"
+    fi
+    printf 'INFO: public-repo/litehttpd absent at %s (public mirror checkout); skipping mirror delta check.\n' "$REF_SHA"
+    exit 0
+fi
 cp -a "$tmpdir/private/public-repo/litehttpd/." "$tmpdir/before/"
 cp -a "$tmpdir/private/public-repo/litehttpd/." "$tmpdir/after/"
 
-managed_dirs="src include tools tests docs patches"
+managed_dirs="src include tools tests docs patches rust firewalld packaging scripts .github"
 for managed_dir in $managed_dirs; do
     rm -rf "$tmpdir/after/$managed_dir"
     if [ -d "$tmpdir/private/$managed_dir" ]; then
@@ -78,21 +94,22 @@ for managed_dir in $managed_dirs; do
     fi
 done
 
-for file in CMakeLists.txt CHANGELOG.md LICENSE; do
+for file in CMakeLists.txt CHANGELOG.md LICENSE README.md README_CN.md AGENTS.md; do
     if [ -e "$tmpdir/private/$file" ]; then
         cp -a "$tmpdir/private/$file" "$tmpdir/after/"
     fi
 done
 
-rm -f "$tmpdir/after/docs/rpm-build-lessons.md"
+rm -f "$tmpdir/after/docs/rpm-build-lessons.md" "$tmpdir/after/.env"
 find "$tmpdir/after" -name .git -prune -o -type d \
     \( -name node_modules -o -name dist -o -name out -o -name build \
-       -o -name __pycache__ -o -name _deps -o -name CMakeFiles \) \
+       -o -name 'build-*' -o -name target -o -name __pycache__ \
+       -o -name _deps -o -name CMakeFiles \) \
     -exec rm -rf {} +
 find "$tmpdir/after" -name .git -prune -o -type f \
     \( -name '*.so' -o -name '*.o' -o -name '*.a' -o -name '*.dylib' \
        -o -name '*.gcda' -o -name '*.gcno' -o -name '*.gcov' -o -name '*.pyc' \
-       -o -name '*.rpm' -o -name '*.deb' -o -name '*.tar.*' \) \
+       -o -name '*.rpm' -o -name '*.deb' -o -name '*.tar.*' -o -name '.env' \) \
     -exec rm -f {} +
 
 diff_status=0

@@ -96,11 +96,13 @@ LiteHTTPD（完整版）是默认且推荐的版本。它包含打补丁的 OLS 
 
 2. 克隆 OLS，应用补丁并构建：
    ```bash
-   git clone --branch v1.8.5 https://github.com/litespeedtech/openlitespeed.git
+   git clone --branch v1.9.5 https://github.com/litespeedtech/openlitespeed.git
    cd openlitespeed
+   cp /path/to/litehttpd/tools/apacheconf_parser.{c,h} \
+      /path/to/litehttpd/tools/ols_config_writer.{c,h} src/main/
    patch -p1 < /path/to/patches/0001-lsiapi-phpconfig.patch
    patch -p1 < /path/to/patches/0002-lsiapi-rewrite.patch
-   # 应用补丁 0003、0004
+   patch -p1 < /path/to/patches/0003-readapacheconf.patch
    bash build.sh
    ```
 

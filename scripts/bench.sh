@@ -8,6 +8,7 @@ CONCURRENCY=${2:-50}
 URL=${BENCH_URL:-"http://127.0.0.1:8088/"}
 
 command -v wrk >/dev/null || { echo "wrk not installed"; exit 1; }
+command -v bc >/dev/null || { echo "bc not installed"; exit 1; }
 
 echo "=== litehttpd benchmark ==="
 echo "URL: $URL"
@@ -26,8 +27,12 @@ for i in 1 2 3 4 5; do
 done
 
 # Median
-SORTED=($(printf '%s\n' "${RESULTS[@]}" | sort -n))
-MEDIAN=${SORTED[2]}
+mapfile -t SORTED < <(printf '%s\n' "${RESULTS[@]}" | grep -E '^[0-9]+(\.[0-9]+)?$' | sort -n)
+if [ "${#SORTED[@]}" -lt 3 ]; then
+    echo "FAIL: insufficient valid benchmark runs (${#SORTED[@]})" >&2
+    exit 1
+fi
+MEDIAN=${SORTED[$(( ${#SORTED[@]} / 2 ))]}
 echo ""
 echo "=== Median: $MEDIAN req/s ==="
 
@@ -35,9 +40,13 @@ echo "=== Median: $MEDIAN req/s ==="
 BASELINE_FILE="scripts/.bench-baseline"
 if [ -f "$BASELINE_FILE" ]; then
     BASELINE=$(cat "$BASELINE_FILE")
+    if ! [[ "$BASELINE" =~ ^[0-9]+(\.[0-9]+)?$ ]] || (( $(echo "$BASELINE <= 0" | bc -l) )); then
+        echo "FAIL: invalid baseline value: $BASELINE" >&2
+        exit 1
+    fi
     PERC=$(echo "scale=1; $MEDIAN * 100 / $BASELINE" | bc)
     echo "Baseline: $BASELINE req/s"
-    echo "Change: ${PERC}%"
+    echo "Ratio: ${PERC}% of baseline"
     # Fail if >5% regression
     if (( $(echo "$PERC < 95" | bc -l) )); then
         echo "FAIL: performance regression > 5%"

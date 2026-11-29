@@ -17,8 +17,7 @@ extern "C" {
  * @return 1 when an index file is found, 0 when no index file matches,
  *         LSI_ERROR on error.
  */
-int exec_directory_index(lsi_session_t *session,
-                         const htaccess_directive_t *dir,
+int exec_directory_index(lsi_session_t *session, const htaccess_directive_t *dir,
                          const char *target_dir);
 
 #ifdef __cplusplus

@@ -13,6 +13,8 @@
 #include "ls.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -129,6 +131,47 @@ static char *rest_of_line_raw(const char **pp)
     return s;
 }
 
+/**
+ * Get the rest of the line (trimmed) as an ap_expr expression string.
+ * Unlike rest_of_line(), only strips an outer "..." pair if the opening quote
+ * closes at the VERY END of the expression (no unescaped '"' in between).
+ * This preserves expressions like `"%{REQUEST_URI}" == "/admin"` intact while
+ * still unwrapping `"%{REQUEST_URI} =~ /admin/"`.
+ */
+static char *rest_of_line_expr(const char **pp)
+{
+    const char *p = skip_ws(*pp);
+    if (!*p)
+        return NULL;
+    size_t len = strlen(p);
+    len = trimmed_len(p, len);
+    if (len == 0)
+        return NULL;
+
+    if (*p == '"' && len >= 2 && p[len - 1] == '"') {
+        int inner_quote = 0;
+        for (size_t i = 1; i + 1 < len; i++) {
+            if (p[i] == '\\' && i + 2 < len) {
+                i++;
+                continue;
+            }
+            if (p[i] == '"') {
+                inner_quote = 1;
+                break;
+            }
+        }
+        if (!inner_quote) {
+            char *s = strndup(p + 1, len - 2);
+            *pp = p + len;
+            return s;
+        }
+    }
+
+    char *s = strndup(p, len);
+    *pp = p + len;
+    return s;
+}
+
 /** Allocate a zeroed directive node. */
 static htaccess_directive_t *alloc_directive(directive_type_t type, int line)
 {
@@ -140,17 +183,21 @@ static htaccess_directive_t *alloc_directive(directive_type_t type, int line)
     return d;
 }
 
-/** Append directive to tail of list. */
-static void append_directive(htaccess_directive_t **head,
-                             htaccess_directive_t **tail,
+/** Append directive (or linked list of directives) to tail of list. */
+static void append_directive(htaccess_directive_t **head, htaccess_directive_t **tail,
                              htaccess_directive_t *node)
 {
+    if (!node)
+        return;
+    htaccess_directive_t *last = node;
+    while (last->next)
+        last = last->next;
     if (!*head) {
         *head = node;
-        *tail = node;
+        *tail = last;
     } else {
         (*tail)->next = node;
-        *tail = node;
+        *tail = last;
     }
 }
 
@@ -287,9 +334,16 @@ static htaccess_directive_t *parse_header(const char *args, int line)
     if (is_edit) {
         /* edit/edit*: need pattern and replacement tokens */
         edit_pattern = next_token(&p);
-        if (!edit_pattern) { free(name); return NULL; }
+        if (!edit_pattern) {
+            free(name);
+            return NULL;
+        }
         value = next_token(&p);
-        if (!value) { free(name); free(edit_pattern); return NULL; }
+        if (!value) {
+            free(name);
+            free(edit_pattern);
+            return NULL;
+        }
         /* Check remaining for env= condition */
         const char *remaining = skip_ws(p);
         if (remaining && strncasecmp(remaining, "env=", 4) == 0) {
@@ -405,7 +459,11 @@ static htaccess_directive_t *parse_php_value(const char *args, int line)
         return NULL;
     }
     htaccess_directive_t *d = alloc_directive(DIR_PHP_VALUE, line);
-    if (!d) { free(name); free(value); return NULL; }
+    if (!d) {
+        free(name);
+        free(value);
+        return NULL;
+    }
     d->name = name;
     d->value = value;
     return d;
@@ -431,7 +489,11 @@ static htaccess_directive_t *parse_php_flag(const char *args, int line)
         return NULL;
     }
     htaccess_directive_t *d = alloc_directive(DIR_PHP_FLAG, line);
-    if (!d) { free(name); free(value); return NULL; }
+    if (!d) {
+        free(name);
+        free(value);
+        return NULL;
+    }
     d->name = name;
     d->value = value;
     return d;
@@ -452,7 +514,11 @@ static htaccess_directive_t *parse_php_admin_value(const char *args, int line)
         return NULL;
     }
     htaccess_directive_t *d = alloc_directive(DIR_PHP_ADMIN_VALUE, line);
-    if (!d) { free(name); free(value); return NULL; }
+    if (!d) {
+        free(name);
+        free(value);
+        return NULL;
+    }
     d->name = name;
     d->value = value;
     return d;
@@ -478,7 +544,11 @@ static htaccess_directive_t *parse_php_admin_flag(const char *args, int line)
         return NULL;
     }
     htaccess_directive_t *d = alloc_directive(DIR_PHP_ADMIN_FLAG, line);
-    if (!d) { free(name); free(value); return NULL; }
+    if (!d) {
+        free(name);
+        free(value);
+        return NULL;
+    }
     d->name = name;
     d->value = value;
     return d;
@@ -508,7 +578,8 @@ static htaccess_directive_t *parse_order(const char *args, int line)
 }
 
 /**
- * Parse: Allow from <cidr|all>
+ * Parse: Allow from <cidr|all> [<cidr|all> ...]
+ * Emits one DIR_ALLOW_FROM node per host/CIDR token (Apache multi-host syntax).
  */
 static htaccess_directive_t *parse_allow_from(const char *args, int line)
 {
@@ -517,18 +588,26 @@ static htaccess_directive_t *parse_allow_from(const char *args, int line)
     if (!after)
         return NULL;
     p = skip_ws(after);
-    char *value = next_token(&p);
-    if (!value)
-        return NULL;
 
-    htaccess_directive_t *d = alloc_directive(DIR_ALLOW_FROM, line);
-    if (!d) { free(value); return NULL; }
-    d->value = value;
-    return d;
+    htaccess_directive_t *list_head = NULL;
+    htaccess_directive_t *list_tail = NULL;
+    char *value;
+    while ((value = next_token(&p)) != NULL) {
+        htaccess_directive_t *d = alloc_directive(DIR_ALLOW_FROM, line);
+        if (!d) {
+            free(value);
+            htaccess_directives_free(list_head);
+            return NULL;
+        }
+        d->value = value;
+        append_directive(&list_head, &list_tail, d);
+    }
+    return list_head;
 }
 
 /**
- * Parse: Deny from <cidr|all>
+ * Parse: Deny from <cidr|all> [<cidr|all> ...]
+ * Emits one DIR_DENY_FROM node per host/CIDR token (Apache multi-host syntax).
  */
 static htaccess_directive_t *parse_deny_from(const char *args, int line)
 {
@@ -537,14 +616,21 @@ static htaccess_directive_t *parse_deny_from(const char *args, int line)
     if (!after)
         return NULL;
     p = skip_ws(after);
-    char *value = next_token(&p);
-    if (!value)
-        return NULL;
 
-    htaccess_directive_t *d = alloc_directive(DIR_DENY_FROM, line);
-    if (!d) { free(value); return NULL; }
-    d->value = value;
-    return d;
+    htaccess_directive_t *list_head = NULL;
+    htaccess_directive_t *list_tail = NULL;
+    char *value;
+    while ((value = next_token(&p)) != NULL) {
+        htaccess_directive_t *d = alloc_directive(DIR_DENY_FROM, line);
+        if (!d) {
+            free(value);
+            htaccess_directives_free(list_head);
+            return NULL;
+        }
+        d->value = value;
+        append_directive(&list_head, &list_tail, d);
+    }
+    return list_head;
 }
 
 /**
@@ -553,10 +639,14 @@ static htaccess_directive_t *parse_deny_from(const char *args, int line)
  */
 static int resolve_redirect_keyword(const char *token)
 {
-    if (strcasecmp(token, "permanent") == 0) return 301;
-    if (strcasecmp(token, "temp") == 0)      return 302;
-    if (strcasecmp(token, "seeother") == 0)  return 303;
-    if (strcasecmp(token, "gone") == 0)       return 410;
+    if (strcasecmp(token, "permanent") == 0)
+        return 301;
+    if (strcasecmp(token, "temp") == 0)
+        return 302;
+    if (strcasecmp(token, "seeother") == 0)
+        return 303;
+    if (strcasecmp(token, "gone") == 0)
+        return 410;
     return 0;
 }
 
@@ -586,15 +676,13 @@ static htaccess_directive_t *parse_redirect(const char *args, int line)
             free(tok1);
             return NULL;
         }
-        if (status_code == 410) {
-            url = rest_of_line(&p); /* optional for gone */
-        } else {
-            url = rest_of_line(&p);
-            if (!url) {
-                free(tok1);
-                free(path);
-                return NULL;
-            }
+        url = rest_of_line(&p);
+        /* Only 3xx status codes require a target URL (Apache semantics:
+         * 403/404/410/etc. may omit the target URL). */
+        if (!url && status_code >= 300 && status_code < 400) {
+            free(tok1);
+            free(path);
+            return NULL;
         }
         free(tok1);
     } else {
@@ -606,14 +694,10 @@ static htaccess_directive_t *parse_redirect(const char *args, int line)
             path = next_token(&p);
             if (!path)
                 return NULL;
-            if (kw_code == 410) {
-                url = rest_of_line(&p); /* optional for gone */
-            } else {
-                url = rest_of_line(&p);
-                if (!url) {
-                    free(path);
-                    return NULL;
-                }
+            url = rest_of_line(&p);
+            if (!url && status_code >= 300 && status_code < 400) {
+                free(path);
+                return NULL;
             }
         } else {
             /* First token is the path */
@@ -627,7 +711,11 @@ static htaccess_directive_t *parse_redirect(const char *args, int line)
     }
 
     htaccess_directive_t *d = alloc_directive(DIR_REDIRECT, line);
-    if (!d) { free(path); free(url); return NULL; }
+    if (!d) {
+        free(path);
+        free(url);
+        return NULL;
+    }
     d->name = path;
     d->value = url;
     d->data.redirect.status_code = status_code;
@@ -638,7 +726,7 @@ static htaccess_directive_t *parse_redirect(const char *args, int line)
 /**
  * Parse: RedirectMatch [status|keyword] <pattern> [<url>]
  * Keywords: permanent(301), temp(302), seeother(303), gone(410)
- * "gone" does not require a target URL.
+ * Non-3xx status codes (403/404/410/etc.) do not require a target URL.
  */
 static htaccess_directive_t *parse_redirect_match(const char *args, int line)
 {
@@ -660,15 +748,11 @@ static htaccess_directive_t *parse_redirect_match(const char *args, int line)
             free(tok1);
             return NULL;
         }
-        if (status_code == 410) {
-            url = rest_of_line(&p); /* optional for gone */
-        } else {
-            url = rest_of_line(&p);
-            if (!url) {
-                free(tok1);
-                free(pattern);
-                return NULL;
-            }
+        url = rest_of_line(&p);
+        if (!url && status_code >= 300 && status_code < 400) {
+            free(tok1);
+            free(pattern);
+            return NULL;
         }
         free(tok1);
     } else {
@@ -679,14 +763,10 @@ static htaccess_directive_t *parse_redirect_match(const char *args, int line)
             pattern = next_token(&p);
             if (!pattern)
                 return NULL;
-            if (kw_code == 410) {
-                url = rest_of_line(&p); /* optional for gone */
-            } else {
-                url = rest_of_line(&p);
-                if (!url) {
-                    free(pattern);
-                    return NULL;
-                }
+            url = rest_of_line(&p);
+            if (!url && status_code >= 300 && status_code < 400) {
+                free(pattern);
+                return NULL;
             }
         } else {
             pattern = tok1;
@@ -699,7 +779,11 @@ static htaccess_directive_t *parse_redirect_match(const char *args, int line)
     }
 
     htaccess_directive_t *d = alloc_directive(DIR_REDIRECT_MATCH, line);
-    if (!d) { free(pattern); free(url); return NULL; }
+    if (!d) {
+        free(pattern);
+        free(url);
+        return NULL;
+    }
     d->value = url;
     d->data.redirect.status_code = status_code;
     d->data.redirect.pattern = pattern;
@@ -728,16 +812,21 @@ static htaccess_directive_t *parse_error_document(const char *args, int line)
     if (!value)
         return NULL;
 
-    /* Security: block absolute URLs for 401 error pages.
+    /* Security: block external/protocol-relative URLs for 401/407 auth error pages.
      * Prevents external auth redirect hijacking (Apache behavior). */
-    if (code == 401 && value[0] != '"' &&
-        (strncmp(value, "http://", 7) == 0 || strncmp(value, "https://", 8) == 0)) {
+    if ((code == 401 || code == 407) && value[0] != '"' &&
+        (strncasecmp(value, "http://", 7) == 0 || strncasecmp(value, "https://", 8) == 0 ||
+         (value[0] == '/' && (value[1] == '/' || value[1] == '\\')) ||
+         (value[0] == '\\' && value[1] == '\\'))) {
         free(value);
         return NULL;
     }
 
     htaccess_directive_t *d = alloc_directive(DIR_ERROR_DOCUMENT, line);
-    if (!d) { free(value); return NULL; }
+    if (!d) {
+        free(value);
+        return NULL;
+    }
     d->value = value;
     d->data.error_doc.error_code = (int)code;
 
@@ -767,7 +856,6 @@ static htaccess_directive_t *parse_fallback_resource(const char *args, int line)
     d->value = value;
     return d;
 }
-
 
 /**
  * Parse: CacheEnable public|private
@@ -890,8 +978,7 @@ static htaccess_directive_t *parse_sec_rule_engine(const char *args, int line)
     for (char *q = val; *q; q++)
         *q = (char)tolower((unsigned char)*q);
 
-    if (strcmp(val, "on") != 0 && strcmp(val, "off") != 0 &&
-        strcmp(val, "detectiononly") != 0) {
+    if (strcmp(val, "on") != 0 && strcmp(val, "off") != 0 && strcmp(val, "detectiononly") != 0) {
         free(val);
         return NULL;
     }
@@ -950,7 +1037,10 @@ static htaccess_directive_t *parse_bot_challenge(const char *args, int line)
         return NULL;
     }
     htaccess_directive_t *d = alloc_directive(DIR_BOT_CHALLENGE, line);
-    if (!d) { free(val); return NULL; }
+    if (!d) {
+        free(val);
+        return NULL;
+    }
     d->value = val;
     return d;
 }
@@ -958,21 +1048,31 @@ static htaccess_directive_t *parse_bot_challenge(const char *args, int line)
 /**
  * Parse: BotChallengeTTL N / BotChallengeDifficulty N — plain ints.
  */
-static htaccess_directive_t *parse_bot_challenge_int(directive_type_t t,
-                                                     const char *args,
-                                                     int line)
+static htaccess_directive_t *parse_bot_challenge_int(directive_type_t t, const char *args, int line)
 {
     const char *p = skip_ws(args);
     char *val = next_token(&p);
-    if (!val)
+    if (!val || !val[0]) {
+        free(val);
         return NULL;
+    }
     for (const char *q = val; *q; q++)
         if (!isdigit((unsigned char)*q)) {
             free(val);
             return NULL;
         }
+    errno = 0;
+    char *ep = NULL;
+    long v = strtol(val, &ep, 10);
+    if (errno == ERANGE || ep == val || *ep != '\0' || v < 0 || v > INT_MAX) {
+        free(val);
+        return NULL;
+    }
     htaccess_directive_t *d = alloc_directive(t, line);
-    if (!d) { free(val); return NULL; }
+    if (!d) {
+        free(val);
+        return NULL;
+    }
     d->value = val;
     return d;
 }
@@ -980,37 +1080,132 @@ static htaccess_directive_t *parse_bot_challenge_int(directive_type_t t,
 /**
  * Parse: BotChallengeExempt regex — validated at exec time.
  */
-/* BotChallengeIf takes an ap_expr expression — the REST of the line,
- * with optional surrounding double quotes stripped. */
-static htaccess_directive_t *parse_bot_challenge_if(const char *args,
-                                                    int line)
+/* BotChallengeIf takes an ap_expr expression — the REST of the line.
+ * rest_of_line_expr() unwraps outer quotes only when they enclose the entire
+ * expression, preserving `"%{REQUEST_URI}" == "/admin"` intact. */
+static htaccess_directive_t *parse_bot_challenge_if(const char *args, int line)
 {
     const char *p = skip_ws(args);
     if (!p || !*p)
         return NULL;
-    char *val = rest_of_line(&p);
-    if (!val || !*val) { free(val); return NULL; }
-    size_t len = strlen(val);
-    if (len >= 2 && val[0] == '"' && val[len - 1] == '"') {
-        memmove(val, val + 1, len - 2);
-        val[len - 2] = '\0';
+    char *val = rest_of_line_expr(&p);
+    if (!val || !*val) {
+        free(val);
+        return NULL;
     }
     htaccess_directive_t *d = alloc_directive(DIR_BOT_CHALLENGE_IF, line);
-    if (!d) { free(val); return NULL; }
+    if (!d) {
+        free(val);
+        return NULL;
+    }
     d->value = val;
     return d;
 }
 
-static htaccess_directive_t *parse_bot_challenge_str(int type,
-                                                     const char *args,
-                                                     int line)
+static htaccess_directive_t *parse_bot_challenge_str(int type, const char *args, int line)
 {
     const char *p = skip_ws(args);
     char *val = next_token(&p);
     if (!val)
         return NULL;
     htaccess_directive_t *d = alloc_directive(type, line);
-    if (!d) { free(val); return NULL; }
+    if (!d) {
+        free(val);
+        return NULL;
+    }
+    d->value = val;
+    return d;
+}
+
+static htaccess_directive_t *parse_bot_challenge_int_range(directive_type_t t, const char *args,
+                                                           int line, long min_v, long max_v)
+{
+    const char *p = skip_ws(args);
+    char *val = next_token(&p);
+    if (!val || !val[0]) {
+        free(val);
+        return NULL;
+    }
+    /* Reject trailing tokens on the same directive line */
+    p = skip_ws(p);
+    if (*p != '\0' && *p != '#') {
+        free(val);
+        return NULL;
+    }
+    for (const char *q = val; *q; q++) {
+        if (!isdigit((unsigned char)*q)) {
+            free(val);
+            return NULL;
+        }
+    }
+    errno = 0;
+    char *ep = NULL;
+    long v = strtol(val, &ep, 10);
+    if (errno == ERANGE || ep == val || *ep != '\0' || v < min_v || v > max_v) {
+        free(val);
+        return NULL;
+    }
+    htaccess_directive_t *d = alloc_directive(t, line);
+    if (!d) {
+        free(val);
+        return NULL;
+    }
+    d->value = val;
+    return d;
+}
+
+static htaccess_directive_t *parse_bot_challenge_enum(directive_type_t t, const char *args,
+                                                      int line, const char *const *allowed,
+                                                      size_t n_allowed)
+{
+    const char *p = skip_ws(args);
+    char *val = next_token(&p);
+    if (!val || !val[0]) {
+        free(val);
+        return NULL;
+    }
+    p = skip_ws(p);
+    if (*p != '\0' && *p != '#') {
+        free(val);
+        return NULL;
+    }
+    for (char *q = val; *q; q++)
+        *q = (char)tolower((unsigned char)*q);
+    int matched = 0;
+    for (size_t i = 0; i < n_allowed; i++) {
+        if (strcmp(val, allowed[i]) == 0) {
+            matched = 1;
+            break;
+        }
+    }
+    if (!matched) {
+        free(val);
+        return NULL;
+    }
+    htaccess_directive_t *d = alloc_directive(t, line);
+    if (!d) {
+        free(val);
+        return NULL;
+    }
+    d->value = val;
+    return d;
+}
+
+static htaccess_directive_t *parse_altcha_if(const char *args, int line)
+{
+    const char *p = skip_ws(args);
+    if (!p || !*p)
+        return NULL;
+    char *val = rest_of_line_expr(&p);
+    if (!val || !*val) {
+        free(val);
+        return NULL;
+    }
+    htaccess_directive_t *d = alloc_directive(DIR_ALTCHA_IF, line);
+    if (!d) {
+        free(val);
+        return NULL;
+    }
     d->value = val;
     return d;
 }
@@ -1067,7 +1262,11 @@ static htaccess_directive_t *parse_expires_by_type(const char *args, int line)
     }
 
     htaccess_directive_t *d = alloc_directive(DIR_EXPIRES_BY_TYPE, line);
-    if (!d) { free(mime); free(duration_str); return NULL; }
+    if (!d) {
+        free(mime);
+        free(duration_str);
+        return NULL;
+    }
     d->name = mime;
     d->value = duration_str;
     d->data.expires.duration_sec = secs;
@@ -1091,7 +1290,10 @@ static htaccess_directive_t *parse_expires_default(const char *args, int line)
     }
 
     htaccess_directive_t *d = alloc_directive(DIR_EXPIRES_DEFAULT, line);
-    if (!d) { free(duration_str); return NULL; }
+    if (!d) {
+        free(duration_str);
+        return NULL;
+    }
     d->value = duration_str;
     d->data.expires.duration_sec = secs;
     return d;
@@ -1112,7 +1314,11 @@ static htaccess_directive_t *parse_setenv(const char *args, int line)
         return NULL;
     }
     htaccess_directive_t *d = alloc_directive(DIR_SETENV, line);
-    if (!d) { free(name); free(value); return NULL; }
+    if (!d) {
+        free(name);
+        free(value);
+        return NULL;
+    }
     d->name = name;
     d->value = value;
     return d;
@@ -1121,8 +1327,7 @@ static htaccess_directive_t *parse_setenv(const char *args, int line)
 /**
  * Parse: SetEnvIf/SetEnvIfNoCase <attribute> <pattern> <name>=<value>
  */
-static htaccess_directive_t *parse_setenvif_typed(const char *args, int line,
-                                                  directive_type_t type)
+static htaccess_directive_t *parse_setenvif_typed(const char *args, int line, directive_type_t type)
 {
     const char *p = skip_ws(args);
     char *attribute = next_token(&p);
@@ -1155,7 +1360,13 @@ static htaccess_directive_t *parse_setenvif_typed(const char *args, int line,
     free(assignment);
 
     htaccess_directive_t *d = alloc_directive(type, line);
-    if (!d) { free(attribute); free(pattern); free(name); free(value); return NULL; }
+    if (!d) {
+        free(attribute);
+        free(pattern);
+        free(name);
+        free(value);
+        return NULL;
+    }
     d->name = name;
     d->value = value;
     d->data.envif.attribute = attribute;
@@ -1191,7 +1402,12 @@ static htaccess_directive_t *parse_browser_match(const char *args, int line)
     free(assignment);
 
     htaccess_directive_t *d = alloc_directive(DIR_BROWSER_MATCH, line);
-    if (!d) { free(pattern); free(name); free(value); return NULL; }
+    if (!d) {
+        free(pattern);
+        free(name);
+        free(value);
+        return NULL;
+    }
     d->name = name;
     d->value = value;
     d->data.envif.attribute = strdup("User-Agent");
@@ -1237,9 +1453,10 @@ static htaccess_directive_t *parse_brute_force_attempts(const char *args, int li
     if (!val)
         return NULL;
 
-    char *endp;
+    char *endp = NULL;
+    errno = 0;
     long n = strtol(val, &endp, 10);
-    if (*endp != '\0' || n <= 0) {
+    if (errno == ERANGE || endp == val || *endp != '\0' || n <= 0 || n > INT_MAX) {
         free(val);
         return NULL;
     }
@@ -1262,9 +1479,10 @@ static htaccess_directive_t *parse_brute_force_window(const char *args, int line
     if (!val)
         return NULL;
 
-    char *endp;
+    char *endp = NULL;
+    errno = 0;
     long n = strtol(val, &endp, 10);
-    if (*endp != '\0' || n <= 0) {
+    if (errno == ERANGE || endp == val || *endp != '\0' || n <= 0 || n > INT_MAX) {
         free(val);
         return NULL;
     }
@@ -1294,6 +1512,10 @@ static htaccess_directive_t *parse_brute_force_action(const char *args, int line
         action = BF_ACTION_THROTTLE;
     else if (strcasecmp(val, "log") == 0)
         action = BF_ACTION_LOG;
+    else if (strcasecmp(val, "challenge") == 0)
+        action = BF_ACTION_CHALLENGE;
+    else if (strcasecmp(val, "challenge-drop") == 0)
+        action = BF_ACTION_CHALLENGE_DROP;
     else {
         free(val);
         return NULL;
@@ -1309,8 +1531,11 @@ static htaccess_directive_t *parse_brute_force_action(const char *args, int line
 
 /**
  * Parse: Options [+|-]Flag1 [+|-]Flag2 ...
- * Supported flags: Indexes, FollowSymLinks, MultiViews, ExecCGI
- * Tri-state: +1 = enable, -1 = disable, 0 = unchanged
+ * Supported flags: None, All, Indexes, FollowSymLinks, MultiViews, ExecCGI
+ * Tri-state: +1 = enable, -1 = disable, 0 = unchanged.
+ * Apache semantics: if NO flag carries an explicit +/- prefix (non-incremental
+ * absolute form, e.g. "Options FollowSymLinks" or "Options None"), all
+ * unspecified options are explicitly disabled (-1).
  */
 static htaccess_directive_t *parse_options(const char *args, int line)
 {
@@ -1325,6 +1550,30 @@ static htaccess_directive_t *parse_options(const char *args, int line)
         return NULL;
     }
     d->value = flags_str;
+
+    /* First pass: determine whether any token uses incremental (+/-) syntax */
+    int has_relative = 0;
+    int has_valid_flag = 0;
+    {
+        const char *scan = flags_str;
+        while (*scan) {
+            scan = skip_ws(scan);
+            if (!*scan)
+                break;
+            if (*scan == '+' || *scan == '-')
+                has_relative = 1;
+            while (*scan && !isspace((unsigned char)*scan))
+                scan++;
+        }
+    }
+
+    /* Non-incremental absolute form resets all options to disabled first */
+    if (!has_relative) {
+        d->data.options.indexes = -1;
+        d->data.options.follow_symlinks = -1;
+        d->data.options.multiviews = -1;
+        d->data.options.exec_cgi = -1;
+    }
 
     /* Parse individual flags from the value string */
     const char *s = flags_str;
@@ -1341,7 +1590,7 @@ static htaccess_directive_t *parse_options(const char *args, int line)
             sign = -1;
             s++;
         } else {
-            /* No sign prefix — treat as enable */
+            /* No sign prefix — enable in absolute mode */
             sign = 1;
         }
 
@@ -1351,20 +1600,43 @@ static htaccess_directive_t *parse_options(const char *args, int line)
             s++;
         size_t flen = (size_t)(s - start);
 
-        if (flen == 7 && strncasecmp(start, "Indexes", 7) == 0) {
+        if (flen == 4 && strncasecmp(start, "None", 4) == 0) {
+            d->data.options.indexes = -1;
+            d->data.options.follow_symlinks = -1;
+            d->data.options.multiviews = -1;
+            d->data.options.exec_cgi = -1;
+            has_valid_flag = 1;
+        } else if (flen == 3 && strncasecmp(start, "All", 3) == 0) {
+            /* Apache All = all options except MultiViews */
             d->data.options.indexes = sign;
+            d->data.options.follow_symlinks = sign;
+            d->data.options.exec_cgi = sign;
+            has_valid_flag = 1;
+        } else if (flen == 7 && strncasecmp(start, "Indexes", 7) == 0) {
+            d->data.options.indexes = sign;
+            has_valid_flag = 1;
         } else if (flen == 14 && strncasecmp(start, "FollowSymLinks", 14) == 0) {
             d->data.options.follow_symlinks = sign;
+            has_valid_flag = 1;
         } else if (flen == 10 && strncasecmp(start, "MultiViews", 10) == 0) {
             d->data.options.multiviews = sign;
+            has_valid_flag = 1;
         } else if (flen == 7 && strncasecmp(start, "ExecCGI", 7) == 0) {
             d->data.options.exec_cgi = sign;
+            has_valid_flag = 1;
         } else {
             /* Unknown flag — log WARN and ignore */
-            lsi_log(NULL, LSI_LOG_WARN,
-                    "[htaccess] line %d: unknown Options flag: %.*s",
-                    line, (int)flen, start);
+            lsi_log(NULL, LSI_LOG_WARN, "[htaccess] line %d: unknown Options flag: %.*s", line,
+                    (int)flen, start);
         }
+    }
+
+    if (!has_relative && !has_valid_flag) {
+        /* All tokens were unknown — leave flags unchanged rather than wiping */
+        d->data.options.indexes = 0;
+        d->data.options.follow_symlinks = 0;
+        d->data.options.multiviews = 0;
+        d->data.options.exec_cgi = 0;
     }
 
     return d;
@@ -1380,9 +1652,10 @@ static htaccess_directive_t *parse_brute_force_throttle(const char *args, int li
     if (!val)
         return NULL;
 
-    char *endp;
+    char *endp = NULL;
+    errno = 0;
     long n = strtol(val, &endp, 10);
-    if (*endp != '\0' || n <= 0) {
+    if (errno == ERANGE || endp == val || *endp != '\0' || n <= 0 || n > INT_MAX) {
         free(val);
         return NULL;
     }
@@ -1426,22 +1699,32 @@ static htaccess_directive_t *parse_require(const char *args, int line)
         const char *after2 = match_kw(sub, "ip");
         if (after2) {
             char *val = rest_of_line(&after2);
-            if (!val) return NULL;
+            if (!val)
+                return NULL;
             htaccess_directive_t *d = alloc_directive(DIR_REQUIRE_NOT_IP, line);
-            if (!d) { free(val); return NULL; }
+            if (!d) {
+                free(val);
+                return NULL;
+            }
             d->value = val;
             return d;
         }
-        return NULL;
+        /* Any other "Require not ..." (not host, not env, not user, not group,
+         * ...) is unsupported — fall through to emit a fail-closed marker
+         * rather than dropping the directive silently. */
     }
 
     /* Require ip <cidr-list> */
     after = match_kw(p, "ip");
     if (after) {
         char *val = rest_of_line(&after);
-        if (!val) return NULL;
+        if (!val)
+            return NULL;
         htaccess_directive_t *d = alloc_directive(DIR_REQUIRE_IP, line);
-        if (!d) { free(val); return NULL; }
+        if (!d) {
+            free(val);
+            return NULL;
+        }
         d->value = val;
         return d;
     }
@@ -1455,9 +1738,13 @@ static htaccess_directive_t *parse_require(const char *args, int line)
     after = match_kw(p, "user");
     if (after) {
         char *val = rest_of_line(&after);
-        if (!val) return NULL;
+        if (!val)
+            return NULL;
         htaccess_directive_t *d = alloc_directive(DIR_REQUIRE_USER, line);
-        if (!d) { free(val); return NULL; }
+        if (!d) {
+            free(val);
+            return NULL;
+        }
         d->value = val;
         return d;
     }
@@ -1466,15 +1753,20 @@ static htaccess_directive_t *parse_require(const char *args, int line)
     after = match_kw(p, "env");
     if (after) {
         char *varname = next_token(&after);
-        if (!varname) return NULL;
+        if (!varname)
+            return NULL;
         /* Warn if multiple var names (only first is checked) */
         const char *rest = skip_ws(after);
         if (rest && *rest && *rest != '#')
             lsi_log(NULL, LSI_LOG_WARN,
                     "[htaccess] line %d: Require env only checks first var '%s', "
-                    "trailing tokens ignored", line, varname);
+                    "trailing tokens ignored",
+                    line, varname);
         htaccess_directive_t *d = alloc_directive(DIR_REQUIRE_ENV, line);
-        if (!d) { free(varname); return NULL; }
+        if (!d) {
+            free(varname);
+            return NULL;
+        }
         d->name = varname;
         return d;
     }
@@ -1488,9 +1780,13 @@ static htaccess_directive_t *parse_require(const char *args, int line)
         char *val = rest_of_line(&p);
         lsi_log(NULL, LSI_LOG_WARN,
                 "[htaccess] line %d: unsupported 'Require %s' — access will be "
-                "denied (fail-closed)", line, val ? val : "");
+                "denied (fail-closed)",
+                line, val ? val : "");
         htaccess_directive_t *d = alloc_directive(DIR_REQUIRE_GROUP, line);
-        if (!d) { free(val); return NULL; }
+        if (!d) {
+            free(val);
+            return NULL;
+        }
         d->value = val; /* may be NULL; kept only for round-trip printing */
         return d;
     }
@@ -1509,7 +1805,10 @@ static htaccess_directive_t *parse_rewrite_engine(const char *args, int line)
     if (!val)
         return NULL;
     htaccess_directive_t *d = alloc_directive(DIR_REWRITE_ENGINE, line);
-    if (!d) { free(val); return NULL; }
+    if (!d) {
+        free(val);
+        return NULL;
+    }
     d->name = val;
     return d;
 }
@@ -1523,7 +1822,10 @@ static htaccess_directive_t *parse_rewrite_base(const char *args, int line)
     if (!val)
         return NULL;
     htaccess_directive_t *d = alloc_directive(DIR_REWRITE_BASE, line);
-    if (!d) { free(val); return NULL; }
+    if (!d) {
+        free(val);
+        return NULL;
+    }
     d->value = val;
     return d;
 }
@@ -1545,7 +1847,11 @@ static htaccess_directive_t *parse_rewrite_cond(const char *args, int line)
     }
 
     htaccess_directive_t *d = alloc_directive(DIR_REWRITE_COND, line);
-    if (!d) { free(test_str); free(pattern); return NULL; }
+    if (!d) {
+        free(test_str);
+        free(pattern);
+        return NULL;
+    }
     d->name = test_str;
     d->data.rewrite_cond.cond_pattern = pattern;
     d->data.rewrite_cond.flags_raw = NULL;
@@ -1566,10 +1872,12 @@ static htaccess_directive_t *parse_rewrite_cond(const char *args, int line)
             while (fp < end) {
                 const char *cp = skip_ws(fp);
                 if (strncasecmp(cp, "NC", 2) == 0 &&
-                    (cp[2] == ',' || cp[2] == ']' || cp[2] == '\0' || isspace((unsigned char)cp[2])))
+                    (cp[2] == ',' || cp[2] == ']' || cp[2] == '\0' ||
+                     isspace((unsigned char)cp[2])))
                     d->data.rewrite_cond.nocase = 1;
                 else if (strncasecmp(cp, "OR", 2) == 0 &&
-                         (cp[2] == ',' || cp[2] == ']' || cp[2] == '\0' || isspace((unsigned char)cp[2])))
+                         (cp[2] == ',' || cp[2] == ']' || cp[2] == '\0' ||
+                          isspace((unsigned char)cp[2])))
                     d->data.rewrite_cond.or_next = 1;
                 /* Advance to next comma or end */
                 const char *comma = memchr(cp, ',', (size_t)(end - cp));
@@ -1599,7 +1907,11 @@ static htaccess_directive_t *parse_rewrite_rule(const char *args, int line)
     }
 
     htaccess_directive_t *d = alloc_directive(DIR_REWRITE_RULE, line);
-    if (!d) { free(pattern); free(subst); return NULL; }
+    if (!d) {
+        free(pattern);
+        free(subst);
+        return NULL;
+    }
     d->data.rewrite_rule.pattern = pattern;
     d->value = subst;
     d->data.rewrite_rule.flags_raw = NULL;
@@ -1612,8 +1924,7 @@ static htaccess_directive_t *parse_rewrite_rule(const char *args, int line)
         if (end) {
             d->data.rewrite_rule.flags_raw = strndup(fp, (size_t)(end - fp + 1));
         } else {
-            lsi_log(NULL, LSI_LOG_WARN,
-                    "[htaccess] line %d: RewriteRule flags missing closing ']'",
+            lsi_log(NULL, LSI_LOG_WARN, "[htaccess] line %d: RewriteRule flags missing closing ']'",
                     line);
         }
     }
@@ -1627,9 +1938,13 @@ static htaccess_directive_t *parse_rewrite_rule(const char *args, int line)
 static htaccess_directive_t *parse_rewrite_options(const char *args, int line)
 {
     char *val = next_token(&args);
-    if (!val) return NULL;
+    if (!val)
+        return NULL;
     htaccess_directive_t *d = alloc_directive(DIR_REWRITE_OPTIONS, line);
-    if (!d) { free(val); return NULL; }
+    if (!d) {
+        free(val);
+        return NULL;
+    }
     d->value = val;
     return d;
 }
@@ -1641,9 +1956,13 @@ static htaccess_directive_t *parse_rewrite_options(const char *args, int line)
 static htaccess_directive_t *parse_rewrite_map(const char *args, int line)
 {
     char *name = next_token(&args);
-    if (!name) return NULL;
+    if (!name)
+        return NULL;
     char *type_source = next_token(&args);
-    if (!type_source) { free(name); return NULL; }
+    if (!type_source) {
+        free(name);
+        return NULL;
+    }
 
     /* Split type:source on ':' */
     char *colon = strchr(type_source, ':');
@@ -1655,7 +1974,11 @@ static htaccess_directive_t *parse_rewrite_map(const char *args, int line)
     *colon = '\0';
 
     htaccess_directive_t *d = alloc_directive(DIR_REWRITE_MAP, line);
-    if (!d) { free(name); free(type_source); return NULL; }
+    if (!d) {
+        free(name);
+        free(type_source);
+        return NULL;
+    }
     d->data.rewrite_map.map_name = name;
     d->data.rewrite_map.map_type = strdup(type_source);
     d->data.rewrite_map.map_source = strdup(colon + 1);
@@ -1785,32 +2108,105 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     if (after)
         return parse_esi_enable(after, line_num);
 
-    /* BotChallenge family */
+    /* BotChallenge & ALTCHA family */
     after = match_kw(p, "BotChallenge");
     if (after)
         return parse_bot_challenge(after, line_num);
     after = match_kw(p, "BotChallengeTTL");
     if (after)
-        return parse_bot_challenge_int(DIR_BOT_CHALLENGE_TTL, after, line_num);
+        return parse_bot_challenge_int_range(DIR_BOT_CHALLENGE_TTL, after, line_num, 0, 2592000);
     after = match_kw(p, "BotChallengeDifficulty");
     if (after)
-        return parse_bot_challenge_int(DIR_BOT_CHALLENGE_DIFFICULTY, after,
-                                       line_num);
+        return parse_bot_challenge_int(DIR_BOT_CHALLENGE_DIFFICULTY, after, line_num);
     after = match_kw(p, "BotChallengeExempt");
     if (after)
-        return parse_bot_challenge_str(DIR_BOT_CHALLENGE_EXEMPT, after,
-                                       line_num);
+        return parse_bot_challenge_str(DIR_BOT_CHALLENGE_EXEMPT, after, line_num);
     after = match_kw(p, "BotChallengeTrustedProxy");
     if (after)
-        return parse_bot_challenge_str(DIR_BOT_CHALLENGE_TRUSTED_PROXY,
-                                       after, line_num);
+        return parse_bot_challenge_str(DIR_BOT_CHALLENGE_TRUSTED_PROXY, after, line_num);
     after = match_kw(p, "BotChallengePage");
     if (after)
-        return parse_bot_challenge_str(DIR_BOT_CHALLENGE_PAGE, after,
-                                       line_num);
+        return parse_bot_challenge_str(DIR_BOT_CHALLENGE_PAGE, after, line_num);
     after = match_kw(p, "BotChallengeIf");
     if (after)
         return parse_bot_challenge_if(after, line_num);
+    after = match_kw(p, "BotChallengeMode");
+    if (after) {
+        static const char *const modes[] = {"always", "on-demand"};
+        return parse_bot_challenge_enum(DIR_BOT_CHALLENGE_MODE, after, line_num, modes, 2);
+    }
+    after = match_kw(p, "BotChallengeConnLimit");
+    if (after)
+        return parse_bot_challenge_int_range(DIR_BOT_CHALLENGE_CONN_LIMIT, after, line_num, 0,
+                                             1000000);
+    after = match_kw(p, "BotChallengeMaxTries");
+    if (after)
+        return parse_bot_challenge_int_range(DIR_BOT_CHALLENGE_MAX_TRIES, after, line_num, 1, 1000);
+    after = match_kw(p, "BotChallengeBlockTTL");
+    if (after)
+        return parse_bot_challenge_int_range(DIR_BOT_CHALLENGE_BLOCK_TTL, after, line_num, 10,
+                                             86400);
+    after = match_kw(p, "BotChallengeFailLimit");
+    if (after)
+        return parse_bot_challenge_int_range(DIR_BOT_CHALLENGE_FAIL_LIMIT, after, line_num, 0,
+                                             100000);
+    after = match_kw(p, "BotChallengeFailWindow");
+    if (after)
+        return parse_bot_challenge_int_range(DIR_BOT_CHALLENGE_FAIL_WINDOW, after, line_num, 10,
+                                             86400);
+    after = match_kw(p, "BotChallengeRobotList");
+    if (after)
+        return parse_bot_challenge_str(DIR_BOT_CHALLENGE_ROBOT_LIST, after, line_num);
+    after = match_kw(p, "BotChallengeRobotHits");
+    if (after)
+        return parse_bot_challenge_int_range(DIR_BOT_CHALLENGE_ROBOT_HITS, after, line_num, 0,
+                                             65535);
+    after = match_kw(p, "BotChallengeVerifyCaptcha");
+    if (after) {
+        static const char *const onoff[] = {"on", "off"};
+        return parse_bot_challenge_enum(DIR_BOT_CHALLENGE_VERIFY_CAPTCHA, after, line_num, onoff,
+                                        2);
+    }
+    after = match_kw(p, "BotChallengeAction");
+    if (after) {
+        static const char *const acts[] = {"challenge", "deny"};
+        return parse_bot_challenge_enum(DIR_BOT_CHALLENGE_ACTION, after, line_num, acts, 2);
+    }
+    after = match_kw(p, "BotChallengeEscalate");
+    if (after) {
+        static const char *const esc[] = {"none", "firewall"};
+        return parse_bot_challenge_enum(DIR_BOT_CHALLENGE_ESCALATE, after, line_num, esc, 2);
+    }
+    after = match_kw(p, "BotChallengePreset");
+    if (after) {
+        static const char *const presets[] = {"wp-login", "ai-bots"};
+        return parse_bot_challenge_enum(DIR_BOT_CHALLENGE_PRESET, after, line_num, presets, 2);
+    }
+    after = match_kw(p, "BotChallengeDebugHeader");
+    if (after) {
+        static const char *const onoff[] = {"on", "off"};
+        return parse_bot_challenge_enum(DIR_BOT_CHALLENGE_DEBUG_HEADER, after, line_num, onoff, 2);
+    }
+    after = match_kw(p, "BotChallengeProvider");
+    if (after) {
+        static const char *const provs[] = {"builtin", "altcha"};
+        return parse_bot_challenge_enum(DIR_BOT_CHALLENGE_PROVIDER, after, line_num, provs, 2);
+    }
+    after = match_kw(p, "AltchaMaxNumber");
+    if (after)
+        return parse_bot_challenge_int_range(DIR_ALTCHA_MAX_NUMBER, after, line_num, 1000,
+                                             10000000);
+    after = match_kw(p, "AltchaTTL");
+    if (after)
+        return parse_bot_challenge_int_range(DIR_ALTCHA_TTL, after, line_num, 60, 3600);
+    after = match_kw(p, "AltchaInvisible");
+    if (after) {
+        static const char *const onoff[] = {"on", "off"};
+        return parse_bot_challenge_enum(DIR_ALTCHA_INVISIBLE, after, line_num, onoff, 2);
+    }
+    after = match_kw(p, "AltchaIf");
+    if (after)
+        return parse_altcha_if(after, line_num);
 
     /* ExpiresActive */
     after = match_kw(p, "ExpiresActive");
@@ -1876,9 +2272,13 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     after = match_kw(p, "BruteForceXForwardedFor");
     if (after) {
         char *val = next_token(&after);
-        if (!val) return NULL;
+        if (!val)
+            return NULL;
         htaccess_directive_t *d = alloc_directive(DIR_BRUTE_FORCE_X_FORWARDED_FOR, line_num);
-        if (!d) { free(val); return NULL; }
+        if (!d) {
+            free(val);
+            return NULL;
+        }
         d->data.brute_force.enabled = (strcasecmp(val, "On") == 0) ? 1 : 0;
         free(val);
         return d;
@@ -1888,9 +2288,13 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     after = match_kw(p, "BruteForceWhitelist");
     if (after) {
         char *val = rest_of_line(&after);
-        if (!val) return NULL;
+        if (!val)
+            return NULL;
         htaccess_directive_t *d = alloc_directive(DIR_BRUTE_FORCE_WHITELIST, line_num);
-        if (!d) { free(val); return NULL; }
+        if (!d) {
+            free(val);
+            return NULL;
+        }
         d->value = val;
         return d;
     }
@@ -1900,9 +2304,13 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     after = match_kw(p, "BruteForceTrustedProxy");
     if (after) {
         char *val = rest_of_line(&after);
-        if (!val) return NULL;
+        if (!val)
+            return NULL;
         htaccess_directive_t *d = alloc_directive(DIR_BRUTE_FORCE_TRUSTED_PROXY, line_num);
-        if (!d) { free(val); return NULL; }
+        if (!d) {
+            free(val);
+            return NULL;
+        }
         d->value = val;
         return d;
     }
@@ -1911,9 +2319,13 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     after = match_kw(p, "BruteForceProtectPath");
     if (after) {
         char *val = next_token(&after);
-        if (!val) return NULL;
+        if (!val)
+            return NULL;
         htaccess_directive_t *d = alloc_directive(DIR_BRUTE_FORCE_PROTECT_PATH, line_num);
-        if (!d) { free(val); return NULL; }
+        if (!d) {
+            free(val);
+            return NULL;
+        }
         d->value = val;
         return d;
     }
@@ -1932,9 +2344,13 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     after = match_kw(p, "AuthType");
     if (after) {
         char *val = next_token(&after);
-        if (!val) return NULL;
+        if (!val)
+            return NULL;
         htaccess_directive_t *d = alloc_directive(DIR_AUTH_TYPE, line_num);
-        if (!d) { free(val); return NULL; }
+        if (!d) {
+            free(val);
+            return NULL;
+        }
         d->value = val;
         return d;
     }
@@ -1943,9 +2359,13 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     after = match_kw(p, "AuthName");
     if (after) {
         char *val = rest_of_line(&after);
-        if (!val) return NULL;
+        if (!val)
+            return NULL;
         htaccess_directive_t *d = alloc_directive(DIR_AUTH_NAME, line_num);
-        if (!d) { free(val); return NULL; }
+        if (!d) {
+            free(val);
+            return NULL;
+        }
         d->value = val;
         return d;
     }
@@ -1954,9 +2374,13 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     after = match_kw(p, "AuthUserFile");
     if (after) {
         char *val = rest_of_line(&after);
-        if (!val) return NULL;
+        if (!val)
+            return NULL;
         htaccess_directive_t *d = alloc_directive(DIR_AUTH_USER_FILE, line_num);
-        if (!d) { free(val); return NULL; }
+        if (!d) {
+            free(val);
+            return NULL;
+        }
         d->value = val;
         return d;
     }
@@ -1965,12 +2389,17 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     after = match_kw(p, "AddHandler");
     if (after) {
         char *handler = next_token(&after);
-        if (!handler) return NULL;
+        if (!handler)
+            return NULL;
         char *exts = rest_of_line(&after);
         htaccess_directive_t *d = alloc_directive(DIR_ADD_HANDLER, line_num);
-        if (!d) { free(handler); free(exts); return NULL; }
+        if (!d) {
+            free(handler);
+            free(exts);
+            return NULL;
+        }
         d->name = handler;
-        d->value = exts;  /* may be NULL if no extensions */
+        d->value = exts; /* may be NULL if no extensions */
         return d;
     }
 
@@ -1978,9 +2407,13 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     after = match_kw(p, "SetHandler");
     if (after) {
         char *val = rest_of_line(&after);
-        if (!val) return NULL;
+        if (!val)
+            return NULL;
         htaccess_directive_t *d = alloc_directive(DIR_SET_HANDLER, line_num);
-        if (!d) { free(val); return NULL; }
+        if (!d) {
+            free(val);
+            return NULL;
+        }
         d->value = val;
         return d;
     }
@@ -1989,12 +2422,17 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     after = match_kw(p, "AddType");
     if (after) {
         char *mime = next_token(&after);
-        if (!mime) return NULL;
+        if (!mime)
+            return NULL;
         char *exts = rest_of_line(&after);
         htaccess_directive_t *d = alloc_directive(DIR_ADD_TYPE, line_num);
-        if (!d) { free(mime); free(exts); return NULL; }
+        if (!d) {
+            free(mime);
+            free(exts);
+            return NULL;
+        }
         d->name = mime;
-        d->value = exts;  /* may be NULL if no extensions */
+        d->value = exts; /* may be NULL if no extensions */
         return d;
     }
 
@@ -2002,9 +2440,13 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     after = match_kw(p, "DirectoryIndex");
     if (after) {
         char *val = rest_of_line(&after);
-        if (!val) return NULL;
+        if (!val)
+            return NULL;
         htaccess_directive_t *d = alloc_directive(DIR_DIRECTORY_INDEX, line_num);
-        if (!d) { free(val); return NULL; }
+        if (!d) {
+            free(val);
+            return NULL;
+        }
         d->value = val;
         return d;
     }
@@ -2013,9 +2455,13 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     after = match_kw(p, "ForceType");
     if (after) {
         char *val = next_token(&after);
-        if (!val) return NULL;
+        if (!val)
+            return NULL;
         htaccess_directive_t *d = alloc_directive(DIR_FORCE_TYPE, line_num);
-        if (!d) { free(val); return NULL; }
+        if (!d) {
+            free(val);
+            return NULL;
+        }
         d->value = val;
         return d;
     }
@@ -2024,10 +2470,15 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     after = match_kw(p, "AddEncoding");
     if (after) {
         char *enc = next_token(&after);
-        if (!enc) return NULL;
+        if (!enc)
+            return NULL;
         char *exts = rest_of_line(&after);
         htaccess_directive_t *d = alloc_directive(DIR_ADD_ENCODING, line_num);
-        if (!d) { free(enc); free(exts); return NULL; }
+        if (!d) {
+            free(enc);
+            free(exts);
+            return NULL;
+        }
         d->name = enc;
         d->value = exts;
         return d;
@@ -2037,10 +2488,15 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     after = match_kw(p, "AddCharset");
     if (after) {
         char *cs = next_token(&after);
-        if (!cs) return NULL;
+        if (!cs)
+            return NULL;
         char *exts = rest_of_line(&after);
         htaccess_directive_t *d = alloc_directive(DIR_ADD_CHARSET, line_num);
-        if (!d) { free(cs); free(exts); return NULL; }
+        if (!d) {
+            free(cs);
+            free(exts);
+            return NULL;
+        }
         d->name = cs;
         d->value = exts;
         return d;
@@ -2050,9 +2506,13 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     after = match_kw(p, "AddDefaultCharset");
     if (after) {
         char *val = next_token(&after);
-        if (!val) return NULL;
+        if (!val)
+            return NULL;
         htaccess_directive_t *d = alloc_directive(DIR_ADD_DEFAULT_CHARSET, line_num);
-        if (!d) { free(val); return NULL; }
+        if (!d) {
+            free(val);
+            return NULL;
+        }
         d->value = val;
         return d;
     }
@@ -2061,9 +2521,13 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     after = match_kw(p, "DefaultType");
     if (after) {
         char *val = next_token(&after);
-        if (!val) return NULL;
+        if (!val)
+            return NULL;
         htaccess_directive_t *d = alloc_directive(DIR_DEFAULT_TYPE, line_num);
-        if (!d) { free(val); return NULL; }
+        if (!d) {
+            free(val);
+            return NULL;
+        }
         d->value = val;
         return d;
     }
@@ -2072,9 +2536,13 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     after = match_kw(p, "RemoveType");
     if (after) {
         char *exts = rest_of_line(&after);
-        if (!exts) return NULL;
+        if (!exts)
+            return NULL;
         htaccess_directive_t *d = alloc_directive(DIR_REMOVE_TYPE, line_num);
-        if (!d) { free(exts); return NULL; }
+        if (!d) {
+            free(exts);
+            return NULL;
+        }
         d->value = exts;
         return d;
     }
@@ -2083,9 +2551,13 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     after = match_kw(p, "RemoveHandler");
     if (after) {
         char *exts = rest_of_line(&after);
-        if (!exts) return NULL;
+        if (!exts)
+            return NULL;
         htaccess_directive_t *d = alloc_directive(DIR_REMOVE_HANDLER, line_num);
-        if (!d) { free(exts); return NULL; }
+        if (!d) {
+            free(exts);
+            return NULL;
+        }
         d->value = exts;
         return d;
     }
@@ -2094,11 +2566,19 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     after = match_kw(p, "Action");
     if (after) {
         char *mime = next_token(&after);
-        if (!mime) return NULL;
+        if (!mime)
+            return NULL;
         char *handler = next_token(&after);
-        if (!handler) { free(mime); return NULL; }
+        if (!handler) {
+            free(mime);
+            return NULL;
+        }
         htaccess_directive_t *d = alloc_directive(DIR_ACTION, line_num);
-        if (!d) { free(mime); free(handler); return NULL; }
+        if (!d) {
+            free(mime);
+            free(handler);
+            return NULL;
+        }
         d->name = mime;
         d->value = handler;
         return d;
@@ -2108,9 +2588,13 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     after = match_kw(p, "Satisfy");
     if (after) {
         char *val = next_token(&after);
-        if (!val) return NULL;
+        if (!val)
+            return NULL;
         htaccess_directive_t *d = alloc_directive(DIR_SATISFY, line_num);
-        if (!d) { free(val); return NULL; }
+        if (!d) {
+            free(val);
+            return NULL;
+        }
         d->value = val;
         return d;
     }
@@ -2177,8 +2661,7 @@ static int is_files_match_open(const char *line, char **out_pattern)
         *out_pattern = strndup(p, (size_t)(end - p));
         /* Verify closing '>' follows */
         p = skip_ws(end + 1);
-        if (*p != '>')
-        {
+        if (*p != '>') {
             free(*out_pattern);
             *out_pattern = NULL;
             return 0;
@@ -2269,7 +2752,8 @@ static int is_ifmodule_open(const char *line, char **out_module, int *negated)
         size_t name_len = (size_t)(p - start);
         if (neg) {
             *out_module = (char *)malloc(name_len + 2);
-            if (!*out_module) return 0;
+            if (!*out_module)
+                return 0;
             (*out_module)[0] = '!';
             memcpy(*out_module + 1, start, name_len);
             (*out_module)[name_len + 1] = '\0';
@@ -2296,7 +2780,8 @@ static int is_ifmodule_open(const char *line, char **out_module, int *negated)
     size_t name_len = (size_t)(p - start);
     if (neg) {
         *out_module = (char *)malloc(name_len + 2);
-        if (!*out_module) return 0;
+        if (!*out_module)
+            return 0;
         (*out_module)[0] = '!';
         memcpy(*out_module + 1, start, name_len);
         (*out_module)[name_len + 1] = '\0';
@@ -2347,23 +2832,29 @@ static int is_ifmodule_close(const char *line)
 static int is_if_open(const char *line, char **out_expr)
 {
     const char *p = skip_ws(line);
-    if (*p != '<') return 0;
+    if (*p != '<')
+        return 0;
     p++;
     const char *after = match_kw(p, "If");
-    if (!after) return 0;
+    if (!after)
+        return 0;
     /* Avoid matching IfModule/IfDefine */
-    if (after[0] && isalpha((unsigned char)after[0])) return 0;
+    if (after[0] && isalpha((unsigned char)after[0]))
+        return 0;
     p = skip_ws(after);
 
     /* Find closing '>' */
     const char *end = strrchr(p, '>');
-    if (!end || end <= p) return 0;
+    if (!end || end <= p)
+        return 0;
 
     /* Extract expression (strip outer quotes if present) */
     size_t len = (size_t)(end - p);
-    while (len > 0 && isspace((unsigned char)p[len - 1])) len--;
+    while (len > 0 && isspace((unsigned char)p[len - 1]))
+        len--;
     if (len >= 2 && p[0] == '"' && p[len - 1] == '"') {
-        p++; len -= 2;
+        p++;
+        len -= 2;
     }
     if (out_expr)
         *out_expr = strndup(p, len);
@@ -2373,17 +2864,22 @@ static int is_if_open(const char *line, char **out_expr)
 static int is_elseif_open(const char *line, char **out_expr)
 {
     const char *p = skip_ws(line);
-    if (*p != '<') return 0;
+    if (*p != '<')
+        return 0;
     p++;
     const char *after = match_kw(p, "ElseIf");
-    if (!after) return 0;
+    if (!after)
+        return 0;
     p = skip_ws(after);
     const char *end = strrchr(p, '>');
-    if (!end || end <= p) return 0;
+    if (!end || end <= p)
+        return 0;
     size_t len = (size_t)(end - p);
-    while (len > 0 && isspace((unsigned char)p[len - 1])) len--;
+    while (len > 0 && isspace((unsigned char)p[len - 1]))
+        len--;
     if (len >= 2 && p[0] == '"' && p[len - 1] == '"') {
-        p++; len -= 2;
+        p++;
+        len -= 2;
     }
     if (out_expr)
         *out_expr = strndup(p, len);
@@ -2393,13 +2889,16 @@ static int is_elseif_open(const char *line, char **out_expr)
 static int is_else_open(const char *line)
 {
     const char *p = skip_ws(line);
-    if (*p != '<') return 0;
+    if (*p != '<')
+        return 0;
     p++;
     /* Case-insensitive match of "Else" */
-    if (strncasecmp(p, "Else", 4) != 0) return 0;
+    if (strncasecmp(p, "Else", 4) != 0)
+        return 0;
     p += 4;
     /* Must NOT be ElseIf */
-    if (p[0] && isalpha((unsigned char)p[0])) return 0;
+    if (p[0] && isalpha((unsigned char)p[0]))
+        return 0;
     p = skip_ws(p);
     return (*p == '>');
 }
@@ -2407,10 +2906,12 @@ static int is_else_open(const char *line)
 static int is_if_close(const char *line)
 {
     const char *p = skip_ws(line);
-    if (*p != '<' || p[1] != '/') return 0;
+    if (*p != '<' || p[1] != '/')
+        return 0;
     p += 2;
     size_t kw_len = 2;
-    if (strncasecmp(p, "If", kw_len) != 0) return 0;
+    if (strncasecmp(p, "If", kw_len) != 0)
+        return 0;
     p += kw_len;
     p = skip_ws(p);
     return (*p == '>');
@@ -2419,9 +2920,11 @@ static int is_if_close(const char *line)
 static int is_elseif_close(const char *line)
 {
     const char *p = skip_ws(line);
-    if (*p != '<' || p[1] != '/') return 0;
+    if (*p != '<' || p[1] != '/')
+        return 0;
     p += 2;
-    if (strncasecmp(p, "ElseIf", 6) != 0) return 0;
+    if (strncasecmp(p, "ElseIf", 6) != 0)
+        return 0;
     p += 6;
     p = skip_ws(p);
     return (*p == '>');
@@ -2430,12 +2933,15 @@ static int is_elseif_close(const char *line)
 static int is_else_close(const char *line)
 {
     const char *p = skip_ws(line);
-    if (*p != '<' || p[1] != '/') return 0;
+    if (*p != '<' || p[1] != '/')
+        return 0;
     p += 2;
-    if (strncasecmp(p, "Else", 4) != 0) return 0;
+    if (strncasecmp(p, "Else", 4) != 0)
+        return 0;
     p += 4;
     /* Must NOT be ElseIf */
-    if (p[0] && isalpha((unsigned char)p[0])) return 0;
+    if (p[0] && isalpha((unsigned char)p[0]))
+        return 0;
     p = skip_ws(p);
     return (*p == '>');
 }
@@ -2443,6 +2949,57 @@ static int is_else_close(const char *line)
 /* ------------------------------------------------------------------ */
 /*  Files block detection helpers                                      */
 /* ------------------------------------------------------------------ */
+
+/**
+ * Check if a line is a <Files ~ "regex"> opening tag (Apache alias for FilesMatch).
+ */
+static int is_files_tilde_open(const char *line, char **out_pattern)
+{
+    const char *p = skip_ws(line);
+    if (*p != '<')
+        return 0;
+    p++;
+    const char *after = match_kw(p, "Files");
+    if (!after)
+        return 0;
+    if (strncasecmp(p, "FilesMatch", 10) == 0)
+        return 0;
+    p = skip_ws(after);
+    if (*p != '~')
+        return 0;
+    p = skip_ws(p + 1);
+    if (!*p || *p == '>')
+        return 0;
+
+    if (*p == '"') {
+        p++;
+        const char *end = strchr(p, '"');
+        if (!end)
+            return 0;
+        *out_pattern = strndup(p, (size_t)(end - p));
+        p = skip_ws(end + 1);
+        if (*p != '>') {
+            free(*out_pattern);
+            *out_pattern = NULL;
+            return 0;
+        }
+        return 1;
+    }
+
+    const char *start = p;
+    while (*p && *p != '>' && !isspace((unsigned char)*p))
+        p++;
+    if (p == start)
+        return 0;
+    *out_pattern = strndup(start, (size_t)(p - start));
+    p = skip_ws(p);
+    if (*p != '>') {
+        free(*out_pattern);
+        *out_pattern = NULL;
+        return 0;
+    }
+    return 1;
+}
 
 /**
  * Check if a line is a <Files filename> opening tag.
@@ -2459,11 +3016,13 @@ static int is_files_open(const char *line, char **out_filename)
     if (!after)
         return 0;
 
-    /* Ensure we don't match "FilesMatch" */
+    /* Ensure we don't match "FilesMatch" or "<Files ~ regex>" */
     if (strncasecmp(p, "FilesMatch", 10) == 0)
         return 0;
 
     p = skip_ws(after);
+    if (*p == '~')
+        return 0;
 
     /* Extract filename (may be quoted) */
     if (*p == '"') {
@@ -2533,9 +3092,11 @@ static int is_files_close(const char *line)
 static int is_require_any_open(const char *line)
 {
     const char *p = skip_ws(line);
-    if (*p != '<') return 0;
+    if (*p != '<')
+        return 0;
     p = skip_ws(p + 1);
-    if (strncasecmp(p, "RequireAny", 10) != 0) return 0;
+    if (strncasecmp(p, "RequireAny", 10) != 0)
+        return 0;
     p += 10;
     p = skip_ws(p);
     return (*p == '>');
@@ -2544,11 +3105,14 @@ static int is_require_any_open(const char *line)
 static int is_require_any_close(const char *line)
 {
     const char *p = skip_ws(line);
-    if (*p != '<') return 0;
+    if (*p != '<')
+        return 0;
     p++;
-    if (*p != '/') return 0;
+    if (*p != '/')
+        return 0;
     p++;
-    if (strncasecmp(p, "RequireAny", 10) != 0) return 0;
+    if (strncasecmp(p, "RequireAny", 10) != 0)
+        return 0;
     p += 10;
     p = skip_ws(p);
     return (*p == '>');
@@ -2557,9 +3121,11 @@ static int is_require_any_close(const char *line)
 static int is_require_all_open(const char *line)
 {
     const char *p = skip_ws(line);
-    if (*p != '<') return 0;
+    if (*p != '<')
+        return 0;
     p = skip_ws(p + 1);
-    if (strncasecmp(p, "RequireAll", 10) != 0) return 0;
+    if (strncasecmp(p, "RequireAll", 10) != 0)
+        return 0;
     p += 10;
     p = skip_ws(p);
     return (*p == '>');
@@ -2568,11 +3134,14 @@ static int is_require_all_open(const char *line)
 static int is_require_all_close(const char *line)
 {
     const char *p = skip_ws(line);
-    if (*p != '<') return 0;
+    if (*p != '<')
+        return 0;
     p++;
-    if (*p != '/') return 0;
+    if (*p != '/')
+        return 0;
     p++;
-    if (strncasecmp(p, "RequireAll", 10) != 0) return 0;
+    if (strncasecmp(p, "RequireAll", 10) != 0)
+        return 0;
     p += 10;
     p = skip_ws(p);
     return (*p == '>');
@@ -2585,23 +3154,30 @@ static int is_require_all_close(const char *line)
 static int is_limit_open(const char *line, char **out_methods)
 {
     const char *p = skip_ws(line);
-    if (*p != '<') return 0;
+    if (*p != '<')
+        return 0;
     p = skip_ws(p + 1);
     /* Must match "Limit" but NOT "LimitExcept" */
     if (strncasecmp(p, "LimitExcept", 11) == 0)
         return 0;
-    if (strncasecmp(p, "Limit", 5) != 0) return 0;
+    if (strncasecmp(p, "Limit", 5) != 0)
+        return 0;
     p += 5;
-    if (!isspace((unsigned char)*p)) return 0;
+    if (!isspace((unsigned char)*p))
+        return 0;
     p = skip_ws(p);
     /* Extract methods up to '>' */
     const char *start = p;
-    while (*p && *p != '>') p++;
-    if (*p != '>') return 0;
+    while (*p && *p != '>')
+        p++;
+    if (*p != '>')
+        return 0;
     /* Trim trailing whitespace from methods */
     const char *end = p;
-    while (end > start && isspace((unsigned char)*(end - 1))) end--;
-    if (end <= start) return 0;
+    while (end > start && isspace((unsigned char)*(end - 1)))
+        end--;
+    if (end <= start)
+        return 0;
     *out_methods = strndup(start, (size_t)(end - start));
     return 1;
 }
@@ -2609,14 +3185,17 @@ static int is_limit_open(const char *line, char **out_methods)
 static int is_limit_close(const char *line)
 {
     const char *p = skip_ws(line);
-    if (*p != '<') return 0;
+    if (*p != '<')
+        return 0;
     p++;
-    if (*p != '/') return 0;
+    if (*p != '/')
+        return 0;
     p++;
     /* Must match "Limit" but NOT "LimitExcept" */
     if (strncasecmp(p, "LimitExcept", 11) == 0)
         return 0;
-    if (strncasecmp(p, "Limit", 5) != 0) return 0;
+    if (strncasecmp(p, "Limit", 5) != 0)
+        return 0;
     p += 5;
     p = skip_ws(p);
     return (*p == '>');
@@ -2625,18 +3204,25 @@ static int is_limit_close(const char *line)
 static int is_limit_except_open(const char *line, char **out_methods)
 {
     const char *p = skip_ws(line);
-    if (*p != '<') return 0;
+    if (*p != '<')
+        return 0;
     p = skip_ws(p + 1);
-    if (strncasecmp(p, "LimitExcept", 11) != 0) return 0;
+    if (strncasecmp(p, "LimitExcept", 11) != 0)
+        return 0;
     p += 11;
-    if (!isspace((unsigned char)*p)) return 0;
+    if (!isspace((unsigned char)*p))
+        return 0;
     p = skip_ws(p);
     const char *start = p;
-    while (*p && *p != '>') p++;
-    if (*p != '>') return 0;
+    while (*p && *p != '>')
+        p++;
+    if (*p != '>')
+        return 0;
     const char *end = p;
-    while (end > start && isspace((unsigned char)*(end - 1))) end--;
-    if (end <= start) return 0;
+    while (end > start && isspace((unsigned char)*(end - 1)))
+        end--;
+    if (end <= start)
+        return 0;
     *out_methods = strndup(start, (size_t)(end - start));
     return 1;
 }
@@ -2644,30 +3230,317 @@ static int is_limit_except_open(const char *line, char **out_methods)
 static int is_limit_except_close(const char *line)
 {
     const char *p = skip_ws(line);
-    if (*p != '<') return 0;
+    if (*p != '<')
+        return 0;
     p++;
-    if (*p != '/') return 0;
+    if (*p != '/')
+        return 0;
     p++;
-    if (strncasecmp(p, "LimitExcept", 11) != 0) return 0;
+    if (strncasecmp(p, "LimitExcept", 11) != 0)
+        return 0;
     p += 11;
     p = skip_ws(p);
     return (*p == '>');
 }
 
 /* ------------------------------------------------------------------ */
-/*  Main parser entry point                                            */
+/*  Generic XML-style container tag parser & explicit container stack  */
 /* ------------------------------------------------------------------ */
 
-/**
- * Maximum nesting depth for IfModule blocks.
- */
-#define MAX_IFMODULE_DEPTH 16
+#define MAX_CONTAINER_DEPTH 32
 
-htaccess_directive_t *htaccess_parse(const char *content, size_t len,
-                                     const char *filepath)
+typedef enum {
+    CONT_IFMODULE,
+    CONT_FILES_MATCH,
+    CONT_FILES_TILDE, /* <Files ~ "regex"> closed by </Files>, emits DIR_FILES_MATCH */
+    CONT_FILES,
+    CONT_REQUIRE_ANY,
+    CONT_REQUIRE_ALL,
+    CONT_LIMIT,
+    CONT_LIMIT_EXCEPT,
+    CONT_IF,
+    CONT_ELSEIF,
+    CONT_ELSE,
+} container_kind_t;
+
+typedef struct {
+    container_kind_t kind;
+    int start_line;
+    char *arg;   /* mod_name / pattern / filename / methods / expr_text */
+    int negated; /* IfModule !mod */
+    htaccess_directive_t *children_head;
+    htaccess_directive_t *children_tail;
+    htaccess_directive_t *pending_conds;
+    htaccess_directive_t *pending_conds_tail;
+} container_frame_t;
+
+static const char *container_log_name(container_kind_t kind)
+{
+    switch (kind) {
+    case CONT_IFMODULE:
+        return "IfModule";
+    case CONT_FILES_MATCH:
+        return "FilesMatch";
+    case CONT_FILES_TILDE:
+        return "Files";
+    case CONT_FILES:
+        return "Files";
+    case CONT_REQUIRE_ANY:
+        return "RequireAny";
+    case CONT_REQUIRE_ALL:
+        return "RequireAll";
+    case CONT_LIMIT:
+        return "Limit";
+    case CONT_LIMIT_EXCEPT:
+        return "LimitExcept";
+    case CONT_IF:
+        return "If";
+    case CONT_ELSEIF:
+        return "If";
+    case CONT_ELSE:
+        return "If";
+    }
+    return "Unknown";
+}
+
+static int is_if_family_kind(container_kind_t kind)
+{
+    return kind == CONT_IF || kind == CONT_ELSEIF || kind == CONT_ELSE;
+}
+
+static int is_require_container_child(directive_type_t type)
+{
+    return type == DIR_REQUIRE_ALL_GRANTED || type == DIR_REQUIRE_ALL_DENIED ||
+           type == DIR_REQUIRE_IP || type == DIR_REQUIRE_NOT_IP || type == DIR_REQUIRE_ENV ||
+           type == DIR_REQUIRE_VALID_USER || type == DIR_REQUIRE_USER ||
+           type == DIR_REQUIRE_GROUP || type == DIR_REQUIRE_ANY_OPEN ||
+           type == DIR_REQUIRE_ALL_OPEN || type == DIR_IFMODULE;
+}
+
+/**
+ * Parse a generic Apache container open/close tag: <TagName ...> or </TagName>.
+ * Returns 1 if matched, 0 otherwise.
+ */
+static int parse_xml_tag(const char *line, int *is_close, char *tag_buf, size_t tag_cap)
+{
+    const char *p = skip_ws(line);
+    if (*p != '<')
+        return 0;
+    p++;
+    int closing = 0;
+    if (*p == '/') {
+        closing = 1;
+        p++;
+    }
+    p = skip_ws(p);
+    if (!isalpha((unsigned char)*p))
+        return 0;
+    const char *start = p;
+    while (*p && (isalnum((unsigned char)*p) || *p == '_' || *p == '-'))
+        p++;
+    size_t tlen = (size_t)(p - start);
+    if (tlen == 0 || tlen >= tag_cap)
+        return 0;
+    if (*p != '>' && !isspace((unsigned char)*p))
+        return 0;
+    const char *gt = strrchr(p, '>');
+    if (!gt)
+        return 0;
+    if (!closing && gt > p && gt[-1] == '/')
+        return 0;
+    memcpy(tag_buf, start, tlen);
+    tag_buf[tlen] = '\0';
+    if (is_close)
+        *is_close = closing;
+    return 1;
+}
+
+static void free_container_frame(container_frame_t *f)
+{
+    free(f->arg);
+    htaccess_directives_free(f->children_head);
+    htaccess_directives_free(f->pending_conds);
+    memset(f, 0, sizeof(*f));
+}
+
+static htaccess_directive_t *finalize_container_frame(container_frame_t *f, const char *fp,
+                                                      int close_line)
+{
+    if (f->pending_conds) {
+        lsi_log(NULL, LSI_LOG_WARN,
+                "[htaccess] %s:%d: orphaned RewriteCond inside <%s>, discarding", fp, close_line,
+                container_log_name(f->kind));
+        htaccess_directives_free(f->pending_conds);
+        f->pending_conds = NULL;
+        f->pending_conds_tail = NULL;
+    }
+
+    htaccess_directive_t *node = NULL;
+    switch (f->kind) {
+    case CONT_IFMODULE:
+        node = alloc_directive(DIR_IFMODULE, f->start_line);
+        if (node) {
+            node->name = f->arg;
+            node->data.ifmodule.negated = f->negated;
+            node->data.ifmodule.children = f->children_head;
+            f->arg = NULL;
+            f->children_head = NULL;
+        }
+        break;
+    case CONT_FILES_MATCH:
+    case CONT_FILES_TILDE:
+        node = alloc_directive(DIR_FILES_MATCH, f->start_line);
+        if (node) {
+            node->data.files_match.pattern = f->arg;
+            node->data.files_match.children = f->children_head;
+            f->arg = NULL;
+            f->children_head = NULL;
+        }
+        break;
+    case CONT_FILES:
+        node = alloc_directive(DIR_FILES, f->start_line);
+        if (node) {
+            node->name = f->arg;
+            node->data.files.children = f->children_head;
+            f->arg = NULL;
+            f->children_head = NULL;
+        }
+        break;
+    case CONT_REQUIRE_ANY:
+        node = alloc_directive(DIR_REQUIRE_ANY_OPEN, f->start_line);
+        if (node) {
+            node->data.require_container.children = f->children_head;
+            f->children_head = NULL;
+        }
+        break;
+    case CONT_REQUIRE_ALL:
+        node = alloc_directive(DIR_REQUIRE_ALL_OPEN, f->start_line);
+        if (node) {
+            node->data.require_container.children = f->children_head;
+            f->children_head = NULL;
+        }
+        break;
+    case CONT_LIMIT:
+        node = alloc_directive(DIR_LIMIT, f->start_line);
+        if (node) {
+            node->data.limit.methods = f->arg;
+            node->data.limit.children = f->children_head;
+            f->arg = NULL;
+            f->children_head = NULL;
+        }
+        break;
+    case CONT_LIMIT_EXCEPT:
+        node = alloc_directive(DIR_LIMIT_EXCEPT, f->start_line);
+        if (node) {
+            node->data.limit.methods = f->arg;
+            node->data.limit.children = f->children_head;
+            f->arg = NULL;
+            f->children_head = NULL;
+        }
+        break;
+    case CONT_IF:
+    case CONT_ELSEIF:
+    case CONT_ELSE: {
+        directive_type_t dtype = (f->kind == CONT_IF)       ? DIR_IF
+                                 : (f->kind == CONT_ELSEIF) ? DIR_ELSEIF
+                                                            : DIR_ELSE;
+        node = alloc_directive(dtype, f->start_line);
+        if (node) {
+            if (f->arg && dtype != DIR_ELSE)
+                node->data.if_block.condition = parse_expr(f->arg);
+            else
+                node->data.if_block.condition = NULL;
+            node->data.if_block.children = f->children_head;
+            f->children_head = NULL;
+        }
+        break;
+    }
+    }
+
+    free_container_frame(f);
+    return node;
+}
+
+static void append_to_current_scope(container_frame_t *stack, int sp, htaccess_directive_t **head,
+                                    htaccess_directive_t **tail, htaccess_directive_t *dir,
+                                    const char *fp, int line_num)
+{
+    if (!dir)
+        return;
+    if (sp == 0) {
+        append_directive(head, tail, dir);
+        return;
+    }
+    container_frame_t *top = &stack[sp - 1];
+    if (top->kind == CONT_REQUIRE_ANY || top->kind == CONT_REQUIRE_ALL) {
+        if (!is_require_container_child(dir->type)) {
+            lsi_log(NULL, LSI_LOG_WARN,
+                    "[htaccess] %s:%d: non-Require directive inside <%s>, ignoring", fp, line_num,
+                    container_log_name(top->kind));
+            htaccess_directives_free(dir);
+            return;
+        }
+    }
+    append_directive(&top->children_head, &top->children_tail, dir);
+}
+
+static int detect_close_tag(const char *p, container_kind_t *out_kind)
+{
+    if (is_ifmodule_close(p)) {
+        *out_kind = CONT_IFMODULE;
+        return 1;
+    }
+    if (is_files_match_close(p)) {
+        *out_kind = CONT_FILES_MATCH;
+        return 1;
+    }
+    if (is_files_close(p)) {
+        *out_kind = CONT_FILES;
+        return 1;
+    }
+    if (is_require_any_close(p)) {
+        *out_kind = CONT_REQUIRE_ANY;
+        return 1;
+    }
+    if (is_require_all_close(p)) {
+        *out_kind = CONT_REQUIRE_ALL;
+        return 1;
+    }
+    if (is_limit_except_close(p)) {
+        *out_kind = CONT_LIMIT_EXCEPT;
+        return 1;
+    }
+    if (is_limit_close(p)) {
+        *out_kind = CONT_LIMIT;
+        return 1;
+    }
+    if (is_if_close(p)) {
+        *out_kind = CONT_IF;
+        return 1;
+    }
+    if (is_elseif_close(p)) {
+        *out_kind = CONT_ELSEIF;
+        return 1;
+    }
+    if (is_else_close(p)) {
+        *out_kind = CONT_ELSE;
+        return 1;
+    }
+    return 0;
+}
+
+htaccess_directive_t *htaccess_parse(const char *content, size_t len, const char *filepath)
 {
     if (!content || len == 0)
         return NULL;
+
+    /* Tolerate a single trailing NUL terminator if caller passed sizeof(literal),
+     * while still rejecting any embedded NUL bytes inside lines. */
+    if (content[len - 1] == '\0') {
+        len--;
+        if (len == 0)
+            return NULL;
+    }
 
     /* Make a NUL-terminated copy for safe string operations */
     char *buf = (char *)malloc(len + 1);
@@ -2681,717 +3554,246 @@ htaccess_directive_t *htaccess_parse(const char *content, size_t len,
 
     const char *fp = filepath ? filepath : "<unknown>";
     int line_num = 0;
-    int in_files_match = 0;
-    char *fm_pattern = NULL;
-    int fm_start_line = 0;
-    htaccess_directive_t *fm_children_head = NULL;
-    htaccess_directive_t *fm_children_tail = NULL;
 
-    /* Files block state */
-    int in_files = 0;
-    char *files_name = NULL;
-    int files_start_line = 0;
-    htaccess_directive_t *files_children_head = NULL;
-    htaccess_directive_t *files_children_tail = NULL;
+    /* Unified explicit container nesting stack */
+    container_frame_t stack[MAX_CONTAINER_DEPTH];
+    int sp = 0;
 
-    /* RequireAny block state */
-    int in_require_any = 0;
-    int require_any_start_line = 0;
-    htaccess_directive_t *rqa_children_head = NULL;
-    htaccess_directive_t *rqa_children_tail = NULL;
+    /* Top-level RewriteCond pending chain (per-container chains live in stack[i]) */
+    htaccess_directive_t *top_pending_conds = NULL;
+    htaccess_directive_t *top_pending_conds_tail = NULL;
 
-    /* RequireAll block state */
-    int in_require_all = 0;
-    int require_all_start_line = 0;
-    htaccess_directive_t *rqall_children_head = NULL;
-    htaccess_directive_t *rqall_children_tail = NULL;
+    /* Generic container skip state: when > 0, discard all lines until matching
+     * </skip_tag> decrements skip_depth to 0. Prevents inner directives from
+     * unsupported/orphaned/over-deep containers from leaking to outer scope. */
+    int skip_depth = 0;
+    char skip_tag[64] = {0};
 
-    /* Innermost open Require container (0=none, 1=RequireAny, 2=RequireAll).
-     * With single-level nesting both in_require_any and in_require_all can be
-     * set at once; leaf children must go to the INNERMOST one, otherwise a
-     * nested <RequireAll> inside <RequireAny> would route its children to the
-     * outer RequireAny, silently turning AND logic into OR (security bug). */
-    int require_innermost = 0;
-
-    /* Limit block state */
-    int in_limit = 0;
-    char *limit_methods = NULL;
-    int limit_start_line = 0;
-    directive_type_t limit_type = DIR_LIMIT;
-    htaccess_directive_t *limit_children_head = NULL;
-    htaccess_directive_t *limit_children_tail = NULL;
-
-    /* IfModule nesting stack */
-    int ifmod_depth = 0;
-    char *ifmod_names[MAX_IFMODULE_DEPTH];
-    int   ifmod_negated[MAX_IFMODULE_DEPTH];
-    int   ifmod_start_lines[MAX_IFMODULE_DEPTH];
-    htaccess_directive_t *ifmod_children_head[MAX_IFMODULE_DEPTH];
-    htaccess_directive_t *ifmod_children_tail[MAX_IFMODULE_DEPTH];
-    /* State snapshots at IfModule entry — to avoid cleaning outer containers */
-    int ifmod_saved_if_depth[MAX_IFMODULE_DEPTH];
-    int ifmod_saved_in_files[MAX_IFMODULE_DEPTH];
-    int ifmod_saved_in_files_match[MAX_IFMODULE_DEPTH];
-    int ifmod_saved_in_require_any[MAX_IFMODULE_DEPTH];
-    int ifmod_saved_in_require_all[MAX_IFMODULE_DEPTH];
-    int ifmod_saved_in_limit[MAX_IFMODULE_DEPTH];
-
-    /* If/ElseIf/Else nesting stack */
-#define MAX_IF_DEPTH 16
-    int if_depth = 0;
-    int   if_types[MAX_IF_DEPTH];       /* DIR_IF, DIR_ELSEIF, DIR_ELSE */
-    char *if_exprs[MAX_IF_DEPTH];       /* expression text (NULL for Else) */
-    int   if_start_lines[MAX_IF_DEPTH];
-    htaccess_directive_t *if_children_head[MAX_IF_DEPTH];
-    htaccess_directive_t *if_children_tail[MAX_IF_DEPTH];
-
-    /* RewriteCond pending chain — conditions accumulate until a RewriteRule
-     * is encountered, then they are attached to that rule. */
-    htaccess_directive_t *pending_conds = NULL;
-    htaccess_directive_t *pending_conds_tail = NULL;
-
-    /* Skip counter for orphaned ElseIf/Else blocks — when > 0, all lines
-     * are discarded until the matching close tag decrements it to 0. */
-    int skip_if_depth = 0;
-
-    /* Manual line splitting to correctly count empty lines */
+    /* Length-bounded line splitting (immune to embedded NUL truncation) */
     char *cur = buf;
-    while (cur && *cur) {
+    char *buf_end = buf + len;
+    while (cur < buf_end) {
         line_num++;
 
-        /* Find end of current line */
-        char *eol = strchr(cur, '\n');
+        char *eol = (char *)memchr(cur, '\n', (size_t)(buf_end - cur));
+        size_t raw_len = eol ? (size_t)(eol - cur) : (size_t)(buf_end - cur);
+        char *next_cur = eol ? eol + 1 : buf_end;
+
+        /* Reject any line containing an embedded NUL byte (H8) */
+        if (memchr(cur, '\0', raw_len) != NULL) {
+            lsi_log(NULL, LSI_LOG_WARN, "[htaccess] %s:%d: embedded NUL byte in line, skipping", fp,
+                    line_num);
+            cur = next_cur;
+            continue;
+        }
+
         if (eol)
             *eol = '\0';
 
         /* Trim trailing \r (Windows line endings) and whitespace */
-        {
-            size_t llen = strlen(cur);
-            while (llen > 0 && (cur[llen - 1] == '\r' ||
-                                isspace((unsigned char)cur[llen - 1])))
-                cur[--llen] = '\0';
-        }
+        size_t llen = raw_len;
+        while (llen > 0 && (cur[llen - 1] == '\r' || isspace((unsigned char)cur[llen - 1])))
+            cur[--llen] = '\0';
 
-        /* Trim leading whitespace */
         const char *p = skip_ws(cur);
-
-        /* Advance to next line */
-        cur = eol ? eol + 1 : NULL;
+        cur = next_cur;
 
         /* Skip empty lines and comments */
         if (*p == '\0' || *p == '#')
             continue;
 
-        /* If we're skipping an orphaned ElseIf/Else block, consume lines
-         * until the matching close tag is found. */
-        if (skip_if_depth > 0) {
-            if (is_if_open(p, NULL) || is_elseif_open(p, NULL) || is_else_open(p))
-                skip_if_depth++;
-            else if (is_if_close(p) || is_elseif_close(p) || is_else_close(p))
-                skip_if_depth--;
-            continue;
-        }
-
-        /* --- IfModule close tag --- */
-        if (ifmod_depth > 0 && is_ifmodule_close(p)) {
-            int idx = ifmod_depth - 1;
-
-            /* Only clean containers opened INSIDE this IfModule (not outer ones) */
-            if (in_files_match && !ifmod_saved_in_files_match[idx]) {
-                lsi_log(NULL, LSI_LOG_WARN,
-                        "[htaccess] %s:%d: unclosed <FilesMatch> block inside <IfModule>, discarding",
-                        fp, fm_start_line);
-                free(fm_pattern);
-                htaccess_directives_free(fm_children_head);
-                fm_pattern = NULL;
-                fm_children_head = NULL;
-                fm_children_tail = NULL;
-                in_files_match = 0;
-            }
-
-            if (in_files && !ifmod_saved_in_files[idx]) {
-                lsi_log(NULL, LSI_LOG_WARN,
-                        "[htaccess] %s:%d: unclosed <Files> block inside <IfModule>, discarding",
-                        fp, files_start_line);
-                free(files_name);
-                htaccess_directives_free(files_children_head);
-                files_name = NULL;
-                files_children_head = NULL;
-                files_children_tail = NULL;
-                in_files = 0;
-            }
-
-            /* Discard orphaned RewriteCond inside this IfModule */
-            if (pending_conds) {
-                lsi_log(NULL, LSI_LOG_WARN,
-                        "[htaccess] %s:%d: orphaned RewriteCond inside <IfModule>, discarding",
-                        fp, line_num);
-                htaccess_directives_free(pending_conds);
-                pending_conds = NULL;
-                pending_conds_tail = NULL;
-            }
-
-            if (in_require_any && !ifmod_saved_in_require_any[idx]) {
-                lsi_log(NULL, LSI_LOG_WARN,
-                        "[htaccess] %s:%d: unclosed <RequireAny> inside <IfModule>, discarding",
-                        fp, require_any_start_line);
-                htaccess_directives_free(rqa_children_head);
-                rqa_children_head = NULL; rqa_children_tail = NULL;
-                in_require_any = 0;
-            }
-            if (in_require_all && !ifmod_saved_in_require_all[idx]) {
-                lsi_log(NULL, LSI_LOG_WARN,
-                        "[htaccess] %s:%d: unclosed <RequireAll> inside <IfModule>, discarding",
-                        fp, require_all_start_line);
-                htaccess_directives_free(rqall_children_head);
-                rqall_children_head = NULL; rqall_children_tail = NULL;
-                in_require_all = 0;
-            }
-            if (in_limit && !ifmod_saved_in_limit[idx]) {
-                lsi_log(NULL, LSI_LOG_WARN,
-                        "[htaccess] %s:%d: unclosed <Limit> inside <IfModule>, discarding",
-                        fp, limit_start_line);
-                free(limit_methods);
-                htaccess_directives_free(limit_children_head);
-                limit_methods = NULL; limit_children_head = NULL; limit_children_tail = NULL;
-                in_limit = 0;
-            }
-            while (if_depth > ifmod_saved_if_depth[idx]) {
-                if_depth--;
-                lsi_log(NULL, LSI_LOG_WARN,
-                        "[htaccess] %s:%d: unclosed <If> inside <IfModule>, discarding",
-                        fp, if_start_lines[if_depth]);
-                free(if_exprs[if_depth]);
-                htaccess_directives_free(if_children_head[if_depth]);
-            }
-
-            /* Build the IfModule container node */
-            htaccess_directive_t *im = alloc_directive(DIR_IFMODULE, ifmod_start_lines[idx]);
-            if (im) {
-                im->name = ifmod_names[idx];
-                im->data.ifmodule.negated = ifmod_negated[idx];
-                im->data.ifmodule.children = ifmod_children_head[idx];
-
-                ifmod_depth--;
-
-                /* Append to parent context — full container chain */
-                if (if_depth > 0) {
-                    int pidx = if_depth - 1;
-                    append_directive(&if_children_head[pidx],
-                                     &if_children_tail[pidx], im);
-                } else if (in_files_match)
-                    append_directive(&fm_children_head, &fm_children_tail, im);
-                else if (in_files)
-                    append_directive(&files_children_head, &files_children_tail, im);
-                else if (in_require_any)
-                    append_directive(&rqa_children_head, &rqa_children_tail, im);
-                else if (in_require_all)
-                    append_directive(&rqall_children_head, &rqall_children_tail, im);
-                else if (in_limit)
-                    append_directive(&limit_children_head, &limit_children_tail, im);
-                else if (ifmod_depth > 0) {
-                    int parent = ifmod_depth - 1;
-                    append_directive(&ifmod_children_head[parent],
-                                     &ifmod_children_tail[parent], im);
-                } else {
-                    append_directive(&head, &tail, im);
-                }
-            } else {
-                free(ifmod_names[idx]);
-                htaccess_directives_free(ifmod_children_head[idx]);
-                ifmod_depth--;
-            }
-            continue;
-        }
-
-        /* --- IfModule open tag --- */
-        {
-            char *mod_name = NULL;
-            int neg = 0;
-            if (is_ifmodule_open(p, &mod_name, &neg)) {
-                if (ifmod_depth >= MAX_IFMODULE_DEPTH) {
-                    lsi_log(NULL, LSI_LOG_WARN,
-                            "[htaccess] %s:%d: IfModule nesting too deep, skipping",
-                            fp, line_num);
-                    free(mod_name);
-                } else {
-                    int idx = ifmod_depth;
-                    ifmod_names[idx] = mod_name;
-                    ifmod_negated[idx] = neg;
-                    ifmod_start_lines[idx] = line_num;
-                    ifmod_children_head[idx] = NULL;
-                    ifmod_children_tail[idx] = NULL;
-                    /* Save outer container state snapshot */
-                    ifmod_saved_if_depth[idx] = if_depth;
-                    ifmod_saved_in_files[idx] = in_files;
-                    ifmod_saved_in_files_match[idx] = in_files_match;
-                    ifmod_saved_in_require_any[idx] = in_require_any;
-                    ifmod_saved_in_require_all[idx] = in_require_all;
-                    ifmod_saved_in_limit[idx] = in_limit;
-                    ifmod_depth++;
-                }
-                continue;
-            }
-        }
-
-        /* --- If/ElseIf/Else close tags --- */
-        if (if_depth > 0 &&
-            (is_if_close(p) || is_elseif_close(p) || is_else_close(p))) {
-            int idx = if_depth - 1;
-
-            /* Validate close tag matches the open tag type */
-            int close_is_if = is_if_close(p);
-            int close_is_elseif = is_elseif_close(p);
-            int close_is_else = is_else_close(p);
-            directive_type_t open_type = (directive_type_t)if_types[idx];
-            int mismatch = 0;
-            if (close_is_if && open_type != DIR_IF) mismatch = 1;
-            else if (close_is_elseif && open_type != DIR_ELSEIF) mismatch = 1;
-            else if (close_is_else && open_type != DIR_ELSE) mismatch = 1;
-            if (mismatch) {
-                lsi_log(NULL, LSI_LOG_WARN,
-                        "[htaccess] %s:%d: close tag does not match open tag, discarding block",
-                        fp, line_num);
-                free(if_exprs[idx]);
-                htaccess_directives_free(if_children_head[idx]);
-                if_depth--;
-                continue;
-            }
-
-            /* Create the directive node */
-            directive_type_t dtype = (directive_type_t)if_types[idx];
-            htaccess_directive_t *d = alloc_directive(dtype, if_start_lines[idx]);
-            if (d) {
-                if (if_exprs[idx] && dtype != DIR_ELSE) {
-                    d->data.if_block.condition = parse_expr(if_exprs[idx]);
-                } else {
-                    d->data.if_block.condition = NULL;
-                }
-                d->data.if_block.children = if_children_head[idx];
-                /* Append to the correct parent container.
-                 * Check parent If FIRST (nested <If> inside <If>). */
-                if (if_depth > 1) {
-                    int pidx = if_depth - 2;
-                    append_directive(&if_children_head[pidx],
-                                     &if_children_tail[pidx], d);
-                } else if (in_files_match)
-                    append_directive(&fm_children_head, &fm_children_tail, d);
-                else if (in_files)
-                    append_directive(&files_children_head, &files_children_tail, d);
-                else if (in_require_any)
-                    append_directive(&rqa_children_head, &rqa_children_tail, d);
-                else if (in_require_all)
-                    append_directive(&rqall_children_head, &rqall_children_tail, d);
-                else if (in_limit)
-                    append_directive(&limit_children_head, &limit_children_tail, d);
-                else if (ifmod_depth > 0) {
-                    int pidx = ifmod_depth - 1;
-                    append_directive(&ifmod_children_head[pidx],
-                                     &ifmod_children_tail[pidx], d);
-                } else
-                    append_directive(&head, &tail, d);
-            } else {
-                htaccess_directives_free(if_children_head[idx]);
-            }
-            free(if_exprs[idx]);
-            if_depth--;
-            if (pending_conds) {
-                lsi_log(NULL, LSI_LOG_WARN,
-                        "[htaccess] %s:%d: orphaned RewriteCond inside <If>, discarding",
-                        fp, line_num);
-                htaccess_directives_free(pending_conds);
-                pending_conds = NULL;
-                pending_conds_tail = NULL;
-            }
-            continue;
-        }
-
-        /* --- If open tag --- */
-        {
-            char *expr_text = NULL;
-            if (is_if_open(p, &expr_text)) {
-                if (if_depth >= MAX_IF_DEPTH) {
-                    lsi_log(NULL, LSI_LOG_WARN,
-                            "[htaccess] %s:%d: If nesting too deep", fp, line_num);
-                    free(expr_text);
-                } else {
-                    int idx = if_depth;
-                    if_types[idx] = DIR_IF;
-                    if_exprs[idx] = expr_text;
-                    if_start_lines[idx] = line_num;
-                    if_children_head[idx] = NULL;
-                    if_children_tail[idx] = NULL;
-                    if_depth++;
-                }
-                continue;
-            }
-        }
-
-        /* --- ElseIf open tag --- */
-        {
-            char *expr_text = NULL;
-            if (is_elseif_open(p, &expr_text)) {
-                /* ElseIf must follow a closed If or ElseIf block */
-                htaccess_directive_t *prev_sib = NULL;
-                if (if_depth > 0)
-                    prev_sib = if_children_tail[if_depth - 1];
-                else if (in_files_match) prev_sib = fm_children_tail;
-                else if (in_files) prev_sib = files_children_tail;
-                else if (in_require_any) prev_sib = rqa_children_tail;
-                else if (in_require_all) prev_sib = rqall_children_tail;
-                else if (in_limit) prev_sib = limit_children_tail;
-                else if (ifmod_depth > 0) prev_sib = ifmod_children_tail[ifmod_depth - 1];
-                else prev_sib = tail;
-
-                if (!prev_sib ||
-                    (prev_sib->type != DIR_IF && prev_sib->type != DIR_ELSEIF)) {
-                    lsi_log(NULL, LSI_LOG_WARN,
-                            "[htaccess] %s:%d: <ElseIf> without preceding <If>, skipping",
-                            fp, line_num);
-                    free(expr_text);
-                    skip_if_depth++;
-                } else if (if_depth >= MAX_IF_DEPTH) {
-                    free(expr_text);
-                } else {
-                    int idx = if_depth;
-                    if_types[idx] = DIR_ELSEIF;
-                    if_exprs[idx] = expr_text;
-                    if_start_lines[idx] = line_num;
-                    if_children_head[idx] = NULL;
-                    if_children_tail[idx] = NULL;
-                    if_depth++;
-                }
-                continue;
-            }
-        }
-
-        /* --- Else open tag --- */
-        if (is_else_open(p)) {
-            /* Else must follow a closed If or ElseIf block */
-            htaccess_directive_t *prev_sib = NULL;
-            if (if_depth > 0)
-                prev_sib = if_children_tail[if_depth - 1];
-            else if (in_files_match) prev_sib = fm_children_tail;
-            else if (in_files) prev_sib = files_children_tail;
-            else if (in_require_any) prev_sib = rqa_children_tail;
-            else if (in_require_all) prev_sib = rqall_children_tail;
-            else if (in_limit) prev_sib = limit_children_tail;
-            else if (ifmod_depth > 0) prev_sib = ifmod_children_tail[ifmod_depth - 1];
-            else prev_sib = tail;
-
-            if (!prev_sib ||
-                (prev_sib->type != DIR_IF && prev_sib->type != DIR_ELSEIF)) {
-                lsi_log(NULL, LSI_LOG_WARN,
-                        "[htaccess] %s:%d: <Else> without preceding <If>, skipping",
-                        fp, line_num);
-                skip_if_depth++;
-            } else if (if_depth >= MAX_IF_DEPTH) {
-                /* skip */
-            } else {
-                int idx = if_depth;
-                if_types[idx] = DIR_ELSE;
-                if_exprs[idx] = NULL;
-                if_start_lines[idx] = line_num;
-                if_children_head[idx] = NULL;
-                if_children_tail[idx] = NULL;
-                if_depth++;
-            }
-            continue;
-        }
-
-        /* --- FilesMatch close tag --- */
-        if (in_files_match && is_files_match_close(p)) {
-            htaccess_directive_t *fm = alloc_directive(DIR_FILES_MATCH, fm_start_line);
-            if (fm) {
-                fm->data.files_match.pattern = fm_pattern;
-                fm->data.files_match.children = fm_children_head;
-                /* Append to current context — full container chain */
-                if (if_depth > 0) {
-                    int idx = if_depth - 1;
-                    append_directive(&if_children_head[idx],
-                                     &if_children_tail[idx], fm);
-                } else if (in_require_any)
-                    append_directive(&rqa_children_head, &rqa_children_tail, fm);
-                else if (in_require_all)
-                    append_directive(&rqall_children_head, &rqall_children_tail, fm);
-                else if (in_limit)
-                    append_directive(&limit_children_head, &limit_children_tail, fm);
-                else if (ifmod_depth > 0) {
-                    int idx = ifmod_depth - 1;
-                    append_directive(&ifmod_children_head[idx],
-                                     &ifmod_children_tail[idx], fm);
-                } else {
-                    append_directive(&head, &tail, fm);
-                }
-            } else {
-                free(fm_pattern);
-                htaccess_directives_free(fm_children_head);
-            }
-            fm_pattern = NULL;
-            fm_children_head = NULL;
-            fm_children_tail = NULL;
-            in_files_match = 0;
-            /* Discard orphaned RewriteCond inside this container */
-            if (pending_conds) {
-                lsi_log(NULL, LSI_LOG_WARN,
-                        "[htaccess] %s:%d: orphaned RewriteCond inside <FilesMatch>, discarding",
-                        fp, line_num);
-                htaccess_directives_free(pending_conds);
-                pending_conds = NULL;
-                pending_conds_tail = NULL;
-            }
-            continue;
-        }
-
-        /* --- FilesMatch open tag --- */
-        if (!in_files_match && !in_files) {
-            char *pattern = NULL;
-            if (is_files_match_open(p, &pattern)) {
-                in_files_match = 1;
-                fm_pattern = pattern;
-                fm_start_line = line_num;
-                fm_children_head = NULL;
-                fm_children_tail = NULL;
-                continue;
-            }
-        }
-
-        /* --- Files close tag --- */
-        if (in_files && is_files_close(p)) {
-            htaccess_directive_t *fd = alloc_directive(DIR_FILES, files_start_line);
-            if (fd) {
-                fd->name = files_name;
-                fd->data.files.children = files_children_head;
-                /* Append to current context — full container chain */
-                if (if_depth > 0) {
-                    int idx = if_depth - 1;
-                    append_directive(&if_children_head[idx],
-                                     &if_children_tail[idx], fd);
-                } else if (in_require_any)
-                    append_directive(&rqa_children_head, &rqa_children_tail, fd);
-                else if (in_require_all)
-                    append_directive(&rqall_children_head, &rqall_children_tail, fd);
-                else if (in_limit)
-                    append_directive(&limit_children_head, &limit_children_tail, fd);
-                else if (ifmod_depth > 0) {
-                    int idx = ifmod_depth - 1;
-                    append_directive(&ifmod_children_head[idx],
-                                     &ifmod_children_tail[idx], fd);
-                } else {
-                    append_directive(&head, &tail, fd);
-                }
-            } else {
-                free(files_name);
-                htaccess_directives_free(files_children_head);
-            }
-            files_name = NULL;
-            files_children_head = NULL;
-            files_children_tail = NULL;
-            in_files = 0;
-            if (pending_conds) {
-                lsi_log(NULL, LSI_LOG_WARN,
-                        "[htaccess] %s:%d: orphaned RewriteCond inside <Files>, discarding",
-                        fp, line_num);
-                htaccess_directives_free(pending_conds);
-                pending_conds = NULL;
-                pending_conds_tail = NULL;
-            }
-            continue;
-        }
-
-        /* --- Files open tag --- */
-        if (!in_files_match && !in_files) {
-            char *fname = NULL;
-            if (is_files_open(p, &fname)) {
-                in_files = 1;
-                files_name = fname;
-                files_start_line = line_num;
-                files_children_head = NULL;
-                files_children_tail = NULL;
-                continue;
-            }
-        }
-
-        /* --- RequireAny close tag --- */
-        if (in_require_any && is_require_any_close(p)) {
-            htaccess_directive_t *rqa = alloc_directive(DIR_REQUIRE_ANY_OPEN, require_any_start_line);
-            if (rqa) {
-                rqa->data.require_container.children = rqa_children_head;
-                /* Append to nearest enclosing container — check If first */
-                if (if_depth > 0) {
-                    int idx = if_depth - 1;
-                    append_directive(&if_children_head[idx],
-                                     &if_children_tail[idx], rqa);
-                } else if (in_require_all) {
-                    append_directive(&rqall_children_head, &rqall_children_tail, rqa);
-                } else if (in_files) {
-                    append_directive(&files_children_head, &files_children_tail, rqa);
-                } else if (in_files_match) {
-                    append_directive(&fm_children_head, &fm_children_tail, rqa);
-                } else if (in_limit) {
-                    append_directive(&limit_children_head, &limit_children_tail, rqa);
-                } else if (ifmod_depth > 0) {
-                    int idx = ifmod_depth - 1;
-                    append_directive(&ifmod_children_head[idx],
-                                     &ifmod_children_tail[idx], rqa);
-                } else {
-                    append_directive(&head, &tail, rqa);
-                }
-            } else {
-                htaccess_directives_free(rqa_children_head);
-            }
-            rqa_children_head = NULL;
-            rqa_children_tail = NULL;
-            in_require_any = 0;
-            require_innermost = in_require_all ? 2 : 0;
-            if (pending_conds) {
-                lsi_log(NULL, LSI_LOG_WARN,
-                        "[htaccess] %s:%d: orphaned RewriteCond inside <RequireAny>, discarding",
-                        fp, line_num);
-                htaccess_directives_free(pending_conds);
-                pending_conds = NULL;
-                pending_conds_tail = NULL;
-            }
-            continue;
-        }
-
-        /* --- RequireAny open tag ---
-         * Allow inside RequireAll (single-level nesting) */
-        if (!in_require_any && is_require_any_open(p)) {
-            in_require_any = 1;
-            require_innermost = 1;
-            require_any_start_line = line_num;
-            rqa_children_head = NULL;
-            rqa_children_tail = NULL;
-            continue;
-        }
-
-        /* --- RequireAll close tag --- */
-        if (in_require_all && is_require_all_close(p)) {
-            htaccess_directive_t *rqall = alloc_directive(DIR_REQUIRE_ALL_OPEN, require_all_start_line);
-            if (rqall) {
-                rqall->data.require_container.children = rqall_children_head;
-                /* Append to nearest enclosing container — check If first */
-                if (if_depth > 0) {
-                    int idx = if_depth - 1;
-                    append_directive(&if_children_head[idx],
-                                     &if_children_tail[idx], rqall);
-                } else if (in_require_any) {
-                    append_directive(&rqa_children_head, &rqa_children_tail, rqall);
-                } else if (in_files) {
-                    append_directive(&files_children_head, &files_children_tail, rqall);
-                } else if (in_files_match) {
-                    append_directive(&fm_children_head, &fm_children_tail, rqall);
-                } else if (in_limit) {
-                    append_directive(&limit_children_head, &limit_children_tail, rqall);
-                } else if (ifmod_depth > 0) {
-                    int idx = ifmod_depth - 1;
-                    append_directive(&ifmod_children_head[idx],
-                                     &ifmod_children_tail[idx], rqall);
-                } else {
-                    append_directive(&head, &tail, rqall);
-                }
-            } else {
-                htaccess_directives_free(rqall_children_head);
-            }
-            rqall_children_head = NULL;
-            rqall_children_tail = NULL;
-            in_require_all = 0;
-            require_innermost = in_require_any ? 1 : 0;
-            if (pending_conds) {
-                lsi_log(NULL, LSI_LOG_WARN,
-                        "[htaccess] %s:%d: orphaned RewriteCond inside <RequireAll>, discarding",
-                        fp, line_num);
-                htaccess_directives_free(pending_conds);
-                pending_conds = NULL;
-                pending_conds_tail = NULL;
-            }
-            continue;
-        }
-
-        /* --- RequireAll open tag ---
-         * Allow inside RequireAny (single-level nesting) */
-        if (!in_require_all && is_require_all_open(p)) {
-            in_require_all = 1;
-            require_innermost = 2;
-            require_all_start_line = line_num;
-            rqall_children_head = NULL;
-            rqall_children_tail = NULL;
-            continue;
-        }
-
-        /* --- Limit close tag --- */
-        if (in_limit && !in_require_any && !in_require_all) {
+        /* --- Skipping an unsupported / orphaned / over-deep container --- */
+        if (skip_depth > 0) {
             int is_close = 0;
-            if (limit_type == DIR_LIMIT)
-                is_close = is_limit_close(p);
-            else
-                is_close = is_limit_except_close(p);
+            char tag[64];
+            if (parse_xml_tag(p, &is_close, tag, sizeof(tag)) && strcasecmp(tag, skip_tag) == 0) {
+                if (is_close)
+                    skip_depth--;
+                else
+                    skip_depth++;
+            }
+            continue;
+        }
 
-            if (is_close) {
-                htaccess_directive_t *ld = alloc_directive(limit_type, limit_start_line);
-                if (ld) {
-                    ld->data.limit.methods = limit_methods;
-                    ld->data.limit.children = limit_children_head;
-                    if (if_depth > 0) {
-                        int idx = if_depth - 1;
-                        append_directive(&if_children_head[idx],
-                                         &if_children_tail[idx], ld);
-                    } else if (in_files_match)
-                        append_directive(&fm_children_head, &fm_children_tail, ld);
-                    else if (in_files)
-                        append_directive(&files_children_head, &files_children_tail, ld);
-                    else if (ifmod_depth > 0) {
-                        int idx = ifmod_depth - 1;
-                        append_directive(&ifmod_children_head[idx],
-                                         &ifmod_children_tail[idx], ld);
-                    } else {
-                        append_directive(&head, &tail, ld);
+        /* --- Recognized container close tags --- */
+        {
+            container_kind_t close_kind;
+            if (detect_close_tag(p, &close_kind)) {
+                /* Find nearest matching open frame on stack */
+                int match_idx = -1;
+                for (int i = sp - 1; i >= 0; i--) {
+                    if (stack[i].kind == close_kind ||
+                        (close_kind == CONT_FILES && stack[i].kind == CONT_FILES_TILDE)) {
+                        match_idx = i;
+                        break;
                     }
-                } else {
-                    free(limit_methods);
-                    htaccess_directives_free(limit_children_head);
                 }
-                limit_methods = NULL;
-                limit_children_head = NULL;
-                limit_children_tail = NULL;
-                in_limit = 0;
-                if (pending_conds) {
-                    lsi_log(NULL, LSI_LOG_WARN,
-                            "[htaccess] %s:%d: orphaned RewriteCond inside <Limit>, discarding",
+
+                if (match_idx < 0) {
+                    /* Special-case mismatched If/ElseIf/Else close tag on top */
+                    if (sp > 0 && is_if_family_kind(stack[sp - 1].kind) &&
+                        is_if_family_kind(close_kind)) {
+                        lsi_log(
+                            NULL, LSI_LOG_WARN,
+                            "[htaccess] %s:%d: close tag does not match open tag, discarding block",
                             fp, line_num);
-                    htaccess_directives_free(pending_conds);
-                    pending_conds = NULL;
-                    pending_conds_tail = NULL;
+                        sp--;
+                        free_container_frame(&stack[sp]);
+                    } else {
+                        lsi_log(NULL, LSI_LOG_WARN,
+                                "[htaccess] %s:%d: unexpected closing tag, ignoring: %s", fp,
+                                line_num, p);
+                    }
+                    continue;
+                }
+
+                /* Unwind and discard any unclosed inner containers */
+                while (sp - 1 > match_idx) {
+                    sp--;
+                    lsi_log(NULL, LSI_LOG_WARN,
+                            "[htaccess] %s:%d: unclosed <%s> block inside <%s>, discarding", fp,
+                            stack[sp].start_line, container_log_name(stack[sp].kind),
+                            container_log_name(close_kind));
+                    free_container_frame(&stack[sp]);
+                }
+
+                /* Pop and finalize matching container */
+                sp--;
+                htaccess_directive_t *node = finalize_container_frame(&stack[sp], fp, line_num);
+                if (node) {
+                    append_to_current_scope(stack, sp, &head, &tail, node, fp, line_num);
                 }
                 continue;
             }
         }
 
-        /* --- LimitExcept open tag (must check before Limit) --- */
-        if (!in_limit && !in_require_any && !in_require_all) {
-            char *methods = NULL;
-            if (is_limit_except_open(p, &methods)) {
-                in_limit = 1;
-                limit_type = DIR_LIMIT_EXCEPT;
-                limit_methods = methods;
-                limit_start_line = line_num;
-                limit_children_head = NULL;
-                limit_children_tail = NULL;
+        /* --- Recognized container open tags --- */
+        {
+            int matched_open = 0;
+            container_kind_t open_kind = CONT_IFMODULE;
+            char *open_arg = NULL;
+            int open_neg = 0;
+            const char *open_tag_name = NULL;
+
+            if (is_ifmodule_open(p, &open_arg, &open_neg)) {
+                matched_open = 1;
+                open_kind = CONT_IFMODULE;
+                open_tag_name = "IfModule";
+            } else if (is_if_open(p, &open_arg)) {
+                matched_open = 1;
+                open_kind = CONT_IF;
+                open_tag_name = "If";
+            } else if (is_elseif_open(p, &open_arg)) {
+                htaccess_directive_t *prev_sib = (sp > 0) ? stack[sp - 1].children_tail : tail;
+                if (!prev_sib || (prev_sib->type != DIR_IF && prev_sib->type != DIR_ELSEIF)) {
+                    lsi_log(NULL, LSI_LOG_WARN,
+                            "[htaccess] %s:%d: <ElseIf> without preceding <If>, skipping", fp,
+                            line_num);
+                    free(open_arg);
+                    snprintf(skip_tag, sizeof(skip_tag), "ElseIf");
+                    skip_depth = 1;
+                    continue;
+                }
+                matched_open = 1;
+                open_kind = CONT_ELSEIF;
+                open_tag_name = "ElseIf";
+            } else if (is_else_open(p)) {
+                htaccess_directive_t *prev_sib = (sp > 0) ? stack[sp - 1].children_tail : tail;
+                if (!prev_sib || (prev_sib->type != DIR_IF && prev_sib->type != DIR_ELSEIF)) {
+                    lsi_log(NULL, LSI_LOG_WARN,
+                            "[htaccess] %s:%d: <Else> without preceding <If>, skipping", fp,
+                            line_num);
+                    snprintf(skip_tag, sizeof(skip_tag), "Else");
+                    skip_depth = 1;
+                    continue;
+                }
+                matched_open = 1;
+                open_kind = CONT_ELSE;
+                open_tag_name = "Else";
+            } else if (is_files_match_open(p, &open_arg)) {
+                matched_open = 1;
+                open_kind = CONT_FILES_MATCH;
+                open_tag_name = "FilesMatch";
+            } else if (is_files_tilde_open(p, &open_arg)) {
+                matched_open = 1;
+                open_kind = CONT_FILES_TILDE;
+                open_tag_name = "Files";
+            } else if (is_files_open(p, &open_arg)) {
+                matched_open = 1;
+                open_kind = CONT_FILES;
+                open_tag_name = "Files";
+            } else if (is_require_any_open(p)) {
+                matched_open = 1;
+                open_kind = CONT_REQUIRE_ANY;
+                open_tag_name = "RequireAny";
+            } else if (is_require_all_open(p)) {
+                matched_open = 1;
+                open_kind = CONT_REQUIRE_ALL;
+                open_tag_name = "RequireAll";
+            } else if (is_limit_except_open(p, &open_arg)) {
+                matched_open = 1;
+                open_kind = CONT_LIMIT_EXCEPT;
+                open_tag_name = "LimitExcept";
+            } else if (is_limit_open(p, &open_arg)) {
+                matched_open = 1;
+                open_kind = CONT_LIMIT;
+                open_tag_name = "Limit";
+            }
+
+            if (matched_open) {
+                if (sp >= MAX_CONTAINER_DEPTH) {
+                    lsi_log(NULL, LSI_LOG_WARN,
+                            "[htaccess] %s:%d: <%s> nesting too deep, skipping block", fp, line_num,
+                            open_tag_name);
+                    free(open_arg);
+                    snprintf(skip_tag, sizeof(skip_tag), "%s", open_tag_name);
+                    skip_depth = 1;
+                    continue;
+                }
+                container_frame_t *f = &stack[sp++];
+                memset(f, 0, sizeof(*f));
+                f->kind = open_kind;
+                f->start_line = line_num;
+                f->arg = open_arg;
+                f->negated = open_neg;
                 continue;
             }
         }
 
-        /* --- Limit open tag --- */
-        if (!in_limit && !in_require_any && !in_require_all) {
-            char *methods = NULL;
-            if (is_limit_open(p, &methods)) {
-                in_limit = 1;
-                limit_type = DIR_LIMIT;
-                limit_methods = methods;
-                limit_start_line = line_num;
-                limit_children_head = NULL;
-                limit_children_tail = NULL;
+        /* --- Unrecognized / unsupported XML-style container tags --- */
+        if (*p == '<') {
+            int is_close = 0;
+            char tag[64];
+            if (parse_xml_tag(p, &is_close, tag, sizeof(tag))) {
+                if (!is_close) {
+                    if (strcasecmp(tag, "RequireNone") == 0) {
+                        /* <RequireNone> is unsupported: emit a fail-closed marker
+                         * in the current scope so enclosing <RequireAll> or
+                         * top-level ACL fails closed instead of silently
+                         * dropping deny rules, then skip its body. */
+                        lsi_log(NULL, LSI_LOG_WARN,
+                                "[htaccess] %s:%d: unsupported <RequireNone> block — "
+                                "emitting fail-closed marker and skipping body",
+                                fp, line_num);
+                        htaccess_directive_t *deny_marker =
+                            alloc_directive(DIR_REQUIRE_GROUP, line_num);
+                        if (deny_marker) {
+                            deny_marker->value = strdup("RequireNone");
+                            append_to_current_scope(stack, sp, &head, &tail, deny_marker, fp,
+                                                    line_num);
+                        }
+                    } else {
+                        lsi_log(NULL, LSI_LOG_WARN,
+                                "[htaccess] %s:%d: unsupported <%s> block, skipping", fp, line_num,
+                                tag);
+                    }
+                    snprintf(skip_tag, sizeof(skip_tag), "%s", tag);
+                    skip_depth = 1;
+                } else {
+                    lsi_log(NULL, LSI_LOG_WARN,
+                            "[htaccess] %s:%d: unmatched closing tag </%s>, ignoring", fp, line_num,
+                            tag);
+                }
                 continue;
             }
         }
@@ -3399,170 +3801,49 @@ htaccess_directive_t *htaccess_parse(const char *content, size_t len,
         /* Parse the directive line */
         htaccess_directive_t *dir = parse_line(p, line_num);
         if (dir) {
-            /* RewriteCond → RewriteRule linking:
-             * RewriteCond lines accumulate in pending_conds until a
-             * RewriteRule is encountered. Then all pending conditions
-             * are attached to that rule's conditions chain. */
+            htaccess_directive_t **pcond_head =
+                (sp > 0) ? &stack[sp - 1].pending_conds : &top_pending_conds;
+            htaccess_directive_t **pcond_tail =
+                (sp > 0) ? &stack[sp - 1].pending_conds_tail : &top_pending_conds_tail;
+
+            /* RewriteCond → RewriteRule linking within the current container scope */
             if (dir->type == DIR_REWRITE_COND) {
                 dir->next = NULL;
-                if (!pending_conds)
-                    pending_conds = dir;
+                if (!*pcond_head)
+                    *pcond_head = dir;
                 else
-                    pending_conds_tail->next = dir;
-                pending_conds_tail = dir;
-                continue; /* Don't add to main list */
+                    (*pcond_tail)->next = dir;
+                *pcond_tail = dir;
+                continue;
             }
-            if (dir->type == DIR_REWRITE_RULE && pending_conds) {
-                dir->data.rewrite_rule.conditions = pending_conds;
-                pending_conds = NULL;
-                pending_conds_tail = NULL;
+            if (dir->type == DIR_REWRITE_RULE && *pcond_head) {
+                dir->data.rewrite_rule.conditions = *pcond_head;
+                *pcond_head = NULL;
+                *pcond_tail = NULL;
             }
 
-            /* Note: pending_conds are NOT discarded when non-rewrite directives
-             * appear. Apache allows other directives between RewriteCond and
-             * RewriteRule (e.g., RewriteBase between conditions and rule).
-             * Orphaned conds are only cleaned up at container boundaries
-             * (IfModule close) and at end-of-file. */
-
-            /* If block is always the innermost container when active.
-             * Must be checked FIRST so <If> inside <Files>/<IfModule> works. */
-            if (if_depth > 0) {
-                int idx = if_depth - 1;
-                append_directive(&if_children_head[idx],
-                                 &if_children_tail[idx], dir);
-            } else if (in_files_match) {
-                append_directive(&fm_children_head, &fm_children_tail, dir);
-            } else if (in_files) {
-                append_directive(&files_children_head, &files_children_tail, dir);
-            } else if (in_require_any && require_innermost == 1) {
-                /* RequireAny is the innermost open container.
-                 * Only allow Require* directives inside RequireAny */
-                if (dir->type == DIR_REQUIRE_ALL_GRANTED ||
-                    dir->type == DIR_REQUIRE_ALL_DENIED ||
-                    dir->type == DIR_REQUIRE_IP ||
-                    dir->type == DIR_REQUIRE_NOT_IP ||
-                    dir->type == DIR_REQUIRE_ENV ||
-                    dir->type == DIR_REQUIRE_VALID_USER ||
-                    dir->type == DIR_REQUIRE_USER ||
-                    dir->type == DIR_REQUIRE_GROUP ||
-                    dir->type == DIR_REQUIRE_ANY_OPEN ||
-                    dir->type == DIR_REQUIRE_ALL_OPEN) {
-                    append_directive(&rqa_children_head, &rqa_children_tail, dir);
-                } else {
-                    lsi_log(NULL, LSI_LOG_WARN,
-                            "[htaccess] %s:%d: non-Require directive inside <RequireAny>, ignoring",
-                            fp, line_num);
-                    htaccess_directives_free(dir);
-                }
-            } else if (in_require_all) {
-                /* Only allow Require* directives inside RequireAll */
-                if (dir->type == DIR_REQUIRE_ALL_GRANTED ||
-                    dir->type == DIR_REQUIRE_ALL_DENIED ||
-                    dir->type == DIR_REQUIRE_IP ||
-                    dir->type == DIR_REQUIRE_NOT_IP ||
-                    dir->type == DIR_REQUIRE_ENV ||
-                    dir->type == DIR_REQUIRE_VALID_USER ||
-                    dir->type == DIR_REQUIRE_USER ||
-                    dir->type == DIR_REQUIRE_GROUP ||
-                    dir->type == DIR_REQUIRE_ANY_OPEN ||
-                    dir->type == DIR_REQUIRE_ALL_OPEN) {
-                    append_directive(&rqall_children_head, &rqall_children_tail, dir);
-                } else {
-                    lsi_log(NULL, LSI_LOG_WARN,
-                            "[htaccess] %s:%d: non-Require directive inside <RequireAll>, ignoring",
-                            fp, line_num);
-                    htaccess_directives_free(dir);
-                }
-            } else if (in_limit) {
-                append_directive(&limit_children_head, &limit_children_tail, dir);
-            } else if (ifmod_depth > 0) {
-                int idx = ifmod_depth - 1;
-                append_directive(&ifmod_children_head[idx],
-                                 &ifmod_children_tail[idx], dir);
-            } else {
-                append_directive(&head, &tail, dir);
-            }
+            append_to_current_scope(stack, sp, &head, &tail, dir, fp, line_num);
         } else {
-            lsi_log(NULL, LSI_LOG_WARN,
-                    "[htaccess] %s:%d: syntax error, skipping line: %s",
-                    fp, line_num, p);
+            lsi_log(NULL, LSI_LOG_WARN, "[htaccess] %s:%d: syntax error, skipping line: %s", fp,
+                    line_num, p);
         }
     }
 
-    /* Handle unclosed FilesMatch block */
-    if (in_files_match) {
-        lsi_log(NULL, LSI_LOG_WARN,
-                "[htaccess] %s:%d: unclosed <FilesMatch> block, discarding",
-                fp, fm_start_line);
-        free(fm_pattern);
-        htaccess_directives_free(fm_children_head);
+    /* Discard any unclosed containers remaining on stack */
+    while (sp > 0) {
+        sp--;
+        lsi_log(NULL, LSI_LOG_WARN, "[htaccess] %s:%d: unclosed <%s> block, discarding", fp,
+                stack[sp].start_line, container_log_name(stack[sp].kind));
+        free_container_frame(&stack[sp]);
     }
 
-    /* Handle unclosed Files block */
-    if (in_files) {
+    /* Handle orphaned top-level RewriteCond (no following RewriteRule) */
+    if (top_pending_conds) {
         lsi_log(NULL, LSI_LOG_WARN,
-                "[htaccess] %s:%d: unclosed <Files> block, discarding",
-                fp, files_start_line);
-        free(files_name);
-        htaccess_directives_free(files_children_head);
-    }
-
-    /* Handle unclosed RequireAny block */
-    if (in_require_any) {
-        lsi_log(NULL, LSI_LOG_WARN,
-                "[htaccess] %s:%d: unclosed <RequireAny> block, discarding",
-                fp, require_any_start_line);
-        htaccess_directives_free(rqa_children_head);
-    }
-
-    /* Handle unclosed RequireAll block */
-    if (in_require_all) {
-        lsi_log(NULL, LSI_LOG_WARN,
-                "[htaccess] %s:%d: unclosed <RequireAll> block, discarding",
-                fp, require_all_start_line);
-        htaccess_directives_free(rqall_children_head);
-    }
-
-    /* Handle unclosed Limit/LimitExcept block */
-    if (in_limit) {
-        lsi_log(NULL, LSI_LOG_WARN,
-                "[htaccess] %s:%d: unclosed <%s> block, discarding",
-                fp, limit_start_line,
-                limit_type == DIR_LIMIT ? "Limit" : "LimitExcept");
-        free(limit_methods);
-        htaccess_directives_free(limit_children_head);
-    }
-
-    /* Handle unclosed IfModule blocks */
-    while (ifmod_depth > 0) {
-        ifmod_depth--;
-        lsi_log(NULL, LSI_LOG_WARN,
-                "[htaccess] %s:%d: unclosed <IfModule> block, discarding",
-                fp, ifmod_start_lines[ifmod_depth]);
-        free(ifmod_names[ifmod_depth]);
-        htaccess_directives_free(ifmod_children_head[ifmod_depth]);
-    }
-
-    /* Handle unclosed If/ElseIf/Else blocks */
-    while (if_depth > 0) {
-        if_depth--;
-        lsi_log(NULL, LSI_LOG_WARN,
-                "[htaccess] %s:%d: unclosed <If> block, discarding",
-                fp, if_start_lines[if_depth]);
-        free(if_exprs[if_depth]);
-        htaccess_directives_free(if_children_head[if_depth]);
-    }
-
-    /* Handle orphaned RewriteCond (no following RewriteRule) */
-    if (pending_conds) {
-        lsi_log(NULL, LSI_LOG_WARN,
-                "[htaccess] %s: orphaned RewriteCond without RewriteRule, discarding",
-                fp);
-        htaccess_directives_free(pending_conds);
+                "[htaccess] %s: orphaned RewriteCond without RewriteRule, discarding", fp);
+        htaccess_directives_free(top_pending_conds);
     }
 
     free(buf);
     return head;
 }
-
-

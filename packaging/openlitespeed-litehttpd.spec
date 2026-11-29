@@ -1,5 +1,5 @@
-%global ols_version  1.9.4
-%global litehttpd_version 2.4.0
+%global ols_version  1.9.5
+%global litehttpd_version 2.6.1
 %global install_dir  /usr/local/lsws
 %global third_party_commit 2f45015407c5c4baa5bbe30d7a37c2f82ec050a3
 %global php_version 7.4.33
@@ -7,18 +7,26 @@
 %global php_src_sha256 5a2337996f07c8a097e03d46263b5c98d2c8e355227756351421003bea8f463e
 %global lsapi_src_sha256 aa79814b939a0877d83910e11d21255a801842f0fca0796fde970774f41c296e
 %global psol_version 1.11.33.4
-%global boringssl_commit 9fc1c33e9c21439ce5f87855a6591a9324e569fd
+%global boringssl_commit 8b43ff0f72137b31b23d482f0b2344186d797b03
+%global libaio_sha256 2c44d1c5fd0d43752287c9ae1eb9c023f04ef848ea8d4aafa46e9aedb678200b
+%global pcre_sha256 4e6ce03e0336e8b4a3d6c2b70b1c5e18590a5673a98186da90d4f33c23defc09
+%global pcre2_sha256 0e138387df7835d7403b8351e2226c1377da804e0737db0e071b48f07c9d12ee
+%global psol_sha256 97408b04bf7395ab34d7b5baed95ae3dc928746213ca02590773b66a7697a7dc
+%global libxml2_sha256 78262a6e7ac170d6528ebfe2efccdf220191a5af6a6cd61ea4a9a9a5042c7a07
+%global yajl_sha256 3fb73364a5a30efe615046d07e6db9d09fd2b41c763c5f7d3bfb121cd5c5ac5a
 %global curl_tag curl-7_88_1
 %global lmdb_commit 0c8b94738866b1ba7ffac27287fd6cab83f2ade4
-%global modsec_version 3.0.15
-%global modsec_commit 0fb4aff98b4980cf6426697d5605c424e3d5bb60
+%global zstd_version 1.5.7
+%global zstd_sha256 eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
+%global modsec_version 3.0.17
+%global modsec_commit 1925753989ccce977cdaae417b55c9726c7cf02c
 %global modsec_python_commit bc625d5bb0bac6a64bcce8dc9902208612399348
 %global modsec_libinjection_commit 211782219663f889f471650150df12b623c5766e
 %global modsec_mbedtls_commit 0fe989b6b514192783c469039edd325fd0989806
 %global modsec_mbedtls_framework_commit dff9da04438d712f7647fd995bc90fadd0c0e2ce
 %global modsec_tf_psa_crypto_commit 29160dd877d29658279fd683b2ae57b320ddcf09
 %global modsec_mldsa_native_commit 5772b4f4a0105694b1203abb582273f78fa951b7
-%global modsec_secrules_tests_commit a3d4405e5a2c90488c387e589c5534974575e35b
+%global modsec_secrules_tests_commit f73c73027ef49ccf99c7911744929a71d15ff419
 %bcond_with source_cache
 %define debug_package %{nil}
 # Disable all brp-* post-install processing to prevent binary replacement
@@ -27,7 +35,7 @@
 
 Name:           openlitespeed-litehttpd
 Version:        %{ols_version}
-Release:        4.litehttpd%{?dist}
+Release:        3.litehttpd%{?dist}
 Summary:        OpenLiteSpeed with LiteHTTPD patches (fully static, like official)
 AutoReqProv:    no
 
@@ -37,7 +45,6 @@ Source0:        https://github.com/litespeedtech/openlitespeed/archive/v%{ols_ve
 Source1:        0001-lsiapi-phpconfig.patch
 Source2:        0002-lsiapi-rewrite.patch
 Source3:        0003-readapacheconf.patch
-Source4:        0004-autoindex-403.patch
 Source5:        apacheconf_parser.c
 Source6:        apacheconf_parser.h
 Source7:        ols_config_writer.c
@@ -75,25 +82,29 @@ BuildRequires:  clang
 BuildRequires:  patch
 BuildRequires:  perl
 BuildRequires:  golang
+BuildRequires:  cargo
+BuildRequires:  rust
 BuildRequires:  libcap-devel
 BuildRequires:  libaio-devel
 BuildRequires:  expat-devel
 BuildRequires:  libxml2-devel
 BuildRequires:  zlib-devel
 BuildRequires:  libstdc++-devel
+BuildRequires:  libstdc++-static
 BuildRequires:  libxcrypt-devel
 BuildRequires:  systemd-rpm-macros
 
 Provides:       openlitespeed = %{ols_version}
 Conflicts:      openlitespeed
 
-# Runtime deps — match official OLS RPM (no library deps, all static)
+# Runtime deps — match official OLS RPM (no library deps, all static).
+# All el8/el9/el10 RPMs are built on EL8 and link libcrypt.so.1; declaring the
+# SONAME capability resolves to libxcrypt on EL8 and libxcrypt-compat on EL9/EL10
+# (avoiding %%if 0%%{?el10}, which is always false inside an EL8 builder).
 Requires:       /bin/sh
 Requires:       libnsl
 Requires:       openssl
-%if 0%{?el10}
-Requires:       libxcrypt-compat
-%endif
+Requires:       libcrypt.so.1()(64bit)
 
 %description
 OpenLiteSpeed %{ols_version} with LiteHTTPD patches applied.
@@ -101,10 +112,9 @@ All third-party libraries (BoringSSL, PCRE2, expat, zlib, brotli, etc.)
 are statically compiled from source, matching the official LiteSpeed build.
 
 Patches:
-- 0001: PHPConfig LSIAPI extensions (php_value/php_flag)
-- 0002: RewriteRule execution (parse/exec/free)
+- 0001: Per-request PHPConfig, set_req_header, and ABI handshake LSIAPI extensions
+- 0002: RewriteRule execution (parse/exec/free with RewriteBase support)
 - 0003: readApacheConf embedded parser (in-process Apache config conversion)
-- 0004: Options -Indexes returns 403 (match Apache behavior)
 
 %prep
 %setup -q -n openlitespeed-%{ols_version}
@@ -117,7 +127,6 @@ cp %{SOURCE8} src/main/
 patch -p1 < %{SOURCE1}
 patch -p1 < %{SOURCE2}
 patch -p1 < %{SOURCE3}
-patch -p1 < %{SOURCE4}
 
 # Source-level guard: a strings check can prove symbols exist, but not that the
 # added control flow is correct. The rewrite patch must reject null/empty text,
@@ -286,9 +295,9 @@ if [ -n "${LITEHTTPD_TP_DEPS_CACHE:-}" ]; then
 else
     # pagure.io removed its archive endpoints; Debian serves the identical
     # upstream git-tag tree from a stable CDN (inner dir: libaio-0.3.113)
-    wget --no-check-certificate https://deb.debian.org/debian/pool/main/liba/libaio/libaio_0.3.113.orig.tar.gz
-    mv libaio_0.3.113.orig.tar.gz "$PACKAGE.tar.gz"
+    wget -O "$PACKAGE.tar.gz" https://deb.debian.org/debian/pool/main/liba/libaio/libaio_0.3.113.orig.tar.gz
 fi
+echo "%{libaio_sha256}  $PACKAGE.tar.gz" | sha256sum -c -
 tar xzf "$PACKAGE.tar.gz"
 # pagure archives unpack to libaio-libaio-0.3.113, Debian orig to
 # libaio-0.3.113 — accept either
@@ -318,6 +327,7 @@ if [ -n "${LITEHTTPD_TP_DEPS_CACHE:-}" ]; then
 else
     wget "https://ftp.exim.org/pub/pcre/$PACKAGE.tar.gz"
 fi
+echo "%{pcre_sha256}  $PACKAGE.tar.gz" | sha256sum -c -
 tar xzf "$PACKAGE.tar.gz"
 rm -f "$PACKAGE.tar.gz"
 
@@ -344,6 +354,7 @@ if [ -n "${LITEHTTPD_TP_DEPS_CACHE:-}" ]; then
 else
     wget "https://github.com/PCRE2Project/pcre2/releases/download/$PACKAGE/$PACKAGE.tar.gz"
 fi
+echo "%{pcre2_sha256}  $PACKAGE.tar.gz" | sha256sum -c -
 tar xzf "$PACKAGE.tar.gz"
 rm -f "$PACKAGE.tar.gz"
 
@@ -371,8 +382,9 @@ if [ ! -f "psol-$PSOL_VER/include/out/Release/obj/gen/net/instaweb/public/versio
     if [ -n "${LITEHTTPD_TP_DEPS_CACHE:-}" ]; then
         cp "$LITEHTTPD_TP_DEPS_CACHE/$TARGET" "$TARGET"
     else
-        curl -O -k "https://dl.google.com/dl/page-speed/psol/$TARGET"
+        curl -fsSLO "https://dl.google.com/dl/page-speed/psol/$TARGET"
     fi
+    echo "%{psol_sha256}  $TARGET" | sha256sum -c -
     tar -xzf "$TARGET"
     mv psol "psol-$PSOL_VER"
     cd ..
@@ -416,6 +428,7 @@ if [ ! -e "libxml2-$VERSION" ]; then
     else
         wget "https://download.gnome.org/sources/libxml2/2.15/libxml2-$VERSION.tar.xz"
     fi
+    echo "%{libxml2_sha256}  libxml2-$VERSION.tar.xz" | sha256sum -c -
     tar xJf "libxml2-$VERSION.tar.xz"
     ln -sf "libxml2-$VERSION" libxml2
 fi
@@ -447,6 +460,7 @@ if [ -n "${LITEHTTPD_TP_DEPS_CACHE:-}" ]; then
 else
     wget https://github.com/lloyd/yajl/archive/refs/tags/2.1.0.tar.gz -O yajl-2.1.0.tar.gz
 fi
+echo "%{yajl_sha256}  yajl-2.1.0.tar.gz" | sha256sum -c -
 tar -xzf yajl-2.1.0.tar.gz
 cd yajl-2.1.0
 ./configure -p "$PREFIX"
@@ -638,7 +652,7 @@ BUILD_CURL_SH
     chmod +x ./build_curl.sh
 
     # Upstream build_libmodsec.sh performs a full clone and then checks out the
-    # v3.0.15 tag. On slow CI networks this can hang for a long time before the
+    # v%{modsec_version} tag. On slow CI networks this can hang for a long time before the
     # useful checkout even starts. Fetch the exact tag shallowly and keep the
     # same configure flags.
     cat > ./build_libmodsec.sh <<'BUILD_LIBMODSEC_SH'
@@ -658,18 +672,18 @@ fi
 
 if [ -n "${LITEHTTPD_TP_DEPS_CACHE:-}" ]; then
     rm -rf ModSecurity
-    tar xzf "$LITEHTTPD_TP_DEPS_CACHE/modsecurity-v3.0.15-recursive.tar.gz"
+    tar xzf "$LITEHTTPD_TP_DEPS_CACHE/modsecurity-v%{modsec_version}-recursive.tar.gz"
 elif [ ! -d ModSecurity/.git ]; then
     rm -rf ModSecurity
     clone_rc=0
-    git clone --depth 1 --branch v3.0.15 https://github.com/SpiderLabs/ModSecurity ModSecurity ||
+    git clone --depth 1 --branch v%{modsec_version} https://github.com/owasp-modsecurity/ModSecurity ModSecurity ||
         clone_rc=$?
     if [ "$clone_rc" -ne 0 ]; then
         rm -rf ModSecurity
         mkdir ModSecurity
         git -C ModSecurity init
-        git -C ModSecurity remote add origin https://github.com/SpiderLabs/ModSecurity
-        git -C ModSecurity fetch --depth 1 origin refs/tags/v3.0.15
+        git -C ModSecurity remote add origin https://github.com/owasp-modsecurity/ModSecurity
+        git -C ModSecurity fetch --depth 1 origin refs/tags/v%{modsec_version}
         git -C ModSecurity checkout --detach FETCH_HEAD
     fi
 fi
@@ -687,8 +701,8 @@ if [ -n "${LITEHTTPD_TP_DEPS_CACHE:-}" ]; then
     grep -Fxq "test/test-cases/secrules-language-tests %{modsec_secrules_tests_commit}" .litehttpd-source-manifest
 else
     git reset --hard
-    git fetch --depth 1 origin refs/tags/v3.0.15 || true
-    git checkout --force v3.0.15 || git checkout --detach FETCH_HEAD
+    git fetch --depth 1 origin refs/tags/v%{modsec_version} || true
+    git checkout --force v%{modsec_version} || git checkout --detach FETCH_HEAD
 fi
 
 export PATH=/home/build/tools/bin/:$PATH
@@ -728,7 +742,7 @@ cd "$PREFIX/src"
 # boringssl rev pinned by litespeedtech/third-party 2f450154 (their
 # build_bssl.sh checks out 8b43ff0; the older 9fc1c33 no longer matches
 # the third-party bssl_lstls.patch and fails to compile)
-BSSL_COMMIT=8b43ff0f72137b31b23d482f0b2344186d797b03
+BSSL_COMMIT=%{boringssl_commit}
 if [ -n "${LITEHTTPD_TP_DEPS_CACHE:-}" ]; then
     rm -rf boringssl
     tar xzf "$LITEHTTPD_TP_DEPS_CACHE/boringssl-$BSSL_COMMIT.tar.gz"
@@ -785,7 +799,66 @@ cp -r include/openssl ../../include/
 BUILD_BSSL_SH
     chmod +x ./build_bssl.sh
 
+    # Build static libzstd.a from pinned zstd %{zstd_version} source (Decision 2A / Z1)
+    # so OLS 1.9.5 ships Accept-Encoding: zstd with zero dynamic libzstd.so dependency.
+    # Uses classic out-of-source cmake + make (compatible with CMake 3.10+ / EL8 cmake3).
+    cat > ./build_zstd.sh <<'BUILD_ZSTD_SH'
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")"
+cd ..
+PREFIX="$(pwd)"
+mkdir -p "$PREFIX/src" "$PREFIX/lib" "$PREFIX/include"
+cd "$PREFIX/src"
+
+VER="%{zstd_version}"
+ARCHIVE="zstd-${VER}.tar.gz"
+if [ -n "${LITEHTTPD_TP_DEPS_CACHE:-}" ]; then
+    cp -f "$LITEHTTPD_TP_DEPS_CACHE/$ARCHIVE" "$ARCHIVE"
+elif [ ! -s "$ARCHIVE" ]; then
+    wget -q -O "$ARCHIVE" "https://github.com/facebook/zstd/releases/download/v${VER}/${ARCHIVE}"
+fi
+echo "%{zstd_sha256}  ${ARCHIVE}" | sha256sum -c -
+
+rm -rf "zstd-${VER}" zstd
+tar xzf "$ARCHIVE"
+ln -s "zstd-${VER}" zstd
+cd "zstd-${VER}"
+
+cmake --version
+rm -rf build-static
+mkdir -p build-static
+cd build-static
+cmake ../build/cmake \
+    -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DZSTD_BUILD_SHARED=OFF \
+    -DZSTD_BUILD_STATIC=ON \
+    -DZSTD_BUILD_PROGRAMS=OFF \
+    -DZSTD_BUILD_TESTS=OFF \
+    -DZSTD_LEGACY_SUPPORT=OFF \
+    -DZSTD_MULTITHREAD_SUPPORT=ON
+make -j"${LITEHTTPD_BUILD_JOBS:-$(nproc)}"
+make install
+
+[ -s "$PREFIX/lib/libzstd.a" ] || { echo "FATAL: static libzstd.a missing at $PREFIX/lib/libzstd.a" >&2; exit 1; }
+[ -s "$PREFIX/include/zstd.h" ] || { echo "FATAL: zstd.h missing at $PREFIX/include/zstd.h" >&2; exit 1; }
+if find "$PREFIX/lib" "$PREFIX/lib64" -maxdepth 1 -name 'libzstd.so*' 2>/dev/null | grep -q .; then
+    echo "FATAL: unexpected shared libzstd.so* installed in third-party prefix" >&2
+    exit 1
+fi
+BUILD_ZSTD_SH
+    chmod +x ./build_zstd.sh
+
     BUILD_LIBS_LINE=$(grep '^BUILD_LIBS=' ./build_ols.sh)
+    [ -n "$BUILD_LIBS_LINE" ] || { echo "FATAL: BUILD_LIBS= not found in third-party/script/build_ols.sh"; exit 1; }
+    case "$BUILD_LIBS_LINE" in
+        *zstd*) ;;
+        *) BUILD_LIBS_LINE=$(printf '%s\n' "$BUILD_LIBS_LINE" | sed 's/"$/ zstd"/') ;;
+    esac
     cat > ./build_ols.sh <<'BUILD_OLS_SH'
 #!/bin/sh
 set -eu
@@ -839,6 +912,7 @@ do
 done
 BUILD_OLS_SH
     sed -i "s|^BUILD_LIBS=.*|$BUILD_LIBS_LINE|" ./build_ols.sh
+    grep -q 'zstd' ./build_ols.sh || { echo "FATAL: zstd not injected into third-party BUILD_LIBS"; exit 1; }
     chmod +x ./build_ols.sh
     git config --global http.version HTTP/1.1 || true
     git config --global http.lowSpeedLimit 32768 || true
@@ -866,8 +940,13 @@ grep -q '^#.*third-party' build.sh || { echo "FATAL: third-party skip sed failed
 sed -i 's/^\([[:space:]]*\)prepareLinux[[:space:]]*$/\1echo "prepareLinux skipped for rpmbuild (BuildRequires already installed)"/' build.sh
 grep -q 'prepareLinux skipped for rpmbuild' build.sh || { echo "FATAL: prepareLinux skip sed failed"; exit 1; }
 
-# 5. Disable cmake GIT_SUBMODULE (tarball is not a git repo)
-sed -i 's/-DMOD_LUA=\$MOD_LUA/-DMOD_LUA=$MOD_LUA -DGIT_SUBMODULE=OFF/' build.sh
+# 5. Disable cmake GIT_SUBMODULE (tarball is not a git repo) and hard-pin
+# static zstd 1.5.7 from third-party so FindZstd.cmake never falls back to host libs.
+MOD_LUA_HITS=$(grep -c -- '-DMOD_LUA=\$MOD_LUA' build.sh || true)
+[ "$MOD_LUA_HITS" -eq 1 ] || { echo "FATAL: expected exactly 1 -DMOD_LUA=\$MOD_LUA line in build.sh, got $MOD_LUA_HITS"; exit 1; }
+sed -i 's|-DMOD_LUA=\$MOD_LUA|-DMOD_LUA=$MOD_LUA -DGIT_SUBMODULE=OFF -DWITH_ZSTD=ON -DZSTD_INCLUDE_DIR=%{_builddir}/third-party/include -DZSTD_LIBRARY=%{_builddir}/third-party/lib/libzstd.a|' build.sh
+ZSTD_FLAG_HITS=$(grep -c -- '-DWITH_ZSTD=ON' build.sh || true)
+[ "$ZSTD_FLAG_HITS" -eq 1 ] || { echo "FATAL: expected exactly 1 -DWITH_ZSTD=ON line in build.sh, got $ZSTD_FLAG_HITS"; exit 1; }
 
 BUILD_LOG=%{_builddir}/openlitespeed-build.log
 build_sh_rc=0
@@ -889,9 +968,9 @@ if [ ! -e dist/bin/openlitespeed ]; then
     echo "build.sh did not produce binary, running make directly..."
     MAKE_LOG=%{_builddir}/openlitespeed-make-openlitespeed.log
     make_rc=0
-    make -C build -j"${LITEHTTPD_BUILD_JOBS:-$(nproc)}" openlitespeed > "$MAKE_LOG" 2>&1 || make_rc=$?
+    make -C build -j"${LITEHTTPD_BUILD_JOBS:-$(nproc)}" openlitespeed mod_security > "$MAKE_LOG" 2>&1 || make_rc=$?
     if [ "$make_rc" -ne 0 ]; then
-        echo "WARN: make openlitespeed exited with rc=$make_rc"
+        echo "WARN: make openlitespeed/mod_security exited with rc=$make_rc"
         tail -120 "$MAKE_LOG"
     fi
     mkdir -p dist/bin dist/modules
@@ -900,6 +979,12 @@ if [ ! -e dist/bin/openlitespeed ]; then
     find build/src/modules -name "*.so" -exec cp {} dist/modules/ \; 2>/dev/null || true
 fi
 [ -e dist/bin/openlitespeed ] || { echo "FATAL: OpenLiteSpeed binary was not produced"; exit 1; }
+[ -s dist/modules/mod_security.so ] || { echo "FATAL: dist/modules/mod_security.so was not produced (check libstdc++-static / libmodsecurity build)"; tail -120 "$BUILD_LOG"; exit 1; }
+if [ "$(uname -m)" = "x86_64" ] && [ ! -s dist/modules/mod_lua.so ]; then
+    echo "FATAL: dist/modules/mod_lua.so was not produced on x86_64"
+    tail -120 "$BUILD_LOG"
+    exit 1
+fi
 
 # Verify patches survived the build (CRITICAL: build.sh/install.sh can overwrite)
 echo "=== Verifying patches in compiled binary ==="
@@ -916,6 +1001,30 @@ if [ "$PATCH_CHECK" -lt 1 ]; then
     echo "After rebuild: set_php_config_value: $PATCH_CHECK"
     [ "$PATCH_CHECK" -lt 1 ] && echo "FATAL: Patches still missing!" && exit 1
 fi
+
+# Mandatory static Zstd gate (runs unconditionally even after build.sh fallback)
+echo "=== Verifying static Zstd 1.5.7 linkage ==="
+[ -f build/CMakeCache.txt ] || { echo "FATAL: build/CMakeCache.txt missing"; exit 1; }
+grep -Eq '^WITH_ZSTD:(STRING|UNINITIALIZED)=ON$' build/CMakeCache.txt || \
+    { echo "FATAL: CMakeCache WITH_ZSTD is not ON"; grep -i zstd build/CMakeCache.txt || true; exit 1; }
+grep -Fxq "ZSTD_INCLUDE_DIR:PATH=%{_builddir}/third-party/include" build/CMakeCache.txt || \
+    { echo "FATAL: CMakeCache ZSTD_INCLUDE_DIR did not select pinned third-party include"; grep -i zstd build/CMakeCache.txt || true; exit 1; }
+grep -Fxq "ZSTD_LIBRARY:FILEPATH=%{_builddir}/third-party/lib/libzstd.a" build/CMakeCache.txt || \
+    { echo "FATAL: CMakeCache ZSTD_LIBRARY did not select pinned static libzstd.a"; grep -i zstd build/CMakeCache.txt || true; exit 1; }
+strings dist/bin/openlitespeed | grep -q "zstdCompressLevel" || \
+    { echo "FATAL: USE_ZSTD (zstdCompressLevel) missing from openlitespeed binary"; exit 1; }
+if ! nm -n dist/bin/openlitespeed 2>/dev/null | grep -q 'ZSTD_compressStream2'; then
+    strings dist/bin/openlitespeed | grep -q 'ZSTD_compressStream2' || \
+        echo "WARN: ZSTD_compressStream2 symbol not visible (stripped), zstdCompressLevel + CMakeCache verified"
+fi
+NEEDED_OUT="$(readelf -d dist/bin/openlitespeed)"
+if printf "%s\n" "$NEEDED_OUT" | grep -F "(NEEDED)" | grep -iq "libzstd"; then
+    echo "FATAL: openlitespeed dynamically links libzstd instead of static libzstd.a!"
+    printf "%s\n" "$NEEDED_OUT" | grep -F "(NEEDED)"
+    exit 1
+fi
+echo "OK: static Zstd verified (CMakeCache + USE_ZSTD + zero DT_NEEDED libzstd)"
+
 # Save patched binary to build dir (not /tmp, avoids race on shared hosts)
 SAVE_DIR=%{_builddir}/litehttpd-artifacts
 mkdir -p $SAVE_DIR
@@ -940,13 +1049,43 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
     { echo "FATAL: Module configure failed"; tail -120 "$MODULE_CONFIG_LOG"; exit 1; }
 tail -3 "$MODULE_CONFIG_LOG"
 MODULE_BUILD_LOG=%{_builddir}/litehttpd-module-build.log
-cmake --build build --target litehttpd_htaccess -j"${LITEHTTPD_BUILD_JOBS:-$(nproc)}" > "$MODULE_BUILD_LOG" 2>&1 || \
+cmake --build build --target litehttpd_htaccess litehttpd-confconv -j"${LITEHTTPD_BUILD_JOBS:-$(nproc)}" > "$MODULE_BUILD_LOG" 2>&1 || \
     { echo "FATAL: Module build failed"; tail -120 "$MODULE_BUILD_LOG"; exit 1; }
 tail -3 "$MODULE_BUILD_LOG"
 [ -f build/litehttpd_htaccess.so ] || { echo "FATAL: Module build failed!"; exit 1; }
-strip build/litehttpd_htaccess.so
+[ -x build/litehttpd-confconv ] || { echo "FATAL: litehttpd-confconv build failed!"; exit 1; }
+
+# Build pure-std Rust operational CLIs (zero external crates -> --offline safe)
+cargo build --release --offline --manifest-path rust/Cargo.toml -p litehttpd-audit
+cargo build --release --offline --manifest-path firewalld/Cargo.toml
+[ -x rust/target/release/litehttpd-audit ] || { echo "FATAL: litehttpd-audit build failed!"; exit 1; }
+[ -x firewalld/target/release/litehttpd-firewalld ] || { echo "FATAL: litehttpd-firewalld build failed!"; exit 1; }
+
+strip build/litehttpd_htaccess.so build/litehttpd-confconv \
+    rust/target/release/litehttpd-audit firewalld/target/release/litehttpd-firewalld
 cp build/litehttpd_htaccess.so $SAVE_DIR/litehttpd_htaccess.so
-echo "=== Module .so built: $(ls -lh $SAVE_DIR/litehttpd_htaccess.so | awk '{print $5}') ==="
+cp build/litehttpd-confconv $SAVE_DIR/litehttpd-confconv
+cp rust/target/release/litehttpd-audit $SAVE_DIR/litehttpd-audit
+cp firewalld/target/release/litehttpd-firewalld $SAVE_DIR/litehttpd-firewalld
+cp firewalld/litehttpd-firewalld.service $SAVE_DIR/litehttpd-firewalld.service
+
+# Verify litehttpd_htaccess.so carries zero unexpected DT_NEEDED libraries
+MOD_NEEDED="$(readelf -d $SAVE_DIR/litehttpd_htaccess.so | grep -F '(NEEDED)' || true)"
+printf '%s\n' "$MOD_NEEDED"
+if printf '%s\n' "$MOD_NEEDED" | grep -Ev 'lib(pcre2-8|crypt|gcc_s|c|pthread|dl|m|rt)\.so|ld-linux'; then
+    echo "FATAL: unexpected DT_NEEDED library in litehttpd_htaccess.so" >&2
+    exit 1
+fi
+# Verify EL8 glibc 2.28 ceiling on all compiled LiteHTTPD binaries/libs
+for bin in $SAVE_DIR/litehttpd_htaccess.so $SAVE_DIR/litehttpd-confconv \
+           $SAVE_DIR/litehttpd-audit $SAVE_DIR/litehttpd-firewalld; do
+    if readelf -V "$bin" 2>/dev/null | grep -Eq 'GLIBC_2\.(29|[3-9][0-9])'; then
+        echo "FATAL: $(basename "$bin") requires GLIBC newer than EL8 provides" >&2
+        readelf -V "$bin" | grep -o 'GLIBC_[0-9]\+\.[0-9]\+' | sort -uV >&2
+        exit 1
+    fi
+done
+echo "=== Module .so & Rust CLIs built: $(ls -lh $SAVE_DIR/litehttpd_htaccess.so | awk '{print $5}') ==="
 
 %install
 sed -i "s#SERVERROOT=%{install_dir}#SERVERROOT=%{buildroot}%{install_dir}#" ols.conf
@@ -1033,7 +1172,7 @@ for adminphp_build in dist/admin/misc/build_admin_php.sh admin/misc/build_admin_
             print "if [ -e php-litespeed-${LSAPI_VERSION}.tgz ] ; then"
             print "\tmain_msg \"php-litespeed-${LSAPI_VERSION}.tgz already downloaded, use the saved copy.\""
             print "else"
-            print "\tDOWNLOAD_URL=\"http://www.litespeedtech.com/packages/lsapi/php-litespeed-${LSAPI_VERSION}.tgz\""
+            print "\tDOWNLOAD_URL=\"https://www.litespeedtech.com/packages/lsapi/php-litespeed-${LSAPI_VERSION}.tgz\""
             print "\tmain_msg \"Retrieving LSAPI from ${DOWNLOAD_URL}\""
             print "\t${DL_METHOD} \"php-litespeed-${LSAPI_VERSION}.tgz\" ${DOWNLOAD_URL}"
             print "\tcheck_errs $? \"Could not retrieve LSAPI archive\""
@@ -1068,17 +1207,19 @@ else
 fi
 chmod 644 %{buildroot}%{_unitdir}/lshttpd.service
 
-# tmpfiles.d — runtime dir for the BotChallenge shared secret. The module
-# (running as the OLS worker user) creates the 0600 secret file itself on
-# first use; it only needs a writable directory.
+# tmpfiles.d — runtime dir for the BotChallenge shared secret (Scheme A1).
+# Directory is root:<worker_group> 0750 so workers can read the 0640 secret
+# (provisioned by OLS master init or rotate-botsecret.sh) without holding
+# directory write permission.
 mkdir -p %{buildroot}%{_tmpfilesdir}
 cat > %{buildroot}%{_tmpfilesdir}/litehttpd.conf <<'TMPF'
-# LiteHTTPD runtime dir — BotChallenge HMAC secret lives here (0600 file
-# created by the OLS worker user on first use). Owner matches the default
-# OLS worker user/group; adjust if httpd_config.conf sets a different one.
-d /run/litehttpd 0770 nobody nogroup -
+# LiteHTTPD BotChallenge runtime dir (Scheme A1: root-owned 0750; 0640 secret
+# provisioned by OLS master init or tools/rotate-botsecret.sh).
+d /run/litehttpd 0750 root nogroup -
 TMPF
 chmod 644 %{buildroot}%{_tmpfilesdir}/litehttpd.conf
+mkdir -p %{buildroot}/etc/tmpfiles.d
+touch %{buildroot}/etc/tmpfiles.d/litehttpd.conf
 
 # Init script (compat)
 mkdir -p %{buildroot}/etc/init.d
@@ -1112,10 +1253,21 @@ cp -f $SAVE_DIR/openlitespeed-patched dist/bin/openlitespeed 2>/dev/null || true
 cp -f $SAVE_DIR/openlitespeed-patched build/src/openlitespeed 2>/dev/null || true
 chmod 755 %{buildroot}%{install_dir}/bin/openlitespeed
 
-# Install bundled module .so (built in same EL8 environment)
+# Install bundled module .so + LiteHTTPD CLIs (built in same EL8 environment)
 cp -f $SAVE_DIR/litehttpd_htaccess.so %{buildroot}%{install_dir}/modules/litehttpd_htaccess.so
 chmod 755 %{buildroot}%{install_dir}/modules/litehttpd_htaccess.so
-echo "=== Module .so installed into RPM ==="
+install -D -m 755 $SAVE_DIR/litehttpd-confconv %{buildroot}%{install_dir}/bin/litehttpd-confconv
+install -D -m 755 $SAVE_DIR/litehttpd-firewalld %{buildroot}%{install_dir}/bin/litehttpd-firewalld
+install -D -m 755 $SAVE_DIR/litehttpd-audit %{buildroot}%{install_dir}/bin/litehttpd-audit
+install -d -m 755 %{buildroot}%{_bindir}
+ln -sf %{install_dir}/bin/litehttpd-confconv %{buildroot}%{_bindir}/litehttpd-confconv
+ln -sf %{install_dir}/bin/litehttpd-firewalld %{buildroot}%{_bindir}/litehttpd-firewalld
+ln -sf %{install_dir}/bin/litehttpd-audit %{buildroot}%{_bindir}/litehttpd-audit
+# Install firewalld systemd unit (NOT auto-enabled; operator opts in via systemctl)
+install -D -m 644 $SAVE_DIR/litehttpd-firewalld.service %{buildroot}%{_unitdir}/litehttpd-firewalld.service
+[ -s %{buildroot}%{install_dir}/modules/mod_security.so ] || \
+    { echo "FATAL: mod_security.so missing from installed buildroot modules"; exit 1; }
+echo "=== Module .so + CLIs installed into RPM (litehttpd_htaccess.so + mod_security.so + CLIs) ==="
 
 ADMINPHP=%{buildroot}%{install_dir}/admin/fcgi-bin/admin_php
 LSPHP5=%{buildroot}%{install_dir}/fcgi-bin/lsphp5
@@ -1162,19 +1314,30 @@ exit 0
 %post
 %systemd_post lshttpd.service
 
-# ── BotChallenge runtime dir ──
-# Create /run/litehttpd now (tmpfiles.d covers reboots). Honor a custom
-# OLS worker user/group from httpd_config.conf, default nobody/nogroup.
+# ── BotChallenge runtime dir (Scheme A1) ──
+# Create /run/litehttpd as 0750 root:<worker_group> (tmpfiles.d covers reboots).
+# OLS master init / rotate-botsecret.sh provisions the 0640 secret inside.
 BCDIR=/run/litehttpd
-BCUSER=$(awk '$1=="user"{print $2; exit}' %{install_dir}/conf/httpd_config.conf 2>/dev/null)
 BCGROUP=$(awk '$1=="group"{print $2; exit}' %{install_dir}/conf/httpd_config.conf 2>/dev/null)
-BCUSER=${BCUSER:-nobody}
 BCGROUP=${BCGROUP:-nogroup}
+if ! getent group "$BCGROUP" >/dev/null 2>&1; then
+    getent group nobody >/dev/null 2>&1 && BCGROUP=nobody || BCGROUP=root
+fi
+if [ "$BCGROUP" != "nogroup" ] && [ -d /etc/tmpfiles.d ]; then
+    cat > /etc/tmpfiles.d/litehttpd.conf <<TMPF 2>/dev/null || true
+d $BCDIR 0750 root $BCGROUP -
+TMPF
+fi
 if [ -d /run/systemd/system ] && command -v systemd-tmpfiles >/dev/null 2>&1; then
     systemd-tmpfiles --create %{_tmpfilesdir}/litehttpd.conf >/dev/null 2>&1 || true
+    [ -f /etc/tmpfiles.d/litehttpd.conf ] && \
+        systemd-tmpfiles --create /etc/tmpfiles.d/litehttpd.conf >/dev/null 2>&1 || true
 fi
-[ -d "$BCDIR" ] || install -d -m 0770 "$BCDIR"
-chown "$BCUSER:$BCGROUP" "$BCDIR" 2>/dev/null || chown "$BCUSER" "$BCDIR" 2>/dev/null || true
+if [ ! -L "$BCDIR" ]; then
+    install -d -m 0750 -o root -g "$BCGROUP" "$BCDIR" 2>/dev/null || true
+    chown root:"$BCGROUP" "$BCDIR" 2>/dev/null || true
+    chmod 0750 "$BCDIR" 2>/dev/null || true
+fi
 
 # ── LiteHTTPD post-install tuning ──
 # Strategy: only run on fresh install ($1==1) with grep guards for idempotency.
@@ -1201,15 +1364,38 @@ if [ "$1" -eq 1 ]; then
     if [ -f "$VHCONF" ]; then
         sed -i '/indexFiles/{ /index\.php/!s/indexFiles.*/indexFiles index.php, index.html/ }' "$VHCONF" 2>/dev/null || true
     fi
+
+    # Enable static Zstd (.lzs) auto-compression on fresh install (upstream OLS
+    # defaults zstdAutoUpdateStatic to 0). Idempotent grep guards preserve edits.
+    if [ -f "$CONF" ] && grep -q '^tuning[[:space:]]*{' "$CONF" 2>/dev/null; then
+        for zkv in \
+            "enableZstdCompress      1" \
+            "zstdCompressLevel       3" \
+            "zstdAutoUpdateStatic    1" \
+            "zstdStaticCompressLevel 3"; do
+            zkey="${zkv%% *}"
+            if ! grep -Eq "^[[:space:]]*${zkey}[[:space:]]" "$CONF" 2>/dev/null; then
+                sed -i "/^tuning[[:space:]]*{/a\\  ${zkv}" "$CONF" 2>/dev/null || true
+            fi
+        done
+        if [ -f "$VHCONF" ] && ! grep -Eq '^[[:space:]]*enableZstd[[:space:]]' "$VHCONF" 2>/dev/null; then
+            printf '\nenableZstd                1\n' >> "$VHCONF" 2>/dev/null || true
+        fi
+    fi
 fi
 
 %preun
 if [ $1 = 0 ]; then
     %systemd_preun lshttpd.service
+    %systemd_preun litehttpd-firewalld.service
 fi
 
 %postun
 %systemd_postun_with_restart lshttpd.service
+%systemd_postun_with_restart litehttpd-firewalld.service
+if [ "$1" -eq 0 ]; then
+    rm -f /etc/tmpfiles.d/litehttpd.conf
+fi
 
 %files
 %defattr(-,root,root,-)
@@ -1218,12 +1404,48 @@ fi
 %config(noreplace) %{install_dir}/conf/httpd_config.conf
 %config(noreplace) %{install_dir}/conf/vhosts/
 %{install_dir}/*
+%{_bindir}/litehttpd-confconv
+%{_bindir}/litehttpd-firewalld
+%{_bindir}/litehttpd-audit
 /etc/init.d/lsws
 %{_unitdir}/lshttpd.service
+%{_unitdir}/litehttpd-firewalld.service
 %{_tmpfilesdir}/litehttpd.conf
+%ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
-* Sat Oct 31 2026 LiteHTTPD <noreply@web.casa> - 1.9.1-5.litehttpd
+* Sun Nov 29 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.5-3.litehttpd
+- Maintenance release LiteHTTPD 2.6.1 on OpenLiteSpeed 1.9.5:
+  - Dynamic ESI loopback fetcher upgraded to staggered hedged connections with
+    SO_LINGER(1, 0) TCP RST cleanup for 2-worker SO_REUSEPORT reliability
+  - Added AGENTS.md engineering constitution (Rust vs OLS C/C++ decision gate
+    and offline MSRV/GLIBC compatibility contract)
+  - Rust CLIs derive --version from CARGO_PKG_VERSION
+
+* Sun Nov 29 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.5-2.litehttpd
+- LiteHTTPD 2.6.0 on OpenLiteSpeed 1.9.5 (116 directives, dual-track pure-std Rust):
+  - Native 5-dimension BotChallenge engine (Mode on-demand, ConnLimit,
+    opt-in FailLimit, MaxTries/BlockTTL, Preset, Escalate firewall, DebugHeader)
+  - Pure-std Rust litehttpd-core ALTCHA v1 statically linked into litehttpd_htaccess.so
+  - Hardened AuthType Basic (bcrypt cost cap + HMAC-keyed 256-slot positive cache)
+  - Bundled litehttpd-confconv, litehttpd-firewalld (source tags + status CLI +
+    systemd unit, not auto-enabled), and litehttpd-audit (.htaccess auditor CLI)
+  - Fresh-install %%post static Zstd defaults (zstdAutoUpdateStatic 1, level 3)
+
+* Sat Nov 28 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.5-1.litehttpd
+- Rebase patched OpenLiteSpeed build to v1.9.5 (litehttpd 2.5.0):
+  - upstream 1.9.5: openat2/restrained docroot symlink confinement, native
+    autoindex, cached HTTP Basic auth, Accept-Encoding: zstd, modsecurity
+    tri-state (off/on/always), real set_resp_header error propagation
+  - static zstd %{zstd_version} built from pinned SHA256 source (-DWITH_ZSTD=ON,
+    explicit ZSTD_INCLUDE_DIR/ZSTD_LIBRARY pins, zero libzstd.so DT_NEEDED)
+  - libmodsecurity upgraded 3.0.15 -> %{modsec_version} (owasp-modsecurity)
+  - zero-fuzz, zero-offset OLS 1.9.5 patches (0001-0003; 0004 removed)
+  - litehttpd 2.5.0: Phases 0-5 security hardening, FIFO O_NONBLOCK guards,
+    0664 umask-002 policy with LITEHTTPD_STRICT_GROUP_WRITE=1 opt-in,
+    server-side doc_root/file-scoped RateLimit/BruteForce SHM v3
+
+* Sat Oct 31 2026 LiteHTTPD <noreply@web.casa> - 1.9.4-4.litehttpd
 - Rebase patched OpenLiteSpeed build to v1.9.4 (litehttpd 2.4.0):
   - upstream 1.9.4: WebAdmin disabled by default; admin_php rebuilt for
     CVE-2026-109618 / CVE-2026-109619 (php2shell, CVSS 9.2); brotli

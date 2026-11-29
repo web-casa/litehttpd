@@ -41,20 +41,36 @@ static const std::vector<std::string> kSystemSettings = {
     "upload_tmp_dir",
     "max_file_uploads",
     "sys_temp_dir",
+    "extension",
+    "extension_dir",
+    "zend_extension",
+    "opcache.preload",
+    "opcache.preload_user",
+    "ffi.enable",
+    "sendmail_path",
+    "mail.force_extra_parameters",
+    "mail.log",
+    "auto_prepend_file",
+    "auto_append_file",
+    "error_log",
+    "doc_root",
+    "user_dir",
+    "cgi.force_redirect",
+    "phar.readonly",
+    "sqlite3.extension_dir",
+    "soap.wsdl_cache_dir",
 };
 
 static bool is_system_setting(const std::string &name)
 {
-    return std::find(kSystemSettings.begin(), kSystemSettings.end(), name)
-           != kSystemSettings.end();
+    return std::find(kSystemSettings.begin(), kSystemSettings.end(), name) != kSystemSettings.end();
 }
 
 /* ------------------------------------------------------------------ */
 /*  Helpers                                                            */
 /* ------------------------------------------------------------------ */
 
-static htaccess_directive_t *make_php_dir(const std::string &name,
-                                          const std::string &value)
+static htaccess_directive_t *make_php_dir(const std::string &name, const std::string &value)
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_PHP_VALUE;
@@ -67,7 +83,8 @@ static htaccess_directive_t *make_php_dir(const std::string &name,
 
 static void free_dir(htaccess_directive_t *d)
 {
-    if (!d) return;
+    if (!d)
+        return;
     free(d->name);
     free(d->value);
     free(d);
@@ -87,37 +104,36 @@ inline rc::Gen<std::string> phpSettingName()
 {
     /* Known PHP_INI_PERDIR settings (should be accepted) */
     static const std::vector<std::string> kPerDirSettings = {
-        "memory_limit", "max_input_time", "post_max_size",
-        "upload_max_filesize", "safe_mode", "display_errors",
-        "error_reporting", "max_execution_time", "session.gc_maxlifetime",
-        "date.timezone", "default_charset", "log_errors",
+        "memory_limit",        "max_input_time",     "post_max_size",
+        "upload_max_filesize", "safe_mode",          "display_errors",
+        "error_reporting",     "max_execution_time", "session.gc_maxlifetime",
+        "date.timezone",       "default_charset",    "log_errors",
     };
 
     /* Random alphanumeric setting name generator */
-    static const std::string kNameChars =
-        "abcdefghijklmnopqrstuvwxyz_0123456789.";
+    static const std::string kNameChars = "abcdefghijklmnopqrstuvwxyz_0123456789.";
 
-    auto randomName = rc::gen::mapcat(
-        rc::gen::inRange(2, 25),
-        [](int len) {
-            return rc::gen::map(
-                rc::gen::container<std::vector<char>>(
-                    (std::size_t)len,
-                    rc::gen::elementOf(kNameChars)),
-                [](const std::vector<char> &v) {
-                    std::string s(v.begin(), v.end());
-                    /* Ensure starts with a letter */
-                    if (!std::isalpha((unsigned char)s[0]))
-                        s[0] = 'x';
-                    return s;
-                });
-        });
+    auto randomName = rc::gen::mapcat(rc::gen::inRange(2, 25), [](int len) {
+        return rc::gen::map(
+            rc::gen::container<std::vector<char>>((std::size_t)len, rc::gen::elementOf(kNameChars)),
+            [](const std::vector<char> &v) {
+                std::string s(v.begin(), v.end());
+                /* Ensure valid PHP INI identifier: starts/ends with letter,
+                 * no consecutive dots (".."). */
+                if (!std::isalpha((unsigned char)s[0]))
+                    s[0] = 'x';
+                if (s.back() == '.')
+                    s.back() = 'z';
+                for (std::size_t i = 1; i < s.size(); i++) {
+                    if (s[i] == '.' && s[i - 1] == '.')
+                        s[i] = '_';
+                }
+                return s;
+            });
+    });
 
-    return rc::gen::oneOf(
-        rc::gen::elementOf(kSystemSettings),
-        rc::gen::elementOf(kPerDirSettings),
-        randomName
-    );
+    return rc::gen::oneOf(rc::gen::elementOf(kSystemSettings), rc::gen::elementOf(kPerDirSettings),
+                          randomName);
 }
 
 /** Generate a simple PHP ini value string. */
@@ -125,17 +141,12 @@ inline rc::Gen<std::string> phpValue()
 {
     static const std::string kValueChars =
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.MKG";
-    return rc::gen::mapcat(
-        rc::gen::inRange(1, 16),
-        [](int len) {
-            return rc::gen::map(
-                rc::gen::container<std::vector<char>>(
-                    (std::size_t)len,
-                    rc::gen::elementOf(kValueChars)),
-                [](const std::vector<char> &v) {
-                    return std::string(v.begin(), v.end());
-                });
-        });
+    return rc::gen::mapcat(rc::gen::inRange(1, 16), [](int len) {
+        return rc::gen::map(
+            rc::gen::container<std::vector<char>>((std::size_t)len,
+                                                  rc::gen::elementOf(kValueChars)),
+            [](const std::vector<char> &v) { return std::string(v.begin(), v.end()); });
+    });
 }
 
 } /* namespace gen */
@@ -145,14 +156,14 @@ inline rc::Gen<std::string> phpValue()
 /* ------------------------------------------------------------------ */
 
 class PhpBlacklistPropertyFixture : public ::testing::Test {
-public:
+  public:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
 
-protected:
+  protected:
     MockSession session_;
 };
 
@@ -168,9 +179,7 @@ protected:
 /*  **Validates: Requirements 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7**   */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(PhpBlacklistPropertyFixture,
-                      PhpValueAcceptsIffNotInSystemBlacklist,
-                      ())
+RC_GTEST_FIXTURE_PROP(PhpBlacklistPropertyFixture, PhpValueAcceptsIffNotInSystemBlacklist, ())
 {
     auto settingName = *gen::phpSettingName();
     auto settingValue = *gen::phpValue();

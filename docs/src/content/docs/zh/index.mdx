@@ -72,8 +72,8 @@ import { Card, CardGrid, LinkCard } from "@astrojs/starlight/components";
 
 LiteHTTPD 提供两个版本：
 
-- **LiteHTTPD-Thin** -- 仅 `.so` 模块，安装在原生 OLS 上。添加安全头、ACL、认证、缓存、条件块和重定向。适合快速部署。
-- **LiteHTTPD-Full** -- 模块 + 打补丁的 OLS。添加完整的 RewriteRule 执行、`php_value`/`php_flag` 和引擎级 `Options -Indexes`。完整 Apache 迁移必选。
+- **LiteHTTPD-Thin** -- 仅 `.so` 模块，安装在原生 OLS 上。添加安全头、ACL、认证、缓存、条件块、重定向、`Options -Indexes` 与内置 PCRE2 重写引擎。适合快速部署。
+- **LiteHTTPD-Full** -- 模块 + 打补丁的 OLS 1.9.5。增加 OLS 原生 `RewriteEngine`、逐请求 `php_value`/`php_flag`、`readApacheConf`、静态 `zstd 1.5.7` 与 `libmodsecurity 3.0.17`。完整 Apache 迁移必选。
 
 <LinkCard title="版本对比" href="/zh/getting-started/editions/" description="查看 Thin 和 Full 各自支持哪些指令，以及如何选择。" />
 
@@ -88,7 +88,7 @@ LiteHTTPD 提供两个版本：
   </Card>
   <Card title="URL 重写" icon="random">
     RewriteEngine、RewriteCond、RewriteRule [R=301,L,QSA,F,G]、
-    RewriteBase、RewriteOptions、RewriteMap。
+    RewriteBase、RewriteOptions（RewriteMap 仅限 OLS 原生 vhost 配置）。
   </Card>
   <Card title="响应头" icon="list-format">
     Header set/unset/append/merge/add/edit，env=VAR 条件，

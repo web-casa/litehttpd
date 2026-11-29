@@ -26,25 +26,24 @@
 
 /* Access the module descriptor and cleanup function (C linkage) */
 extern "C" {
-    extern lsi_module_t MNAME;
-    int mod_htaccess_cleanup(lsi_module_t *module);
+extern lsi_module_t MNAME;
+int mod_htaccess_cleanup(lsi_module_t *module);
 }
 
 /* ================================================================== */
 /*  Helper: allocate and populate a directive node                     */
 /* ================================================================== */
 
-static htaccess_directive_t *make_directive(directive_type_t type,
-                                            const char *name,
-                                            const char *value,
-                                            int line = 1)
+static htaccess_directive_t *make_directive(directive_type_t type, const char *name,
+                                            const char *value, int line = 1)
 {
-    auto *d = static_cast<htaccess_directive_t *>(
-        calloc(1, sizeof(htaccess_directive_t)));
+    auto *d = static_cast<htaccess_directive_t *>(calloc(1, sizeof(htaccess_directive_t)));
     d->type = type;
     d->line_number = line;
-    if (name)  d->name  = strdup(name);
-    if (value) d->value = strdup(value);
+    if (name)
+        d->name = strdup(name);
+    if (value)
+        d->value = strdup(value);
     d->next = NULL;
     return d;
 }
@@ -60,8 +59,9 @@ static void chain(htaccess_directive_t *a, htaccess_directive_t *b)
 /* ================================================================== */
 
 class IntegrationTest : public ::testing::Test {
-protected:
-    void SetUp() override {
+  protected:
+    void SetUp() override
+    {
         mock_lsiapi::reset_global_state();
         session_.reset();
         /* Destroy any leftover cache/shm from previous tests */
@@ -69,7 +69,8 @@ protected:
         shm_destroy();
     }
 
-    void TearDown() override {
+    void TearDown() override
+    {
         htaccess_cache_destroy();
         shm_destroy();
     }
@@ -81,13 +82,16 @@ protected:
      * We wrap each lsi_callback_pf into a lsi_hook_cb by building
      * a lsi_param_t on the fly.
      */
-    bool init_module(lsi_hook_cb *out_req_hook, lsi_hook_cb *out_resp_hook) {
+    bool init_module(lsi_hook_cb *out_req_hook, lsi_hook_cb *out_resp_hook)
+    {
         int rc = MNAME.init_pf(&MNAME);
-        if (rc != LSI_OK) return false;
+        if (rc != LSI_OK)
+            return false;
 
         /* Read hooks from the serverhook array */
         lsi_serverhook_t *hooks = MNAME.serverhook;
-        if (!hooks) return false;
+        if (!hooks)
+            return false;
 
         req_cb_ = nullptr;
         resp_cb_ = nullptr;
@@ -98,7 +102,8 @@ protected:
                 resp_cb_ = hooks[i].cb;
         }
 
-        if (!req_cb_ || !resp_cb_) return false;
+        if (!req_cb_ || !resp_cb_)
+            return false;
 
         /* Provide wrapper lambdas that build lsi_param_t from session */
         *out_req_hook = [](lsi_session_t *s) -> int {
@@ -116,7 +121,8 @@ protected:
      * Call the request-phase hook callback with a session.
      * Builds a lsi_param_t and calls the OLS-style callback.
      */
-    int call_req_hook(lsi_session_t *session) {
+    int call_req_hook(lsi_session_t *session)
+    {
         lsi_param_t param = {};
         param.session = session;
         return req_cb_(&param);
@@ -125,7 +131,8 @@ protected:
     /**
      * Call the response-phase hook callback with a session.
      */
-    int call_resp_hook(lsi_session_t *session) {
+    int call_resp_hook(lsi_session_t *session)
+    {
         lsi_param_t param = {};
         param.session = session;
         return resp_cb_(&param);
@@ -140,7 +147,8 @@ protected:
 /*  Module lifecycle tests                                             */
 /* ================================================================== */
 
-TEST_F(IntegrationTest, ModuleInitRegistersHooks) {
+TEST_F(IntegrationTest, ModuleInitRegistersHooks)
+{
     int rc = MNAME.init_pf(&MNAME);
     ASSERT_EQ(rc, LSI_OK);
 
@@ -165,14 +173,16 @@ TEST_F(IntegrationTest, ModuleInitRegistersHooks) {
     EXPECT_TRUE(has_resp);
 }
 
-TEST_F(IntegrationTest, ModuleCleanupSucceeds) {
+TEST_F(IntegrationTest, ModuleCleanupSucceeds)
+{
     /* Init first so there's state to clean up */
     MNAME.init_pf(&MNAME);
     int rc = mod_htaccess_cleanup(&MNAME);
     EXPECT_EQ(rc, LSI_OK);
 }
 
-TEST_F(IntegrationTest, ModuleInitLogsSuccess) {
+TEST_F(IntegrationTest, ModuleInitLogsSuccess)
+{
     MNAME.init_pf(&MNAME);
     auto &logs = mock_lsiapi::get_log_records();
     bool found = false;
@@ -189,7 +199,8 @@ TEST_F(IntegrationTest, ModuleInitLogsSuccess) {
 /*  Request-phase integration: ACL → Redirect → PHP → Env → BruteForce*/
 /* ================================================================== */
 
-TEST_F(IntegrationTest, RequestPhase_ACLDeny_Returns403) {
+TEST_F(IntegrationTest, RequestPhase_ACLDeny_Returns403)
+{
     lsi_hook_cb req_hook, resp_hook;
     ASSERT_TRUE(init_module(&req_hook, &resp_hook));
 
@@ -212,7 +223,8 @@ TEST_F(IntegrationTest, RequestPhase_ACLDeny_Returns403) {
     EXPECT_EQ(session_.get_status_code(), 403);
 }
 
-TEST_F(IntegrationTest, RequestPhase_RedirectShortCircuits) {
+TEST_F(IntegrationTest, RequestPhase_RedirectShortCircuits)
+{
     lsi_hook_cb req_hook, resp_hook;
     ASSERT_TRUE(init_module(&req_hook, &resp_hook));
 
@@ -241,7 +253,8 @@ TEST_F(IntegrationTest, RequestPhase_RedirectShortCircuits) {
     EXPECT_FALSE(session_.has_env_var("SHOULD_NOT_SET"));
 }
 
-TEST_F(IntegrationTest, RequestPhase_PHPConfigApplied) {
+TEST_F(IntegrationTest, RequestPhase_PHPConfigApplied)
+{
     lsi_hook_cb req_hook, resp_hook;
     ASSERT_TRUE(init_module(&req_hook, &resp_hook));
 
@@ -268,7 +281,8 @@ TEST_F(IntegrationTest, RequestPhase_PHPConfigApplied) {
     EXPECT_FALSE(records[1].is_admin);
 }
 
-TEST_F(IntegrationTest, RequestPhase_EnvVarsSet) {
+TEST_F(IntegrationTest, RequestPhase_EnvVarsSet)
+{
     lsi_hook_cb req_hook, resp_hook;
     ASSERT_TRUE(init_module(&req_hook, &resp_hook));
 
@@ -285,7 +299,8 @@ TEST_F(IntegrationTest, RequestPhase_EnvVarsSet) {
     EXPECT_EQ(session_.get_env_var("APP_ENV"), "production");
 }
 
-TEST_F(IntegrationTest, RequestPhase_FullChain_ACL_PHP_Env) {
+TEST_F(IntegrationTest, RequestPhase_FullChain_ACL_PHP_Env)
+{
     lsi_hook_cb req_hook, resp_hook;
     ASSERT_TRUE(init_module(&req_hook, &resp_hook));
 
@@ -328,7 +343,8 @@ TEST_F(IntegrationTest, RequestPhase_FullChain_ACL_PHP_Env) {
 /*  Response-phase integration: Header → Expires → ErrorDocument       */
 /* ================================================================== */
 
-TEST_F(IntegrationTest, ResponsePhase_HeaderSet) {
+TEST_F(IntegrationTest, ResponsePhase_HeaderSet)
+{
     lsi_hook_cb req_hook, resp_hook;
     ASSERT_TRUE(init_module(&req_hook, &resp_hook));
 
@@ -353,7 +369,8 @@ TEST_F(IntegrationTest, ResponsePhase_HeaderSet) {
     EXPECT_EQ(session_.get_response_header("X-Content-Type-Options"), "nosniff");
 }
 
-TEST_F(IntegrationTest, ResponsePhase_ExpiresHeaders) {
+TEST_F(IntegrationTest, ResponsePhase_ExpiresHeaders)
+{
     lsi_hook_cb req_hook, resp_hook;
     ASSERT_TRUE(init_module(&req_hook, &resp_hook));
 
@@ -380,7 +397,8 @@ TEST_F(IntegrationTest, ResponsePhase_ExpiresHeaders) {
     EXPECT_NE(cc.find("max-age=3600"), std::string::npos);
 }
 
-TEST_F(IntegrationTest, ResponsePhase_ErrorDocumentTextMessage) {
+TEST_F(IntegrationTest, ResponsePhase_ErrorDocumentTextMessage)
+{
     lsi_hook_cb req_hook, resp_hook;
     ASSERT_TRUE(init_module(&req_hook, &resp_hook));
 
@@ -399,12 +417,12 @@ TEST_F(IntegrationTest, ResponsePhase_ErrorDocumentTextMessage) {
     EXPECT_EQ(session_.get_resp_body(), "Page Not Found");
 }
 
-TEST_F(IntegrationTest, ResponsePhase_ErrorDocumentExternalURL) {
+TEST_F(IntegrationTest, ResponsePhase_ErrorDocumentExternalURL)
+{
     lsi_hook_cb req_hook, resp_hook;
     ASSERT_TRUE(init_module(&req_hook, &resp_hook));
 
-    auto *d_err = make_directive(DIR_ERROR_DOCUMENT, nullptr,
-                                 "https://example.com/error.html", 1);
+    auto *d_err = make_directive(DIR_ERROR_DOCUMENT, nullptr, "https://example.com/error.html", 1);
     d_err->data.error_doc.error_code = 500;
 
     htaccess_cache_put("/var/www/.htaccess", 0, 0, 0, d_err);
@@ -418,11 +436,11 @@ TEST_F(IntegrationTest, ResponsePhase_ErrorDocumentExternalURL) {
 
     EXPECT_EQ(session_.get_status_code(), 302);
     EXPECT_TRUE(session_.has_response_header("Location"));
-    EXPECT_EQ(session_.get_response_header("Location"),
-              "https://example.com/error.html");
+    EXPECT_EQ(session_.get_response_header("Location"), "https://example.com/error.html");
 }
 
-TEST_F(IntegrationTest, ResponsePhase_FullChain_Header_Expires_ErrorDoc) {
+TEST_F(IntegrationTest, ResponsePhase_FullChain_Header_Expires_ErrorDoc)
+{
     lsi_hook_cb req_hook, resp_hook;
     ASSERT_TRUE(init_module(&req_hook, &resp_hook));
 
@@ -467,7 +485,8 @@ TEST_F(IntegrationTest, ResponsePhase_FullChain_Header_Expires_ErrorDoc) {
 /*  FilesMatch conditional filtering with nested directives            */
 /* ================================================================== */
 
-TEST_F(IntegrationTest, ResponsePhase_FilesMatch_MatchingFile) {
+TEST_F(IntegrationTest, ResponsePhase_FilesMatch_MatchingFile)
+{
     lsi_hook_cb req_hook, resp_hook;
     ASSERT_TRUE(init_module(&req_hook, &resp_hook));
 
@@ -492,7 +511,8 @@ TEST_F(IntegrationTest, ResponsePhase_FilesMatch_MatchingFile) {
     EXPECT_EQ(session_.get_response_header("X-PHP"), "true");
 }
 
-TEST_F(IntegrationTest, ResponsePhase_FilesMatch_NonMatchingFile) {
+TEST_F(IntegrationTest, ResponsePhase_FilesMatch_NonMatchingFile)
+{
     lsi_hook_cb req_hook, resp_hook;
     ASSERT_TRUE(init_module(&req_hook, &resp_hook));
 
@@ -506,7 +526,7 @@ TEST_F(IntegrationTest, ResponsePhase_FilesMatch_NonMatchingFile) {
     htaccess_cache_put("/var/www/.htaccess", 0, 0, 0, d_fm);
 
     session_.set_doc_root("/var/www");
-    session_.set_request_uri("/style.css");  /* Not a .php file */
+    session_.set_request_uri("/style.css"); /* Not a .php file */
     session_.set_client_ip("10.0.0.1");
 
     call_resp_hook(session_.handle());
@@ -515,7 +535,8 @@ TEST_F(IntegrationTest, ResponsePhase_FilesMatch_NonMatchingFile) {
     EXPECT_FALSE(session_.has_response_header("X-PHP"));
 }
 
-TEST_F(IntegrationTest, ResponsePhase_FilesMatch_WithDenyChild) {
+TEST_F(IntegrationTest, ResponsePhase_FilesMatch_WithDenyChild)
+{
     lsi_hook_cb req_hook, resp_hook;
     ASSERT_TRUE(init_module(&req_hook, &resp_hook));
 
@@ -550,7 +571,8 @@ TEST_F(IntegrationTest, ResponsePhase_FilesMatch_WithDenyChild) {
 /*  Graceful degradation tests                                         */
 /* ================================================================== */
 
-TEST_F(IntegrationTest, GracefulDegradation_NoDocRoot) {
+TEST_F(IntegrationTest, GracefulDegradation_NoDocRoot)
+{
     lsi_hook_cb req_hook, resp_hook;
     ASSERT_TRUE(init_module(&req_hook, &resp_hook));
 
@@ -564,7 +586,8 @@ TEST_F(IntegrationTest, GracefulDegradation_NoDocRoot) {
     EXPECT_EQ(session_.get_status_code(), 200);
 }
 
-TEST_F(IntegrationTest, GracefulDegradation_NoDirectivesFound) {
+TEST_F(IntegrationTest, GracefulDegradation_NoDirectivesFound)
+{
     lsi_hook_cb req_hook, resp_hook;
     ASSERT_TRUE(init_module(&req_hook, &resp_hook));
 
@@ -581,7 +604,8 @@ TEST_F(IntegrationTest, GracefulDegradation_NoDirectivesFound) {
     EXPECT_EQ(rc2, LSI_OK);
 }
 
-TEST_F(IntegrationTest, GracefulDegradation_MixedDirectives_ErrorInOneDoesNotAffectOthers) {
+TEST_F(IntegrationTest, GracefulDegradation_MixedDirectives_ErrorInOneDoesNotAffectOthers)
+{
     lsi_hook_cb req_hook, resp_hook;
     ASSERT_TRUE(init_module(&req_hook, &resp_hook));
 

@@ -3,16 +3,17 @@ title: OLS Patches
 description: Optional patches for OpenLiteSpeed to enable advanced features
 ---
 
-These patches are what distinguish LiteHTTPD-Full from LiteHTTPD-Thin. LiteHTTPD works with stock OLS (Thin edition), but these 4 patches enable additional features that make up the Full edition.
+These patches are what distinguish LiteHTTPD-Full from LiteHTTPD-Thin. LiteHTTPD works with stock OLS (Thin edition, including built-in PCRE2 `RewriteRule` and module-enforced `Options -Indexes`), while these 3 patches enable additional OLS engine capabilities in the Full edition.
 
 ## Patch Overview
 
 | Patch | Feature | Required For |
 |-------|---------|-------------|
-| 0001 | PHPConfig LSIAPI | php_value, php_flag directives |
-| 0002 | RewriteRule LSIAPI | RewriteRule execution (not just parsing) |
-| 0003 | readApacheConf | Auto-convert Apache config at startup |
-| 0004 | autoIndex 403 | Options -Indexes returns 403 |
+| 0001 | PHPConfig LSIAPI & ABI handshake | Per-request `php_value`/`php_flag` to `lsphp`, `set_req_header`, `litehttpd_get_abi_info()` |
+| 0002 | RewriteRule LSIAPI | OLS native `RewriteEngine` fast-path with `RewriteBase` override |
+| 0003 | readApacheConf | Auto-convert Apache config in-process at startup |
+
+> **Legacy Patch 0004 removed**: `0004-autoindex-403.patch` has been retired. `Options -Indexes` returning 403 Forbidden is now enforced directly inside `litehttpd_htaccess.so` on both Thin (stock OLS) and Full editions with full `AllowOverride Indexes`, directory inheritance, and `<If>` support.
 
 ## Patch 0001: PHPConfig LSIAPI Extensions
 
@@ -55,25 +56,19 @@ readApacheConf /etc/httpd/conf/httpd.conf portmap=80:8088,443:8443
 
 The confconv parser sources are bundled as Source5-9 in the RPM and compiled into the OLS binary.
 
-**Files modified**: `src/main/plainconf.cpp`
-
-## Patch 0004: autoIndex 403
-
-When `.htaccess` contains `Options -Indexes` and a directory has no index file, this patch returns 403 Forbidden instead of showing a directory listing or returning 404.
-
-**Files modified**: `src/http/httpreq.cpp`
-
-The patch scans `.htaccess` in `HttpReq::processPath()` at the contextMap stage, parsing `Options` tokens with proper `+Indexes`/`-Indexes` precedence.
+**Files modified**: `src/main/CMakeLists.txt`, `src/main/plainconf.cpp`
 
 ## Applying Patches
 
-All 4 patches are pre-applied and verified in the `openlitespeed-litehttpd` RPM binary. For manual builds:
+All 3 patches are pre-applied and verified in the `openlitespeed-litehttpd` RPM binary (OLS 1.9.5). For manual builds:
 
 ```bash
-cd /path/to/openlitespeed-1.8.5
+cd /path/to/openlitespeed-1.9.5
+cp /path/to/litehttpd/tools/apacheconf_parser.{c,h} \
+   /path/to/litehttpd/tools/ols_config_writer.{c,h} src/main/
 patch -p1 < /path/to/litehttpd/patches/0001-lsiapi-phpconfig.patch
 patch -p1 < /path/to/litehttpd/patches/0002-lsiapi-rewrite.patch
-# Patch 0003 and 0004 require manual application (Python scripts)
+patch -p1 < /path/to/litehttpd/patches/0003-readapacheconf.patch
 bash build.sh
 ```
 
@@ -82,4 +77,4 @@ bash build.sh
 All patches append to the end of existing structures -- they never modify existing field offsets. This ensures:
 - Modules compiled against patched headers work with patched OLS
 - Stock OLS modules continue to work (new fields are simply unused)
-- The module detects patch availability at runtime via NULL pointer checks
+- The module validates patch availability at runtime via the versioned `litehttpd_get_abi_info()` handshake (magic, version, `sizeof(lsi_api_t)`, and feature bitmap)

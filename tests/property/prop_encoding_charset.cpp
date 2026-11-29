@@ -24,25 +24,25 @@ static rc::Gen<std::string> genEncoding()
 
 static rc::Gen<std::string> genCharset()
 {
-    auto cs = std::vector<std::string>{
-        "UTF-8", "ISO-8859-1", "US-ASCII", "UTF-16", "EUC-JP"};
+    auto cs = std::vector<std::string>{"UTF-8", "ISO-8859-1", "US-ASCII", "UTF-16", "EUC-JP"};
     return rc::gen::elementOf(cs);
 }
 
 static rc::Gen<std::string> genExt()
 {
-    auto exts = std::vector<std::string>{
-        ".gz", ".html", ".css", ".js", ".txt", ".xml", ".json"};
+    auto exts = std::vector<std::string>{".gz", ".html", ".css", ".js", ".txt", ".xml", ".json"};
     return rc::gen::elementOf(exts);
 }
 
 class EncodingPropFixture : public ::testing::Test {
-public:
-    void SetUp() override {
+  public:
+    void SetUp() override
+    {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
-protected:
+
+  protected:
     MockSession session_;
 };
 

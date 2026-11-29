@@ -34,9 +34,12 @@ install -m 644 firewalld/litehttpd-firewalld.service /etc/systemd/system/
 systemctl daemon-reload && systemctl enable --now litehttpd-firewalld
 ```
 
-The daemon must run as root (nftables). Its socket at
-`/var/run/litehttpd/firewall.sock` is group-owned by `nobody`/`nogroup`
-so the OLS worker can connect; override with `LITEHTTPD_FW_SOCK_GID`.
+The daemon must run as root (nftables/iptables). Its dedicated runtime
+directory `/run/litehttpd-firewalld` (`0750 root:<worker_group>`,
+isolated from BotChallenge's `/run/litehttpd`) holds the socket at
+`/run/litehttpd-firewalld/firewall.sock` (`0660`, verified via Linux
+`SO_PEERCRED`) so only authorized OLS workers can connect; override with
+`LITEHTTPD_FW_SOCK_GID` or `LITEHTTPD_FW_ALLOWED_UID`.
 
 ## Kernel layout
 
@@ -51,13 +54,17 @@ table inet litehttpd {
 
 Two hook chains because DNAT'd traffic (container port maps, NAT gateways)
 traverses FORWARD, not INPUT — the same dual approach fail2ban uses.
-Per-block TTLs are kernel element timeouts, so rules age out even if the
-daemon dies.
+Per-block TTLs are kernel element timeouts (capped at 30 days), so rules
+age out even if the daemon dies. When `nftables` is unavailable, the
+daemon falls back to `iptables` + `ip6tables` (`INPUT` + `FORWARD` with
+deduplication). Loopback, link-local, multicast, unspecified, broadcast,
+and operator-configured protected IPs are never blocked.
 
 ## Persistence
 
-Blocks are persisted to `/var/lib/litehttpd/firewall.db` (debounced) and
-re-applied on daemon start.
+Blocks are persisted atomically to `/var/lib/litehttpd/firewall.db`
+(mode `0600`, debounced 10s sweep) and re-applied with their remaining
+TTL on daemon restart (expired entries are dropped).
 
 ## Verified behaviour
 
@@ -75,7 +82,9 @@ after TTL:   traffic served again (kernel timeout + daemon sweep)
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `LITEHTTPD_FW_SOCK` | `/var/run/litehttpd/firewall.sock` | Socket path (both sides honour it) |
-| `LITEHTTPD_FW_DB` | `/var/lib/litehttpd/firewall.db` | Persistence file |
-| `LITEHTTPD_FW_SOCK_GROUP` | `nobody` / `nogroup` | Group granted socket access |
-| `LITEHTTPD_FW_SOCK_GID` | (from group lookup) | Numeric override |
+| `LITEHTTPD_FW_SOCK` | `/run/litehttpd-firewalld/firewall.sock` | Socket path (both sides honour it) |
+| `LITEHTTPD_FW_DB` | `/var/lib/litehttpd/firewall.db` | Persistence file (`0600`) |
+| `LITEHTTPD_FW_SOCK_GROUP` | `nogroup,nobody` | Group granted socket access |
+| `LITEHTTPD_FW_SOCK_GID` | (from group lookup) | Numeric group override |
+| `LITEHTTPD_FW_ALLOWED_UID` | (unset) | Additional UID permitted by `SO_PEERCRED` |
+| `LITEHTTPD_FW_PROTECTED_IPS` | (unset) | Comma/space-separated IPs refused from blocking |

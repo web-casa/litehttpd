@@ -39,9 +39,9 @@ Stock OLS ignores most `.htaccess` directives. After adding LiteHTTPD, all 80 su
 
 | | Stock OLS | LiteHTTPD (Full) | LiteHTTPD (Thin) |
 |-|-----------|-----------------|-----------------|
-| Directory without index file | 404 | **403** (with patch 0004) | 404 (unchanged) |
+| Directory without index file | 404 | **403** (enforced by module) | **403** (enforced by module) |
 
-Stock OLS returns 404 for directories without an index file. With LiteHTTPD Full (patch 0004), `Options -Indexes` returns 403, matching Apache behavior.
+Stock OLS returns 404 for directories without an index file. With LiteHTTPD (both Full and Thin editions), `Options -Indexes` is enforced directly inside `litehttpd_htaccess.so` and returns 403, matching Apache behavior.
 
 ### ExecCGI Blocked
 
@@ -113,7 +113,7 @@ ErrorDocument 500 /error.html
 
 ### Directory Listing
 
-Stock OLS returns 404 for directories without an index file (not 200 with listing like Apache). With Patch 0004 and `Options -Indexes`, LiteHTTPD returns 403 matching Apache behavior.
+Stock OLS returns 404 for directories without an index file (not 200 with listing like Apache). With `Options -Indexes`, LiteHTTPD enforces 403 directly in the module on both Thin and Full editions, matching Apache behavior.
 
 ### PHP SAPI
 
@@ -135,9 +135,9 @@ LiteHTTPD-Thin (the `.so` module running on stock OLS without patches) has the f
 
 | Feature | Full Edition | Thin Edition |
 |---------|-------------|--------------|
-| RewriteRule execution | Executed by patched OLS engine | Parsed but not executed; falls back to OLS native `RewriteFile` processing |
-| php_value / php_flag | Passed to lsphp via LSIAPI | Parsed but cannot be passed to lsphp (no PHPConfig patch) |
-| Options -Indexes (403) | Returns 403 (with Patch 0004) | Returns 404 (stock OLS behavior) |
-| readApacheConf | Auto-converts Apache config at startup | Not available |
+| RewriteRule execution | Executed by patched OLS `RewriteEngine` | Executed by built-in PCRE2 native rewrite engine |
+| php_value / php_flag | Passed to lsphp via per-request `PHPConfig` LSIAPI | Env-var fallback only (no `PHPConfig` patch) |
+| Options -Indexes (403) | Returns 403 (enforced by module) | Returns 403 (enforced by module) |
+| readApacheConf | Auto-converts Apache config in-process at startup | Not available (use `litehttpd-confconv` CLI) |
 
 All other directives (Header, Require, FilesMatch, Auth, Expires, SetEnv, If/ElseIf/Else, etc.) work identically in both editions.

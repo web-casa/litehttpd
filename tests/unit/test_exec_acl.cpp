@@ -67,7 +67,7 @@ static void free_dir_list(htaccess_directive_t *head)
 /* ------------------------------------------------------------------ */
 
 class ExecAclTest : public ::testing::Test {
-protected:
+  protected:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();

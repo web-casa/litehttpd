@@ -31,8 +31,8 @@ extern "C" {
 typedef struct cache_entry {
     char *filepath;                   /* Absolute path (hash key) */
     time_t mtime;                     /* File modification time */
-    off_t  file_size;                 /* File size for invalidation */
-    ino_t  inode;                     /* Inode number for invalidation */
+    off_t file_size;                  /* File size for invalidation */
+    ino_t inode;                      /* Inode number for invalidation */
     htaccess_directive_t *directives; /* Parsed directive list (owned) */
     size_t memory_usage;              /* Estimated memory for this entry */
     struct cache_entry *chain_next;   /* Next entry in same bucket */
@@ -42,9 +42,9 @@ typedef struct cache_entry {
  * Hash table structure.
  */
 typedef struct {
-    cache_entry_t **buckets;  /* Array of bucket head pointers */
-    size_t num_buckets;       /* Number of buckets */
-    size_t num_entries;       /* Current number of stored entries */
+    cache_entry_t **buckets; /* Array of bucket head pointers */
+    size_t num_buckets;      /* Number of buckets */
+    size_t num_entries;      /* Current number of stored entries */
 } htaccess_cache_t;
 
 /**
@@ -69,9 +69,8 @@ int htaccess_cache_init(size_t initial_buckets);
  *                        Caller must NOT free this pointer.
  * @return 0 on hit, -1 on miss or metadata mismatch.
  */
-int htaccess_cache_get(const char *filepath, time_t current_mtime,
-                       off_t current_size, ino_t current_inode,
-                       htaccess_directive_t **out_directives);
+int htaccess_cache_get(const char *filepath, time_t current_mtime, off_t current_size,
+                       ino_t current_inode, htaccess_directive_t **out_directives);
 
 /**
  * Store or replace a cache entry.
@@ -87,8 +86,7 @@ int htaccess_cache_get(const char *filepath, time_t current_mtime,
  * @param directives  Parsed directive list (ownership transferred).
  * @return 0 on success, -1 on allocation failure or cache full.
  */
-int htaccess_cache_put(const char *filepath, time_t mtime,
-                       off_t file_size, ino_t inode,
+int htaccess_cache_put(const char *filepath, time_t mtime, off_t file_size, ino_t inode,
                        htaccess_directive_t *directives);
 
 /**

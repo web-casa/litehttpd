@@ -29,8 +29,7 @@ extern "C" {
 /*  Helper: create a directive on the stack-ish (malloc'd for safety)  */
 /* ------------------------------------------------------------------ */
 
-static htaccess_directive_t *make_dir(directive_type_t type,
-                                      const std::string &name,
+static htaccess_directive_t *make_dir(directive_type_t type, const std::string &name,
                                       const std::string &value = "")
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
@@ -44,7 +43,8 @@ static htaccess_directive_t *make_dir(directive_type_t type,
 
 static void free_dir(htaccess_directive_t *d)
 {
-    if (!d) return;
+    if (!d)
+        return;
     free(d->name);
     free(d->value);
     free(d);
@@ -55,7 +55,7 @@ static void free_dir(htaccess_directive_t *d)
 /* ------------------------------------------------------------------ */
 
 class HeaderPropertyFixture : public ::testing::Test {
-public:
+  public:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();
@@ -65,7 +65,7 @@ public:
 
     void TearDown() override {}
 
-protected:
+  protected:
     MockSession session_;
 };
 
@@ -78,9 +78,7 @@ protected:
 /*  **Validates: Requirement 4.1**                                     */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(HeaderPropertyFixture,
-                      HeaderSetReplacesExistingValue,
-                      ())
+RC_GTEST_FIXTURE_PROP(HeaderPropertyFixture, HeaderSetReplacesExistingValue, ())
 {
     auto name = *gen::headerName();
     auto oldVal = *gen::headerValue();
@@ -100,7 +98,6 @@ RC_GTEST_FIXTURE_PROP(HeaderPropertyFixture,
     free_dir(dir);
 }
 
-
 /* ------------------------------------------------------------------ */
 /*  Property 6: Header unset 移除语义                                  */
 /*                                                                     */
@@ -110,9 +107,7 @@ RC_GTEST_FIXTURE_PROP(HeaderPropertyFixture,
 /*  **Validates: Requirement 4.2**                                     */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(HeaderPropertyFixture,
-                      HeaderUnsetRemovesHeader,
-                      ())
+RC_GTEST_FIXTURE_PROP(HeaderPropertyFixture, HeaderUnsetRemovesHeader, ())
 {
     auto name = *gen::headerName();
     auto val = *gen::headerValue();
@@ -140,9 +135,7 @@ RC_GTEST_FIXTURE_PROP(HeaderPropertyFixture,
 /*  **Validates: Requirement 4.3**                                     */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(HeaderPropertyFixture,
-                      HeaderAppendAddsCommaSeparated,
-                      ())
+RC_GTEST_FIXTURE_PROP(HeaderPropertyFixture, HeaderAppendAddsCommaSeparated, ())
 {
     auto name = *gen::headerName();
     auto v1 = *gen::headerValue();
@@ -172,9 +165,7 @@ RC_GTEST_FIXTURE_PROP(HeaderPropertyFixture,
 /*  **Validates: Requirement 4.4**                                     */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(HeaderPropertyFixture,
-                      HeaderMergeIsIdempotent,
-                      ())
+RC_GTEST_FIXTURE_PROP(HeaderPropertyFixture, HeaderMergeIsIdempotent, ())
 {
     auto name = *gen::headerName();
     auto val = *gen::headerValue();
@@ -206,9 +197,7 @@ RC_GTEST_FIXTURE_PROP(HeaderPropertyFixture,
 /*  **Validates: Requirement 4.5**                                     */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(HeaderPropertyFixture,
-                      HeaderAddIncreasesCount,
-                      ())
+RC_GTEST_FIXTURE_PROP(HeaderPropertyFixture, HeaderAddIncreasesCount, ())
 {
     auto name = *gen::headerName();
     auto val = *gen::headerValue();
@@ -241,9 +230,7 @@ RC_GTEST_FIXTURE_PROP(HeaderPropertyFixture,
 /*  **Validates: Requirements 4.6, 4.7**                               */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(HeaderPropertyFixture,
-                      RequestHeaderSetThenUnset,
-                      ())
+RC_GTEST_FIXTURE_PROP(HeaderPropertyFixture, RequestHeaderSetThenUnset, ())
 {
     auto name = *gen::headerName();
     auto val = *gen::headerValue();

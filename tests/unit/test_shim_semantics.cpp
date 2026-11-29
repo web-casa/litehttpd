@@ -25,8 +25,9 @@ extern "C" {
 }
 
 class ShimSemanticsTest : public ::testing::Test {
-protected:
-    void SetUp() override {
+  protected:
+    void SetUp() override
+    {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
@@ -38,17 +39,18 @@ protected:
 /*  In production: shim writes HTTP_* env var instead                   */
 /* ================================================================== */
 
-TEST_F(ShimSemanticsTest, RequestHeaderSetMockBehavior) {
+TEST_F(ShimSemanticsTest, RequestHeaderSetMockBehavior)
+{
     /* Mock: directly sets request header (visible to has_request_header) */
-    lsi_session_set_req_header(session_.handle(),
-                               "X-Forwarded-Proto", 17, "https", 5);
+    lsi_session_set_req_header(session_.handle(), "X-Forwarded-Proto", 17, "https", 5);
     EXPECT_TRUE(session_.has_request_header("X-Forwarded-Proto"));
     EXPECT_EQ(session_.get_request_header("X-Forwarded-Proto"), "https");
     /* NOTE: In production shim, this writes HTTP_X_FORWARDED_PROTO env var
      * instead. Backend reads via $_SERVER['HTTP_X_FORWARDED_PROTO']. */
 }
 
-TEST_F(ShimSemanticsTest, RequestHeaderUnsetMockBehavior) {
+TEST_F(ShimSemanticsTest, RequestHeaderUnsetMockBehavior)
+{
     session_.add_request_header("X-Remove", "value");
     lsi_session_remove_req_header(session_.handle(), "X-Remove", 8);
     EXPECT_FALSE(session_.has_request_header("X-Remove"));
@@ -59,11 +61,12 @@ TEST_F(ShimSemanticsTest, RequestHeaderUnsetMockBehavior) {
 /*  Options — mock stores state, shim writes env hint                  */
 /* ================================================================== */
 
-TEST_F(ShimSemanticsTest, OptionsMockBehavior) {
+TEST_F(ShimSemanticsTest, OptionsMockBehavior)
+{
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_OPTIONS;
-    d->data.options.indexes = -1;  /* -Indexes */
-    d->data.options.follow_symlinks = 1;  /* +FollowSymLinks */
+    d->data.options.indexes = -1;        /* -Indexes */
+    d->data.options.follow_symlinks = 1; /* +FollowSymLinks */
 
     exec_options(session_.handle(), d);
 
@@ -80,7 +83,8 @@ TEST_F(ShimSemanticsTest, OptionsMockBehavior) {
 /*  AddHandler/SetHandler — both mock and shim are no-op               */
 /* ================================================================== */
 
-TEST_F(ShimSemanticsTest, HandlerIsNoOp) {
+TEST_F(ShimSemanticsTest, HandlerIsNoOp)
+{
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_ADD_HANDLER;
     d->name = strdup("application/x-httpd-php");
@@ -98,7 +102,8 @@ TEST_F(ShimSemanticsTest, HandlerIsNoOp) {
 /*  php_value — mock records, shim env-var may not reach lsphp         */
 /* ================================================================== */
 
-TEST_F(ShimSemanticsTest, PhpValueMockRecords) {
+TEST_F(ShimSemanticsTest, PhpValueMockRecords)
+{
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_PHP_VALUE;
     d->name = strdup("upload_max_filesize");
@@ -122,7 +127,8 @@ TEST_F(ShimSemanticsTest, PhpValueMockRecords) {
 /*  ErrorDocument local path — mock sets env, HTTP_BEGIN does redirect  */
 /* ================================================================== */
 
-TEST_F(ShimSemanticsTest, ErrorDocLocalPathMockBehavior) {
+TEST_F(ShimSemanticsTest, ErrorDocLocalPathMockBehavior)
+{
     session_.set_status_code(404);
 
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));

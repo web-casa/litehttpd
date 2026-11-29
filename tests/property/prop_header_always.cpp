@@ -25,8 +25,7 @@ extern "C" {
 #include "htaccess_directive.h"
 }
 
-static htaccess_directive_t *make_dir(directive_type_t type,
-                                      const std::string &name,
+static htaccess_directive_t *make_dir(directive_type_t type, const std::string &name,
                                       const std::string &value = "")
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
@@ -40,21 +39,23 @@ static htaccess_directive_t *make_dir(directive_type_t type,
 
 static void free_dir(htaccess_directive_t *d)
 {
-    if (!d) return;
+    if (!d)
+        return;
     free(d->name);
     free(d->value);
     free(d);
 }
 
 class HeaderAlwaysPropertyFixture : public ::testing::Test {
-public:
+  public:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();
         session_.reset();
         exec_header_reset_shadow();
     }
-protected:
+
+  protected:
     MockSession session_;
 };
 
@@ -67,9 +68,7 @@ protected:
 /*  **Validates: Requirements 6.1, 6.2**                               */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(HeaderAlwaysPropertyFixture,
-                      HeaderAlwaysSetWorksOnAllStatusCodes,
-                      ())
+RC_GTEST_FIXTURE_PROP(HeaderAlwaysPropertyFixture, HeaderAlwaysSetWorksOnAllStatusCodes, ())
 {
     auto name = *gen::headerName();
     auto val = *gen::headerValue();
@@ -93,14 +92,11 @@ RC_GTEST_FIXTURE_PROP(HeaderAlwaysPropertyFixture,
 /*  Header always unset works on error responses                       */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(HeaderAlwaysPropertyFixture,
-                      HeaderAlwaysUnsetWorksOnAllStatusCodes,
-                      ())
+RC_GTEST_FIXTURE_PROP(HeaderAlwaysPropertyFixture, HeaderAlwaysUnsetWorksOnAllStatusCodes, ())
 {
     auto name = *gen::headerName();
     auto val = *gen::headerValue();
-    auto status = *rc::gen::elementOf(
-        std::vector<int>{200, 400, 403, 404, 500, 502, 503});
+    auto status = *rc::gen::elementOf(std::vector<int>{200, 400, 403, 404, 500, 502, 503});
 
     session_.set_status_code(status);
     session_.add_response_header(name, val);
@@ -118,15 +114,12 @@ RC_GTEST_FIXTURE_PROP(HeaderAlwaysPropertyFixture,
 /*  Header always append works on error responses                      */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(HeaderAlwaysPropertyFixture,
-                      HeaderAlwaysAppendWorksOnAllStatusCodes,
-                      ())
+RC_GTEST_FIXTURE_PROP(HeaderAlwaysPropertyFixture, HeaderAlwaysAppendWorksOnAllStatusCodes, ())
 {
     auto name = *gen::headerName();
     auto v1 = *gen::headerValue();
     auto v2 = *gen::headerValue();
-    auto status = *rc::gen::elementOf(
-        std::vector<int>{200, 400, 404, 500, 503});
+    auto status = *rc::gen::elementOf(std::vector<int>{200, 400, 404, 500, 503});
 
     session_.set_status_code(status);
     session_.add_response_header(name, v1);
@@ -146,14 +139,11 @@ RC_GTEST_FIXTURE_PROP(HeaderAlwaysPropertyFixture,
 /*  Header always merge is idempotent on error responses               */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(HeaderAlwaysPropertyFixture,
-                      HeaderAlwaysMergeIdempotentOnAllStatusCodes,
-                      ())
+RC_GTEST_FIXTURE_PROP(HeaderAlwaysPropertyFixture, HeaderAlwaysMergeIdempotentOnAllStatusCodes, ())
 {
     auto name = *gen::headerName();
     auto val = *gen::headerValue();
-    auto status = *rc::gen::elementOf(
-        std::vector<int>{200, 400, 404, 500, 503});
+    auto status = *rc::gen::elementOf(std::vector<int>{200, 400, 404, 500, 503});
 
     session_.set_status_code(status);
 
@@ -176,14 +166,11 @@ RC_GTEST_FIXTURE_PROP(HeaderAlwaysPropertyFixture,
 /*  Header always add accumulates on error responses                   */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(HeaderAlwaysPropertyFixture,
-                      HeaderAlwaysAddAccumulatesOnAllStatusCodes,
-                      ())
+RC_GTEST_FIXTURE_PROP(HeaderAlwaysPropertyFixture, HeaderAlwaysAddAccumulatesOnAllStatusCodes, ())
 {
     auto name = *gen::headerName();
     auto val = *gen::headerValue();
-    auto status = *rc::gen::elementOf(
-        std::vector<int>{200, 400, 404, 500, 503});
+    auto status = *rc::gen::elementOf(std::vector<int>{200, 400, 404, 500, 503});
 
     session_.set_status_code(status);
 

@@ -36,7 +36,7 @@ lsphp 外部应用程序在 `httpd_config.conf` 中定义：
 ```apacheconf
 extprocessor lsphp {
   type                    lsapi
-  address                 uds://tmp/lshttpd/lsphp.sock
+  address                 uds://usr/local/lsws/extapp-sock/lsphp.sock
   maxConns                10
   env                     PHP_LSAPI_CHILDREN=10
   env                     LSAPI_MAX_REQS=5000
@@ -91,7 +91,7 @@ virtualhost example {
   ...
   extprocessor lsphp {
     type                  lsapi
-    address               uds://tmp/lshttpd/example_lsphp.sock
+    address               uds://usr/local/lsws/extapp-sock/example_lsphp.sock
     maxConns              5
     env                   PHP_LSAPI_CHILDREN=5
     autoStart             1

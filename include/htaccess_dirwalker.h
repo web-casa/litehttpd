@@ -35,9 +35,24 @@ extern "C" {
  * @return Merged directive linked list (caller must free with
  *         htaccess_directives_free()), or NULL if no directives found.
  */
-htaccess_directive_t *htaccess_dirwalk(lsi_session_t *session,
-                                       const char *doc_root,
+htaccess_directive_t *htaccess_dirwalk(lsi_session_t *session, const char *doc_root,
                                        const char *target_dir);
+
+/**
+ * Extended dirwalk distinguishing "no .htaccess files" (*err_out == 0, NULL)
+ * from fatal read/security/OOM errors (*err_out != 0, NULL -> caller fails closed).
+ */
+htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *doc_root,
+                                          const char *target_dir, int *err_out);
+
+#ifdef HTACCESS_UNIT_TEST
+/**
+ * Test seam exposing the direct open/fstat/parse path (bypassing pre-cache
+ * lstat) so unit tests can exercise post-lstat FIFO replacement races safely.
+ */
+htaccess_directive_t *htaccess_dirwalker_test_read_and_cache(const char *htaccess_path,
+                                                             int *owned_out, int *fatal_err_out);
+#endif
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -30,40 +30,36 @@ LiteHTTPD comes in two editions. Both are free and open source.
 | SetEnv/SetEnvIf/BrowserMatch | Yes | Yes |
 | DirectoryIndex | Yes | Yes |
 | LSBruteForceProtection | Yes | Yes |
-| Options -Indexes (module-level) | Yes | Yes |
-| **RewriteRule execution** | Parsed only | **Full execution** |
-| **php_value / php_flag** | Parsed only | **Passed to lsphp** |
-| **Options -Indexes (engine-level 403)** | Module fallback | **Native 403** |
-| **Apache config auto-convert** | Manual | **Automatic at startup** |
+| Options -Indexes (403 Forbidden) | Yes (module-enforced) | Yes (module-enforced) |
+| **RewriteRule execution** | Built-in PCRE2 engine | **OLS native RewriteEngine (fast-path)** |
+| **php_value / php_flag** | Env-var fallback | **Per-request PHPConfig to lsphp** |
+| **Apache config auto-convert** | Manual (`litehttpd-confconv`) | **Automatic at startup (`readApacheConf`)** |
 
 ## When to Use Each Edition
 
 ### LiteHTTPD-Thin
 
 Best for:
-- Adding security headers, ACL, and caching to stock OLS
-- Sites that do not need RewriteRule in `.htaccess` (WordPress rewrite handled by OLS native `RewriteFile`)
+- Adding security headers, ACL, caching, `Options -Indexes`, and built-in PCRE2 `RewriteRule` execution to stock OLS
 - Quick evaluation without rebuilding OLS
 - Docker/container environments using official OLS images
 - Hosting providers who cannot modify the OLS binary
 
 Limitations:
-- `RewriteRule [R=301,L]` in `.htaccess` will be parsed but not executed. OLS falls back to native `RewriteFile` processing, which handles basic WordPress permalinks but not advanced redirect rules.
-- `php_value` and `php_flag` are parsed but have no effect on lsphp.
+- `php_value` and `php_flag` fall back to request environment variables rather than OLS per-request `PHPConfig`.
+- `readApacheConf` is not available (use the standalone `litehttpd-confconv` CLI instead).
 
 ### LiteHTTPD-Full
 
 Best for:
 - Full Apache-to-OLS migration with 90%+ compatibility
-- WordPress sites with plugins that write RewriteRule redirects (Redirection, Yoast, Rank Math)
-- Sites using `php_value` for per-directory PHP configuration
-- Production hosting replacing Apache or LSWS Enterprise
+- Sites needing OLS native `RewriteEngine` execution and per-request `php_value`/`php_flag`
+- Production hosting replacing Apache or LSWS Enterprise (ships OLS 1.9.5 with static `zstd 1.5.7` and `libmodsecurity 3.0.17`)
 
-Includes 4 patches applied to OLS source:
-- **Patch 0001** (PHPConfig): Enables `php_value`/`php_flag` via LSIAPI
-- **Patch 0002** (Rewrite): Enables full `RewriteRule` execution with [R=301,L,QSA,F,G] flags
-- **Patch 0003** (readApacheConf): Auto-converts Apache httpd.conf at OLS startup
-- **Patch 0004** (autoIndex): Returns 403 for `Options -Indexes` at engine level
+Includes 3 patches applied to OLS 1.9.5 source (`Options -Indexes` 403 is enforced directly inside `litehttpd_htaccess.so` on both editions):
+- **Patch 0001** (PHPConfig & ABI): Per-request `php_value`/`php_flag`, `set_req_header`, and versioned `litehttpd_get_abi_info()` handshake
+- **Patch 0002** (Rewrite): Enables OLS native `RewriteEngine` execution via LSIAPI with `RewriteBase` override
+- **Patch 0003** (readApacheConf): Auto-converts Apache `httpd.conf` in-process at OLS startup
 
 ## Installation
 

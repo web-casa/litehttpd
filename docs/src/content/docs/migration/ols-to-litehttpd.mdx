@@ -19,7 +19,7 @@ Stock OLS only handles a small subset of `.htaccess` directives (primarily `Rewr
 | `Require all denied` | Returns 200 (broken) | Returns 403 |
 | `Header set` | Ignored | Applied |
 | `RewriteRule [R=301]` | 404 | 301 redirect |
-| `Options -Indexes` | 404 | 403 (with patch 0004) |
+| `Options -Indexes` | 404 | 403 (enforced by module on both Thin and Full) |
 | `FilesMatch` ACL | Ignored | Enforced |
 | `AuthType Basic` | Not supported | Full support |
 | PHP `php_value` | Not supported | Supported (Full mode) |
@@ -50,7 +50,7 @@ Stock OLS only handles a small subset of `.htaccess` directives (primarily `Rewr
 </Steps>
 
 The RPM automatically (on fresh install only):
-- Replaces the OLS binary with the patched version (4 patches)
+- Replaces the OLS binary with the patched OLS 1.9.5 version (3 patches + static `zstd 1.5.7` + `libmodsecurity 3.0.17`)
 - Installs `litehttpd_htaccess.so` to `/usr/local/lsws/modules/`
 - Adds the module block to `httpd_config.conf`
 - Enables rewrite in the Example vhost
@@ -89,10 +89,9 @@ For a quick evaluation without replacing the OLS binary:
 </Steps>
 
 Thin mode limitations:
-- `RewriteRule` / `RewriteCond` are parsed but **not executed**
-- `php_value` / `php_flag` are parsed but **not passed to lsphp**
-- `Options -Indexes` does not return 403
-- `readApacheConf` is not available
+- `RewriteRule` / `RewriteCond` execute via the module's built-in PCRE2 engine (instead of OLS native `RewriteEngine`)
+- `php_value` / `php_flag` fall back to env vars rather than OLS per-request `PHPConfig`
+- `readApacheConf` is not available (use `litehttpd-confconv` CLI)
 
 You can upgrade to Full later by installing the RPM.
 
@@ -103,12 +102,13 @@ You can upgrade to Full later by installing the RPM.
 1. Clone OLS, apply patches, and build:
 
    ```bash
-   git clone --branch v1.8.5 https://github.com/litespeedtech/openlitespeed.git
+   git clone --branch v1.9.5 https://github.com/litespeedtech/openlitespeed.git
    cd openlitespeed
+   cp /path/to/litehttpd/tools/apacheconf_parser.{c,h} \
+      /path/to/litehttpd/tools/ols_config_writer.{c,h} src/main/
    patch -p1 < /path/to/patches/0001-lsiapi-phpconfig.patch
    patch -p1 < /path/to/patches/0002-lsiapi-rewrite.patch
    patch -p1 < /path/to/patches/0003-readapacheconf.patch
-   patch -p1 < /path/to/patches/0004-autoindex-403.patch
    bash build.sh
    ```
 

@@ -11,20 +11,22 @@
 ## Protocol (UDS, line-oriented text)
 | Command | Response | Description |
 |---------|----------|-------------|
-| `b,<ip>[,ttl]` | `ok b <ip>` / `err ...` | Block IP, optional TTL seconds |
+| `b,<ip>[,ttl]` | `ok b <ip>` / `err ...` | Block IP, optional TTL seconds (`1..=2592000`, 30-day cap) |
 | `u,<ip>` | `ok u <ip>` / `err ...` | Unblock IP |
 | `s` | `ok s N entries\n...` | List blocked IPs |
 | `q` | `ok q` | Close connection |
 
+Lines are read with a bounded newline-delimited reader (`MAX_LINE_BYTES = 512`), preventing fragmented-read TTL truncation and unbounded memory allocation.
+
 ## Backend detection (at startup)
-1. `nft list tables` succeeds → nftables
-2. `iptables -L` succeeds → iptables
+1. `nft list tables` succeeds → nftables (`inet litehttpd`, separate `blocked4`/`blocked6` timeout sets, idempotent drop rules on `input` + `blockfwd`)
+2. `iptables -L` succeeds → iptables + ip6tables (`INPUT` + `FORWARD` chains, `-C` deduplication)
 3. Neither → noop (log warning, module-side degradation active)
 
 ## Persistence
-- File: `/var/lib/litehttpd/firewall.db` (tab-separated: ip\ttimestamp\tttl)
-- Saved on every mutation + every 30s
-- Restored on startup; blocks re-applied
+- File: `/var/lib/litehttpd/firewall.db` (mode `0600`, tab-separated: `ip\ttimestamp\tttl`, atomic temp-file + `fsync` + `rename`)
+- Saved via debounced 10s sweep alongside expired-entry removal (outside the state mutex)
+- Restored on startup with remaining TTL computed safely (`checked_add`), skipping expired, corrupt, or protected IPs
 
 ## Escalation trigger (module side)
 - The daemon is notified ONCE per attacker per detection window — on the
@@ -42,10 +44,13 @@ When daemon is unavailable:
 - No HTTP request is ever delayed by daemon unavailability
 
 ## Security
-- Socket mode 0660 (OLS workers run as nobody)
-- IP validation: inet_pton before forwarding to backend
-- Backend commands use execve (no shell)
-- Rate limit: max 1000 commands/second per connection
+- Dedicated runtime directory `/run/litehttpd-firewalld` (Scheme A1: `RuntimeDirectory=litehttpd-firewalld`, root-owned `0750 root:<worker_group>`, separated from BotChallenge's `/run/litehttpd`)
+- Startup verifies the parent directory is real (non-symlink), owned by `euid`, and neither group-writable nor world-accessible (`mode & 0o027 == 0`)
+- Socket path `/run/litehttpd-firewalld/firewall.sock` (`0660 root:<worker_group>`)
+- Linux `SO_PEERCRED` peer verification on every connection (permits `uid == 0`, daemon `euid`, `LITEHTTPD_FW_ALLOWED_UID`, or primary/supplementary `LITEHTTPD_FW_SOCK_GID`)
+- IP validation via `IpAddr::parse` + protected IP refusal (loopback, unspecified, link-local, multicast, broadcast, IPv4-mapped loopback/link-local, and operator-configured `LITEHTTPD_FW_PROTECTED_IPS`)
+- Backend commands use `Command::new` (`execve`, no shell)
+- Concurrency cap: `MAX_CONCURRENT_CONNS = 64` with 2s per-connection I/O timeout
 
 ## References
 - nftables set documentation

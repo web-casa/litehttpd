@@ -12,8 +12,6 @@
 # =============================================================================
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-
 # Engine ports
 APACHE_PORT=18080
 MODULE_PORT=28080
@@ -30,13 +28,16 @@ deploy_htaccess() {
     local content="$1"
     local subdir="${2:-}"
 
+    local apache_cid module_cid
+    apache_cid="$(docker ps -qf "publish=${APACHE_PORT}")"
+    module_cid="$(docker ps -qf "publish=${MODULE_PORT}")"
     for dir in \
         /usr/local/apache2/htdocs${subdir:+/$subdir} \
         /var/www/html${subdir:+/$subdir}; do
-        docker exec $(docker ps -qf "publish=${APACHE_PORT}") bash -c "mkdir -p '$dir' && echo '$content' > '$dir/.htaccess'" 2>/dev/null || true
+        docker exec "$apache_cid" bash -c "mkdir -p '$dir' && echo '$content' > '$dir/.htaccess'" 2>/dev/null || true
     done
     # OLS module
-    docker exec $(docker ps -qf "publish=${MODULE_PORT}") bash -c "mkdir -p '/var/www/html${subdir:+/$subdir}' && echo '$content' > '/var/www/html${subdir:+/$subdir}/.htaccess'" 2>/dev/null || true
+    docker exec "$module_cid" bash -c "mkdir -p '/var/www/html${subdir:+/$subdir}' && echo '$content' > '/var/www/html${subdir:+/$subdir}/.htaccess'" 2>/dev/null || true
 }
 
 # Helper: send request and capture status + headers
@@ -66,10 +67,11 @@ run_test() {
 
     TOTAL=$((TOTAL + 1))
 
-    local s_apache=$(probe $APACHE_PORT "$method" "$path" "${extra_args[@]}")
-    local s_module=$(probe $MODULE_PORT "$method" "$path" "${extra_args[@]}")
-    local s_lsws=$(probe $LSWS_PORT "$method" "$path" "${extra_args[@]}")
-    local s_cyber=$(probe $CYBER_PORT "$method" "$path" "${extra_args[@]}")
+    local s_apache s_module s_lsws s_cyber
+    s_apache=$(probe $APACHE_PORT "$method" "$path" "${extra_args[@]}")
+    s_module=$(probe $MODULE_PORT "$method" "$path" "${extra_args[@]}")
+    s_lsws=$(probe $LSWS_PORT "$method" "$path" "${extra_args[@]}")
+    s_cyber=$(probe $CYBER_PORT "$method" "$path" "${extra_args[@]}")
 
     local status="PASS"
     local detail=""

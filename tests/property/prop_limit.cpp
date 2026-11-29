@@ -27,32 +27,29 @@ extern "C" {
 
 static rc::Gen<std::string> genHttpMethod()
 {
-    return rc::gen::element<std::string>(
-        "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS");
+    return rc::gen::element<std::string>("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD",
+                                         "OPTIONS");
 }
 
 /* Generate a non-empty subset of HTTP methods as a space-separated string */
 static rc::Gen<std::pair<std::string, std::vector<std::string>>> genMethodList()
 {
-    return rc::gen::mapcat(
-        rc::gen::inRange(1, 5),
-        [](int count) {
-            return rc::gen::map(
-                rc::gen::container<std::vector<std::string>>(
-                    (std::size_t)count, genHttpMethod()),
-                [](std::vector<std::string> methods) {
-                    /* Deduplicate */
-                    std::sort(methods.begin(), methods.end());
-                    methods.erase(std::unique(methods.begin(), methods.end()),
-                                  methods.end());
-                    std::string joined;
-                    for (size_t i = 0; i < methods.size(); i++) {
-                        if (i > 0) joined += " ";
-                        joined += methods[i];
-                    }
-                    return std::make_pair(joined, methods);
-                });
-        });
+    return rc::gen::mapcat(rc::gen::inRange(1, 5), [](int count) {
+        return rc::gen::map(
+            rc::gen::container<std::vector<std::string>>((std::size_t)count, genHttpMethod()),
+            [](std::vector<std::string> methods) {
+                /* Deduplicate */
+                std::sort(methods.begin(), methods.end());
+                methods.erase(std::unique(methods.begin(), methods.end()), methods.end());
+                std::string joined;
+                for (size_t i = 0; i < methods.size(); i++) {
+                    if (i > 0)
+                        joined += " ";
+                    joined += methods[i];
+                }
+                return std::make_pair(joined, methods);
+            });
+    });
 }
 
 static htaccess_directive_t *make_limit(directive_type_t type, const char *methods)
@@ -79,9 +76,13 @@ RC_GTEST_PROP(LimitDuality, LimitAndLimitExceptAreComplementary, ())
     /* They must be complementary: exactly one should be true */
     RC_ASSERT(limit_exec != except_exec);
 
-    /* Verify correctness: Limit exec iff method in list */
-    bool in_list = std::find(method_vec.begin(), method_vec.end(),
-                             request_method) != method_vec.end();
+    /* Verify correctness: Limit exec iff method in list (Apache: GET also covers HEAD) */
+    bool in_list =
+        std::find(method_vec.begin(), method_vec.end(), request_method) != method_vec.end();
+    if (!in_list && request_method == "HEAD") {
+        in_list =
+            std::find(method_vec.begin(), method_vec.end(), std::string("GET")) != method_vec.end();
+    }
     RC_ASSERT(limit_exec == (in_list ? 1 : 0));
     RC_ASSERT(except_exec == (in_list ? 0 : 1));
 

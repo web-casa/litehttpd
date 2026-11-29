@@ -30,8 +30,7 @@ extern "C" {
 /*  Directive comparison — extended for v2 types                       */
 /* ------------------------------------------------------------------ */
 
-static bool directives_equivalent(const htaccess_directive_t *a,
-                                  const htaccess_directive_t *b)
+static bool directives_equivalent(const htaccess_directive_t *a, const htaccess_directive_t *b)
 {
     while (a && b) {
         if (a->type != b->type)
@@ -52,21 +51,20 @@ static bool directives_equivalent(const htaccess_directive_t *a,
         /* Compare env_condition (Header env=VAR) */
         if ((a->env_condition == nullptr) != (b->env_condition == nullptr))
             return false;
-        if (a->env_condition && b->env_condition &&
-            strcmp(a->env_condition, b->env_condition) != 0)
+        if (a->env_condition && b->env_condition && strcmp(a->env_condition, b->env_condition) != 0)
             return false;
 
         /* Type-specific fields */
         switch (a->type) {
         case DIR_ORDER:
-            if (a->data.acl.order != b->data.acl.order) return false;
+            if (a->data.acl.order != b->data.acl.order)
+                return false;
             break;
         case DIR_REDIRECT:
         case DIR_REDIRECT_MATCH:
             if (a->data.redirect.status_code != b->data.redirect.status_code)
                 return false;
-            if ((a->data.redirect.pattern == nullptr) !=
-                (b->data.redirect.pattern == nullptr))
+            if ((a->data.redirect.pattern == nullptr) != (b->data.redirect.pattern == nullptr))
                 return false;
             if (a->data.redirect.pattern && b->data.redirect.pattern &&
                 strcmp(a->data.redirect.pattern, b->data.redirect.pattern) != 0)
@@ -83,12 +81,12 @@ static bool directives_equivalent(const htaccess_directive_t *a,
             if (a->data.files_match.pattern && b->data.files_match.pattern &&
                 strcmp(a->data.files_match.pattern, b->data.files_match.pattern) != 0)
                 return false;
-            if (!directives_equivalent(a->data.files_match.children,
-                                       b->data.files_match.children))
+            if (!directives_equivalent(a->data.files_match.children, b->data.files_match.children))
                 return false;
             break;
         case DIR_EXPIRES_ACTIVE:
-            if (a->data.expires.active != b->data.expires.active) return false;
+            if (a->data.expires.active != b->data.expires.active)
+                return false;
             break;
         case DIR_EXPIRES_BY_TYPE:
         case DIR_EXPIRES_DEFAULT:
@@ -101,8 +99,7 @@ static bool directives_equivalent(const htaccess_directive_t *a,
                 return false;
             break;
         case DIR_BRUTE_FORCE_ALLOWED_ATTEMPTS:
-            if (a->data.brute_force.allowed_attempts !=
-                b->data.brute_force.allowed_attempts)
+            if (a->data.brute_force.allowed_attempts != b->data.brute_force.allowed_attempts)
                 return false;
             break;
         case DIR_BRUTE_FORCE_WINDOW:
@@ -119,21 +116,21 @@ static bool directives_equivalent(const htaccess_directive_t *a,
             break;
         /* v2 container types */
         case DIR_IFMODULE:
-            if (!directives_equivalent(a->data.ifmodule.children,
-                                       b->data.ifmodule.children))
+            if (!directives_equivalent(a->data.ifmodule.children, b->data.ifmodule.children))
                 return false;
             break;
         case DIR_OPTIONS:
-            if (a->data.options.indexes != b->data.options.indexes) return false;
+            if (a->data.options.indexes != b->data.options.indexes)
+                return false;
             if (a->data.options.follow_symlinks != b->data.options.follow_symlinks)
                 return false;
             if (a->data.options.multiviews != b->data.options.multiviews)
                 return false;
-            if (a->data.options.exec_cgi != b->data.options.exec_cgi) return false;
+            if (a->data.options.exec_cgi != b->data.options.exec_cgi)
+                return false;
             break;
         case DIR_FILES:
-            if (!directives_equivalent(a->data.files.children,
-                                       b->data.files.children))
+            if (!directives_equivalent(a->data.files.children, b->data.files.children))
                 return false;
             break;
         case DIR_REQUIRE_ANY_OPEN:
@@ -144,27 +141,23 @@ static bool directives_equivalent(const htaccess_directive_t *a,
             break;
         case DIR_LIMIT:
         case DIR_LIMIT_EXCEPT:
-            if ((a->data.limit.methods == nullptr) !=
-                (b->data.limit.methods == nullptr))
+            if ((a->data.limit.methods == nullptr) != (b->data.limit.methods == nullptr))
                 return false;
             if (a->data.limit.methods && b->data.limit.methods &&
                 strcmp(a->data.limit.methods, b->data.limit.methods) != 0)
                 return false;
-            if (!directives_equivalent(a->data.limit.children,
-                                       b->data.limit.children))
+            if (!directives_equivalent(a->data.limit.children, b->data.limit.children))
                 return false;
             break;
         case DIR_SETENVIF:
         case DIR_SETENVIF_NOCASE:
         case DIR_BROWSER_MATCH:
-            if ((a->data.envif.attribute == nullptr) !=
-                (b->data.envif.attribute == nullptr))
+            if ((a->data.envif.attribute == nullptr) != (b->data.envif.attribute == nullptr))
                 return false;
             if (a->data.envif.attribute && b->data.envif.attribute &&
                 strcmp(a->data.envif.attribute, b->data.envif.attribute) != 0)
                 return false;
-            if ((a->data.envif.pattern == nullptr) !=
-                (b->data.envif.pattern == nullptr))
+            if ((a->data.envif.pattern == nullptr) != (b->data.envif.pattern == nullptr))
                 return false;
             if (a->data.envif.pattern && b->data.envif.pattern &&
                 strcmp(a->data.envif.pattern, b->data.envif.pattern) != 0)
@@ -177,10 +170,8 @@ static bool directives_equivalent(const htaccess_directive_t *a,
             if ((a->data.header_ext.edit_pattern == nullptr) !=
                 (b->data.header_ext.edit_pattern == nullptr))
                 return false;
-            if (a->data.header_ext.edit_pattern &&
-                b->data.header_ext.edit_pattern &&
-                strcmp(a->data.header_ext.edit_pattern,
-                       b->data.header_ext.edit_pattern) != 0)
+            if (a->data.header_ext.edit_pattern && b->data.header_ext.edit_pattern &&
+                strcmp(a->data.header_ext.edit_pattern, b->data.header_ext.edit_pattern) != 0)
                 return false;
             break;
         default:
@@ -206,15 +197,13 @@ RC_GTEST_PROP(V2RoundTrip, SimpleDirectivesRoundTrip, ())
     auto tc = *gen::taggedHtaccessContentV2(8);
     const std::string &content = tc.first;
 
-    htaccess_directive_t *parsed1 = htaccess_parse(
-        content.c_str(), content.size(), "v2_rt_test");
+    htaccess_directive_t *parsed1 = htaccess_parse(content.c_str(), content.size(), "v2_rt_test");
     RC_ASSERT(parsed1 != nullptr);
 
     char *printed = htaccess_print(parsed1);
     RC_ASSERT(printed != nullptr);
 
-    htaccess_directive_t *parsed2 = htaccess_parse(
-        printed, strlen(printed), "v2_rt_reparse");
+    htaccess_directive_t *parsed2 = htaccess_parse(printed, strlen(printed), "v2_rt_reparse");
     RC_ASSERT(parsed2 != nullptr);
 
     RC_ASSERT(directives_equivalent(parsed1, parsed2));
@@ -230,19 +219,16 @@ RC_GTEST_PROP(V2RoundTrip, SimpleDirectivesRoundTrip, ())
 RC_GTEST_PROP(V2RoundTrip, IfModuleContainerRoundTrip, ())
 {
     auto innerLine = *gen::taggedDirectiveLine();
-    std::string content = "<IfModule mod_headers.c>\n" +
-                          innerLine.first + "\n</IfModule>\n";
+    std::string content = "<IfModule mod_headers.c>\n" + innerLine.first + "\n</IfModule>\n";
 
-    htaccess_directive_t *parsed1 = htaccess_parse(
-        content.c_str(), content.size(), "ifmod_rt");
+    htaccess_directive_t *parsed1 = htaccess_parse(content.c_str(), content.size(), "ifmod_rt");
     RC_ASSERT(parsed1 != nullptr);
     RC_ASSERT(parsed1->type == DIR_IFMODULE);
 
     char *printed = htaccess_print(parsed1);
     RC_ASSERT(printed != nullptr);
 
-    htaccess_directive_t *parsed2 = htaccess_parse(
-        printed, strlen(printed), "ifmod_rt2");
+    htaccess_directive_t *parsed2 = htaccess_parse(printed, strlen(printed), "ifmod_rt2");
     RC_ASSERT(parsed2 != nullptr);
     RC_ASSERT(directives_equivalent(parsed1, parsed2));
 
@@ -257,21 +243,17 @@ RC_GTEST_PROP(V2RoundTrip, IfModuleContainerRoundTrip, ())
 RC_GTEST_PROP(V2RoundTrip, FilesContainerRoundTrip, ())
 {
     auto innerLine = *gen::taggedDirectiveLine();
-    auto filename = *rc::gen::element<std::string>(
-        "index.html", ".htaccess", "wp-config.php");
-    std::string content = "<Files " + filename + ">\n" +
-                          innerLine.first + "\n</Files>\n";
+    auto filename = *rc::gen::element<std::string>("index.html", ".htaccess", "wp-config.php");
+    std::string content = "<Files " + filename + ">\n" + innerLine.first + "\n</Files>\n";
 
-    htaccess_directive_t *parsed1 = htaccess_parse(
-        content.c_str(), content.size(), "files_rt");
+    htaccess_directive_t *parsed1 = htaccess_parse(content.c_str(), content.size(), "files_rt");
     RC_ASSERT(parsed1 != nullptr);
     RC_ASSERT(parsed1->type == DIR_FILES);
 
     char *printed = htaccess_print(parsed1);
     RC_ASSERT(printed != nullptr);
 
-    htaccess_directive_t *parsed2 = htaccess_parse(
-        printed, strlen(printed), "files_rt2");
+    htaccess_directive_t *parsed2 = htaccess_parse(printed, strlen(printed), "files_rt2");
     RC_ASSERT(parsed2 != nullptr);
     RC_ASSERT(directives_equivalent(parsed1, parsed2));
 
@@ -285,20 +267,17 @@ RC_GTEST_PROP(V2RoundTrip, FilesContainerRoundTrip, ())
  */
 RC_GTEST_PROP(V2RoundTrip, LimitContainerRoundTrip, ())
 {
-    auto methods = *rc::gen::element<std::string>(
-        "GET", "POST", "GET POST", "PUT DELETE");
+    auto methods = *rc::gen::element<std::string>("GET", "POST", "GET POST", "PUT DELETE");
     std::string content = "<Limit " + methods + ">\nRequire all granted\n</Limit>\n";
 
-    htaccess_directive_t *parsed1 = htaccess_parse(
-        content.c_str(), content.size(), "limit_rt");
+    htaccess_directive_t *parsed1 = htaccess_parse(content.c_str(), content.size(), "limit_rt");
     RC_ASSERT(parsed1 != nullptr);
     RC_ASSERT(parsed1->type == DIR_LIMIT);
 
     char *printed = htaccess_print(parsed1);
     RC_ASSERT(printed != nullptr);
 
-    htaccess_directive_t *parsed2 = htaccess_parse(
-        printed, strlen(printed), "limit_rt2");
+    htaccess_directive_t *parsed2 = htaccess_parse(printed, strlen(printed), "limit_rt2");
     RC_ASSERT(parsed2 != nullptr);
     RC_ASSERT(directives_equivalent(parsed1, parsed2));
 
@@ -312,21 +291,17 @@ RC_GTEST_PROP(V2RoundTrip, LimitContainerRoundTrip, ())
  */
 RC_GTEST_PROP(V2RoundTrip, LimitExceptContainerRoundTrip, ())
 {
-    auto methods = *rc::gen::element<std::string>(
-        "GET", "POST", "GET POST");
-    std::string content = "<LimitExcept " + methods +
-                          ">\nRequire all denied\n</LimitExcept>\n";
+    auto methods = *rc::gen::element<std::string>("GET", "POST", "GET POST");
+    std::string content = "<LimitExcept " + methods + ">\nRequire all denied\n</LimitExcept>\n";
 
-    htaccess_directive_t *parsed1 = htaccess_parse(
-        content.c_str(), content.size(), "limex_rt");
+    htaccess_directive_t *parsed1 = htaccess_parse(content.c_str(), content.size(), "limex_rt");
     RC_ASSERT(parsed1 != nullptr);
     RC_ASSERT(parsed1->type == DIR_LIMIT_EXCEPT);
 
     char *printed = htaccess_print(parsed1);
     RC_ASSERT(printed != nullptr);
 
-    htaccess_directive_t *parsed2 = htaccess_parse(
-        printed, strlen(printed), "limex_rt2");
+    htaccess_directive_t *parsed2 = htaccess_parse(printed, strlen(printed), "limex_rt2");
     RC_ASSERT(parsed2 != nullptr);
     RC_ASSERT(directives_equivalent(parsed1, parsed2));
 
@@ -341,19 +316,17 @@ RC_GTEST_PROP(V2RoundTrip, LimitExceptContainerRoundTrip, ())
 RC_GTEST_PROP(V2RoundTrip, RequireAnyContainerRoundTrip, ())
 {
     auto cidr = *gen::cidrString();
-    std::string content = "<RequireAny>\nRequire ip " + cidr +
-                          "\nRequire all granted\n</RequireAny>\n";
+    std::string content =
+        "<RequireAny>\nRequire ip " + cidr + "\nRequire all granted\n</RequireAny>\n";
 
-    htaccess_directive_t *parsed1 = htaccess_parse(
-        content.c_str(), content.size(), "reqany_rt");
+    htaccess_directive_t *parsed1 = htaccess_parse(content.c_str(), content.size(), "reqany_rt");
     RC_ASSERT(parsed1 != nullptr);
     RC_ASSERT(parsed1->type == DIR_REQUIRE_ANY_OPEN);
 
     char *printed = htaccess_print(parsed1);
     RC_ASSERT(printed != nullptr);
 
-    htaccess_directive_t *parsed2 = htaccess_parse(
-        printed, strlen(printed), "reqany_rt2");
+    htaccess_directive_t *parsed2 = htaccess_parse(printed, strlen(printed), "reqany_rt2");
     RC_ASSERT(parsed2 != nullptr);
     RC_ASSERT(directives_equivalent(parsed1, parsed2));
 

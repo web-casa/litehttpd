@@ -37,9 +37,9 @@
 
 static __thread struct {
     unsigned long hash;
-    char         *pat;
-    pcre2_code   *re;
-    int           valid;
+    char *pat;
+    pcre2_code *re;
+    int valid;
 } fm_cache[FM_REGEX_CACHE_SLOTS];
 
 static unsigned long fm_djb2(const char *str)
@@ -54,13 +54,15 @@ static pcre2_code *fm_get_cached_regex(const char *pattern)
 {
     unsigned long h = fm_djb2(pattern);
     for (int i = 0; i < FM_REGEX_CACHE_SLOTS; i++) {
-        if (fm_cache[i].valid && fm_cache[i].hash == h
-            && strcmp(fm_cache[i].pat, pattern) == 0)
+        if (fm_cache[i].valid && fm_cache[i].hash == h && strcmp(fm_cache[i].pat, pattern) == 0)
             return fm_cache[i].re;
     }
     int slot = -1;
     for (int i = 0; i < FM_REGEX_CACHE_SLOTS; i++) {
-        if (!fm_cache[i].valid) { slot = i; break; }
+        if (!fm_cache[i].valid) {
+            slot = i;
+            break;
+        }
     }
     if (slot < 0) {
         pcre2_code_free(fm_cache[0].re);
@@ -72,12 +74,8 @@ static pcre2_code *fm_get_cached_regex(const char *pattern)
     }
     int errorcode = 0;
     PCRE2_SIZE erroroffset = 0;
-    fm_cache[slot].re = pcre2_compile((PCRE2_SPTR)pattern,
-                                      PCRE2_ZERO_TERMINATED,
-                                      0,
-                                      &errorcode,
-                                      &erroroffset,
-                                      NULL);
+    fm_cache[slot].re = pcre2_compile((PCRE2_SPTR)pattern, PCRE2_ZERO_TERMINATED, 0, &errorcode,
+                                      &erroroffset, NULL);
     if (!fm_cache[slot].re)
         return NULL;
     (void)pcre2_jit_compile(fm_cache[slot].re, PCRE2_JIT_COMPLETE);
@@ -110,12 +108,7 @@ static int fm_regex_exec(pcre2_code *re, const char *filename)
     (void)pcre2_set_match_limit(match_context, 100000);
     (void)pcre2_set_depth_limit(match_context, 1000);
 
-    rc = pcre2_match(re,
-                     (PCRE2_SPTR)filename,
-                     PCRE2_ZERO_TERMINATED,
-                     0,
-                     0,
-                     match_data,
+    rc = pcre2_match(re, (PCRE2_SPTR)filename, PCRE2_ZERO_TERMINATED, 0, 0, match_data,
                      match_context);
 
     pcre2_match_context_free(match_context);
@@ -133,8 +126,10 @@ static int fm_regex_exec(pcre2_code *re, const char *filename)
  * @param child    The nested directive to execute.
  * @return LSI_OK on success, LSI_ERROR on failure.
  */
-static int dispatch_child(lsi_session_t *session,
-                          const htaccess_directive_t *child,
+static void fm_dispatch_list(lsi_session_t *session, const htaccess_directive_t *list,
+                             const char *filename);
+
+static int dispatch_child(lsi_session_t *session, const htaccess_directive_t *child,
                           const char *filename)
 {
     switch (child->type) {
@@ -166,9 +161,8 @@ static int dispatch_child(lsi_session_t *session,
             int ct_len = 0;
             const char *ct = lsi_session_get_resp_content_type(session, &ct_len);
             if (!ct || ct_len == 0)
-                lsi_session_set_resp_header(session,
-                    "Content-Type", 12,
-                    child->value, (int)strlen(child->value));
+                lsi_session_set_resp_header(session, "Content-Type", 12, child->value,
+                                            (int)strlen(child->value));
         }
         return LSI_OK;
 
@@ -188,8 +182,7 @@ static int dispatch_child(lsi_session_t *session,
             if (ct && ct_len > 5 && strncasecmp(ct, "text/", 5) == 0 &&
                 !strcasestr(ct, "charset=")) {
                 char buf[256];
-                int blen = snprintf(buf, sizeof(buf), "%.*s; charset=%s",
-                                    ct_len, ct, child->value);
+                int blen = snprintf(buf, sizeof(buf), "%.*s; charset=%s", ct_len, ct, child->value);
                 if (blen > 0 && blen < (int)sizeof(buf))
                     lsi_session_set_resp_content_type(session, buf, blen);
             }
@@ -205,57 +198,76 @@ static int dispatch_child(lsi_session_t *session,
                 child->line_number);
         return LSI_OK;
 
-    /* ACL directives — handled in request phase by container_acl_denies,
-     * skip silently here (no warning needed) */
+    /* ACL/Auth directives — handled in request phase, skip silently here */
     case DIR_ORDER:
     case DIR_ALLOW_FROM:
     case DIR_DENY_FROM:
     case DIR_REQUIRE_ALL_DENIED:
     case DIR_REQUIRE_ALL_GRANTED:
-        return LSI_OK;
-
-    case DIR_IF: {
-        /* Recursively evaluate nested If/ElseIf/Else chain */
-        int branch_taken = 0;
-        const htaccess_directive_t *d = child;
-        while (d && (d->type == DIR_IF || d->type == DIR_ELSEIF || d->type == DIR_ELSE)) {
-            if (!branch_taken) {
-                int should_exec = 0;
-                if (d->type == DIR_ELSE) {
-                    should_exec = 1;
-                } else {
-                    expr_node_t *expr = (expr_node_t *)d->data.if_block.condition;
-                    should_exec = (eval_expr(session, expr) > 0);
-                }
-                if (should_exec) {
-                    branch_taken = 1;
-                    const htaccess_directive_t *ic;
-                    for (ic = d->data.if_block.children; ic; ic = ic->next)
-                        dispatch_child(session, ic, filename);
-                }
-            }
-            d = d->next;
-        }
-        return LSI_OK;
-    }
+    case DIR_REQUIRE_IP:
+    case DIR_REQUIRE_NOT_IP:
+    case DIR_REQUIRE_ENV:
+    case DIR_REQUIRE_VALID_USER:
+    case DIR_REQUIRE_USER:
+    case DIR_REQUIRE_GROUP:
+    case DIR_REQUIRE_ANY_OPEN:
+    case DIR_REQUIRE_ALL_OPEN:
+    case DIR_AUTH_TYPE:
+    case DIR_AUTH_NAME:
+    case DIR_AUTH_USER_FILE:
+    case DIR_SATISFY:
     case DIR_ELSEIF:
     case DIR_ELSE:
-        /* ElseIf/Else without preceding If — handled by chain above, skip */
         return LSI_OK;
 
     default:
         lsi_log(session, LSI_LOG_WARN,
-                "FilesMatch: unsupported nested directive type %d at line %d",
-                (int)child->type, child->line_number);
+                "FilesMatch: unsupported nested directive type %d at line %d", (int)child->type,
+                child->line_number);
         return LSI_OK;
     }
 }
 
-int exec_files_match(lsi_session_t *session, const htaccess_directive_t *dir,
-                     const char *filename)
+/**
+ * Execute a directive list inside <FilesMatch>, properly handling adjacent
+ * <If> blocks as separate chains (only ElseIf/Else belong to the preceding If).
+ */
+static void fm_dispatch_list(lsi_session_t *session, const htaccess_directive_t *list,
+                             const char *filename)
+{
+    const htaccess_directive_t *child = list;
+    while (child) {
+        if (child->type == DIR_IF) {
+            int branch_taken = 0;
+            const htaccess_directive_t *d = child;
+            /* First node is DIR_IF; subsequent nodes in this chain are ONLY ElseIf/Else */
+            do {
+                if (!branch_taken) {
+                    int should_exec = 0;
+                    if (d->type == DIR_ELSE) {
+                        should_exec = 1;
+                    } else {
+                        expr_node_t *expr = (expr_node_t *)d->data.if_block.condition;
+                        should_exec = (eval_expr(session, expr) > 0);
+                    }
+                    if (should_exec) {
+                        branch_taken = 1;
+                        fm_dispatch_list(session, d->data.if_block.children, filename);
+                    }
+                }
+                d = d->next;
+            } while (d && (d->type == DIR_ELSEIF || d->type == DIR_ELSE));
+            child = d;
+        } else {
+            dispatch_child(session, child, filename);
+            child = child->next;
+        }
+    }
+}
+
+int exec_files_match(lsi_session_t *session, const htaccess_directive_t *dir, const char *filename)
 {
     int rc;
-    const htaccess_directive_t *child;
     const char *pattern;
 
     if (!session || !dir || !filename)
@@ -270,8 +282,7 @@ int exec_files_match(lsi_session_t *session, const htaccess_directive_t *dir,
 
     /* Reject excessively long patterns to mitigate ReDoS */
     if (strlen(pattern) > MAX_REGEX_LEN) {
-        lsi_log(session, LSI_LOG_WARN,
-                "FilesMatch: regex pattern too long (%zu > %d) at line %d",
+        lsi_log(session, LSI_LOG_WARN, "FilesMatch: regex pattern too long (%zu > %d) at line %d",
                 strlen(pattern), MAX_REGEX_LEN, dir->line_number);
         return LSI_ERROR;
     }
@@ -280,9 +291,8 @@ int exec_files_match(lsi_session_t *session, const htaccess_directive_t *dir,
      * syntax; real Drupal .htaccess files rely on lookahead expressions. */
     pcre2_code *rep = fm_get_cached_regex(pattern);
     if (!rep) {
-        lsi_log(session, LSI_LOG_WARN,
-                "FilesMatch: invalid regex pattern '%s' at line %d",
-                pattern, dir->line_number);
+        lsi_log(session, LSI_LOG_WARN, "FilesMatch: invalid regex pattern '%s' at line %d", pattern,
+                dir->line_number);
         return LSI_ERROR;
     }
 
@@ -290,8 +300,7 @@ int exec_files_match(lsi_session_t *session, const htaccess_directive_t *dir,
     rc = fm_regex_exec(rep, filename);
 
     if (rc < 0) {
-        lsi_log(session, LSI_LOG_WARN,
-                "FilesMatch: pattern match failed for '%s' at line %d",
+        lsi_log(session, LSI_LOG_WARN, "FilesMatch: pattern match failed for '%s' at line %d",
                 pattern, dir->line_number);
         return LSI_ERROR;
     }
@@ -302,36 +311,7 @@ int exec_files_match(lsi_session_t *session, const htaccess_directive_t *dir,
     }
 
     /* Match found — execute nested directives in order */
-    child = dir->data.files_match.children;
-    while (child) {
-        if (child->type == DIR_IF) {
-            /* Evaluate If/ElseIf/Else chain as a unit */
-            int branch_taken = 0;
-            const htaccess_directive_t *d = child;
-            while (d && (d->type == DIR_IF || d->type == DIR_ELSEIF || d->type == DIR_ELSE)) {
-                if (!branch_taken) {
-                    int should_exec = 0;
-                    if (d->type == DIR_ELSE) {
-                        should_exec = 1;
-                    } else {
-                        expr_node_t *expr = (expr_node_t *)d->data.if_block.condition;
-                        should_exec = (eval_expr(session, expr) > 0);
-                    }
-                    if (should_exec) {
-                        branch_taken = 1;
-                        const htaccess_directive_t *ic;
-                        for (ic = d->data.if_block.children; ic; ic = ic->next)
-                            dispatch_child(session, ic, filename);
-                    }
-                }
-                d = d->next;
-            }
-            child = d; /* Skip past consumed chain */
-        } else {
-            dispatch_child(session, child, filename);
-            child = child->next;
-        }
-    }
+    fm_dispatch_list(session, dir->data.files_match.children, filename);
 
     return 1; /* 1 = matched and executed */
 }
@@ -346,4 +326,19 @@ int fm_regex_matches(const char *pattern, const char *filename)
     if (!rep)
         return -1;
     return fm_regex_exec(rep, filename);
+}
+
+void fm_regex_cache_cleanup(void)
+{
+    for (int i = 0; i < FM_REGEX_CACHE_SLOTS; i++) {
+        if (fm_cache[i].valid) {
+            if (fm_cache[i].re)
+                pcre2_code_free(fm_cache[i].re);
+            free(fm_cache[i].pat);
+            fm_cache[i].re = NULL;
+            fm_cache[i].pat = NULL;
+            fm_cache[i].hash = 0;
+            fm_cache[i].valid = 0;
+        }
+    }
 }

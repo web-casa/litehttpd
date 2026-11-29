@@ -36,13 +36,11 @@ namespace gen {
 inline rc::Gen<std::string> moduleName()
 {
     static const std::vector<std::string> kModules = {
-        "mod_rewrite.c", "mod_headers.c", "mod_expires.c",
-        "mod_deflate.c", "mod_ssl.c", "mod_setenvif.c",
-        "mod_mime.c", "mod_auth_basic.c", "mod_authz_core.c",
-        "mod_dir.c", "mod_autoindex.c", "mod_negotiation.c",
-        "mod_filter.c", "mod_env.c", "mod_alias.c",
-        "mod_cgi.c", "mod_php.c", "mod_security.c"
-    };
+        "mod_rewrite.c",    "mod_headers.c",  "mod_expires.c",   "mod_deflate.c",
+        "mod_ssl.c",        "mod_setenvif.c", "mod_mime.c",      "mod_auth_basic.c",
+        "mod_authz_core.c", "mod_dir.c",      "mod_autoindex.c", "mod_negotiation.c",
+        "mod_filter.c",     "mod_env.c",      "mod_alias.c",     "mod_cgi.c",
+        "mod_php.c",        "mod_security.c"};
     return rc::gen::elementOf(kModules);
 }
 
@@ -55,19 +53,16 @@ inline rc::Gen<std::string> innerDirectiveLine()
     static const std::string kAlnum =
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     return rc::gen::map(
-        rc::gen::pair(
-            rc::gen::mapcat(
-                rc::gen::inRange(1, 10),
-                [](int len) {
-                    return rc::gen::container<std::vector<char>>(
-                        (std::size_t)len, rc::gen::elementOf(kAlnum));
-                }),
-            rc::gen::mapcat(
-                rc::gen::inRange(1, 10),
-                [](int len) {
-                    return rc::gen::container<std::vector<char>>(
-                        (std::size_t)len, rc::gen::elementOf(kAlnum));
-                })),
+        rc::gen::pair(rc::gen::mapcat(rc::gen::inRange(1, 10),
+                                      [](int len) {
+                                          return rc::gen::container<std::vector<char>>(
+                                              (std::size_t)len, rc::gen::elementOf(kAlnum));
+                                      }),
+                      rc::gen::mapcat(rc::gen::inRange(1, 10),
+                                      [](int len) {
+                                          return rc::gen::container<std::vector<char>>(
+                                              (std::size_t)len, rc::gen::elementOf(kAlnum));
+                                      })),
         [](const std::pair<std::vector<char>, std::vector<char>> &p) {
             std::string name = "X-" + std::string(p.first.begin(), p.first.end());
             std::string val(p.second.begin(), p.second.end());
@@ -80,12 +75,10 @@ inline rc::Gen<std::string> innerDirectiveLine()
  */
 inline rc::Gen<std::vector<std::string>> innerDirectives()
 {
-    return rc::gen::mapcat(
-        rc::gen::inRange(1, 6),
-        [](int count) {
-            return rc::gen::container<std::vector<std::string>>(
-                (std::size_t)count, innerDirectiveLine());
-        });
+    return rc::gen::mapcat(rc::gen::inRange(1, 6), [](int count) {
+        return rc::gen::container<std::vector<std::string>>((std::size_t)count,
+                                                            innerDirectiveLine());
+    });
 }
 
 } /* namespace gen */
@@ -104,8 +97,7 @@ static int countDirectives(const htaccess_directive_t *head)
 }
 
 /** Build an IfModule .htaccess block string. */
-static std::string buildIfModuleBlock(const std::string &moduleName,
-                                      bool negated,
+static std::string buildIfModuleBlock(const std::string &moduleName, bool negated,
                                       const std::vector<std::string> &innerLines)
 {
     std::string result;
@@ -126,7 +118,7 @@ static std::string buildIfModuleBlock(const std::string &moduleName,
 /* ------------------------------------------------------------------ */
 
 class IfModulePropertyFixture : public ::testing::Test {
-public:
+  public:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();
@@ -143,9 +135,7 @@ public:
 /*  **Validates: Requirements 3.3**                                    */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(IfModulePropertyFixture,
-                      PositiveConditionIncludesChildren,
-                      ())
+RC_GTEST_FIXTURE_PROP(IfModulePropertyFixture, PositiveConditionIncludesChildren, ())
 {
     auto modName = *gen::moduleName();
     auto innerLines = *gen::innerDirectives();
@@ -183,9 +173,7 @@ RC_GTEST_FIXTURE_PROP(IfModulePropertyFixture,
 /*  **Validates: Requirements 3.4**                                    */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(IfModulePropertyFixture,
-                      NegatedConditionSetsFlag,
-                      ())
+RC_GTEST_FIXTURE_PROP(IfModulePropertyFixture, NegatedConditionSetsFlag, ())
 {
     auto modName = *gen::moduleName();
     auto innerLines = *gen::innerDirectives();
@@ -221,9 +209,7 @@ RC_GTEST_FIXTURE_PROP(IfModulePropertyFixture,
 /*  **Validates: Requirements 3.3, 3.4**                               */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(IfModulePropertyFixture,
-                      RoundTripPreservesStructure,
-                      ())
+RC_GTEST_FIXTURE_PROP(IfModulePropertyFixture, RoundTripPreservesStructure, ())
 {
     auto modName = *gen::moduleName();
     auto innerLines = *gen::innerDirectives();

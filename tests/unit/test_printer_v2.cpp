@@ -18,16 +18,16 @@ extern "C" {
 
 /* ---- Helper: allocate a directive with strdup'd name/value ---- */
 
-static htaccess_directive_t *make_dir(directive_type_t type,
-                                      const char *name,
-                                      const char *value,
-                                      int line = 1) {
-    auto *d = static_cast<htaccess_directive_t *>(
-        calloc(1, sizeof(htaccess_directive_t)));
+static htaccess_directive_t *make_dir(directive_type_t type, const char *name, const char *value,
+                                      int line = 1)
+{
+    auto *d = static_cast<htaccess_directive_t *>(calloc(1, sizeof(htaccess_directive_t)));
     d->type = type;
     d->line_number = line;
-    if (name)  d->name  = strdup(name);
-    if (value) d->value = strdup(value);
+    if (name)
+        d->name = strdup(name);
+    if (value)
+        d->value = strdup(value);
     d->next = nullptr;
     return d;
 }
@@ -37,7 +37,8 @@ static htaccess_directive_t *make_dir(directive_type_t type,
  * ================================================================== */
 
 /* Print IfModule block with children */
-TEST(PrinterV2IfModule, PrintIfModuleWithChildren) {
+TEST(PrinterV2IfModule, PrintIfModuleWithChildren)
+{
     auto *im = make_dir(DIR_IFMODULE, "mod_rewrite.c", nullptr);
     im->data.ifmodule.negated = 0;
 
@@ -49,11 +50,10 @@ TEST(PrinterV2IfModule, PrintIfModuleWithChildren) {
     char *out = htaccess_print(im);
     ASSERT_NE(out, nullptr);
 
-    std::string expected =
-        "<IfModule mod_rewrite.c>\n"
-        "Header set X-Frame-Options DENY\n"
-        "php_value memory_limit 256M\n"
-        "</IfModule>\n";
+    std::string expected = "<IfModule mod_rewrite.c>\n"
+                           "Header set X-Frame-Options DENY\n"
+                           "php_value memory_limit 256M\n"
+                           "</IfModule>\n";
     EXPECT_EQ(std::string(out), expected);
 
     free(out);
@@ -61,7 +61,8 @@ TEST(PrinterV2IfModule, PrintIfModuleWithChildren) {
 }
 
 /* Print negated IfModule block */
-TEST(PrinterV2IfModule, PrintNegatedIfModule) {
+TEST(PrinterV2IfModule, PrintNegatedIfModule)
+{
     auto *im = make_dir(DIR_IFMODULE, "!mod_xxx.c", nullptr);
     im->data.ifmodule.negated = 1;
 
@@ -71,10 +72,9 @@ TEST(PrinterV2IfModule, PrintNegatedIfModule) {
     char *out = htaccess_print(im);
     ASSERT_NE(out, nullptr);
 
-    std::string expected =
-        "<IfModule !mod_xxx.c>\n"
-        "Header set X-Test value\n"
-        "</IfModule>\n";
+    std::string expected = "<IfModule !mod_xxx.c>\n"
+                           "Header set X-Test value\n"
+                           "</IfModule>\n";
     EXPECT_EQ(std::string(out), expected);
 
     free(out);
@@ -82,7 +82,8 @@ TEST(PrinterV2IfModule, PrintNegatedIfModule) {
 }
 
 /* Print empty IfModule block */
-TEST(PrinterV2IfModule, PrintEmptyIfModule) {
+TEST(PrinterV2IfModule, PrintEmptyIfModule)
+{
     auto *im = make_dir(DIR_IFMODULE, "mod_rewrite.c", nullptr);
     im->data.ifmodule.negated = 0;
     im->data.ifmodule.children = nullptr;
@@ -90,9 +91,8 @@ TEST(PrinterV2IfModule, PrintEmptyIfModule) {
     char *out = htaccess_print(im);
     ASSERT_NE(out, nullptr);
 
-    std::string expected =
-        "<IfModule mod_rewrite.c>\n"
-        "</IfModule>\n";
+    std::string expected = "<IfModule mod_rewrite.c>\n"
+                           "</IfModule>\n";
     EXPECT_EQ(std::string(out), expected);
 
     free(out);
@@ -104,8 +104,8 @@ TEST(PrinterV2IfModule, PrintEmptyIfModule) {
  * ================================================================== */
 
 /* Helper: compare two directive lists for equivalence */
-static void assert_directives_equal(const htaccess_directive_t *a,
-                                    const htaccess_directive_t *b) {
+static void assert_directives_equal(const htaccess_directive_t *a, const htaccess_directive_t *b)
+{
     while (a && b) {
         EXPECT_EQ(a->type, b->type);
         if (a->name && b->name)
@@ -120,8 +120,7 @@ static void assert_directives_equal(const htaccess_directive_t *a,
         /* Recurse into IfModule children */
         if (a->type == DIR_IFMODULE) {
             EXPECT_EQ(a->data.ifmodule.negated, b->data.ifmodule.negated);
-            assert_directives_equal(a->data.ifmodule.children,
-                                    b->data.ifmodule.children);
+            assert_directives_equal(a->data.ifmodule.children, b->data.ifmodule.children);
         }
 
         a = a->next;
@@ -132,11 +131,11 @@ static void assert_directives_equal(const htaccess_directive_t *a,
 }
 
 /* Round-trip: simple IfModule */
-TEST(PrinterV2IfModule, RoundTripSimpleIfModule) {
-    const char *input =
-        "<IfModule mod_rewrite.c>\n"
-        "Header set X-Powered-By OLS\n"
-        "</IfModule>\n";
+TEST(PrinterV2IfModule, RoundTripSimpleIfModule)
+{
+    const char *input = "<IfModule mod_rewrite.c>\n"
+                        "Header set X-Powered-By OLS\n"
+                        "</IfModule>\n";
 
     htaccess_directive_t *parsed = htaccess_parse(input, strlen(input), "test");
     ASSERT_NE(parsed, nullptr);
@@ -155,11 +154,11 @@ TEST(PrinterV2IfModule, RoundTripSimpleIfModule) {
 }
 
 /* Round-trip: negated IfModule */
-TEST(PrinterV2IfModule, RoundTripNegatedIfModule) {
-    const char *input =
-        "<IfModule !mod_xxx.c>\n"
-        "php_value memory_limit 256M\n"
-        "</IfModule>\n";
+TEST(PrinterV2IfModule, RoundTripNegatedIfModule)
+{
+    const char *input = "<IfModule !mod_xxx.c>\n"
+                        "php_value memory_limit 256M\n"
+                        "</IfModule>\n";
 
     htaccess_directive_t *parsed = htaccess_parse(input, strlen(input), "test");
     ASSERT_NE(parsed, nullptr);
@@ -178,14 +177,14 @@ TEST(PrinterV2IfModule, RoundTripNegatedIfModule) {
 }
 
 /* Round-trip: nested IfModule blocks */
-TEST(PrinterV2IfModule, RoundTripNestedIfModule) {
-    const char *input =
-        "<IfModule mod_expires.c>\n"
-        "ExpiresActive On\n"
-        "<IfModule mod_headers.c>\n"
-        "Header set Cache-Control public\n"
-        "</IfModule>\n"
-        "</IfModule>\n";
+TEST(PrinterV2IfModule, RoundTripNestedIfModule)
+{
+    const char *input = "<IfModule mod_expires.c>\n"
+                        "ExpiresActive On\n"
+                        "<IfModule mod_headers.c>\n"
+                        "Header set Cache-Control public\n"
+                        "</IfModule>\n"
+                        "</IfModule>\n";
 
     htaccess_directive_t *parsed = htaccess_parse(input, strlen(input), "test");
     ASSERT_NE(parsed, nullptr);
@@ -204,14 +203,14 @@ TEST(PrinterV2IfModule, RoundTripNestedIfModule) {
 }
 
 /* Round-trip: IfModule with multiple directive types */
-TEST(PrinterV2IfModule, RoundTripMultipleDirectiveTypes) {
-    const char *input =
-        "<IfModule mod_rewrite.c>\n"
-        "Header set X-Frame-Options DENY\n"
-        "php_value upload_max_filesize 64M\n"
-        "Order Allow,Deny\n"
-        "Allow from 192.168.1.0/24\n"
-        "</IfModule>\n";
+TEST(PrinterV2IfModule, RoundTripMultipleDirectiveTypes)
+{
+    const char *input = "<IfModule mod_rewrite.c>\n"
+                        "Header set X-Frame-Options DENY\n"
+                        "php_value upload_max_filesize 64M\n"
+                        "Order Allow,Deny\n"
+                        "Allow from 192.168.1.0/24\n"
+                        "</IfModule>\n";
 
     htaccess_directive_t *parsed = htaccess_parse(input, strlen(input), "test");
     ASSERT_NE(parsed, nullptr);
@@ -234,7 +233,8 @@ TEST(PrinterV2IfModule, RoundTripMultipleDirectiveTypes) {
  * ================================================================== */
 
 /* Print Files block with children */
-TEST(PrinterV2Files, PrintFilesWithChildren) {
+TEST(PrinterV2Files, PrintFilesWithChildren)
+{
     auto *fb = make_dir(DIR_FILES, "wp-config.php", nullptr);
     auto *child1 = make_dir(DIR_HEADER_SET, "X-Protected", "true", 2);
     auto *child2 = make_dir(DIR_HEADER_SET, "X-Secure", "yes", 3);
@@ -244,11 +244,10 @@ TEST(PrinterV2Files, PrintFilesWithChildren) {
     char *out = htaccess_print(fb);
     ASSERT_NE(out, nullptr);
 
-    std::string expected =
-        "<Files wp-config.php>\n"
-        "Header set X-Protected true\n"
-        "Header set X-Secure yes\n"
-        "</Files>\n";
+    std::string expected = "<Files wp-config.php>\n"
+                           "Header set X-Protected true\n"
+                           "Header set X-Secure yes\n"
+                           "</Files>\n";
     EXPECT_EQ(std::string(out), expected);
 
     free(out);
@@ -256,16 +255,16 @@ TEST(PrinterV2Files, PrintFilesWithChildren) {
 }
 
 /* Print empty Files block */
-TEST(PrinterV2Files, PrintEmptyFiles) {
+TEST(PrinterV2Files, PrintEmptyFiles)
+{
     auto *fb = make_dir(DIR_FILES, "empty.txt", nullptr);
     fb->data.files.children = nullptr;
 
     char *out = htaccess_print(fb);
     ASSERT_NE(out, nullptr);
 
-    std::string expected =
-        "<Files empty.txt>\n"
-        "</Files>\n";
+    std::string expected = "<Files empty.txt>\n"
+                           "</Files>\n";
     EXPECT_EQ(std::string(out), expected);
 
     free(out);
@@ -278,7 +277,8 @@ TEST(PrinterV2Files, PrintEmptyFiles) {
 
 /* Helper: compare Files directive lists for equivalence */
 static void assert_files_directives_equal(const htaccess_directive_t *a,
-                                          const htaccess_directive_t *b) {
+                                          const htaccess_directive_t *b)
+{
     while (a && b) {
         EXPECT_EQ(a->type, b->type);
         if (a->name && b->name)
@@ -292,13 +292,11 @@ static void assert_files_directives_equal(const htaccess_directive_t *a,
 
         /* Recurse into container children */
         if (a->type == DIR_FILES) {
-            assert_files_directives_equal(a->data.files.children,
-                                          b->data.files.children);
+            assert_files_directives_equal(a->data.files.children, b->data.files.children);
         }
         if (a->type == DIR_IFMODULE) {
             EXPECT_EQ(a->data.ifmodule.negated, b->data.ifmodule.negated);
-            assert_files_directives_equal(a->data.ifmodule.children,
-                                          b->data.ifmodule.children);
+            assert_files_directives_equal(a->data.ifmodule.children, b->data.ifmodule.children);
         }
 
         a = a->next;
@@ -309,11 +307,11 @@ static void assert_files_directives_equal(const htaccess_directive_t *a,
 }
 
 /* Round-trip: simple Files block */
-TEST(PrinterV2Files, RoundTripSimpleFiles) {
-    const char *input =
-        "<Files wp-config.php>\n"
-        "Header set X-Protected true\n"
-        "</Files>\n";
+TEST(PrinterV2Files, RoundTripSimpleFiles)
+{
+    const char *input = "<Files wp-config.php>\n"
+                        "Header set X-Protected true\n"
+                        "</Files>\n";
 
     htaccess_directive_t *parsed = htaccess_parse(input, strlen(input), "test");
     ASSERT_NE(parsed, nullptr);
@@ -332,12 +330,12 @@ TEST(PrinterV2Files, RoundTripSimpleFiles) {
 }
 
 /* Round-trip: Files block with multiple children */
-TEST(PrinterV2Files, RoundTripFilesMultipleChildren) {
-    const char *input =
-        "<Files .htaccess>\n"
-        "Header set X-First one\n"
-        "Header set X-Second two\n"
-        "</Files>\n";
+TEST(PrinterV2Files, RoundTripFilesMultipleChildren)
+{
+    const char *input = "<Files .htaccess>\n"
+                        "Header set X-First one\n"
+                        "Header set X-Second two\n"
+                        "</Files>\n";
 
     htaccess_directive_t *parsed = htaccess_parse(input, strlen(input), "test");
     ASSERT_NE(parsed, nullptr);
@@ -356,13 +354,13 @@ TEST(PrinterV2Files, RoundTripFilesMultipleChildren) {
 }
 
 /* Round-trip: Files block inside IfModule */
-TEST(PrinterV2Files, RoundTripFilesInsideIfModule) {
-    const char *input =
-        "<IfModule mod_headers.c>\n"
-        "<Files wp-config.php>\n"
-        "Header set X-Deny true\n"
-        "</Files>\n"
-        "</IfModule>\n";
+TEST(PrinterV2Files, RoundTripFilesInsideIfModule)
+{
+    const char *input = "<IfModule mod_headers.c>\n"
+                        "<Files wp-config.php>\n"
+                        "Header set X-Deny true\n"
+                        "</Files>\n"
+                        "</IfModule>\n";
 
     htaccess_directive_t *parsed = htaccess_parse(input, strlen(input), "test");
     ASSERT_NE(parsed, nullptr);

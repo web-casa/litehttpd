@@ -19,25 +19,19 @@ namespace gen {
 /**
  * Character set safe for use inside regex character classes.
  */
-static const std::string kRegexLiteralChars =
-    "abcdefghijklmnopqrstuvwxyz0123456789";
+static const std::string kRegexLiteralChars = "abcdefghijklmnopqrstuvwxyz0123456789";
 
 /**
  * Generate a simple literal regex fragment (1-6 alphanumeric chars).
  */
 inline rc::Gen<std::string> regexLiteral()
 {
-    return rc::gen::mapcat(
-        rc::gen::inRange(1, 7),
-        [](int len) {
-            return rc::gen::map(
-                rc::gen::container<std::vector<char>>(
-                    (std::size_t)len,
-                    rc::gen::elementOf(kRegexLiteralChars)),
-                [](const std::vector<char> &v) {
-                    return std::string(v.begin(), v.end());
-                });
-        });
+    return rc::gen::mapcat(rc::gen::inRange(1, 7), [](int len) {
+        return rc::gen::map(
+            rc::gen::container<std::vector<char>>((std::size_t)len,
+                                                  rc::gen::elementOf(kRegexLiteralChars)),
+            [](const std::vector<char> &v) { return std::string(v.begin(), v.end()); });
+    });
 }
 
 /**
@@ -59,34 +53,25 @@ inline rc::Gen<std::string> simpleRegex()
         regexLiteral(),
 
         /* Anchored start: ^literal */
-        rc::gen::map(regexLiteral(),
-            [](const std::string &s) { return "^" + s; }),
+        rc::gen::map(regexLiteral(), [](const std::string &s) { return "^" + s; }),
 
         /* Anchored end: literal$ */
-        rc::gen::map(regexLiteral(),
-            [](const std::string &s) { return s + "$"; }),
+        rc::gen::map(regexLiteral(), [](const std::string &s) { return s + "$"; }),
 
         /* Fully anchored: ^literal$ */
-        rc::gen::map(regexLiteral(),
-            [](const std::string &s) { return "^" + s + "$"; }),
+        rc::gen::map(regexLiteral(), [](const std::string &s) { return "^" + s + "$"; }),
 
         /* Extension match: .*\.ext */
-        rc::gen::map(regexLiteral(),
-            [](const std::string &s) {
-                return std::string(".*\\.") + s;
-            }),
+        rc::gen::map(regexLiteral(), [](const std::string &s) { return std::string(".*\\.") + s; }),
 
         /* Character class: [a-z]+ */
         rc::gen::just(std::string("[a-z]+")),
 
         /* Capture group: (literal) */
-        rc::gen::map(regexLiteral(),
-            [](const std::string &s) { return "(" + s + ")"; }),
+        rc::gen::map(regexLiteral(), [](const std::string &s) { return "(" + s + ")"; }),
 
         /* Dot-star prefix: .*literal */
-        rc::gen::map(regexLiteral(),
-            [](const std::string &s) { return ".*" + s; })
-    );
+        rc::gen::map(regexLiteral(), [](const std::string &s) { return ".*" + s; }));
 }
 
 /**
@@ -95,20 +80,16 @@ inline rc::Gen<std::string> simpleRegex()
  */
 inline rc::Gen<std::string> fileMatchRegex()
 {
-    auto extensions = std::vector<std::string>{
-        "php", "html", "css", "js", "png", "jpg", "gif", "txt"};
+    auto extensions =
+        std::vector<std::string>{"php", "html", "css", "js", "png", "jpg", "gif", "txt"};
     return rc::gen::oneOf(
         /* .*\.ext$ */
         rc::gen::map(rc::gen::elementOf(extensions),
-            [](const std::string &ext) {
-                return ".*\\." + ext + "$";
-            }),
+                     [](const std::string &ext) { return ".*\\." + ext + "$"; }),
         /* ^filename */
-        rc::gen::map(regexLiteral(),
-            [](const std::string &s) { return "^" + s; }),
+        rc::gen::map(regexLiteral(), [](const std::string &s) { return "^" + s; }),
         /* Simple literal */
-        regexLiteral()
-    );
+        regexLiteral());
 }
 
 } /* namespace gen */

@@ -57,60 +57,29 @@ echo "Apache: $(systemctl is-active httpd)"'
 ok "Apache on :80"
 
 # ── Step 5: Build Patched OLS ──
-step "Building Patched OLS (4 patches)... This takes ~5 minutes"
-$SSH 'cd /tmp
+step "Building Patched OLS (3 patches)... This takes ~5 minutes"
+$SSH 'set -euo pipefail
+cd /tmp
+if [ -d ols-patched ] && ! grep -q "Project(openlitespeed VERSION 1.9.5)" ols-patched/CMakeLists.txt 2>/dev/null; then
+  rm -rf ols-patched
+fi
 if [ ! -d ols-patched ]; then
-  git clone --depth 1 --recurse-submodules --branch v1.9.1 \
-    https://github.com/litespeedtech/openlitespeed.git ols-patched 2>&1 | tail -2
+  git clone --depth 1 --recurse-submodules --branch v1.9.5 \
+    https://github.com/litespeedtech/openlitespeed.git ols-patched
 fi
 cd ols-patched
 
-# Apply patches
-patch -p1 < /root/litehttpd/patches/0001-lsiapi-phpconfig.patch 2>&1 | tail -1
-patch -p1 < /root/litehttpd/patches/0002-lsiapi-rewrite.patch 2>&1 | tail -1
-
-# Patch 0004: insert Options -Indexes check
-python3 -c "
-with open(\"src/http/httpreq.cpp\") as f:
-    lines = f.readlines()
-for i, line in enumerate(lines):
-    if \"m_pContext->isAutoIndexOn()\" in line and \"if\" in line:
-        indent = \"            \"
-        insert = [
-            indent + \"/* litehttpd: check .htaccess for Options -Indexes */\n\",
-            indent + \"{\n\",
-            indent + \"    char htpath[4096];\n\",
-            indent + \"    int hlen = snprintf(htpath, sizeof(htpath), \\\"%s/.htaccess\\\", pBuf);\n\",
-            indent + \"    if (hlen > 0 && hlen < (int)sizeof(htpath)) {\n\",
-            indent + \"        FILE *htfp = fopen(htpath, \\\"r\\\");\n\",
-            indent + \"        if (htfp) {\n\",
-            indent + \"            char hline[512];\n\",
-            indent + \"            while (fgets(hline, sizeof(hline), htfp)) {\n\",
-            indent + \"                char *lp = hline;\n\",
-            indent + \"                while (*lp == 0x20 || *lp == 0x09) lp++;\n\",
-            indent + \"                if (strncasecmp(lp, \\\"Options\\\", 7) == 0 && strstr(lp, \\\"-Indexes\\\")) {\n\",
-            indent + \"                    fclose(htfp);\n\",
-            indent + \"                    return SC_403;\n\",
-            indent + \"                }\n\",
-            indent + \"            }\n\",
-            indent + \"            fclose(htfp);\n\",
-            indent + \"        }\n\",
-            indent + \"    }\n\",
-            indent + \"}\n\",
-        ]
-        lines = lines[:i] + insert + lines[i:]
-        break
-with open(\"src/http/httpreq.cpp\", \"w\") as f:
-    f.writelines(lines)
-print(\"Patch 0004 applied\")
-"
-
-# Patch 0003: readApacheConf (apply to plainconf.cpp)
-# TODO: Apply when plainconf.cpp patch is finalized
+# Apply patches cleanly (Options -Indexes 403 is enforced directly by litehttpd_htaccess.so)
+cp /root/litehttpd/tools/apacheconf_parser.c /root/litehttpd/tools/apacheconf_parser.h \
+   /root/litehttpd/tools/ols_config_writer.c /root/litehttpd/tools/ols_config_writer.h src/main/
+patch -p1 --fuzz=0 < /root/litehttpd/patches/0001-lsiapi-phpconfig.patch
+patch -p1 --fuzz=0 < /root/litehttpd/patches/0002-lsiapi-rewrite.patch
+patch -p1 --fuzz=0 < /root/litehttpd/patches/0003-readapacheconf.patch
 
 # Build
-bash build.sh 2>&1 | tail -3
-echo "Patched OLS built: $(ls -lh build/src/openlitespeed | awk \"{print \\$5}\")"
+bash build.sh
+[ -x build/src/openlitespeed ] || { echo "FATAL: build/src/openlitespeed missing" >&2; exit 1; }
+echo "Patched OLS built: $(ls -lh build/src/openlitespeed | awk "{print \\$5}")"
 '
 
 # ── Step 6: Install Patched OLS ──
@@ -118,8 +87,8 @@ step "Installing Patched OLS on :8088..."
 $SSH 'cd /tmp
 # Install stock OLS first (creates directory structure)
 if [ ! -f /usr/local/lsws/bin/openlitespeed ]; then
-  wget -q https://openlitespeed.org/packages/openlitespeed-1.9.1.tgz
-  tar xzf openlitespeed-1.9.1.tgz
+  wget -q https://openlitespeed.org/packages/openlitespeed-1.9.5.tgz
+  tar xzf openlitespeed-1.9.5.tgz
   cd openlitespeed && bash install.sh 2>&1 | tail -3
 fi
 

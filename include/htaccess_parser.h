@@ -36,8 +36,7 @@ extern "C" {
  * @return Head of directive linked list, or NULL if no directives found.
  *         Caller must free with htaccess_directives_free().
  */
-htaccess_directive_t *htaccess_parse(const char *content, size_t len,
-                                     const char *filepath);
+htaccess_directive_t *htaccess_parse(const char *content, size_t len, const char *filepath);
 
 #ifdef __cplusplus
 } /* extern "C" */

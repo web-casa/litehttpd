@@ -7,6 +7,7 @@
  * Validates: Requirements 10.1-10.8
  */
 #include <gtest/gtest.h>
+#include <crypt.h>
 #include <cstring>
 #include <unistd.h>
 #include <cstdlib>
@@ -54,6 +55,8 @@ class AuthBasicTest : public ::testing::Test {
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();
+        auth_cache_clear();
+        unsetenv("LITEHTTPD_MAX_BCRYPT_COST");
         session_.reset();
         /* Create a temp document root and place the htpasswd inside it.
          * exec_auth_basic() confines AuthUserFile to the document-root
@@ -75,6 +78,8 @@ class AuthBasicTest : public ::testing::Test {
     }
     void TearDown() override
     {
+        unsetenv("LITEHTTPD_MAX_BCRYPT_COST");
+        auth_cache_clear();
         if (!tmpfile_.empty())
             remove(tmpfile_.c_str());
         if (!docroot_.empty())
@@ -379,4 +384,229 @@ TEST_F(AuthBasicTest, ParseRoundTrip)
     EXPECT_EQ(dirs->next->next->next->type, DIR_REQUIRE_VALID_USER);
 
     htaccess_directives_free(dirs);
+}
+
+/* v2.6.0: bcrypt cost cap default (12) + env clamping [4..16] + high-cost rejection */
+TEST_F(AuthBasicTest, BcryptCostCapRejectsHighCostAndRespectsEnv)
+{
+    EXPECT_EQ(auth_get_max_bcrypt_cost(), 12);
+
+    setenv("LITEHTTPD_MAX_BCRYPT_COST", "2", 1);
+    EXPECT_EQ(auth_get_max_bcrypt_cost(), 4);
+    setenv("LITEHTTPD_MAX_BCRYPT_COST", "99", 1);
+    EXPECT_EQ(auth_get_max_bcrypt_cost(), 16);
+    setenv("LITEHTTPD_MAX_BCRYPT_COST", "bad", 1);
+    EXPECT_EQ(auth_get_max_bcrypt_cost(), 12);
+    unsetenv("LITEHTTPD_MAX_BCRYPT_COST");
+
+    /* Cost 13+ must be rejected immediately before calling crypt_r(). */
+    const char *cost13_y = "$2y$13$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234";
+    const char *cost14_b = "$2b$14$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234";
+    const char *cost15_a = "$2a$15$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234";
+    EXPECT_EQ(htpasswd_check(cost13_y, "secret"), -1);
+    EXPECT_EQ(htpasswd_check(cost14_b, "secret"), -1);
+    EXPECT_EQ(htpasswd_check(cost15_a, "secret"), -1);
+
+    /* Write a cost-13 bcrypt entry into .htpasswd and verify exec_auth_basic returns 401 */
+    FILE *f = fopen(tmpfile_.c_str(), "w");
+    ASSERT_NE(f, nullptr);
+    fprintf(f, "highcost:%s\n", cost13_y);
+    fclose(f);
+
+    std::string input = "AuthType Basic\n"
+                        "AuthName \"Restricted\"\n"
+                        "AuthUserFile " +
+                        tmpfile_ +
+                        "\n"
+                        "Require valid-user\n";
+    auto *dirs = parse(input.c_str());
+    ASSERT_NE(dirs, nullptr);
+
+    session_.set_auth_header("Basic " + base64_encode("highcost:secret"));
+    EXPECT_EQ(exec_auth_basic(session_.handle(), dirs), LSI_ERROR);
+    EXPECT_EQ(session_.get_status_code(), 401);
+
+    /* If libxcrypt supports bcrypt on this host, verify cost <= cap passes and cost > cap fails */
+    struct crypt_data cd;
+    memset(&cd, 0, sizeof(cd));
+    char *b05 = crypt_r("pw123", "$2b$05$abcdefghijklmnopqrstuu", &cd);
+    if (b05 && strncmp(b05, "$2b$05$", 7) == 0) {
+        std::string hash05(b05);
+        EXPECT_EQ(htpasswd_check(hash05.c_str(), "pw123"), 1);
+        setenv("LITEHTTPD_MAX_BCRYPT_COST", "4", 1);
+        EXPECT_EQ(htpasswd_check(hash05.c_str(), "pw123"), -1);
+        unsetenv("LITEHTTPD_MAX_BCRYPT_COST");
+        EXPECT_EQ(htpasswd_check(hash05.c_str(), "pw123"), 1);
+    }
+
+    htaccess_directives_free(dirs);
+}
+
+/* v2.6.0: Positive verification cache hit, negative non-caching, mtime invalidation, 60s expiry */
+TEST_F(AuthBasicTest, PositiveCacheHitInvalidationAndTtlExpiry)
+{
+    std::string input = "AuthType Basic\n"
+                        "AuthName \"Restricted\"\n"
+                        "AuthUserFile " +
+                        tmpfile_ +
+                        "\n"
+                        "Require valid-user\n";
+    auto *dirs = parse(input.c_str());
+    ASSERT_NE(dirs, nullptr);
+
+    std::string good = "Basic " + base64_encode("testuser:testpass");
+    std::string bad = "Basic " + base64_encode("testuser:wrongpass");
+
+    /* 1st good request: cache miss -> verified & inserted */
+    session_.set_auth_header(good);
+    EXPECT_EQ(exec_auth_basic(session_.handle(), dirs), LSI_OK);
+    uint64_t hits = 0, misses = 0;
+    auth_cache_get_stats(&hits, &misses);
+    EXPECT_EQ(hits, 0u);
+    EXPECT_EQ(misses, 1u);
+
+    /* 2nd good request: cache hit */
+    session_.reset();
+    session_.set_doc_root(docroot_);
+    session_.set_auth_header(good);
+    EXPECT_EQ(exec_auth_basic(session_.handle(), dirs), LSI_OK);
+    auth_cache_get_stats(&hits, &misses);
+    EXPECT_EQ(hits, 1u);
+    EXPECT_EQ(misses, 1u);
+
+    /* Wrong password must NEVER hit cache and must NOT be cached */
+    session_.reset();
+    session_.set_doc_root(docroot_);
+    session_.set_auth_header(bad);
+    EXPECT_EQ(exec_auth_basic(session_.handle(), dirs), LSI_ERROR);
+    EXPECT_EQ(session_.get_status_code(), 401);
+    auth_cache_get_stats(&hits, &misses);
+    EXPECT_EQ(hits, 1u);
+    EXPECT_EQ(misses, 2u);
+
+    /* Mutate .htpasswd (changes size/inode/password) -> old credential immediately invalidated */
+    std::string tmp2 = docroot_ + "/.htpasswd.new";
+    FILE *f = fopen(tmp2.c_str(), "w");
+    ASSERT_NE(f, nullptr);
+    const char *newhash = crypt("newpass", "cd");
+    ASSERT_NE(newhash, nullptr);
+    fprintf(f, "testuser:%s\n# changed\n", newhash);
+    fclose(f);
+    ASSERT_EQ(rename(tmp2.c_str(), tmpfile_.c_str()), 0);
+
+    session_.reset();
+    session_.set_doc_root(docroot_);
+    session_.set_auth_header(good);
+    EXPECT_EQ(exec_auth_basic(session_.handle(), dirs), LSI_ERROR);
+    EXPECT_EQ(session_.get_status_code(), 401);
+
+    /* New password works (miss), then repeats (hit), then expires after 60s */
+    std::string good2 = "Basic " + base64_encode("testuser:newpass");
+    session_.reset();
+    session_.set_doc_root(docroot_);
+    session_.set_auth_header(good2);
+    EXPECT_EQ(exec_auth_basic(session_.handle(), dirs), LSI_OK);
+    uint64_t hits_before = 0, misses_before = 0;
+    auth_cache_get_stats(&hits_before, &misses_before);
+
+    session_.reset();
+    session_.set_doc_root(docroot_);
+    session_.set_auth_header(good2);
+    EXPECT_EQ(exec_auth_basic(session_.handle(), dirs), LSI_OK);
+    auth_cache_get_stats(&hits, &misses);
+    EXPECT_EQ(hits, hits_before + 1);
+
+    /* Advance monotonic clock past 60s TTL -> must miss */
+    auth_cache_advance_clock_for_test(61);
+    session_.reset();
+    session_.set_doc_root(docroot_);
+    session_.set_auth_header(good2);
+    EXPECT_EQ(exec_auth_basic(session_.handle(), dirs), LSI_OK);
+    auth_cache_get_stats(&hits, &misses);
+    EXPECT_EQ(hits, hits_before + 1);
+    EXPECT_EQ(misses, misses_before + 1);
+
+    htaccess_directives_free(dirs);
+}
+
+/* v2.6.0: Bounded 256-slot cache evicts LRU entry when full */
+TEST_F(AuthBasicTest, PositiveCacheBounded256LruEviction)
+{
+    const char *h = crypt("pw", "ab");
+    ASSERT_NE(h, nullptr);
+    std::string hash(h);
+
+    FILE *f = fopen(tmpfile_.c_str(), "w");
+    ASSERT_NE(f, nullptr);
+    for (int i = 0; i < 257; i++)
+        fprintf(f, "user%d:%s\n", i, hash.c_str());
+    fclose(f);
+
+    std::string input = "AuthType Basic\n"
+                        "AuthName \"Restricted\"\n"
+                        "AuthUserFile " +
+                        tmpfile_ +
+                        "\n"
+                        "Require valid-user\n";
+    auto *dirs = parse(input.c_str());
+    ASSERT_NE(dirs, nullptr);
+
+    /* Fill all 256 slots: user0 .. user255 */
+    for (int i = 0; i < 256; i++) {
+        session_.reset();
+        session_.set_doc_root(docroot_);
+        session_.set_auth_header("Basic " + base64_encode("user" + std::to_string(i) + ":pw"));
+        ASSERT_EQ(exec_auth_basic(session_.handle(), dirs), LSI_OK);
+    }
+
+    /* Touch user0 so user1 becomes the least-recently-used slot */
+    session_.reset();
+    session_.set_doc_root(docroot_);
+    session_.set_auth_header("Basic " + base64_encode("user0:pw"));
+    ASSERT_EQ(exec_auth_basic(session_.handle(), dirs), LSI_OK);
+    uint64_t hits = 0, misses = 0;
+    auth_cache_get_stats(&hits, &misses);
+    EXPECT_EQ(hits, 1u);
+    EXPECT_EQ(misses, 256u);
+
+    /* Insert user256 -> evicts LRU (user1), keeping user0 */
+    session_.reset();
+    session_.set_doc_root(docroot_);
+    session_.set_auth_header("Basic " + base64_encode("user256:pw"));
+    ASSERT_EQ(exec_auth_basic(session_.handle(), dirs), LSI_OK);
+
+    /* user0 should still be a cache hit */
+    session_.reset();
+    session_.set_doc_root(docroot_);
+    session_.set_auth_header("Basic " + base64_encode("user0:pw"));
+    ASSERT_EQ(exec_auth_basic(session_.handle(), dirs), LSI_OK);
+    auth_cache_get_stats(&hits, &misses);
+    EXPECT_EQ(hits, 2u);
+
+    /* user1 should have been evicted (miss) */
+    uint64_t misses_before = misses;
+    session_.reset();
+    session_.set_doc_root(docroot_);
+    session_.set_auth_header("Basic " + base64_encode("user1:pw"));
+    ASSERT_EQ(exec_auth_basic(session_.handle(), dirs), LSI_OK);
+    auth_cache_get_stats(&hits, &misses);
+    EXPECT_EQ(misses, misses_before + 1);
+
+    htaccess_directives_free(dirs);
+}
+
+/* v2.6.0 review fix: guard single-threaded workers against $5$/$6$ excessive rounds=N CPU DoS */
+TEST_F(AuthBasicTest, ShaCryptExcessiveRoundsRejected)
+{
+    /* Excessive rounds=999999999 must be rejected immediately without invoking crypt_r() */
+    const char *evil_sha512 =
+        "$6$rounds=999999999$saltsaltsaltsalt$"
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    EXPECT_EQ(htpasswd_check(evil_sha512, "pw"), -1);
+
+    /* Normal $6$rounds=5000$ generated by crypt() continues to verify cleanly */
+    const char *ok_sha512 = crypt("pw", "$6$rounds=5000$testsalt12345678$");
+    ASSERT_NE(ok_sha512, nullptr);
+    EXPECT_EQ(htpasswd_check(ok_sha512, "pw"), 1);
+    EXPECT_EQ(htpasswd_check(ok_sha512, "wrong"), 0);
 }

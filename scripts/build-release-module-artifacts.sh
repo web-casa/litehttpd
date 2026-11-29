@@ -190,7 +190,7 @@ build_so() {
             eval "$PKG_CMD"
             mkdir -p /tmp/build
             cd /tmp/build
-            tar cf - -C /src --exclude=build --exclude=build-* --exclude=.git . | tar xf -
+            tar cf - -C /src --exclude=build --exclude=build-* --exclude=rust/target --exclude=firewalld/target --exclude=.git . | tar xf -
             cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_C_FLAGS="-O2 -DNDEBUG"
             cmake --build build --target litehttpd_htaccess -j"$(nproc)"
             strip build/litehttpd_htaccess.so
@@ -215,6 +215,8 @@ create_module_source_tarball() {
         --exclude=.git \
         --exclude=build \
         --exclude='build-*' \
+        --exclude=rust/target \
+        --exclude=firewalld/target \
         --exclude=node_modules \
         --exclude=docs/node_modules \
         --exclude=public-repo/litehttpd/docs/node_modules \
@@ -249,7 +251,7 @@ build_module_rpm() {
         almalinux:9 \
         bash -lc '
             set -euo pipefail
-            dnf -y install rpm-build cmake gcc gcc-c++ git-core libxcrypt-devel pcre2-devel
+            dnf -y install rpm-build cmake gcc gcc-c++ git-core cargo rust systemd-rpm-macros libxcrypt-devel pcre2-devel
             mkdir -p /root/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
             cp "/tmp/litehttpd-${VERSION}.tar.gz" /root/rpmbuild/SOURCES/
             rpmbuild -bb --define "_topdir /root/rpmbuild" /src/packaging/litehttpd.spec
@@ -272,13 +274,13 @@ select_docker
 
 if [ "$BUILD_SO" = "1" ]; then
     run_step build_so "almalinux:8" "el8-x86_64" "linux/amd64" \
-        "yum -y install cmake3 gcc gcc-c++ git libxcrypt-devel pcre2-devel && (command -v cmake >/dev/null 2>&1 || ln -sf /usr/bin/cmake3 /usr/bin/cmake)"
+        "yum -y install cmake3 gcc gcc-c++ git cargo rust libxcrypt-devel pcre2-devel && (command -v cmake >/dev/null 2>&1 || ln -sf /usr/bin/cmake3 /usr/bin/cmake)"
     run_step build_so "almalinux:9" "el9-x86_64" "linux/amd64" \
-        "dnf -y install cmake gcc gcc-c++ git-core libxcrypt-devel pcre2-devel"
+        "dnf -y install cmake gcc gcc-c++ git-core cargo rust libxcrypt-devel pcre2-devel"
     run_step build_so "almalinux:10" "el10-x86_64" "linux/amd64" \
-        "dnf -y install cmake gcc gcc-c++ git-core libxcrypt-devel pcre2-devel"
+        "dnf -y install cmake gcc gcc-c++ git-core cargo rust libxcrypt-devel pcre2-devel"
     run_step build_so "ubuntu:22.04" "ubuntu22-x86_64" "linux/amd64" \
-        "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y cmake gcc g++ git libcrypt-dev libpcre2-dev"
+        "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y cmake gcc g++ git cargo rustc libcrypt-dev libpcre2-dev"
 fi
 
 if [ "$BUILD_RPM" = "1" ]; then

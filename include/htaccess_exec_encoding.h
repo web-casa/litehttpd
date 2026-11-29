@@ -17,8 +17,7 @@ int exec_add_encoding(lsi_session_t *session, const htaccess_directive_t *dir,
 /**
  * Execute AddCharset — append charset to Content-Type for matching extension.
  */
-int exec_add_charset(lsi_session_t *session, const htaccess_directive_t *dir,
-                     const char *filename);
+int exec_add_charset(lsi_session_t *session, const htaccess_directive_t *dir, const char *filename);
 
 #ifdef __cplusplus
 }

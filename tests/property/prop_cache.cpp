@@ -30,8 +30,7 @@ extern "C" {
 /*  Generators                                                         */
 /* ------------------------------------------------------------------ */
 
-static const std::string kPathChars =
-    "abcdefghijklmnopqrstuvwxyz0123456789_-";
+static const std::string kPathChars = "abcdefghijklmnopqrstuvwxyz0123456789_-";
 
 /**
  * Generate a random file path like "/var/www/dir1/dir2/.htaccess".
@@ -39,31 +38,27 @@ static const std::string kPathChars =
  */
 static rc::Gen<std::string> genFilePath()
 {
-    return rc::gen::mapcat(
-        rc::gen::inRange(1, 5),
-        [](int depth) {
-            return rc::gen::map(
-                rc::gen::container<std::vector<std::string>>(
-                    (std::size_t)depth,
-                    rc::gen::mapcat(
-                        rc::gen::inRange(1, 9),
-                        [](int len) {
-                            return rc::gen::map(
-                                rc::gen::container<std::vector<char>>(
-                                    (std::size_t)len,
-                                    rc::gen::elementOf(kPathChars)),
-                                [](const std::vector<char> &v) {
-                                    return std::string(v.begin(), v.end());
-                                });
-                        })),
-                [](const std::vector<std::string> &dirs) {
-                    std::string path = "/var/www";
-                    for (const auto &d : dirs)
-                        path += "/" + d;
-                    path += "/.htaccess";
-                    return path;
-                });
-        });
+    return rc::gen::mapcat(rc::gen::inRange(1, 5), [](int depth) {
+        return rc::gen::map(
+            rc::gen::container<std::vector<std::string>>(
+                (std::size_t)depth,
+                rc::gen::mapcat(rc::gen::inRange(1, 9),
+                                [](int len) {
+                                    return rc::gen::map(
+                                        rc::gen::container<std::vector<char>>(
+                                            (std::size_t)len, rc::gen::elementOf(kPathChars)),
+                                        [](const std::vector<char> &v) {
+                                            return std::string(v.begin(), v.end());
+                                        });
+                                })),
+            [](const std::vector<std::string> &dirs) {
+                std::string path = "/var/www";
+                for (const auto &d : dirs)
+                    path += "/" + d;
+                path += "/.htaccess";
+                return path;
+            });
+    });
 }
 
 /**
@@ -71,9 +66,7 @@ static rc::Gen<std::string> genFilePath()
  */
 static rc::Gen<time_t> genMtime()
 {
-    return rc::gen::map(
-        rc::gen::inRange(1, 2000000000),
-        [](int v) -> time_t { return (time_t)v; });
+    return rc::gen::map(rc::gen::inRange(1, 2000000000), [](int v) -> time_t { return (time_t)v; });
 }
 
 /* ------------------------------------------------------------------ */
@@ -118,7 +111,7 @@ static htaccess_directive_t *make_directive_list(int count)
 /* ------------------------------------------------------------------ */
 
 class CachePropertyFixture : public ::testing::Test {
-public:
+  public:
     void SetUp() override
     {
         htaccess_cache_init(64);
@@ -139,9 +132,7 @@ public:
 /*  **Validates: Requirements 3.1, 3.2, 3.3**                         */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(CachePropertyFixture,
-                      CacheRoundTripReturnsSamePointer,
-                      ())
+RC_GTEST_FIXTURE_PROP(CachePropertyFixture, CacheRoundTripReturnsSamePointer, ())
 {
     auto filepath = *genFilePath();
     auto mtime = *genMtime();
@@ -180,9 +171,7 @@ RC_GTEST_FIXTURE_PROP(CachePropertyFixture,
 /*  **Validates: Requirements 3.4**                                    */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(CachePropertyFixture,
-                      CacheMtimeMismatchReturnsMiss,
-                      ())
+RC_GTEST_FIXTURE_PROP(CachePropertyFixture, CacheMtimeMismatchReturnsMiss, ())
 {
     auto filepath = *genFilePath();
     auto mtime1 = *genMtime();

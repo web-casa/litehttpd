@@ -1,19 +1,19 @@
 /**
- * htaccess_shm.h - Shared memory management for brute force protection
+ * htaccess_shm.h - Bounded isolated shared memory storage (v4)
  *
- * Provides IP tracking record storage for brute force protection.
- * This implementation uses an in-memory hash table for testability.
- * In production, the backing store would be /dev/shm/ols/.
- *
- * Uses file locks for inter-process synchronization (conceptually;
- * the in-memory implementation is single-process safe).
- *
- * Validates: Requirements 12.2, 12.3, 12.4
+ * Dual-mode implementation (OLS native ls_shmhash cross-process + in-memory
+ * fallback for unit tests) using 5 isolated tables inside a 4 MB pool:
+ *   - b: -> LHTbf4 (2048 slots) BruteForce per-IP counters
+ *   - r: -> LHTrl4 (2048 slots) RateLimit per-IP counters
+ *   - c: -> LHTbc4 (2048 slots) BotChallenge per-IP challenge/HTTP-fail/robot state
+ *   - s: -> LHTsc4 (1024 slots) docroot scope __total inflight concurrency counters
+ *   - a: -> LHTal4 (2048 slots) ALTCHA replay cache (expired-only eviction, fail-closed)
  */
 #ifndef HTACCESS_SHM_H
 #define HTACCESS_SHM_H
 
 #include <stddef.h>
+#include <stdint.h>
 #include <time.h>
 
 #ifdef __cplusplus
@@ -21,81 +21,69 @@ extern "C" {
 #endif
 
 /* Magic/version marker stamped into every record. Used to detect a shared
- * memory segment written with an incompatible record layout (e.g. a foreign
- * process or an older module version) before trusting its contents. */
-#define BF_RECORD_MAGIC 0x4C485402u  /* "LHT" + version 2 (ip widened
-                                         * for namespace prefixes) */
+ * memory segment written with an incompatible record layout before trusting
+ * its contents. */
+#define BF_RECORD_MAGIC 0x4C485404u /* "LHT" + version 4 (5 isolated tables) */
+
+#define SHM_INFLIGHT_STALE_SECS 120 /* Stale recovery window if a worker crashes */
 
 /**
- * IP tracking record for brute force protection.
+ * Shared tracking record for brute force, rate limit, challenge triggers,
+ * concurrency scopes, and ALTCHA replay entries.
  */
 typedef struct {
-    unsigned magic;          /* BF_RECORD_MAGIC — layout/version guard */
-    char    ip[50];          /* namespaced key: "b:<ip>" or "r:<ip>" */
-    int     attempt_count;   /* Failed attempt count */
-    time_t  first_attempt;   /* Time of first attempt in current window */
-    time_t  blocked_until;   /* Block expiry time (0 = not blocked) */
+    unsigned magic;         /* BF_RECORD_MAGIC — layout/version guard */
+    char ip[72];            /* namespaced key ("b:/r:/c:/s:/a:...") */
+    int attempt_count;      /* b:/r: attempts; c: challenge_fails */
+    time_t first_attempt;   /* attempt_count window start */
+    time_t blocked_until;   /* b:/c: block expiry; a: replay expiry */
+    int32_t http_fails;     /* c: HTTP 401/403/404 response trigger count */
+    time_t http_fail_start; /* c: http_fails window start */
+    int32_t inflight;       /* s: docroot scope inflight count (LHTsc4) */
+    int32_t robot_hits;     /* c: good-bot window hit count */
+    time_t robot_start;     /* c: robot_hits window start */
+    time_t last_update;     /* s: inflight stale-recovery timestamp */
 } brute_force_record_t;
 
-/**
- * Initialize the shared memory region.
- *
- * @param shm_path     Path for shared memory (e.g. "/dev/shm/ols/").
- *                     Ignored in the in-memory implementation.
- * @param max_records  Maximum number of IP records to store.
- * @return 0 on success, -1 on failure.
- */
 int shm_init(const char *shm_path, size_t max_records);
-
-/**
- * Look up an IP record.
- *
- * @param ip  Client IP address string.
- * @return Pointer to the record if found, NULL otherwise.
- *         The pointer is valid until the next shm_update_record or shm_destroy call.
- */
 brute_force_record_t *shm_get_record(const char *ip);
-
-/**
- * Create or update an IP record.
- *
- * @param ip      Client IP address string.
- * @param record  Record data to store (copied into the store).
- * @return 0 on success, -1 on failure (e.g. store full).
- */
 int shm_update_record(const char *ip, const brute_force_record_t *record);
+int shm_atomic_increment(const char *ip, time_t now, brute_force_record_t *out);
+int shm_atomic_window_increment(const char *ip, time_t now, int window_secs,
+                                brute_force_record_t *out);
+int shm_set_blocked_until(const char *ip, time_t blocked_until);
 
-/**
- * Atomically increment the attempt_count for an IP record.
- *
- * Performs the entire read-modify-write under a single lock to prevent
- * concurrent processes from losing increments (TOCTOU race).
- * If no record exists, creates one with attempt_count=1.
- *
- * @param ip   Client IP address string.
- * @param now  Current time (for new record creation).
- * @param out  If non-NULL, receives a copy of the record after increment.
- * @return 0 on success, -1 on failure.
- */
-int shm_atomic_increment(const char *ip, time_t now,
+/* Atomically read existing record or create a zeroed v4 record without incrementing. */
+int shm_get_or_create(const char *key, time_t now, brute_force_record_t *out);
+
+/* Atomically add delta (+1/-1) to docroot scope inflight counter (s: -> LHTsc4).
+ * When delta < 0 and key does not exist, returns 0 without creating a negative record.
+ * Clamps result >= 0; resets stale inflight if last_update > SHM_INFLIGHT_STALE_SECS. */
+int shm_atomic_inflight_add(const char *key, int delta, brute_force_record_t *out);
+
+/* Atomically increment HTTP 401/403/404 error trigger count on c: key (LHTbc4)
+ * without disturbing challenge_fails, blocked_until, or robot_hits. */
+int shm_atomic_http_fail_inc(const char *key, time_t now, int window_secs,
+                             brute_force_record_t *out);
+
+/* Atomically increment good-bot hit counter in a sliding window on c: key (LHTbc4).
+ * Returns 1 if within limit (allow), 0 if over limit (challenge), -1 on error. */
+int shm_atomic_robot_hit(const char *key, time_t now, int window_secs, int limit,
                          brute_force_record_t *out);
 
-/**
- * Remove all records whose window has expired.
- *
- * A record is considered expired when:
- *   now - first_attempt > some reasonable threshold (caller decides)
- * This function removes records where blocked_until < now AND
- * the record is not actively being tracked.
- *
- * @param now  Current time.
- * @return Number of records cleaned up.
- */
-int shm_cleanup_expired(time_t now);
+/* Atomically insert an ALTCHA replay entry into isolated LHTal4 (a: prefix).
+ * Returns:
+ *   0  — newly inserted (valid first-time use)
+ *   1  — duplicate unexpired entry already exists (replay rejected)
+ *  -1  — all 4 ways hold unexpired entries (fail-closed) or SHM unavailable */
+int shm_atomic_replay_insert(const char *key, time_t now, time_t expires);
 
-/**
- * Destroy the shared memory region and free all resources.
- */
+/* Atomically reset challenge failure/block/http_fail state on c: key after a
+ * successful PoW or ALTCHA solve (preserves robot_hits). */
+int shm_atomic_clear_challenge_state(const char *key);
+
+int shm_is_native(void);
+int shm_cleanup_expired(time_t now);
 void shm_destroy(void);
 
 #ifdef __cplusplus

@@ -245,15 +245,28 @@ create_ols_source_tarball() {
 create_module_source_tarball() {
     local tarball="$1"
 
-    tar czf "$tarball" \
-        --transform="flags=r;s,^\.,litehttpd-module," \
-        --exclude=.git \
-        --exclude=build \
-        --exclude='build-*' \
-        --exclude=node_modules \
-        --exclude=docs/node_modules \
-        --exclude=public-repo/litehttpd/docs/node_modules \
-        -C "$ROOT" .
+    if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        git -C "$ROOT" archive --format=tar.gz --prefix="litehttpd-module/" HEAD -o "$tarball"
+    else
+        tar czf "$tarball" \
+            --transform="flags=r;s,^\.,litehttpd-module," \
+            --exclude=.git \
+            --exclude=.env \
+            --exclude='.env.*' \
+            --exclude=.claude \
+            --exclude=build \
+            --exclude='build-*' \
+            --exclude=out \
+            --exclude=rust/target \
+            --exclude=firewalld/target \
+            --exclude=node_modules \
+            --exclude=docs/node_modules \
+            --exclude=public-repo/litehttpd/docs/node_modules \
+            -C "$ROOT" .
+    fi
+    if tar tzf "$tarball" | grep -Eq '(^|/)\.env($|\.)|\.(pem|key)$'; then
+        die "module source tarball unexpectedly contains sensitive files"
+    fi
 }
 
 build_ols_rpm() {
@@ -307,23 +320,41 @@ build_ols_rpm() {
                     echo "WARNING: glibc versionlock failed; binary may require newer glibc"
                 dnf -y --setopt=install_weak_deps=False install \
                     rpm-build gcc gcc-c++ cmake make bison autoconf automake libtool \
-                    systemd-rpm-macros which git wget clang patch perl golang binutils \
-                    libcap-devel libaio-devel expat-devel libxml2-devel zlib-devel
+                    systemd-rpm-macros which git wget clang patch perl golang cargo rust binutils \
+                    libcap-devel libaio-devel expat-devel libxml2-devel zlib-devel \
+                    libstdc++-devel libxcrypt-devel
+                extra_repos=""
+                for repo in powertools crb; do
+                    if dnf repolist all | awk "{print \$1}" | grep -qx "$repo"; then
+                        extra_repos="${extra_repos} --enablerepo=${repo}"
+                    fi
+                done
+                # shellcheck disable=SC2086
+                dnf -y --setopt=install_weak_deps=False ${extra_repos} install libstdc++-static
             else
                 yum -y --setopt=install_weak_deps=False install \
                     rpm-build gcc gcc-c++ cmake3 make bison autoconf automake libtool \
-                    systemd-rpm-macros which git wget clang patch perl binutils \
-                    libcap-devel libaio-devel expat-devel libxml2-devel zlib-devel
+                    systemd-rpm-macros which git wget clang patch perl cargo rust binutils \
+                    libcap-devel libaio-devel expat-devel libxml2-devel zlib-devel \
+                    libstdc++-devel libxcrypt-devel
+                extra_repos=""
+                for repo in powertools crb; do
+                    if yum repolist all | awk "{print \$1}" | grep -qx "$repo"; then
+                        extra_repos="${extra_repos} --enablerepo=${repo}"
+                    fi
+                done
+                # shellcheck disable=SC2086
+                yum -y --setopt=install_weak_deps=False ${extra_repos} install libstdc++-static
                 yum -y --setopt=install_weak_deps=False install golang || true
                 command -v cmake >/dev/null 2>&1 || ln -sf /usr/bin/cmake3 /usr/bin/cmake
             fi
 
+            cmake --version
             mkdir -p /root/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
             cp "/tmp/v${OLS_VERSION}.tar.gz" /root/rpmbuild/SOURCES/
             cp /src/patches/0001-lsiapi-phpconfig.patch /root/rpmbuild/SOURCES/
             cp /src/patches/0002-lsiapi-rewrite.patch /root/rpmbuild/SOURCES/
             cp /src/patches/0003-readapacheconf.patch /root/rpmbuild/SOURCES/
-            cp /src/patches/0004-autoindex-403.patch /root/rpmbuild/SOURCES/
             cp /src/tools/apacheconf_parser.c /root/rpmbuild/SOURCES/
             cp /src/tools/apacheconf_parser.h /root/rpmbuild/SOURCES/
             cp /src/tools/ols_config_writer.c /root/rpmbuild/SOURCES/
@@ -349,13 +380,22 @@ build_ols_rpm() {
             [ -x "$BIN" ] || { echo "FATAL: openlitespeed binary missing"; exit 1; }
             [ -x "$ADMINPHP" ] || { echo "FATAL: admin_php missing"; exit 1; }
             [ -x "$LSPHP5" ] || { echo "FATAL: lsphp5 missing"; exit 1; }
-            P1=$(strings "$BIN" | grep -c "set_php_config_value")
+            [ -s "$LSWS/modules/mod_security.so" ] || { echo "FATAL: mod_security.so missing"; exit 1; }
+            P1=$(strings "$BIN" | grep -c "litehttpd_get_abi_info")
             P2=$(strings "$BIN" | grep -c "parse_rewrite_rules")
             P3=$(strings "$BIN" | grep -c "readApacheConf")
-            P4=$(strings "$BIN" | grep -c "indexes_disabled")
-            echo "Patch verification: P1=$P1 P2=$P2 P3=$P3 P4=$P4"
-            [ "$P1" -ge 1 ] && [ "$P2" -ge 1 ] && [ "$P3" -ge 1 ] && [ "$P4" -ge 1 ] || \
+            ZSTD_CFG=$(strings "$BIN" | grep -c "zstdCompressLevel")
+            echo "Patch verification: P1=$P1 P2=$P2 P3=$P3 ZSTD_CFG=$ZSTD_CFG"
+            [ "$P1" -ge 1 ] && [ "$P2" -ge 1 ] && [ "$P3" -ge 1 ] || \
                 { echo "FATAL: patches missing from RPM binary"; exit 1; }
+            [ "$ZSTD_CFG" -ge 1 ] || \
+                { echo "FATAL: static zstd support (zstdCompressLevel) missing from RPM binary"; exit 1; }
+            NEEDED_OUT="$(readelf -d "$BIN")"
+            if printf "%s\n" "$NEEDED_OUT" | grep -F "(NEEDED)" | grep -iq "libzstd"; then
+                echo "FATAL: openlitespeed dynamically links libzstd instead of static libzstd.a"
+                printf "%s\n" "$NEEDED_OUT" | grep -F "(NEEDED)"
+                exit 1
+            fi
             "$ADMINPHP" -v 2>&1 | grep -q "PHP 7.4.33 (litespeed)" || \
                 { echo "FATAL: admin_php is not the locally built litespeed PHP"; exit 1; }
             "$LSPHP5" -v >/dev/null 2>&1 || \

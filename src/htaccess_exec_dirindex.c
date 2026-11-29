@@ -2,8 +2,7 @@
 #include <string.h>
 #include <stdlib.h>
 
-int exec_directory_index(lsi_session_t *session,
-                         const htaccess_directive_t *dir,
+int exec_directory_index(lsi_session_t *session, const htaccess_directive_t *dir,
                          const char *target_dir)
 {
     if (!session || !dir || !dir->value || !target_dir)
@@ -52,7 +51,7 @@ int exec_directory_index(lsi_session_t *session,
                     redirect_uri[uri_len] = '/';
                 memcpy(redirect_uri + uri_len + uri_need_slash, tok, tok_len + 1);
                 lsi_session_set_uri_internal(session, redirect_uri,
-                    (int)(uri_len + uri_need_slash + tok_len));
+                                             (int)(uri_len + uri_need_slash + tok_len));
                 free(redirect_uri);
             } else {
                 free(path);

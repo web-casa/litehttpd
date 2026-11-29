@@ -1,136 +1,157 @@
 ---
-title: Bot Challenge
-description: Self-hosted JS proof-of-work gate for bots and scrapers
+title: Bot Challenge & ALTCHA
+description: Native 5-dimension defense engine with built-in JS PoW and pure-std Rust ALTCHA v1 provider
 ---
 
-`BotChallenge` is a fully self-hosted alternative to Cloudflare Turnstile
-or OLS Enterprise's "managed challenge": clients without a valid
-credential cookie get an inline HTML+JS challenge, solve a small
-proof-of-work in the browser, and receive a signed cookie. No external
-service, no JavaScript framework, works with JavaScript enabled — which
-is exactly what most scrapers, credential-stuffers, and AI crawlers
-don't have.
+`BotChallenge` is LiteHTTPD's fully self-hosted, zero-CDN defense engine against
+bots, scrapers, credential-stuffers, and Layer-7 floods. Instead of a black-box
+sensitivity slider, v2.6.0 introduces an explicit **5-dimension orthogonal
+trigger model**, **kernel firewall escalation** (`litehttpd-firewalld`), and a
+**pure-`std` Rust ALTCHA v1** SHA-256 Proof-of-Work provider statically linked
+into `litehttpd_htaccess.so`.
 
 ## Directives
 
-| Directive | Syntax |
-|-----------|--------|
-| `BotChallenge` | `On \| Off` |
-| `BotChallengeTTL` | `seconds` (default `3600`, minimum `60`) |
-| `BotChallengeDifficulty` | `bits` (default `16`, range `8`–`24`) |
-| `BotChallengeExempt` | `"regex"` matched against the User-Agent |
-| `BotChallengeTrustedProxy` | `"cidr-list"` — honour X-Forwarded-For |
-| `BotChallengePage` | `template.html` — custom challenge page |
-| `BotChallengeIf` | `"ap_expr"` — condition the gate per request |
+### Core & Trigger Mode
+| Directive | Syntax | Default |
+|-----------|--------|---------|
+| `BotChallenge` | `On \| Off` | `Off` |
+| `BotChallengeMode` | `always \| on-demand` | `always` (preserves v2.5.0 behavior) |
+| `BotChallengeTTL` | `seconds` (`>= 60`) | `3600` |
+| `BotChallengeDifficulty` | `bits` (`8`–`24`) | `16` |
+| `BotChallengeExempt` | `"regex"` (User-Agent) | none |
+| `BotChallengeTrustedProxy` | `"cidr-list"` (honour rightmost XFF) | none |
+| `BotChallengePage` | `template.html` (builtin custom template) | built-in |
+| `BotChallengeIf` | `"ap_expr"` (scope gate per request) | always true |
 
-## Example
+### v2.6.0 5-Dimension Triggers, Escalation & Observability
+| Directive | Syntax | Default |
+|-----------|--------|---------|
+| `BotChallengeConnLimit` | `N` (`0` = off, docroot inflight limit) | `0` |
+| `BotChallengeFailLimit` | `N` (`0` = off, opt-in HTTP `401/403/404` counter) | `0` |
+| `BotChallengeFailWindow` | `seconds` (`10`–`3600`) | `300` |
+| `BotChallengeMaxTries` | `N` (`1`–`50`) | `5` |
+| `BotChallengeBlockTTL` | `seconds` (`10`–`86400`) | `600` |
+| `BotChallengeAction` | `challenge \| deny` | `challenge` |
+| `BotChallengeEscalate` | `none \| firewall` | `none` |
+| `BotChallengeRobotList` | `"regex"` (good-bot UA allowlist) | none |
+| `BotChallengeRobotHits` | `N` (hits per 10s per IP) | `30` |
+| `BotChallengeVerifyCaptcha` | `On \| Off` (`RewriteRule [E=verifycaptcha]`) | `On` |
+| `BotChallengePreset` | `wp-login \| ai-bots` | none |
+| `BotChallengeDebugHeader` | `On \| Off` (emits `X-LiteHTTPD-Challenge`) | `Off` |
 
+### v2.6.0 ALTCHA v1 Provider (Pure-`std` Rust `litehttpd-core`)
+| Directive | Syntax | Default |
+|-----------|--------|---------|
+| `BotChallengeProvider` | `builtin \| altcha` | `builtin` |
+| `AltchaMaxNumber` | `1000`–`10000000` (SHA-256 search bound) | `100000` |
+| `AltchaTTL` | `seconds` (`30`–`600`) | `120` |
+| `AltchaInvisible` | `On \| Off` (auto-solve on load vs checkbox) | `On` |
+| `AltchaIf` | `"ap_expr"` (optional per-request selector) | always true |
+
+## Quick Examples
+
+### On-Demand Defense with All 5 Triggers + Firewall Escalation
 ```apache
 BotChallenge On
-BotChallengeDifficulty 20
+BotChallengeMode on-demand
+BotChallengeProvider altcha
+BotChallengePreset wp-login
+
+# 1. RateLimit -> challenge (or action=ban for direct 429 + firewalld)
+RateLimit 60/60s burst=20 action=challenge
+
+# 2. Opt-in 401/403/404 scanner burst trigger (zero SHM writes on 200 OK)
+BotChallengeFailLimit 15
+BotChallengeFailWindow 300
+
+# 3. Per-docroot inflight concurrency protection
+BotChallengeConnLimit 80
+
+# 4. BruteForce escalation into challenge -> 403+drop+firewall
+BruteForceProtection On
+BruteForceAllowedAttempts 5
+BruteForceWindow 300
+BruteForceAction challenge-drop
+
+# 5. Targeted RewriteRule trigger (works on stock & patched OLS)
+RewriteEngine On
+RewriteRule ^xmlrpc\.php$ - [E=verifycaptcha:deny]
+
+# Escalate repeat challenge failures to kernel nftables/iptables
+BotChallengeMaxTries 5
+BotChallengeBlockTTL 600
+BotChallengeEscalate firewall
+BotChallengeDebugHeader On
+```
+
+### Always-On Mode (v2.5.0 Compatible)
+```apache
+BotChallenge On
+BotChallengeDifficulty 18
 BotChallengeExempt "(?i)(googlebot|bingbot)"
 ```
 
-- Difficulty 16 costs a browser a few milliseconds; 20 raises the
-  per-request cost of solving to roughly 30× more hash attempts — a
-  cheap dial against aggressive scrapers.
-- Exempt verified crawler UAs you want crawling unimpeded. (For
-  stricter verification, combine with a `RewriteCond %{HTTP_USER_AGENT}`
-  + reverse-DNS style rules of your own.)
+## How the 5 Dimensions Work
 
-## How it works
+When `BotChallengeMode on-demand` is set, normal traffic passes straight through
+with zero challenge overhead. A challenge (or deny) is triggered only when one of
+the 5 orthogonal signals fires:
 
-1. A request arrives with no valid `lhttpd_bot` cookie (and the UA is
-   not exempt): the module serves an inline challenge page — HTTP 200,
-   `Cache-Control: no-store` — containing a daily salt and the
-   difficulty.
-2. The page's JavaScript loops FNV-1a (the same 32-bit hash the C
-   verifier uses) over `salt:nonce` until the top *difficulty* bits are
-   zero, then navigates to `<uri>?__lhc=<nonce>`.
-3. That request reaches the gate: the nonce is verified in one pass,
-   an HMAC-SHA256 credential cookie is issued, and the server answers
-   with a **302 to the clean URL** (the `__lhc` parameter dropped, any
-   other parameters kept). The browser re-requests with the fresh
-   cookie and lands on a canonical, cacheable address — the
-   credential-free `?__lhc=...` request never yields a cacheable 200.
-4. Subsequent requests verify expiry + MAC (constant-time). The
-   credential is bound to the client's IP class (IPv4 `/24`, IPv6
-   first 4 groups), so a stolen cookie does not travel well.
+1. **Rate limit (`RateLimit ... action=challenge|ban`)**: Soft overflow triggers a
+   challenge instead of immediate 403; `action=ban` returns HTTP `429` and pushes
+   a timed ban tagged `rate-limit` to `litehttpd-firewalld`.
+2. **Opt-in HTTP error scanner burst (`BotChallengeFailLimit`)**: Default `0`
+   (disabled, zero SHM writes on `200 OK`). When non-zero, counts non-self-denied
+   `401`/`403`/`404` responses per IP/docroot in `BotChallengeFailWindow`.
+3. **Inflight concurrency (`BotChallengeConnLimit`)**: Tracks active concurrent
+   requests per docroot in SHM v4 with 120s stale-counter recovery and guaranteed
+   release on `LSI_HKPT_HTTP_END`.
+4. **Brute-force escalation (`BruteForceAction challenge|challenge-drop`)**:
+   Instead of immediately locking out shared-NAT users, demands a PoW challenge
+   first; exceeding `BotChallengeMaxTries` escalates to 403 (+ connection close
+   and `firewalld` ban under `challenge-drop` / `BotChallengeEscalate firewall`).
+5. **Explicit rules & presets (`[E=verifycaptcha]`, `[E=verifycaptcha:deny]`,
+   `BotChallengePreset`, `BotChallengeIf`)**:
+   - `[E=verifycaptcha]` challenges the client (fail-closed `403` if `BotChallenge` is off).
+   - `[E=verifycaptcha:deny]` challenges the client and enforces `403` deny once `BotChallengeMaxTries` is exceeded (for immediate `403` without a challenge, set `BotChallengeAction deny`).
+   - `BotChallengePreset wp-login` targets `wp-login.php` / `xmlrpc.php`;
+     `ai-bots` targets known AI scraper User-Agents (`GPTBot`, `ClaudeBot`, `CCBot`, etc.).
 
-## Operations
+## ALTCHA v1 Provider (`BotChallengeProvider altcha`)
 
-- **Shared secret**: `/var/run/litehttpd/botchallenge.secret` (0600,
-  created automatically on first use, shared by all workers so cookies
-  verify across workers). Override the path with the
-  `LITEHTTPD_BOT_SECRET` environment variable.
-- The RPM and tarball installs provision `/run/litehttpd` writable by
-  the OLS worker user (tmpfiles.d covers reboots). If the secret can be
-  neither read nor created, the gate keeps working with a weaker key
-  and logs one warning — fix the directory permissions.
-- Rotating the secret invalidates all cookies; visitors simply solve
-  one more challenge.
-- Tuning: `TTL` trades convenience against replay windows;
-  `Difficulty` raises the per-request cost for everyone including you.
+- **Pure-`std` Rust engine**: Built into `litehttpd_htaccess.so` via static
+  `liblitehttpd_core.a` (zero external crates, zero extra `DT_NEEDED`, zero CDN).
+- **HTTPS-only with graceful fallback**: WebCrypto `crypto.subtle.digest('SHA-256')`
+  requires a secure context. Over HTTPS, LiteHTTPD serves an inline ALTCHA v1
+  page (with Web Worker + `setTimeout` fallback) talking to same-path query
+  endpoints `?__lha=challenge` (`GET`) and `?__lha=verify` (`POST`, 8 KB max).
+  Over plain HTTP, LiteHTTPD automatically falls back to the `builtin` FNV-1a
+  provider so visitors are never stranded.
+- **Anti-replay & cookie interoperability**: Verified ALTCHA challenges are
+  recorded in a dedicated SHM v4 replay table (`LHTal4`, expired-only eviction,
+  fail-closed if all 4 ways are live). On success, ALTCHA mints the **same**
+  HMAC-SHA256 `lhttpd_bot` cookie with the directory's effective `difficulty`,
+  preventing downgrade when a stricter subdirectory requires higher difficulty.
 
-## Behind a reverse proxy / CDN
+## Operations & Observability
 
-By default the credential binds to the DIRECT peer — behind Cloudflare
-or an Nginx proxy that means every visitor shares the proxy's IP class,
-which defeats the binding. `BotChallengeTrustedProxy` fixes that:
-
-```apache
-BotChallenge On
-BotChallengeTrustedProxy "10.0.0.0/8 192.168.0.0/16"
-```
-
-When (and only when) the direct peer is inside the listed CIDRs, the
-credential binds to the **rightmost** `X-Forwarded-For` token — the
-address your proxy appended. Leftmost (client-supplied) entries are
-spoofable and are never used; an unlisted peer's XFF is ignored
-entirely. IPv4 CIDRs.
-
-## Conditional gating
-
-`BotChallengeIf` takes an `ap_expr` expression evaluated per request;
-the gate only applies when it holds. Combined with the GeoIP pathway
-this scopes the challenge by country:
-
-```apache
-BotChallenge On
-# challenge everything except US/GB traffic
-BotChallengeIf "%{ENV:GEOIP_COUNTRY_CODE} !~ /^(US|GB)$/"
-```
-
-Any expression works — URL, headers, environment. An unparsable
-expression fails **open** (gate off) with one warning per occurrence in
-the error log: a broken config never locks humans out.
-
-## Custom challenge page
-
-`BotChallengePage` serves your own template instead of the built-in
-page — brand it, add CSS, localize it:
-
-```apache
-BotChallengePage challenge.html
-```
-
-The path is relative to the `.htaccess` directory (absolute paths must
-resolve inside it; symlinks are not followed — same confinement as
-`AuthUserFile`). The template may use `%{SALT}`, `%{DIFF}` and
-`%{URI}`; the URI is JS-escaped before substitution. Your template
-must run the same FNV-1a loop and navigate to `%{URI}?__lhc=<nonce>` —
-copy the `<script>` block from the built-in page as a starting point.
-A missing or invalid template falls back to the built-in page.
-
-## Rotating the secret
-
-`tools/rotate-botsecret.sh` (shipped in the tarball / repo) atomically
-replaces the secret and gracefully restarts OLS so workers reload it.
-All outstanding cookies are invalidated; visitors simply solve one more
-challenge.
-
-## Interaction with caching
-
-Challenge pages are sent with `Cache-Control: no-store` and are never
-produced for exempt UAs, so a reverse proxy or LSCache in front never
-caches a challenge for a real user.
+- **Shared secret**: `/run/litehttpd/botchallenge.secret` (mode `0640`,
+  `root:<worker_group>` inside `0750 /run/litehttpd`). Override with
+  `LITEHTTPD_BOT_SECRET`; rotate with `tools/rotate-botsecret.sh`.
+- **Debug header**: `BotChallengeDebugHeader On` adds
+  `X-LiteHTTPD-Challenge: <reason>` (e.g. `pass-cookie`, `rate-limit`,
+  `fail-limit`, `conn-limit`, `brute-force`, `verifycaptcha`, `altcha-solved`,
+  `blocked-max-tries`) for transparent troubleshooting.
+- **Firewall status CLI**: Inspect active kernel bans and per-source counters
+  (`brute-force`, `rate-limit`, `bot-challenge`, `manual`):
+  ```bash
+  litehttpd-firewalld status
+  litehttpd-firewalld status --json
+  ```
+- **Migration auditor CLI**: Check `.htaccess` compatibility (including
+  flagging legacy `BotChallengeSensitivity` or `[E=verifycaptcha: deny]` spacing):
+  ```bash
+  litehttpd-audit /var/www/html
+  litehttpd-audit --json --strict /var/www/html/.htaccess
+  ```

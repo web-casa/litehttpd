@@ -2,6 +2,204 @@
 
 All notable changes to litehttpd will be documented in this file.
 
+## [2.6.1] - 2026-11-29
+
+Maintenance and reliability release fixing 2-worker `SO_REUSEPORT` dynamic ESI
+loopback timeouts, adding the repository-level `AGENTS.md` engineering
+constitution, and synchronizing the public open-source mirror.
+
+### Fixed
+- **Dynamic ESI loopback reliability on 2-worker OLS hosts (`src/htaccess_esi_fetch.c`)**:
+  Replaced the sequential 2-attempt loopback timeout (which had a 25% per-fragment
+  `SO_REUSEPORT` self-landing failure rate on 2-worker hosts) with staggered
+  hedged connections (up to 12 concurrent attempts spaced 120ms apart within the
+  existing deadline) and `SO_LINGER(1, 0)` TCP RST cleanup of losing 0-byte
+  sockets, while preserving single-connection fast paths (~2ms), slow-TTFB PHP
+  survival, and zero-amplification `FETCH_FATAL` aborts.
+- **Rust CLI version single source of truth**: `litehttpd-firewalld` and
+  `litehttpd-audit` now read `env!("CARGO_PKG_VERSION")` directly from
+  `Cargo.toml`.
+
+### Added
+- **`AGENTS.md` engineering & architecture constitution**: Codifies the
+  mandatory Rust vs. OLS-native C/C++ language selection gate, pure-`std`
+  offline Rust 1.75 MSRV / `Cargo.lock` v3 / Rust 1.100+ Clippy / EL8 GLIBC
+  2.28 contract, C11 security rules, and dual-repository sync boundaries.
+- **Public mirror sync updates**: Updated `public-repo/sync.sh` and
+  `scripts/check-public-release-sync.sh` to mirror `rust/`, `firewalld/`,
+  `packaging/`, `scripts/`, `.github/`, `README*.md`, and `AGENTS.md` cleanly
+  while stripping `target/` and private-only files.
+
+## [2.6.0] - 2026-11-29
+
+Native 5-dimension bot defense, dual-track pure-`std` Rust architecture
+(`litehttpd-core` ALTCHA v1 + `litehttpd-firewalld` observability +
+`litehttpd-audit` migration CLI), `AuthType Basic` hardening, and OLS 1.9.5
+Zstd/ModSecurity operational completeness.
+
+### Added — Native 5D Bot Defense Engine (98 → 116 directives)
+- **18 new directives** (append-only in `include/htaccess_directive.h`, total
+  **116**): `BotChallengeMode` (`always|on-demand`, default `always`),
+  `BotChallengeConnLimit`, `BotChallengeMaxTries`, `BotChallengeBlockTTL`,
+  `BotChallengeFailLimit` (default `0`=off, opt-in HTTP `401/403/404`
+  observer with zero SHM writes on `200 OK`), `BotChallengeFailWindow`,
+  `BotChallengeRobotList`, `BotChallengeRobotHits`,
+  `BotChallengeVerifyCaptcha`, `BotChallengeAction` (`challenge|deny`),
+  `BotChallengeEscalate` (`none|firewall`), `BotChallengePreset`
+  (`wp-login|ai-bots`), `BotChallengeDebugHeader` (`X-LiteHTTPD-Challenge`),
+  `BotChallengeProvider` (`builtin|altcha`), `AltchaMaxNumber`, `AltchaTTL`,
+  `AltchaInvisible`, and `AltchaIf`.
+- **Cross-subsystem defense escalation**:
+  - `RateLimit` gains `action=challenge` (triggers BotChallenge) and
+    `action=ban` (HTTP `429` + `litehttpd-firewalld` timed ban tagged
+    `rate-limit`).
+  - `BruteForceAction` gains `challenge` and `challenge-drop` (challenge first,
+    escalate on `BotChallengeMaxTries` to 403 + drop + `firewalld`).
+  - Stock/Thin `htaccess_rewrite_native.c` now parses colon-less `[E=VAR]`
+    (e.g. `[E=verifycaptcha]` and `[E=verifycaptcha:deny]`) cleanly.
+- **SHM v4 (`BF_RECORD_MAGIC = 0x4C485404`, 4 MB pool)** with 5 isolated
+  tables (`LHTbf4`, `LHTrl4`, `LHTbc4`, `LHTsc4` for docroot inflight counters
+  with 120s stale recovery, and `LHTal4` for expired-only fail-closed ALTCHA
+  replay protection) plus `LSI_HKPT_HTTP_END` guaranteed inflight release.
+
+### Added — Dual-Track Pure-`std` Rust Components (Zero External Crates)
+- **`rust/litehttpd-core` (staticlib → `litehttpd_htaccess.so`)**: Pure-`std`
+  Rust ALTCHA v1 SHA-256 PoW engine (SHA-256, HMAC-SHA256, strict Base64,
+  strict flat JSON parser, same-path `?__lha=challenge|verify` endpoints,
+  zero-CDN Web Worker / `setTimeout` HTML page, HTTPS-only with automatic
+  `builtin` fallback on plain HTTP, unified `lhttpd_bot` cookie with
+  difficulty non-downgrade, and zero extra `DT_NEEDED`).
+- **`litehttpd-firewalld` source tags & status CLI**: Backward-compatible UDS
+  protocol `b,<ip>[,ttl[,source]]` (`brute-force`/`rate-limit`/`bot-challenge`/
+  `manual`), `sj` single-line JSON status query, and
+  `litehttpd-firewalld status [--json] [--sock PATH]`.
+- **`litehttpd-audit` CLI (`rust/litehttpd-audit`)**: Read-only `.htaccess`
+  compatibility auditor (`litehttpd-audit [--json] [--strict] <file-or-dir>`)
+  flagging supported, partial/caveat, and unsupported directives with
+  actionable OLS/LiteHTTPD rewrite suggestions.
+
+### Security — `AuthType Basic` Hardening
+- **bcrypt cost cap**: Rejects bcrypt hashes (`$2a$`/`$2b$`/`$2x$`/`$2y$`)
+  above `max_bcrypt_cost` (default `12`, configurable via
+  `LITEHTTPD_MAX_BCRYPT_COST` clamped to `4..16`) before `crypt_r()` to prevent
+  single-threaded worker CPU DoS.
+- **Bounded per-worker positive verification cache**: 256-slot 60s LRU cache
+  keyed by per-worker CSPRNG `HMAC-SHA256(st_dev|st_ino|st_mtim|st_size|cost|user|pass)`
+  (fork-safe re-keying, zero plaintext password storage, automatic invalidation
+  on `.htpasswd` change, failures never cached).
+
+### Changed — Docs, Zstd Defaults & RPM Packaging
+- **Fresh-install static Zstd `.lzs` defaults**: RPM `%post` idempotently sets
+  `enableZstdCompress 1`, `zstdCompressLevel 3`, `zstdAutoUpdateStatic 1`, and
+  `zstdStaticCompressLevel 3` (upstream OLS defaults `zstdAutoUpdateStatic` to `0`).
+- **Docs (EN + ZH)**: Added ModSecurity 3.0.17 JSON/XML &
+  `ctl:ruleRemoveTargetById/ByTag` guide, fixed Brotli keys
+  (`enableBrCompress` / `brStaticCompressLevel`) and added Zstd `.lzs` guide,
+  fixed legacy `uds://tmp/lshttpd/*.sock` extapp paths to
+  `uds://usr/local/lsws/extapp-sock/*.sock`, documented v2.6.0 BotChallenge +
+  ALTCHA, and added deferred P2 design memo (`docs/specs/anubis-backend.md`).
+- **Bundled Rust binaries in main RPMs**: `litehttpd` and
+  `openlitespeed-litehttpd` bundle `litehttpd-firewalld` (+ systemd unit, not
+  auto-enabled) and `litehttpd-audit` directly into `/usr/local/lsws/bin/` with
+  `/usr/bin/` symlinks.
+
+## [2.5.0] - 2026-11-28
+
+Major security, concurrency, and upstream platform release: rebased onto
+OpenLiteSpeed 1.9.5 with pinned static `zstd 1.5.7` and `libmodsecurity 3.0.17`,
+plus comprehensive Phases 0–5 security/concurrency hardening.
+
+### Changed — platform & packaging
+- **Patched OLS base 1.9.4 → 1.9.5** (patches `0001`–`0003` regenerated with
+  0 fuzz / 0 offset against upstream `v1.9.5`; legacy `0004-autoindex-403.patch`
+  removed and replaced by module-side `Options -Indexes` enforcement on both
+  stock and custom OLS):
+  - Upstream OLS 1.9.5: `openat2`/`restrained` docroot symlink confinement,
+    native autoindex, cached HTTP Basic auth, `Accept-Encoding: zstd`,
+    `modsecurity` tri-state (`off` / `on` / `always`), and real error return
+    codes from `lsi_session_set_resp_header`.
+- **Static `libzstd 1.5.7`** built from pinned SHA256 source inside
+  `third-party` and explicitly enabled via `-DWITH_ZSTD=ON` with absolute
+  `ZSTD_INCLUDE_DIR` / `ZSTD_LIBRARY` pins and `readelf -d` zero-`DT_NEEDED`
+  verification (no runtime `libzstd.so` dependency).
+- **`libmodsecurity` upgraded `3.0.15 → 3.0.17`** using the canonical
+  `owasp-modsecurity/ModSecurity` repository and pinned recursive submodule
+  manifest.
+- **Release metadata check tightened**: `scripts/check-release-metadata.sh` now
+  asserts `packaging/litehttpd.spec` version equals `litehttpd_version`.
+
+### Security & Concurrency Hardening
+- **Per-request `LSI_DATA_HTTP` state & bounded SHM**: migrated request caches
+  and header shadow state from static globals to per-session `LSI_DATA_HTTP`,
+  replaced unbounded SHM growth with fixed 4-way set-associative slot rings,
+  and migrated `litehttpd-firewalld` to `/run/litehttpd-firewalld/firewall.sock`
+  (`0750 root:<worker_group>`, `0660` socket, zero external Rust crate deps).
+- **Versioned ABI handshake (`litehttpd_get_abi_info`)**: validates magic,
+  version, `api_struct_size`, and per-feature bitmap before reading custom
+  `lsi_api_t` extension pointers; patch `0001` isolates per-request `PHPConfig`
+  on `HttpReq::m_pReqPHPConfig` instead of mutating shared `HttpContext`.
+- **FIFO non-blocking open hardening**: `.htaccess` (`read_and_cache`) and
+  `AuthUserFile` (`open_confined_htpasswd`) now open with `O_NONBLOCK`, verify
+  `S_ISREG` via `fstat`, and clear `O_NONBLOCK` with error checks so local FIFO
+  files (including post-`lstat`/`realpath` swaps) cannot hang OLS workers.
+- **Unified `.htaccess` mode validation** across both pre-cache `lstat()` and
+  post-open `fstat()` so permission transitions (e.g., `0644 → 0666`) fail
+  closed immediately without serving stale cache entries.
+- **Server-side scoped `RateLimit` / `BruteForce` bucketing (SHM v3)**: removed
+  untrusted client `Host:` header bucketing to prevent random-`Host` bypass and
+  SHM flooding; widened SHM keys to `ip[72]` with 64-bit FNV-1a hashes (zero
+  IPv6 truncation), bumped `BF_RECORD_MAGIC` (`v3`) and SHM hash table names
+  (`LHTbf3` / `LHTrl3`), and isolated identical `RateLimit` rules across
+  subdirectories via declaring `.htaccess` `source_hash`.
+- **`lsi_session_redirect` error propagation**: checks `set_resp_header`
+  return code for `Location` before committing redirect responses on OLS 1.9.5+.
+- **Parser, expression, Auth, ACL, ESI & Rewrite hardening**: nested container
+  stack bounds, strict CIDR prefix parsing + `::ffff:` unwrapping, `$apr1$` /
+  `{SHA}` password verification, `<Files>` full path-segment matching, PCRE2
+  `match_limit`, and `RewriteMap` disabled in `.htaccess` module execution.
+
+### Breaking Changes & Migration Guide (from v2.4.0)
+1. **`.htaccess` permission policy & trust model**:
+   - World-writable (`S_IWOTH`, e.g., `0666`), symlinked, FIFO, unreadable, or
+     oversized `.htaccess` files now **fail closed with HTTP 500** instead of
+     silently skipping rules.
+   - Group-writable (`S_IWGRP`, e.g., `0664`) files remain **allowed with a
+     `WARN` log** by default for RHEL/Ubuntu `umask 002` / UPG and hosting panel
+     compatibility. **Security boundary**: allowing `S_IWGRP` assumes the file's
+     group is NOT the OLS worker group (`nobody`/`nogroup`/`lsadm`) or a shared
+     multi-tenant group. High-security deployments can enforce fail-closed on
+     group-writable files by setting `LITEHTTPD_STRICT_GROUP_WRITE=1`.
+2. **`Options` non-incremental (absolute) syntax**:
+   - Absolute forms such as `Options FollowSymLinks` or `Options None` now
+     explicitly clear unlisted option bits (matching Apache semantics), e.g.,
+     disabling `Indexes`. To add an option without clearing others, use
+     incremental syntax (`Options +FollowSymLinks`).
+3. **`<IfModule>` allowlist evaluation**:
+   - `<IfModule mod_foo.c>` now evaluates against the supported module allowlist
+     instead of unconditionally expanding unknown module blocks.
+4. **Stricter Auth / ACL fail-closed semantics**:
+   - Orphan `Require not ip`, `Require valid-user` without `AuthType`, and
+     `Deny from all` + `Satisfy Any` without authentication fail closed;
+     `<Files>` matches any URI path segment; Apache `$apr1$` and `{SHA}`
+     htpasswd hashes are now verified rather than skipped.
+5. **`RateLimit` / `BruteForce` bucketing & SHM v3 upgrade**:
+   - `RateLimit` without `burst=` enforces the exact `N` limit (`N+1` triggers
+     action, removing the old implicit 2× burst).
+   - Buckets are now keyed by server-side `doc_root` (plus declaring `.htaccess`
+     file for `RateLimit`) instead of client `Host:`. Two separate vhosts that
+     intentionally share the exact same `doc_root` will share their `doc_root`
+     bucket. Upgrading from v2.4.0 switches to clean SHM v3 tables (`LHTbf3` /
+     `LHTrl3`), so active counters reset cleanly on restart.
+6. **`litehttpd-firewalld` runtime socket path**:
+   - Moved from `/tmp/litehttpd-firewalld.sock` to
+     `/run/litehttpd-firewalld/firewall.sock` (`0750 root:<worker_group>`).
+     Restart/upgrade the `litehttpd-firewalld` systemd service alongside
+     `openlitespeed` / `litehttpd`.
+7. **OLS 1.9.5 `modsecurity always`**:
+   - Per-directory `.htaccess` `SecRuleEngine Off` requires OLS `modsecurity on`;
+     OLS 1.9.5's new `modsecurity always` intentionally ignores per-request
+     `modsecurity=off` bypasses.
+
 ## [2.4.0] - 2026-11-01
 
 Rebased onto OpenLiteSpeed 1.9.4 — carrying its security fixes — plus

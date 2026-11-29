@@ -40,8 +40,7 @@ static htaccess_directive_t *make_expires_active(int active)
     return d;
 }
 
-static htaccess_directive_t *make_expires_by_type(const std::string &mime,
-                                                   long duration_sec)
+static htaccess_directive_t *make_expires_by_type(const std::string &mime, long duration_sec)
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_EXPIRES_BY_TYPE;
@@ -67,12 +66,9 @@ static void free_directives(htaccess_directive_t *head)
 /** Generate a simple MIME type string like "text/html", "image/png", etc. */
 static rc::Gen<std::string> genMimeType()
 {
-    return rc::gen::element<std::string>(
-        "text/html", "text/css", "text/javascript",
-        "image/png", "image/jpeg", "image/gif",
-        "application/json", "application/xml",
-        "application/pdf", "font/woff2"
-    );
+    return rc::gen::element<std::string>("text/html", "text/css", "text/javascript", "image/png",
+                                         "image/jpeg", "image/gif", "application/json",
+                                         "application/xml", "application/pdf", "font/woff2");
 }
 
 /* ------------------------------------------------------------------ */
@@ -80,14 +76,14 @@ static rc::Gen<std::string> genMimeType()
 /* ------------------------------------------------------------------ */
 
 class ExpiresExecPropertyFixture : public ::testing::Test {
-public:
+  public:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
 
-protected:
+  protected:
     MockSession session_;
 };
 
@@ -101,9 +97,7 @@ protected:
 /*  **Validates: Requirement 10.3**                                    */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(ExpiresExecPropertyFixture,
-                      ExpiresByTypeSetsCorrectHeaders,
-                      ())
+RC_GTEST_FIXTURE_PROP(ExpiresExecPropertyFixture, ExpiresByTypeSetsCorrectHeaders, ())
 {
     auto mime = *genMimeType();
     auto expiresResult = *gen::expiresDuration();
@@ -135,9 +129,7 @@ RC_GTEST_FIXTURE_PROP(ExpiresExecPropertyFixture,
 /*  Additional property: ExpiresActive Off suppresses headers          */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(ExpiresExecPropertyFixture,
-                      ExpiresActiveOffSuppressesHeaders,
-                      ())
+RC_GTEST_FIXTURE_PROP(ExpiresExecPropertyFixture, ExpiresActiveOffSuppressesHeaders, ())
 {
     auto mime = *genMimeType();
     auto expiresResult = *gen::expiresDuration();
@@ -162,9 +154,7 @@ RC_GTEST_FIXTURE_PROP(ExpiresExecPropertyFixture,
 /*  Additional property: Non-matching MIME type sets no headers        */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(ExpiresExecPropertyFixture,
-                      NonMatchingMimeTypeSetsNoHeaders,
-                      ())
+RC_GTEST_FIXTURE_PROP(ExpiresExecPropertyFixture, NonMatchingMimeTypeSetsNoHeaders, ())
 {
     auto expiresResult = *gen::expiresDuration();
     long duration_sec = expiresResult.second;

@@ -90,15 +90,13 @@ TEST(ExpiresParse, Combined_MonthAndDays)
 TEST(ExpiresParse, Combined_YearMonthDay)
 {
     /* 1 year (31536000) + 6 months (15552000) + 15 days (1296000) = 48384000 */
-    EXPECT_EQ(parse_expires_duration("access plus 1 year 6 months 15 days"),
-              48384000L);
+    EXPECT_EQ(parse_expires_duration("access plus 1 year 6 months 15 days"), 48384000L);
 }
 
 TEST(ExpiresParse, Combined_HoursMinutesSeconds)
 {
     /* 2 hours (7200) + 30 minutes (1800) + 45 seconds (45) = 9045 */
-    EXPECT_EQ(parse_expires_duration("access plus 2 hours 30 minutes 45 seconds"),
-              9045L);
+    EXPECT_EQ(parse_expires_duration("access plus 2 hours 30 minutes 45 seconds"), 9045L);
 }
 
 /* ==================================================================

@@ -30,8 +30,7 @@ extern "C" {
  * @param filename  The filename to match against the regex pattern.
  * @return LSI_OK on success, LSI_ERROR on error (e.g., invalid regex).
  */
-int exec_files_match(lsi_session_t *session, const htaccess_directive_t *dir,
-                     const char *filename);
+int exec_files_match(lsi_session_t *session, const htaccess_directive_t *dir, const char *filename);
 
 /**
  * Check if a filename matches a FilesMatch regex pattern (using cached regex).
@@ -41,6 +40,11 @@ int exec_files_match(lsi_session_t *session, const htaccess_directive_t *dir,
  * @return 1 if matched, 0 if not matched, -1 on error.
  */
 int fm_regex_matches(const char *pattern, const char *filename);
+
+/**
+ * Release thread-local FilesMatch PCRE2 regex cache entries.
+ */
+void fm_regex_cache_cleanup(void);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -26,7 +26,7 @@ extern "C" {
 /* ------------------------------------------------------------------ */
 
 class ErrorDocQuoteFixTest : public ::testing::Test {
-protected:
+  protected:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();
@@ -132,8 +132,7 @@ TEST_F(ErrorDocQuoteFixTest, ExternalUrlModeUnaffected)
 
     /* Should redirect to the URL */
     EXPECT_EQ(session_.get_status_code(), 302);
-    EXPECT_EQ(session_.get_response_header("Location"),
-              "https://example.com/error.html");
+    EXPECT_EQ(session_.get_response_header("Location"), "https://example.com/error.html");
     /* Response body should be empty (redirect, not text) */
     EXPECT_TRUE(session_.get_resp_body().empty());
 
@@ -155,8 +154,7 @@ TEST_F(ErrorDocQuoteFixTest, HttpUrlModeUnaffected)
     EXPECT_EQ(exec_error_document(session_.handle(), dir), 0);
 
     EXPECT_EQ(session_.get_status_code(), 302);
-    EXPECT_EQ(session_.get_response_header("Location"),
-              "http://example.com/404.html");
+    EXPECT_EQ(session_.get_response_header("Location"), "http://example.com/404.html");
 
     free(dir->value);
     free(dir);
@@ -307,8 +305,7 @@ TEST_F(ErrorDocQuoteFixTest, ExternalRedirectUppercaseScheme)
     session_.set_status_code(500);
     EXPECT_EQ(exec_error_document(session_.handle(), dir), 0);
     EXPECT_EQ(session_.get_status_code(), 302);
-    EXPECT_EQ(session_.get_response_header("Location"),
-              "HTTPS://example.com/error.html");
+    EXPECT_EQ(session_.get_response_header("Location"), "HTTPS://example.com/error.html");
 
     free(dir->value);
     free(dir);

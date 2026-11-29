@@ -1,120 +1,124 @@
 ---
-title: Bot Challenge（人机挑战）
-description: 自托管的 JS 工作量证明人机验证门
+title: Bot Challenge 与 ALTCHA（人机挑战）
+description: LiteHTTPD 原生 5 维正交防御引擎，支持内置 JS PoW 与纯 std Rust ALTCHA v1
 ---
 
-`BotChallenge` 是 Cloudflare Turnstile / OLS Enterprise "managed
-challenge" 的全自托管替代：没有有效凭证 cookie 的客户端会收到一个
-内联 HTML+JS 挑战页，在浏览器里解一个轻量工作量证明（PoW）后获得
-签名 cookie。不依赖任何外部服务、不需要 JS 框架，浏览器开启
-JavaScript 即可通过——而这恰恰是绝大多数爬虫、撞库脚本和 AI
-抓取器所没有的。
+`BotChallenge` 是 LiteHTTPD 全自托管、零 CDN 依赖的反爬虫与七层防护引擎。
+v2.6.0 摒弃了黑盒敏感度滑块，推出清晰的 **5 维正交触发模型**、**内核防火墙联动**
+（`litehttpd-firewalld`）以及静态链接进 `litehttpd_htaccess.so` 的 **纯 `std` Rust ALTCHA v1** SHA-256 工作量证明引擎。
 
-## 指令
+## 指令总览
 
-| 指令 | 语法 |
-|------|------|
-| `BotChallenge` | `On \| Off` |
-| `BotChallengeTTL` | `seconds`（默认 `3600`，下限 `60`） |
-| `BotChallengeDifficulty` | `bits`（默认 `16`，范围 `8`–`24`） |
-| `BotChallengeExempt` | `"regex"`（对 User-Agent 匹配豁免） |
-| `BotChallengeTrustedProxy` | `"cidr列表"` — 信任代理时按 XFF 绑定 |
-| `BotChallengePage` | `模板.html` — 自定义挑战页 |
-| `BotChallengeIf` | `"ap_expr"` — 按请求条件启用门 |
+### 核心与触发模式
+| 指令 | 语法 | 默认值 |
+|------|------|--------|
+| `BotChallenge` | `On \| Off` | `Off` |
+| `BotChallengeMode` | `always \| on-demand` | `always`（100% 兼容 v2.5.0） |
+| `BotChallengeTTL` | `seconds`（`>= 60`） | `3600` |
+| `BotChallengeDifficulty` | `bits`（`8`–`24`） | `16` |
+| `BotChallengeExempt` | `"regex"`（User-Agent 豁免） | 无 |
+| `BotChallengeTrustedProxy` | `"cidr列表"`（可信代理最右 XFF） | 无 |
+| `BotChallengePage` | `template.html`（内置页自定义模板） | 内置页 |
+| `BotChallengeIf` | `"ap_expr"`（按请求条件生效） | 恒真 |
 
-## 示例
+### v2.6.0 5 维触发、升级与可观测性
+| 指令 | 语法 | 默认值 |
+|------|------|--------|
+| `BotChallengeConnLimit` | `N`（`0`=关闭，按 docroot 统计并发上限） | `0` |
+| `BotChallengeFailLimit` | `N`（`0`=关闭，可选 HTTP `401/403/404` 阈值） | `0` |
+| `BotChallengeFailWindow` | `seconds`（`10`–`3600`） | `300` |
+| `BotChallengeMaxTries` | `N`（`1`–`50`，挑战失败上限） | `5` |
+| `BotChallengeBlockTTL` | `seconds`（`10`–`86400`，封禁时长） | `600` |
+| `BotChallengeAction` | `challenge \| deny` | `challenge` |
+| `BotChallengeEscalate` | `none \| firewall` | `none` |
+| `BotChallengeRobotList` | `"regex"`（合法爬虫白名单） | 无 |
+| `BotChallengeRobotHits` | `N`（合法爬虫每 10 秒配额） | `30` |
+| `BotChallengeVerifyCaptcha` | `On \| Off`（响应 `[E=verifycaptcha]`） | `On` |
+| `BotChallengePreset` | `wp-login \| ai-bots` | 无 |
+| `BotChallengeDebugHeader` | `On \| Off`（输出 `X-LiteHTTPD-Challenge`） | `Off` |
 
+### v2.6.0 ALTCHA v1 提供商（纯 `std` Rust `litehttpd-core`）
+| 指令 | 语法 | 默认值 |
+|------|------|--------|
+| `BotChallengeProvider` | `builtin \| altcha` | `builtin` |
+| `AltchaMaxNumber` | `1000`–`10000000`（SHA-256 搜索上界） | `100000` |
+| `AltchaTTL` | `seconds`（`30`–`600`） | `120` |
+| `AltchaInvisible` | `On \| Off`（自动求解或勾选框） | `On` |
+| `AltchaIf` | `"ap_expr"`（按请求切换 ALTCHA） | 恒真 |
+
+## 推荐配置示例
+
+### 按需防御（5 维触发 + ALTCHA + 防火墙升级）
 ```apache
 BotChallenge On
-BotChallengeDifficulty 20
+BotChallengeMode on-demand
+BotChallengeProvider altcha
+BotChallengePreset wp-login
+
+# 1. 限流平滑切入挑战（或 action=ban 直接 429 + 内核封禁）
+RateLimit 60/60s burst=20 action=challenge
+
+# 2. 可选 401/403/404 扫目录触发（200 OK 零 SHM 写开销）
+BotChallengeFailLimit 15
+BotChallengeFailWindow 300
+
+# 3. 站点级并发防洪
+BotChallengeConnLimit 80
+
+# 4. 暴力破解先出挑战，屡败再 403 + 断连 + 内核封禁
+BruteForceProtection On
+BruteForceAllowedAttempts 5
+BruteForceWindow 300
+BruteForceAction challenge-drop
+
+# 5. 精准规则触发（原版 OLS 与补丁 OLS 均支持）
+RewriteEngine On
+RewriteRule ^xmlrpc\.php$ - [E=verifycaptcha:deny]
+
+# 挑战屡败自动升级内核防火墙封禁
+BotChallengeMaxTries 5
+BotChallengeBlockTTL 600
+BotChallengeEscalate firewall
+BotChallengeDebugHeader On
+```
+
+### 始终拦截模式（兼容 v2.5.0）
+```apache
+BotChallenge On
+BotChallengeDifficulty 18
 BotChallengeExempt "(?i)(googlebot|bingbot)"
 ```
 
-- 难度 16 对浏览器只需几毫秒；20 会把每次求解的哈希次数提高约
-  30 倍——是对付激进爬虫的低成本旋钮。
-- 豁免希望畅通抓取的已验证搜索引擎 UA。（需要更强验证时，可自行
-  叠加 `RewriteCond %{HTTP_USER_AGENT}` + 反向 DNS 类规则。）
+## 5 维正交触发机制
 
-## 工作原理
+开启 `BotChallengeMode on-demand` 后，正常请求零干扰直通；仅当任一维度触发时才介入挑战或拦截：
 
-1. 请求到达时没有有效的 `lhttpd_bot` cookie（且 UA 不在豁免名单）：
-   模块返回内联挑战页——HTTP 200、`Cache-Control: no-store`——其中
-   包含每日盐值和难度值。
-2. 页面里的 JavaScript 对 `salt:nonce` 循环 FNV-1a（与 C 端校验器
-   完全相同的 32 位哈希），直到高位连续 *difficulty* 个 0，然后跳转
-   `<uri>?__lhc=<nonce>`。
-3. 该请求到达门上：一次性校验 nonce，签发 HMAC-SHA256 凭证
-   cookie，随后 **302 跳转到净化后的 URL**（去掉 `__lhc` 参数、保留
-   其余参数）。浏览器带着新 cookie 重新请求并落在规范、可缓存的地址
-   —— 带 `?__lhc=...` 的免凭证请求永远不会产生可缓存的 200。
-4. 后续请求校验有效期 + MAC（常量时间比较）。凭证绑定客户端 IP
-   段（IPv4 `/24`、IPv6 前 4 组），cookie 被盗后也难以跨网段复用。
+1. **限流触发（`RateLimit ... action=challenge|ban`）**：超限时平滑切入 PoW 挑战而非直接 403；`action=ban` 返回 `429` 并带 `rate-limit` 标签通知 `litehttpd-firewalld` 封禁。
+2. **可选错误爆发触发（`BotChallengeFailLimit`）**：默认 `0`（关闭，`200 OK` 零 SHM 写入）。开启后统计非自拒绝的 `401/403/404` 响应，识别扫描器与爆破。
+3. **并发连接触发（`BotChallengeConnLimit`）**：在 SHM v4 中按 docroot 统计在途并发数，内置 120 秒陈旧计数恢复并在 `LSI_HKPT_HTTP_END` 幂等释放。
+4. **暴力破解联动（`BruteForceAction challenge|challenge-drop`）**：超限时先要求通过人机挑战，避免误伤共享 NAT；超过 `BotChallengeMaxTries` 后升级为 403 断连及内核封禁。
+5. **显式规则与预设（`[E=verifycaptcha]`、`[E=verifycaptcha:deny]`、`BotChallengePreset`、`BotChallengeIf`）**：
+   - `[E=verifycaptcha]` 触发挑战（若 `BotChallenge` 未开启则 fail-closed 返回 403）。
+   - `[E=verifycaptcha:deny]` 触发挑战并在超过 `BotChallengeMaxTries` 后强制返回 403 拒绝（若需首次即直接 403，请配置 `BotChallengeAction deny`）。
+   - `BotChallengePreset wp-login` 保护 `wp-login.php` / `xmlrpc.php`；`ai-bots` 针对常见 AI 爬虫 UA。
 
-## 运维要点
+## ALTCHA v1 引擎（`BotChallengeProvider altcha`）
 
-- **共享密钥**：`/var/run/litehttpd/botchallenge.secret`（0600，首次
-  使用时自动创建，全部 worker 共享，cookie 因此可跨 worker 校验）。
-  可用环境变量 `LITEHTTPD_BOT_SECRET` 覆盖路径。
-- RPM 与 tarball 安装都会把 `/run/litehttpd` 预置为 OLS worker 用户
-  可写（tmpfiles.d 负责重启后重建）。若密钥既无法读取也无法创建，
-  挑战门仍会以较弱的密钥继续工作并记录一条警告——修复目录权限即可。
-- 轮换密钥会使所有 cookie 失效；访问者只是再多解一次挑战。
-- 调参：`TTL` 在便利性与重放窗口之间权衡；`Difficulty` 提高所有人
-  （包括你自己）的单次请求成本。
+- **纯 `std` Rust 实现**：通过 `liblitehttpd_core.a` 静态编入 `litehttpd_htaccess.so`（零外部 crate、零额外 `DT_NEEDED`、零 CDN）。
+- **HTTPS 专属 + HTTP 自动降级**：浏览器 WebCrypto `SHA-256` 依赖安全上下文。HTTPS 下返回内联 ALTCHA v1 页面（含 Web Worker 与 `setTimeout` 兜底），走同路径查询端点 `?__lha=challenge`（`GET`）和 `?__lha=verify`（`POST`，8 KB 上限）；纯 HTTP 自动回退 `builtin` FNV-1a 挑战，避免死循环。
+- **防重放与 Cookie 互通**：已消费挑战写入独立 SHM v4 重放表（`LHTal4`，仅驱逐过期项，满桶 fail-closed）。验证通过后签发与 `builtin` 统一的 HMAC-SHA256 `lhttpd_bot` Cookie，并携带目录有效 `difficulty`，防止跨子目录降级绕过。
 
-## 反向代理 / CDN 之后
+## 运维与观测工具
 
-默认凭证绑定**直连对端** —— 在 Cloudflare 或 Nginx 代理后面，所有
-访客共享代理的 IP 段，绑定会失效。`BotChallengeTrustedProxy` 解决
-这个问题：
-
-```apache
-BotChallenge On
-BotChallengeTrustedProxy "10.0.0.0/8 192.168.0.0/16"
-```
-
-当且仅当直连对端在所列 CIDR 内，凭证才绑定 `X-Forwarded-For` 的
-**最右** token —— 即你的代理追加的那个地址。最左（客户端自报）的
-条目可伪造、一律不用；不在名单内的对端发来的 XFF 完全忽略。
-仅支持 IPv4 CIDR。
-
-## 条件触发
-
-`BotChallengeIf` 接受 ap_expr 表达式，按请求求值，成立时才启用
-挑战门。结合 GeoIP 通路即可按国家圈定：
-
-```apache
-BotChallenge On
-# 除美英以外的流量才要求过挑战
-BotChallengeIf "%{ENV:GEOIP_COUNTRY_CODE} !~ /^(US|GB)$/"
-```
-
-任意表达式可用 —— URL、请求头、环境变量。表达式解析失败时
-**fail-open**（门关闭）并在错误日志告警：配置写错绝不锁死真人。
-
-## 自定义挑战页
-
-`BotChallengePage` 用你自己的模板替代内置页 —— 加品牌、加 CSS、
-做多语言：
-
-```apache
-BotChallengePage challenge.html
-```
-
-路径相对 `.htaccess` 所在目录（绝对路径必须解析到该目录内；
-不跟随符号链接 —— 与 `AuthUserFile` 同族围堵）。模板可用
-`%{SALT}`、`%{DIFF}`、`%{URI}` 三个变量；URI 在替换前做过 JS
-转义。模板必须执行同款 FNV-1a 循环并跳转到
-`%{URI}?__lhc=<nonce>` —— 可直接拷贝内置页的 `<script>` 块起步。
-模板缺失或无效时回退内置页。
-
-## 轮换密钥
-
-`tools/rotate-botsecret.sh`（随 tarball / 仓库提供）原子替换密钥并
-平滑重启 OLS 让 worker 重新加载。所有存量 cookie 随之失效；访客
-只是再多解一次挑战。
-
-## 与缓存的交互
-
-挑战页带 `Cache-Control: no-store`，且对豁免 UA 根本不会产生挑战
-响应，因此前置的反向代理或 LSCache 不会把挑战页缓存给真实用户。
+- **共享密钥**：`/run/litehttpd/botchallenge.secret`（`0640 root:<worker_group>`），支持 `LITEHTTPD_BOT_SECRET` 覆盖与 `tools/rotate-botsecret.sh` 原子轮换。
+- **排障响应头**：`BotChallengeDebugHeader On` 输出 `X-LiteHTTPD-Challenge: <reason>`，一眼看清命中哪个触发维度。
+- **防火墙状态观测 CLI**：查看当前内核封禁列表与按来源分类累计计数（`brute-force`、`rate-limit`、`bot-challenge`、`manual`）：
+  ```bash
+  litehttpd-firewalld status
+  litehttpd-firewalld status --json
+  ```
+- **`.htaccess` 兼容性审计 CLI**：迁移前一键扫描并生成改写建议（含检测旧版 `BotChallengeSensitivity`、`[E=verifycaptcha: deny]` 空格等问题）：
+  ```bash
+  litehttpd-audit /var/www/html
+  litehttpd-audit --json --strict /var/www/html/.htaccess
+  ```

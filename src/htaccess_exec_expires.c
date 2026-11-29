@@ -9,6 +9,7 @@
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 /* Cap applied ONLY to the addend used to compute the Expires date, so that
@@ -19,8 +20,33 @@
  * full requested duration (HTTP permits large max-age values). */
 #define EXPIRES_DATE_CAP (10L * 365L * 24L * 3600L)
 
+static int cc_contains_ci(const char *hay, int hay_len, const char *needle)
+{
+    size_t nlen = strlen(needle);
+    if (!hay || hay_len <= 0 || nlen == 0 || (int)nlen > hay_len)
+        return 0;
+    for (int i = 0; i + (int)nlen <= hay_len; i++) {
+        if (strncasecmp(hay + i, needle, nlen) == 0)
+            return 1;
+    }
+    return 0;
+}
+
 static void set_expires_headers(lsi_session_t *session, long duration_sec)
 {
+    /* Never clobber an existing Cache-Control header that marks the response
+     * non-cacheable or private (prevents accidental CDN/shared-cache poisoning
+     * of authenticated/dynamic responses when ExpiresDefault is active). */
+    int existing_len = 0;
+    const char *existing_cc =
+        lsi_session_get_resp_header_by_name(session, "Cache-Control", 13, &existing_len);
+    if (existing_cc && existing_len > 0 &&
+        (cc_contains_ci(existing_cc, existing_len, "no-store") ||
+         cc_contains_ci(existing_cc, existing_len, "private") ||
+         cc_contains_ci(existing_cc, existing_len, "no-cache"))) {
+        return;
+    }
+
     char cache_control_val[64];
     int cc_len =
         snprintf(cache_control_val, sizeof(cache_control_val), "max-age=%ld", duration_sec);
@@ -64,7 +90,8 @@ int exec_expires(lsi_session_t *session, const htaccess_directive_t *directives,
     if (!active)
         return LSI_OK;
 
-    /* Second pass: find matching ExpiresByType for the content_type */
+    /* Second pass: find the LAST matching ExpiresByType (child .htaccess overrides parent) */
+    long matched_by_type_sec = -1;
     for (dir = directives; dir != NULL; dir = dir->next) {
         if (dir->type != DIR_EXPIRES_BY_TYPE)
             continue;
@@ -77,15 +104,15 @@ int exec_expires(lsi_session_t *session, const htaccess_directive_t *directives,
          * but ExpiresByType only specifies the base type: "text/html" */
         {
             size_t type_len = strlen(dir->name);
+            if (type_len == 0)
+                continue;
             if (strncasecmp(dir->name, content_type, type_len) != 0)
                 continue;
-            /* After the match, next char must be \0, ';', or ' ' */
             char next = content_type[type_len];
             if (next != '\0' && next != ';' && next != ' ')
                 continue;
         }
 
-        /* Determine duration in seconds */
         long duration_sec = dir->data.expires.duration_sec;
         if (duration_sec <= 0 && dir->value) {
             duration_sec = parse_expires_duration(dir->value);
@@ -93,15 +120,16 @@ int exec_expires(lsi_session_t *session, const htaccess_directive_t *directives,
         if (duration_sec < 0)
             continue;
 
-        /* Set Expires header to an HTTP-date (current time + duration).
-         * Cap the addend so the time_t addition cannot overflow. */
-        set_expires_headers(session, duration_sec);
+        matched_by_type_sec = duration_sec;
+    }
 
-        /* First match wins */
+    if (matched_by_type_sec >= 0) {
+        set_expires_headers(session, matched_by_type_sec);
         return LSI_OK;
     }
 
-    /* Third pass: if no ExpiresByType matched, use ExpiresDefault as fallback */
+    /* Third pass: if no ExpiresByType matched, use the LAST ExpiresDefault */
+    long matched_default_sec = -1;
     for (dir = directives; dir != NULL; dir = dir->next) {
         if (dir->type != DIR_EXPIRES_DEFAULT)
             continue;
@@ -113,9 +141,11 @@ int exec_expires(lsi_session_t *session, const htaccess_directive_t *directives,
         if (duration_sec < 0)
             continue;
 
-        set_expires_headers(session, duration_sec);
+        matched_default_sec = duration_sec;
+    }
 
-        return LSI_OK;
+    if (matched_default_sec >= 0) {
+        set_expires_headers(session, matched_default_sec);
     }
 
     return LSI_OK;

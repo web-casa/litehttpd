@@ -37,44 +37,49 @@ static htaccess_directive_t *build_bf_chain(int attempts)
     d3->data.brute_force.window_sec = 300;
     auto *d4 = make_bf(DIR_BRUTE_FORCE_ACTION);
     d4->data.brute_force.action = BF_ACTION_BLOCK;
-    d1->next = d2; d2->next = d3; d3->next = d4;
+    d1->next = d2;
+    d2->next = d3;
+    d3->next = d4;
     return d1;
 }
 
 static void append_dir(htaccess_directive_t *head, htaccess_directive_t *d)
 {
     htaccess_directive_t *t = head;
-    while (t->next) t = t->next;
+    while (t->next)
+        t = t->next;
     t->next = d;
 }
 
 static rc::Gen<std::string> genIP()
 {
-    return rc::gen::map(
-        rc::gen::tuple(
-            rc::gen::inRange(1, 224),
-            rc::gen::inRange(0, 256),
-            rc::gen::inRange(0, 256),
-            rc::gen::inRange(1, 255)),
-        [](std::tuple<int,int,int,int> t) {
-            return std::to_string(std::get<0>(t)) + "." +
-                   std::to_string(std::get<1>(t)) + "." +
-                   std::to_string(std::get<2>(t)) + "." +
-                   std::to_string(std::get<3>(t));
-        });
+    return rc::gen::map(rc::gen::tuple(rc::gen::inRange(1, 224), rc::gen::inRange(0, 256),
+                                       rc::gen::inRange(0, 256), rc::gen::inRange(1, 255)),
+                        [](std::tuple<int, int, int, int> t) {
+                            return std::to_string(std::get<0>(t)) + "." +
+                                   std::to_string(std::get<1>(t)) + "." +
+                                   std::to_string(std::get<2>(t)) + "." +
+                                   std::to_string(std::get<3>(t));
+                        });
 }
 
 class BFV2PropFixture : public ::testing::Test {
-public:
-    void SetUp() override {
+  public:
+    void SetUp() override
+    {
         mock_lsiapi::reset_global_state();
         session_.reset();
         session_.set_method("POST"); /* BF only counts POST requests */
+        session_.set_doc_root("/var/www/bf-v2-prop");
         shm_destroy();
         shm_init(nullptr, 1024);
     }
-    void TearDown() override { shm_destroy(); }
-protected:
+    void TearDown() override
+    {
+        shm_destroy();
+    }
+
+  protected:
     MockSession session_;
 };
 
@@ -113,8 +118,7 @@ RC_GTEST_FIXTURE_PROP(BFV2PropFixture, WhitelistedIPNeverBlocked, ())
     auto b = *rc::gen::inRange(0, 256);
     auto c = *rc::gen::inRange(0, 256);
     auto d = *rc::gen::inRange(1, 255);
-    std::string ip = "10." + std::to_string(b) + "." +
-                     std::to_string(c) + "." + std::to_string(d);
+    std::string ip = "10." + std::to_string(b) + "." + std::to_string(c) + "." + std::to_string(d);
 
     /* Many attempts should all pass */
     for (int i = 0; i < 5; i++) {
@@ -128,8 +132,7 @@ RC_GTEST_FIXTURE_PROP(BFV2PropFixture, WhitelistedIPNeverBlocked, ())
 /* Property 45: Only protected paths trigger tracking */
 RC_GTEST_FIXTURE_PROP(BFV2PropFixture, OnlyProtectedPathsTracked, ())
 {
-    auto paths = std::vector<std::string>{
-        "/wp-login.php", "/admin", "/xmlrpc.php"};
+    auto paths = std::vector<std::string>{"/wp-login.php", "/admin", "/xmlrpc.php"};
     auto protIdx = *rc::gen::inRange((size_t)0, paths.size());
 
     auto *chain = build_bf_chain(1);

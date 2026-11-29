@@ -28,8 +28,7 @@ extern "C" {
 /*  Helpers                                                            */
 /* ------------------------------------------------------------------ */
 
-static htaccess_directive_t *make_error_doc_dir(int error_code,
-                                                const std::string &value)
+static htaccess_directive_t *make_error_doc_dir(int error_code, const std::string &value)
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_ERROR_DOCUMENT;
@@ -43,7 +42,8 @@ static htaccess_directive_t *make_error_doc_dir(int error_code,
 
 static void free_dir(htaccess_directive_t *d)
 {
-    if (!d) return;
+    if (!d)
+        return;
     free(d->name);
     free(d->value);
     free(d);
@@ -58,9 +58,8 @@ namespace gen {
 /** Generate a valid HTTP error code (4xx or 5xx). */
 inline rc::Gen<int> errorCode()
 {
-    return rc::gen::elementOf(std::vector<int>{
-        400, 401, 403, 404, 405, 408, 410, 413, 414, 429,
-        500, 501, 502, 503, 504});
+    return rc::gen::elementOf(std::vector<int>{400, 401, 403, 404, 405, 408, 410, 413, 414, 429,
+                                               500, 501, 502, 503, 504});
 }
 
 /**
@@ -69,20 +68,13 @@ inline rc::Gen<int> errorCode()
  */
 inline rc::Gen<std::string> textMessage()
 {
-    static const std::string kTextChars =
-        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-        "0123456789 !#$%&()*+,-./:;<=>?@[]^_{|}~";
-    return rc::gen::mapcat(
-        rc::gen::inRange(1, 51),
-        [](int len) {
-            return rc::gen::map(
-                rc::gen::container<std::vector<char>>(
-                    (std::size_t)len,
-                    rc::gen::elementOf(kTextChars)),
-                [](const std::vector<char> &v) {
-                    return std::string(v.begin(), v.end());
-                });
-        });
+    static const std::string kTextChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                                          "0123456789 !#$%&()*+,-./:;<=>?@[]^_{|}~";
+    return rc::gen::mapcat(rc::gen::inRange(1, 51), [](int len) {
+        return rc::gen::map(
+            rc::gen::container<std::vector<char>>((std::size_t)len, rc::gen::elementOf(kTextChars)),
+            [](const std::vector<char> &v) { return std::string(v.begin(), v.end()); });
+    });
 }
 
 } /* namespace gen */
@@ -92,14 +84,14 @@ inline rc::Gen<std::string> textMessage()
 /* ------------------------------------------------------------------ */
 
 class ErrorDocTextPropertyFixture : public ::testing::Test {
-public:
+  public:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
 
-protected:
+  protected:
     MockSession session_;
 };
 
@@ -116,16 +108,13 @@ protected:
 /*  **Validates: Requirements 2.1, 2.2**                               */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(ErrorDocTextPropertyFixture,
-                      ParseExecPipelineSetsUnquotedTextAsBody,
-                      ())
+RC_GTEST_FIXTURE_PROP(ErrorDocTextPropertyFixture, ParseExecPipelineSetsUnquotedTextAsBody, ())
 {
     auto errorCode = *gen::errorCode();
     auto text = *gen::textMessage();
 
     /* Build the .htaccess line: ErrorDocument <code> "<text>" */
-    std::string line = "ErrorDocument " + std::to_string(errorCode) +
-                       " \"" + text + "\"\n";
+    std::string line = "ErrorDocument " + std::to_string(errorCode) + " \"" + text + "\"\n";
 
     /* Step 1: Parse */
     htaccess_directive_t *dirs = htaccess_parse(line.c_str(), line.size(), "test");

@@ -57,7 +57,7 @@ htaccess_directive_t *make_other(directive_type_t type)
 }
 
 class ModSecBridgeTest : public ::testing::Test {
-protected:
+  protected:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();

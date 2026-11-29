@@ -114,10 +114,13 @@ require_literal "/tmp/php-litespeed-8.1.tgz:/tmp/php-litespeed-8.1.tgz:ro" "LSAP
 
 require_literal "LSWS/adminpasswd" "release workflow checks build-time WebAdmin password"
 require_literal "LSWS/phpbuild" "release workflow checks phpbuild removal"
+require_literal "install libstdc++-static" "release workflow installs libstdc++-static for mod_security/mod_lua linking"
+require_literal "LSWS/modules/mod_security.so" "release workflow checks bundled mod_security.so"
 require_literal "GLIBC_2\\\\.(29|[3-9][0-9])" "release workflow checks admin_php GLIBC ceiling"
 require_literal "PHP 7.4.33 (litespeed)" "release workflow checks local admin_php"
 # shellcheck disable=SC2016
-require_literal '[ "$P4" -ge 1 ]' "release workflow checks autoindex patch marker"
+require_literal '[ "$P1" -ge 1 ] && [ "$P2" -ge 1 ] && [ "$P3" -ge 1 ]' "release workflow checks P1/P2/P3 patch markers"
+forbid_literal "0004-autoindex-403.patch" "deprecated autoindex patch"
 # shellcheck disable=SC2016
 require_literal '${ASSET_ARCH}-linux.tgz' "tarball names include asset architecture"
 require_regex 'grep -Eq "\(\^\|/\)adminpasswd\$|\(\^\|/\)phpbuild\(/\|\$\)"' "full tgz secret/build artifact check"

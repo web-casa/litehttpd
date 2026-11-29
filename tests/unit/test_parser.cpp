@@ -20,39 +20,46 @@ extern "C" {
 #include "mock_lsiapi.h"
 
 class ParserTest : public ::testing::Test {
-protected:
-    void SetUp() override {
+  protected:
+    void SetUp() override
+    {
         mock_lsiapi::reset_global_state();
     }
 
-    htaccess_directive_t *parse(const std::string &content) {
+    htaccess_directive_t *parse(const std::string &content)
+    {
         return htaccess_parse(content.c_str(), content.size(), "/test/.htaccess");
     }
 };
 
 /* ---- Empty / comment / null input ---- */
 
-TEST_F(ParserTest, NullContentReturnsNull) {
+TEST_F(ParserTest, NullContentReturnsNull)
+{
     EXPECT_EQ(htaccess_parse(nullptr, 0, "/test"), nullptr);
 }
 
-TEST_F(ParserTest, EmptyContentReturnsNull) {
+TEST_F(ParserTest, EmptyContentReturnsNull)
+{
     EXPECT_EQ(htaccess_parse("", 0, "/test"), nullptr);
 }
 
-TEST_F(ParserTest, OnlyCommentsReturnsNull) {
+TEST_F(ParserTest, OnlyCommentsReturnsNull)
+{
     auto *d = parse("# This is a comment\n# Another comment\n");
     EXPECT_EQ(d, nullptr);
 }
 
-TEST_F(ParserTest, OnlyEmptyLinesReturnsNull) {
+TEST_F(ParserTest, OnlyEmptyLinesReturnsNull)
+{
     auto *d = parse("\n\n\n");
     EXPECT_EQ(d, nullptr);
 }
 
 /* ---- Header directives ---- */
 
-TEST_F(ParserTest, HeaderSet) {
+TEST_F(ParserTest, HeaderSet)
+{
     auto *d = parse("Header set X-Frame-Options DENY\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_HEADER_SET);
@@ -63,7 +70,8 @@ TEST_F(ParserTest, HeaderSet) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, HeaderUnset) {
+TEST_F(ParserTest, HeaderUnset)
+{
     auto *d = parse("Header unset Server\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_HEADER_UNSET);
@@ -72,7 +80,8 @@ TEST_F(ParserTest, HeaderUnset) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, HeaderOnSuccessUnset) {
+TEST_F(ParserTest, HeaderOnSuccessUnset)
+{
     auto *d = parse("Header onsuccess unset X-Content-Type-Options\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_HEADER_UNSET);
@@ -81,7 +90,8 @@ TEST_F(ParserTest, HeaderOnSuccessUnset) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, HeaderAppend) {
+TEST_F(ParserTest, HeaderAppend)
+{
     auto *d = parse("Header append Cache-Control no-transform\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_HEADER_APPEND);
@@ -90,14 +100,16 @@ TEST_F(ParserTest, HeaderAppend) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, HeaderMerge) {
+TEST_F(ParserTest, HeaderMerge)
+{
     auto *d = parse("Header merge Cache-Control public\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_HEADER_MERGE);
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, HeaderAdd) {
+TEST_F(ParserTest, HeaderAdd)
+{
     auto *d = parse("Header add Set-Cookie \"session=abc\"\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_HEADER_ADD);
@@ -108,7 +120,8 @@ TEST_F(ParserTest, HeaderAdd) {
 
 /* ---- RequestHeader directives ---- */
 
-TEST_F(ParserTest, RequestHeaderSet) {
+TEST_F(ParserTest, RequestHeaderSet)
+{
     auto *d = parse("RequestHeader set X-Forwarded-Proto https\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_REQUEST_HEADER_SET);
@@ -117,7 +130,8 @@ TEST_F(ParserTest, RequestHeaderSet) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, RequestHeaderUnset) {
+TEST_F(ParserTest, RequestHeaderUnset)
+{
     auto *d = parse("RequestHeader unset Proxy\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_REQUEST_HEADER_UNSET);
@@ -127,7 +141,8 @@ TEST_F(ParserTest, RequestHeaderUnset) {
 
 /* ---- PHP directives ---- */
 
-TEST_F(ParserTest, PhpValue) {
+TEST_F(ParserTest, PhpValue)
+{
     auto *d = parse("php_value upload_max_filesize 64M\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_PHP_VALUE);
@@ -136,7 +151,8 @@ TEST_F(ParserTest, PhpValue) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, PhpFlag) {
+TEST_F(ParserTest, PhpFlag)
+{
     auto *d = parse("php_flag display_errors on\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_PHP_FLAG);
@@ -145,7 +161,8 @@ TEST_F(ParserTest, PhpFlag) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, PhpFlagOff) {
+TEST_F(ParserTest, PhpFlagOff)
+{
     auto *d = parse("php_flag display_errors Off\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_PHP_FLAG);
@@ -153,14 +170,16 @@ TEST_F(ParserTest, PhpFlagOff) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, PhpFlagInvalidValue) {
+TEST_F(ParserTest, PhpFlagInvalidValue)
+{
     auto *d = parse("php_flag display_errors maybe\n");
     EXPECT_EQ(d, nullptr);
     /* Should have logged a warning */
     EXPECT_FALSE(mock_lsiapi::get_log_records().empty());
 }
 
-TEST_F(ParserTest, PhpAdminValue) {
+TEST_F(ParserTest, PhpAdminValue)
+{
     auto *d = parse("php_admin_value open_basedir /var/www\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_PHP_ADMIN_VALUE);
@@ -169,7 +188,8 @@ TEST_F(ParserTest, PhpAdminValue) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, PhpAdminFlag) {
+TEST_F(ParserTest, PhpAdminFlag)
+{
     auto *d = parse("php_admin_flag engine off\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_PHP_ADMIN_FLAG);
@@ -180,7 +200,8 @@ TEST_F(ParserTest, PhpAdminFlag) {
 
 /* ---- Access control directives ---- */
 
-TEST_F(ParserTest, OrderAllowDeny) {
+TEST_F(ParserTest, OrderAllowDeny)
+{
     auto *d = parse("Order Allow,Deny\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_ORDER);
@@ -188,7 +209,8 @@ TEST_F(ParserTest, OrderAllowDeny) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, OrderDenyAllow) {
+TEST_F(ParserTest, OrderDenyAllow)
+{
     auto *d = parse("Order Deny,Allow\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_ORDER);
@@ -196,7 +218,8 @@ TEST_F(ParserTest, OrderDenyAllow) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, AllowFromCIDR) {
+TEST_F(ParserTest, AllowFromCIDR)
+{
     auto *d = parse("Allow from 192.168.1.0/24\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_ALLOW_FROM);
@@ -204,7 +227,8 @@ TEST_F(ParserTest, AllowFromCIDR) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, DenyFromAll) {
+TEST_F(ParserTest, DenyFromAll)
+{
     auto *d = parse("Deny from all\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_DENY_FROM);
@@ -214,7 +238,8 @@ TEST_F(ParserTest, DenyFromAll) {
 
 /* ---- Redirect directives ---- */
 
-TEST_F(ParserTest, RedirectDefault302) {
+TEST_F(ParserTest, RedirectDefault302)
+{
     auto *d = parse("Redirect /old /new\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_REDIRECT);
@@ -224,7 +249,8 @@ TEST_F(ParserTest, RedirectDefault302) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, RedirectWithStatus) {
+TEST_F(ParserTest, RedirectWithStatus)
+{
     auto *d = parse("Redirect 301 /old-page https://example.com/new-page\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_REDIRECT);
@@ -234,7 +260,8 @@ TEST_F(ParserTest, RedirectWithStatus) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, RedirectMatch) {
+TEST_F(ParserTest, RedirectMatch)
+{
     auto *d = parse("RedirectMatch 301 ^/blog/(.*)$ https://newblog.com/$1\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_REDIRECT_MATCH);
@@ -244,7 +271,8 @@ TEST_F(ParserTest, RedirectMatch) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, RedirectMatchDefault302) {
+TEST_F(ParserTest, RedirectMatchDefault302)
+{
     auto *d = parse("RedirectMatch ^/old/(.*) /new/$1\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_REDIRECT_MATCH);
@@ -254,7 +282,8 @@ TEST_F(ParserTest, RedirectMatchDefault302) {
 
 /* ---- Redirect keyword forms ---- */
 
-TEST_F(ParserTest, RedirectPermanentKeyword) {
+TEST_F(ParserTest, RedirectPermanentKeyword)
+{
     auto *d = parse("Redirect permanent /old https://example.com/new\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_REDIRECT);
@@ -264,7 +293,8 @@ TEST_F(ParserTest, RedirectPermanentKeyword) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, RedirectTempKeyword) {
+TEST_F(ParserTest, RedirectTempKeyword)
+{
     auto *d = parse("Redirect temp /old https://example.com/new\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_REDIRECT);
@@ -273,7 +303,8 @@ TEST_F(ParserTest, RedirectTempKeyword) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, RedirectSeeotherKeyword) {
+TEST_F(ParserTest, RedirectSeeotherKeyword)
+{
     auto *d = parse("Redirect seeother /old https://example.com/new\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_REDIRECT);
@@ -281,7 +312,8 @@ TEST_F(ParserTest, RedirectSeeotherKeyword) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, RedirectGoneKeyword) {
+TEST_F(ParserTest, RedirectGoneKeyword)
+{
     auto *d = parse("Redirect gone /removed\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_REDIRECT);
@@ -291,14 +323,16 @@ TEST_F(ParserTest, RedirectGoneKeyword) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, RedirectKeywordCaseInsensitive) {
+TEST_F(ParserTest, RedirectKeywordCaseInsensitive)
+{
     auto *d = parse("Redirect PERMANENT /old https://example.com/new\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->data.redirect.status_code, 301);
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, RedirectMatchPermanentKeyword) {
+TEST_F(ParserTest, RedirectMatchPermanentKeyword)
+{
     auto *d = parse("RedirectMatch permanent ^/blog/(.*)$ https://newblog.com/$1\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_REDIRECT_MATCH);
@@ -308,7 +342,8 @@ TEST_F(ParserTest, RedirectMatchPermanentKeyword) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, RedirectMatchGoneKeyword) {
+TEST_F(ParserTest, RedirectMatchGoneKeyword)
+{
     auto *d = parse("RedirectMatch gone ^/removed/\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_REDIRECT_MATCH);
@@ -318,7 +353,8 @@ TEST_F(ParserTest, RedirectMatchGoneKeyword) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, Redirect410NumericGone) {
+TEST_F(ParserTest, Redirect410NumericGone)
+{
     auto *d = parse("Redirect 410 /removed\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_REDIRECT);
@@ -330,7 +366,8 @@ TEST_F(ParserTest, Redirect410NumericGone) {
 
 /* ---- ErrorDocument ---- */
 
-TEST_F(ParserTest, ErrorDocumentPath) {
+TEST_F(ParserTest, ErrorDocumentPath)
+{
     auto *d = parse("ErrorDocument 404 /errors/404.html\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_ERROR_DOCUMENT);
@@ -339,7 +376,8 @@ TEST_F(ParserTest, ErrorDocumentPath) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, ErrorDocumentQuotedMessage) {
+TEST_F(ParserTest, ErrorDocumentQuotedMessage)
+{
     auto *d = parse("ErrorDocument 503 \"Service Temporarily Unavailable\"\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_ERROR_DOCUMENT);
@@ -351,7 +389,8 @@ TEST_F(ParserTest, ErrorDocumentQuotedMessage) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, FallbackResourceLocalPath) {
+TEST_F(ParserTest, FallbackResourceLocalPath)
+{
     auto *d = parse("FallbackResource /index.php\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_FALLBACK_RESOURCE);
@@ -359,7 +398,8 @@ TEST_F(ParserTest, FallbackResourceLocalPath) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, FallbackResourceDisabled) {
+TEST_F(ParserTest, FallbackResourceDisabled)
+{
     auto *d = parse("FallbackResource disabled\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_FALLBACK_RESOURCE);
@@ -369,7 +409,8 @@ TEST_F(ParserTest, FallbackResourceDisabled) {
 
 /* ---- Expires directives ---- */
 
-TEST_F(ParserTest, ExpiresActiveOn) {
+TEST_F(ParserTest, ExpiresActiveOn)
+{
     auto *d = parse("ExpiresActive On\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_EXPIRES_ACTIVE);
@@ -377,7 +418,8 @@ TEST_F(ParserTest, ExpiresActiveOn) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, ExpiresActiveOff) {
+TEST_F(ParserTest, ExpiresActiveOff)
+{
     auto *d = parse("ExpiresActive Off\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_EXPIRES_ACTIVE);
@@ -385,7 +427,8 @@ TEST_F(ParserTest, ExpiresActiveOff) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, ExpiresByType) {
+TEST_F(ParserTest, ExpiresByType)
+{
     auto *d = parse("ExpiresByType image/jpeg \"access plus 1 month\"\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_EXPIRES_BY_TYPE);
@@ -396,7 +439,8 @@ TEST_F(ParserTest, ExpiresByType) {
 
 /* ---- Environment variable directives ---- */
 
-TEST_F(ParserTest, SetEnv) {
+TEST_F(ParserTest, SetEnv)
+{
     auto *d = parse("SetEnv APP_ENV production\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_SETENV);
@@ -405,7 +449,8 @@ TEST_F(ParserTest, SetEnv) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, SetEnvIf) {
+TEST_F(ParserTest, SetEnvIf)
+{
     auto *d = parse("SetEnvIf Remote_Addr ^192\\.168 local=1\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_SETENVIF);
@@ -416,7 +461,8 @@ TEST_F(ParserTest, SetEnvIf) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, SetEnvIfNoCase) {
+TEST_F(ParserTest, SetEnvIfNoCase)
+{
     auto *d = parse("SetEnvIfNoCase Request_URI \\.gif$ is_image=1\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_SETENVIF_NOCASE);
@@ -427,7 +473,8 @@ TEST_F(ParserTest, SetEnvIfNoCase) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, BrowserMatch) {
+TEST_F(ParserTest, BrowserMatch)
+{
     auto *d = parse("BrowserMatch Googlebot is_bot=1\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_BROWSER_MATCH);
@@ -440,7 +487,8 @@ TEST_F(ParserTest, BrowserMatch) {
 
 /* ---- Brute force directives ---- */
 
-TEST_F(ParserTest, BruteForceProtectionOn) {
+TEST_F(ParserTest, BruteForceProtectionOn)
+{
     auto *d = parse("BruteForceProtection On\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_BRUTE_FORCE_PROTECTION);
@@ -448,7 +496,8 @@ TEST_F(ParserTest, BruteForceProtectionOn) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, BruteForceProtectionOff) {
+TEST_F(ParserTest, BruteForceProtectionOff)
+{
     auto *d = parse("BruteForceProtection Off\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_BRUTE_FORCE_PROTECTION);
@@ -456,7 +505,8 @@ TEST_F(ParserTest, BruteForceProtectionOff) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, BruteForceAllowedAttempts) {
+TEST_F(ParserTest, BruteForceAllowedAttempts)
+{
     auto *d = parse("BruteForceAllowedAttempts 5\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_BRUTE_FORCE_ALLOWED_ATTEMPTS);
@@ -464,7 +514,8 @@ TEST_F(ParserTest, BruteForceAllowedAttempts) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, BruteForceWindow) {
+TEST_F(ParserTest, BruteForceWindow)
+{
     auto *d = parse("BruteForceWindow 600\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_BRUTE_FORCE_WINDOW);
@@ -472,7 +523,8 @@ TEST_F(ParserTest, BruteForceWindow) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, BruteForceActionBlock) {
+TEST_F(ParserTest, BruteForceActionBlock)
+{
     auto *d = parse("BruteForceAction block\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_BRUTE_FORCE_ACTION);
@@ -480,7 +532,8 @@ TEST_F(ParserTest, BruteForceActionBlock) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, BruteForceActionThrottle) {
+TEST_F(ParserTest, BruteForceActionThrottle)
+{
     auto *d = parse("BruteForceAction throttle\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_BRUTE_FORCE_ACTION);
@@ -488,7 +541,8 @@ TEST_F(ParserTest, BruteForceActionThrottle) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, BruteForceActionLog) {
+TEST_F(ParserTest, BruteForceActionLog)
+{
     auto *d = parse("BruteForceAction log\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_BRUTE_FORCE_ACTION);
@@ -496,7 +550,8 @@ TEST_F(ParserTest, BruteForceActionLog) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, BruteForceThrottleDuration) {
+TEST_F(ParserTest, BruteForceThrottleDuration)
+{
     auto *d = parse("BruteForceThrottleDuration 5000\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_BRUTE_FORCE_THROTTLE_DURATION);
@@ -506,12 +561,12 @@ TEST_F(ParserTest, BruteForceThrottleDuration) {
 
 /* ---- FilesMatch block ---- */
 
-TEST_F(ParserTest, FilesMatchBlock) {
-    std::string content =
-        "<FilesMatch \"\\.php$\">\n"
-        "Header set X-Content-Type-Options nosniff\n"
-        "Header set X-Frame-Options SAMEORIGIN\n"
-        "</FilesMatch>\n";
+TEST_F(ParserTest, FilesMatchBlock)
+{
+    std::string content = "<FilesMatch \"\\.php$\">\n"
+                          "Header set X-Content-Type-Options nosniff\n"
+                          "Header set X-Frame-Options SAMEORIGIN\n"
+                          "</FilesMatch>\n";
 
     auto *d = parse(content);
     ASSERT_NE(d, nullptr);
@@ -534,10 +589,10 @@ TEST_F(ParserTest, FilesMatchBlock) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, UnclosedFilesMatchDiscarded) {
-    std::string content =
-        "<FilesMatch \"\\.php$\">\n"
-        "Header set X-Test value\n";
+TEST_F(ParserTest, UnclosedFilesMatchDiscarded)
+{
+    std::string content = "<FilesMatch \"\\.php$\">\n"
+                          "Header set X-Test value\n";
 
     auto *d = parse(content);
     EXPECT_EQ(d, nullptr);
@@ -554,11 +609,11 @@ TEST_F(ParserTest, UnclosedFilesMatchDiscarded) {
 
 /* ---- Order preservation ---- */
 
-TEST_F(ParserTest, PreservesDirectiveOrder) {
-    std::string content =
-        "Header set X-First one\n"
-        "Header set X-Second two\n"
-        "Header set X-Third three\n";
+TEST_F(ParserTest, PreservesDirectiveOrder)
+{
+    std::string content = "Header set X-First one\n"
+                          "Header set X-Second two\n"
+                          "Header set X-Third three\n";
 
     auto *d = parse(content);
     ASSERT_NE(d, nullptr);
@@ -579,11 +634,11 @@ TEST_F(ParserTest, PreservesDirectiveOrder) {
 
 /* ---- Syntax error handling ---- */
 
-TEST_F(ParserTest, SyntaxErrorSkipsLine) {
-    std::string content =
-        "Header set X-Good value\n"
-        "InvalidDirective something\n"
-        "Header set X-Also-Good value2\n";
+TEST_F(ParserTest, SyntaxErrorSkipsLine)
+{
+    std::string content = "Header set X-Good value\n"
+                          "InvalidDirective something\n"
+                          "Header set X-Also-Good value2\n";
 
     auto *d = parse(content);
     ASSERT_NE(d, nullptr);
@@ -599,13 +654,13 @@ TEST_F(ParserTest, SyntaxErrorSkipsLine) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, CommentsAndEmptyLinesSkipped) {
-    std::string content =
-        "# Comment line\n"
-        "\n"
-        "Header set X-Test value\n"
-        "# Another comment\n"
-        "\n";
+TEST_F(ParserTest, CommentsAndEmptyLinesSkipped)
+{
+    std::string content = "# Comment line\n"
+                          "\n"
+                          "Header set X-Test value\n"
+                          "# Another comment\n"
+                          "\n";
 
     auto *d = parse(content);
     ASSERT_NE(d, nullptr);
@@ -617,16 +672,16 @@ TEST_F(ParserTest, CommentsAndEmptyLinesSkipped) {
 
 /* ---- Multi-directive file ---- */
 
-TEST_F(ParserTest, MultiDirectiveFile) {
-    std::string content =
-        "Order Deny,Allow\n"
-        "Deny from all\n"
-        "Allow from 10.0.0.0/8\n"
-        "Header set X-Powered-By OLS\n"
-        "php_value memory_limit 256M\n"
-        "ExpiresActive On\n"
-        "SetEnv APP_ENV staging\n"
-        "BruteForceProtection On\n";
+TEST_F(ParserTest, MultiDirectiveFile)
+{
+    std::string content = "Order Deny,Allow\n"
+                          "Deny from all\n"
+                          "Allow from 10.0.0.0/8\n"
+                          "Header set X-Powered-By OLS\n"
+                          "php_value memory_limit 256M\n"
+                          "ExpiresActive On\n"
+                          "SetEnv APP_ENV staging\n"
+                          "BruteForceProtection On\n";
 
     auto *d = parse(content);
     ASSERT_NE(d, nullptr);
@@ -651,13 +706,13 @@ TEST_F(ParserTest, MultiDirectiveFile) {
 
 /* ---- Line number tracking ---- */
 
-TEST_F(ParserTest, LineNumbersCorrectWithCommentsAndBlanks) {
-    std::string content =
-        "# comment\n"
-        "\n"
-        "Header set X-A val\n"
-        "# another comment\n"
-        "Header set X-B val\n";
+TEST_F(ParserTest, LineNumbersCorrectWithCommentsAndBlanks)
+{
+    std::string content = "# comment\n"
+                          "\n"
+                          "Header set X-A val\n"
+                          "# another comment\n"
+                          "Header set X-B val\n";
 
     auto *d = parse(content);
     ASSERT_NE(d, nullptr);
@@ -669,14 +724,14 @@ TEST_F(ParserTest, LineNumbersCorrectWithCommentsAndBlanks) {
 
 /* ---- FilesMatch with mixed directives ---- */
 
-TEST_F(ParserTest, FilesMatchWithMixedDirectives) {
-    std::string content =
-        "Header set X-Global global\n"
-        "<FilesMatch \"\\.js$\">\n"
-        "Header set X-Content-Type application/javascript\n"
-        "ExpiresActive On\n"
-        "</FilesMatch>\n"
-        "Header set X-After after\n";
+TEST_F(ParserTest, FilesMatchWithMixedDirectives)
+{
+    std::string content = "Header set X-Global global\n"
+                          "<FilesMatch \"\\.js$\">\n"
+                          "Header set X-Content-Type application/javascript\n"
+                          "ExpiresActive On\n"
+                          "</FilesMatch>\n"
+                          "Header set X-After after\n";
 
     auto *d = parse(content);
     ASSERT_NE(d, nullptr);
@@ -712,96 +767,119 @@ TEST_F(ParserTest, FilesMatchWithMixedDirectives) {
 /* ================================================================== */
 
 class ParserRejectTest : public ::testing::Test {
-protected:
-    void expect_null(const char *input) {
+  protected:
+    void expect_null(const char *input)
+    {
         auto *d = htaccess_parse(input, strlen(input), "<test>");
         EXPECT_EQ(d, nullptr) << "Expected NULL for: " << input;
-        if (d) htaccess_directives_free(d);
+        if (d)
+            htaccess_directives_free(d);
     }
-    void expect_empty(const char *input) {
+    void expect_empty(const char *input)
+    {
         auto *d = htaccess_parse(input, strlen(input), "<test>");
         /* Parser may return NULL or a list with no recognized directives */
-        if (d) htaccess_directives_free(d);
+        if (d)
+            htaccess_directives_free(d);
     }
 };
 
 /* --- Word boundary checks --- */
 
-TEST_F(ParserRejectTest, OrderAllowDenyWithTrailingJunk) {
+TEST_F(ParserRejectTest, OrderAllowDenyWithTrailingJunk)
+{
     expect_null("Order Allow,DenyXYZ");
 }
 
-TEST_F(ParserRejectTest, OrderDenyAllowWithTrailingJunk) {
+TEST_F(ParserRejectTest, OrderDenyAllowWithTrailingJunk)
+{
     expect_null("Order Deny,AllowFoo");
 }
 
-TEST_F(ParserRejectTest, RequireAllGrantedWithTrailingJunk) {
+TEST_F(ParserRejectTest, RequireAllGrantedWithTrailingJunk)
+{
     expect_null("Require all grantedfoo");
 }
 
-TEST_F(ParserRejectTest, RequireAllDeniedWithTrailingJunk) {
+TEST_F(ParserRejectTest, RequireAllDeniedWithTrailingJunk)
+{
     expect_null("Require all deniedbar");
 }
 
 /* --- Missing required fields --- */
 
-TEST_F(ParserRejectTest, HeaderSetMissingName) {
+TEST_F(ParserRejectTest, HeaderSetMissingName)
+{
     expect_null("Header set");
 }
 
-TEST_F(ParserRejectTest, RedirectMissingTarget) {
+TEST_F(ParserRejectTest, RedirectMissingTarget)
+{
     /* Redirect with path but no target (non-410) */
     expect_null("Redirect /old");
 }
 
-TEST_F(ParserRejectTest, PhpValueMissingName) {
+TEST_F(ParserRejectTest, PhpValueMissingName)
+{
     expect_null("php_value");
 }
 
-TEST_F(ParserRejectTest, SetEnvMissingValue) {
+TEST_F(ParserRejectTest, SetEnvMissingValue)
+{
     /* SetEnv with name but no value — actually valid in Apache (sets empty) */
     /* Parser should accept this without crashing */
     auto *d = htaccess_parse("SetEnv MY_VAR", 13, "<test>");
-    if (d) htaccess_directives_free(d);
+    if (d)
+        htaccess_directives_free(d);
 }
 
-TEST_F(ParserRejectTest, SetEnvIfMissingPattern) {
+TEST_F(ParserRejectTest, SetEnvIfMissingPattern)
+{
     expect_null("SetEnvIf Request_URI");
 }
 
 /* --- Boundary/edge cases --- */
 
-TEST_F(ParserRejectTest, EmptyLine) {
+TEST_F(ParserRejectTest, EmptyLine)
+{
     expect_empty("");
 }
 
-TEST_F(ParserRejectTest, PureWhitespace) {
+TEST_F(ParserRejectTest, PureWhitespace)
+{
     expect_empty("   \t  ");
 }
 
-TEST_F(ParserRejectTest, CommentOnly) {
+TEST_F(ParserRejectTest, CommentOnly)
+{
     expect_empty("# This is a comment");
 }
 
-TEST_F(ParserRejectTest, UnknownDirective) {
+TEST_F(ParserRejectTest, UnknownDirective)
+{
     /* Unknown directives should be silently skipped */
     expect_empty("FooBarDirective some value");
 }
 
-TEST_F(ParserRejectTest, UnclosedIfModule) {
+TEST_F(ParserRejectTest, UnclosedIfModule)
+{
     /* IfModule without close — children should not leak into top level */
     auto *d = htaccess_parse("<IfModule mod_headers.c>\nHeader set X yes", 42, "<test>");
     /* Should not contain the Header as a top-level directive */
     /* (it's inside an unclosed IfModule, parser should warn and discard) */
-    if (d) htaccess_directives_free(d);
+    if (d)
+        htaccess_directives_free(d);
 }
 
-TEST_F(ParserRejectTest, UnclosedFilesMatch) {
+TEST_F(ParserRejectTest, UnclosedFilesMatch)
+{
     auto *d = htaccess_parse("<FilesMatch \\.env$>\nOrder deny,allow", 36, "<test>");
-    if (d) htaccess_directives_free(d);
+    if (d)
+        htaccess_directives_free(d);
 }
 
-TEST_F(ParserRejectTest, ClosingTagWithoutOpen) {
+TEST_F(ParserRejectTest, ClosingTagWithoutOpen)
+{
     /* </IfModule> without matching open — should be ignored */
     auto *d = htaccess_parse("</IfModule>\nHeader set X yes", 29, "<test>");
     if (d) {
@@ -810,12 +888,14 @@ TEST_F(ParserRejectTest, ClosingTagWithoutOpen) {
     }
 }
 
-TEST_F(ParserRejectTest, ExpiresActiveInvalidValue) {
+TEST_F(ParserRejectTest, ExpiresActiveInvalidValue)
+{
     /* ExpiresActive with non-on/off value */
     expect_null("ExpiresActive maybe");
 }
 
-TEST_F(ParserRejectTest, OrderInvalidValue) {
+TEST_F(ParserRejectTest, OrderInvalidValue)
+{
     expect_null("Order something,else");
 }
 
@@ -824,8 +904,9 @@ TEST_F(ParserRejectTest, OrderInvalidValue) {
 /* ================================================================== */
 
 class RoundTripQuotedTest : public ::testing::Test {
-protected:
-    void assert_roundtrip(const char *input) {
+  protected:
+    void assert_roundtrip(const char *input)
+    {
         /* Parse */
         auto *d1 = htaccess_parse(input, strlen(input), "<test>");
         ASSERT_NE(d1, nullptr) << "First parse failed for: " << input;
@@ -840,8 +921,10 @@ protected:
 
         /* Compare: same count and types */
         int count1 = 0, count2 = 0;
-        for (auto *d = d1; d; d = d->next) count1++;
-        for (auto *d = d2; d; d = d->next) count2++;
+        for (auto *d = d1; d; d = d->next)
+            count1++;
+        for (auto *d = d2; d; d = d->next)
+            count2++;
         EXPECT_EQ(count1, count2) << "Directive count mismatch after round-trip";
 
         /* Compare type and name of each directive */
@@ -863,43 +946,53 @@ protected:
     }
 };
 
-TEST_F(RoundTripQuotedTest, HeaderSetWithSpaces) {
+TEST_F(RoundTripQuotedTest, HeaderSetWithSpaces)
+{
     assert_roundtrip("Header set X-Test \"value with spaces\"");
 }
 
-TEST_F(RoundTripQuotedTest, RequestHeaderSetWithSpaces) {
+TEST_F(RoundTripQuotedTest, RequestHeaderSetWithSpaces)
+{
     assert_roundtrip("RequestHeader set X-Proto \"https value\"");
 }
 
-TEST_F(RoundTripQuotedTest, SetEnvWithSpaces) {
+TEST_F(RoundTripQuotedTest, SetEnvWithSpaces)
+{
     assert_roundtrip("SetEnv MY_VAR \"multi word value\"");
 }
 
-TEST_F(RoundTripQuotedTest, IfModuleWithQuotedName) {
+TEST_F(RoundTripQuotedTest, IfModuleWithQuotedName)
+{
     assert_roundtrip("<IfModule \"mod headers.c\">\nHeader set X yes\n</IfModule>");
 }
 
-TEST_F(RoundTripQuotedTest, FilesWithQuotedName) {
+TEST_F(RoundTripQuotedTest, FilesWithQuotedName)
+{
     assert_roundtrip("<Files \"my file.txt\">\nOrder deny,allow\nDeny from all\n</Files>");
 }
 
-TEST_F(RoundTripQuotedTest, SimpleHeaderNoQuotes) {
+TEST_F(RoundTripQuotedTest, SimpleHeaderNoQuotes)
+{
     assert_roundtrip("Header set X-Simple value");
 }
 
-TEST_F(RoundTripQuotedTest, RedirectSimple) {
+TEST_F(RoundTripQuotedTest, RedirectSimple)
+{
     assert_roundtrip("Redirect 301 /old /new");
 }
 
-TEST_F(RoundTripQuotedTest, SetEnvIfWithPattern) {
+TEST_F(RoundTripQuotedTest, SetEnvIfWithPattern)
+{
     assert_roundtrip("SetEnvIf Request_URI ^/api MY_API=1");
 }
 
-TEST_F(RoundTripQuotedTest, PhpValue) {
+TEST_F(RoundTripQuotedTest, PhpValue)
+{
     assert_roundtrip("php_value upload_max_filesize 128M");
 }
 
-TEST_F(RoundTripQuotedTest, ExpiresActive) {
+TEST_F(RoundTripQuotedTest, ExpiresActive)
+{
     assert_roundtrip("ExpiresActive On");
 }
 
@@ -909,42 +1002,53 @@ TEST_F(RoundTripQuotedTest, ExpiresActive) {
 
 /* --- Parser: container tag with trailing junk --- */
 
-TEST_F(ParserRejectTest, IfModuleTagTrailingJunk) {
+TEST_F(ParserRejectTest, IfModuleTagTrailingJunk)
+{
     /* <IfModule mod_headers.c JUNK> should still parse (Apache ignores extra) */
-    auto *d = htaccess_parse("<IfModule mod_headers.c extra>\nHeader set X y\n</IfModule>", 55, "<test>");
-    if (d) htaccess_directives_free(d);
+    auto *d =
+        htaccess_parse("<IfModule mod_headers.c extra>\nHeader set X y\n</IfModule>", 55, "<test>");
+    if (d)
+        htaccess_directives_free(d);
 }
 
-TEST_F(ParserRejectTest, FilesMatchEmptyPattern) {
+TEST_F(ParserRejectTest, FilesMatchEmptyPattern)
+{
     /* <FilesMatch ""> — empty regex pattern */
     auto *d = htaccess_parse("<FilesMatch \"\">\nHeader set X y\n</FilesMatch>", 43, "<test>");
-    if (d) htaccess_directives_free(d);
+    if (d)
+        htaccess_directives_free(d);
 }
 
 /* --- Round-trip: php_value with path containing spaces --- */
 
-TEST_F(RoundTripQuotedTest, PhpValueWithSpacePath) {
+TEST_F(RoundTripQuotedTest, PhpValueWithSpacePath)
+{
     assert_roundtrip("php_value auto_prepend_file \"/tmp/my file.php\"");
 }
 
-TEST_F(RoundTripQuotedTest, RedirectMatchQuotedPattern) {
+TEST_F(RoundTripQuotedTest, RedirectMatchQuotedPattern)
+{
     assert_roundtrip("RedirectMatch 301 \"^/old path$\" /new");
 }
 
-TEST_F(RoundTripQuotedTest, SetEnvIfQuotedPattern) {
+TEST_F(RoundTripQuotedTest, SetEnvIfQuotedPattern)
+{
     assert_roundtrip("SetEnvIf User-Agent \"Mozilla.*Firefox\" IS_FIREFOX=1");
 }
 
-TEST_F(RoundTripQuotedTest, HeaderEnvCondition) {
+TEST_F(RoundTripQuotedTest, HeaderEnvCondition)
+{
     /* Header with env= should not lose the condition on round-trip */
     auto *d1 = htaccess_parse("Header set X-Secure true env=HTTPS", 35, "<test>");
     ASSERT_NE(d1, nullptr);
     EXPECT_NE(d1->env_condition, nullptr);
-    if (d1->env_condition) EXPECT_STREQ(d1->env_condition, "HTTPS");
+    if (d1->env_condition)
+        EXPECT_STREQ(d1->env_condition, "HTTPS");
     htaccess_directives_free(d1);
 }
 
-TEST_F(RoundTripQuotedTest, HeaderEditPattern) {
+TEST_F(RoundTripQuotedTest, HeaderEditPattern)
+{
     /* Header edit should preserve edit_pattern through round-trip */
     auto *d1 = htaccess_parse("Header edit Cache-Control no-cache no-store", 44, "<test>");
     ASSERT_NE(d1, nullptr);
@@ -957,7 +1061,8 @@ TEST_F(RoundTripQuotedTest, HeaderEditPattern) {
 /*  Rewrite directive parsing tests                                    */
 /* ================================================================== */
 
-TEST_F(ParserTest, RewriteEngineOn) {
+TEST_F(ParserTest, RewriteEngineOn)
+{
     auto *d = parse("RewriteEngine On\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_REWRITE_ENGINE);
@@ -966,7 +1071,8 @@ TEST_F(ParserTest, RewriteEngineOn) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, RewriteEngineOff) {
+TEST_F(ParserTest, RewriteEngineOff)
+{
     auto *d = parse("RewriteEngine Off\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_REWRITE_ENGINE);
@@ -974,7 +1080,8 @@ TEST_F(ParserTest, RewriteEngineOff) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, RewriteBase) {
+TEST_F(ParserTest, RewriteBase)
+{
     auto *d = parse("RewriteBase /blog/\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_REWRITE_BASE);
@@ -982,13 +1089,15 @@ TEST_F(ParserTest, RewriteBase) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, RewriteCondWithFlags) {
+TEST_F(ParserTest, RewriteCondWithFlags)
+{
     /* Single RewriteCond without following RewriteRule → orphaned, discarded */
     auto *d = parse("RewriteCond %{HTTP_HOST} ^www\\. [NC,OR]\n");
     EXPECT_EQ(d, nullptr); /* orphaned cond discarded by htaccess_parse */
 }
 
-TEST_F(ParserTest, RewriteRuleBasic) {
+TEST_F(ParserTest, RewriteRuleBasic)
+{
     auto *d = parse("RewriteRule ^(.*)$ /index.php [L]\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_REWRITE_RULE);
@@ -999,7 +1108,8 @@ TEST_F(ParserTest, RewriteRuleBasic) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, RewriteRuleNoFlags) {
+TEST_F(ParserTest, RewriteRuleNoFlags)
+{
     auto *d = parse("RewriteRule ^old$ /new\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_REWRITE_RULE);
@@ -1009,14 +1119,16 @@ TEST_F(ParserTest, RewriteRuleNoFlags) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, RewriteRuleMultiFlags) {
+TEST_F(ParserTest, RewriteRuleMultiFlags)
+{
     auto *d = parse("RewriteRule ^(.*)$ /index.php [L,QSA,NC]\n");
     ASSERT_NE(d, nullptr);
     EXPECT_STREQ(d->data.rewrite_rule.flags_raw, "[L,QSA,NC]");
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, RewriteRuleRedirect) {
+TEST_F(ParserTest, RewriteRuleRedirect)
+{
     auto *d = parse("RewriteRule ^old$ https://example.com/new [R=301,L]\n");
     ASSERT_NE(d, nullptr);
     EXPECT_STREQ(d->data.rewrite_rule.pattern, "^old$");
@@ -1025,7 +1137,8 @@ TEST_F(ParserTest, RewriteRuleRedirect) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, RewriteRuleDashSubstitution) {
+TEST_F(ParserTest, RewriteRuleDashSubstitution)
+{
     auto *d = parse("RewriteRule .* - [F]\n");
     ASSERT_NE(d, nullptr);
     EXPECT_STREQ(d->value, "-");
@@ -1033,15 +1146,14 @@ TEST_F(ParserTest, RewriteRuleDashSubstitution) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, RewriteCondRuleLinking) {
+TEST_F(ParserTest, RewriteCondRuleLinking)
+{
     /* WordPress standard .htaccess */
-    auto *d = parse(
-        "RewriteEngine On\n"
-        "RewriteBase /\n"
-        "RewriteCond %{REQUEST_FILENAME} !-f\n"
-        "RewriteCond %{REQUEST_FILENAME} !-d\n"
-        "RewriteRule . /index.php [L]\n"
-    );
+    auto *d = parse("RewriteEngine On\n"
+                    "RewriteBase /\n"
+                    "RewriteCond %{REQUEST_FILENAME} !-f\n"
+                    "RewriteCond %{REQUEST_FILENAME} !-d\n"
+                    "RewriteRule . /index.php [L]\n");
     ASSERT_NE(d, nullptr);
 
     /* d[0] = RewriteEngine On */
@@ -1080,14 +1192,13 @@ TEST_F(ParserTest, RewriteCondRuleLinking) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, RewriteMultipleRulesWithConds) {
-    auto *d = parse(
-        "RewriteEngine On\n"
-        "RewriteCond %{HTTPS} off\n"
-        "RewriteRule (.*) https://%{HTTP_HOST}/$1 [R=301,L]\n"
-        "RewriteCond %{REQUEST_FILENAME} !-f\n"
-        "RewriteRule ^(.*)$ /index.php [L,QSA]\n"
-    );
+TEST_F(ParserTest, RewriteMultipleRulesWithConds)
+{
+    auto *d = parse("RewriteEngine On\n"
+                    "RewriteCond %{HTTPS} off\n"
+                    "RewriteRule (.*) https://%{HTTP_HOST}/$1 [R=301,L]\n"
+                    "RewriteCond %{REQUEST_FILENAME} !-f\n"
+                    "RewriteRule ^(.*)$ /index.php [L,QSA]\n");
     ASSERT_NE(d, nullptr);
 
     /* d[0] = RewriteEngine */
@@ -1111,13 +1222,13 @@ TEST_F(ParserTest, RewriteMultipleRulesWithConds) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, RewriteRoundTrip) {
-    const char *input =
-        "RewriteEngine On\n"
-        "RewriteBase /\n"
-        "RewriteCond %{REQUEST_FILENAME} !-f\n"
-        "RewriteCond %{REQUEST_FILENAME} !-d\n"
-        "RewriteRule . /index.php [L]\n";
+TEST_F(ParserTest, RewriteRoundTrip)
+{
+    const char *input = "RewriteEngine On\n"
+                        "RewriteBase /\n"
+                        "RewriteCond %{REQUEST_FILENAME} !-f\n"
+                        "RewriteCond %{REQUEST_FILENAME} !-d\n"
+                        "RewriteRule . /index.php [L]\n";
 
     auto *d = parse(input);
     ASSERT_NE(d, nullptr);
@@ -1145,19 +1256,22 @@ TEST_F(ParserTest, RewriteRoundTrip) {
     free(printed);
 }
 
-TEST_F(ParserTest, RewriteInvalidMissingPattern) {
+TEST_F(ParserTest, RewriteInvalidMissingPattern)
+{
     /* RewriteRule with no arguments */
     auto *d = parse("RewriteRule\n");
     EXPECT_EQ(d, nullptr);
 }
 
-TEST_F(ParserTest, RewriteInvalidMissingSubstitution) {
+TEST_F(ParserTest, RewriteInvalidMissingSubstitution)
+{
     /* RewriteRule with pattern but no substitution */
     auto *d = parse("RewriteRule ^test$\n");
     EXPECT_EQ(d, nullptr);
 }
 
-TEST_F(ParserTest, RewriteCondInvalid) {
+TEST_F(ParserTest, RewriteCondInvalid)
+{
     /* RewriteCond with no pattern */
     auto *d = parse("RewriteCond %{HOST}\n");
     EXPECT_EQ(d, nullptr);
@@ -1167,7 +1281,8 @@ TEST_F(ParserTest, RewriteCondInvalid) {
 /*  Phase 1 directive parsing tests                                    */
 /* ================================================================== */
 
-TEST_F(ParserTest, AddDefaultCharsetUTF8) {
+TEST_F(ParserTest, AddDefaultCharsetUTF8)
+{
     auto *d = parse("AddDefaultCharset UTF-8\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_ADD_DEFAULT_CHARSET);
@@ -1175,7 +1290,8 @@ TEST_F(ParserTest, AddDefaultCharsetUTF8) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, AddDefaultCharsetOff) {
+TEST_F(ParserTest, AddDefaultCharsetOff)
+{
     auto *d = parse("AddDefaultCharset Off\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_ADD_DEFAULT_CHARSET);
@@ -1183,7 +1299,8 @@ TEST_F(ParserTest, AddDefaultCharsetOff) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, DefaultType) {
+TEST_F(ParserTest, DefaultType)
+{
     auto *d = parse("DefaultType text/html\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_DEFAULT_TYPE);
@@ -1191,7 +1308,8 @@ TEST_F(ParserTest, DefaultType) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, SatisfyAny) {
+TEST_F(ParserTest, SatisfyAny)
+{
     auto *d = parse("Satisfy Any\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_SATISFY);
@@ -1199,7 +1317,8 @@ TEST_F(ParserTest, SatisfyAny) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, SatisfyAll) {
+TEST_F(ParserTest, SatisfyAll)
+{
     auto *d = parse("Satisfy All\n");
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_SATISFY);
@@ -1207,11 +1326,11 @@ TEST_F(ParserTest, SatisfyAll) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ParserTest, Phase1RoundTrip) {
-    const char *input =
-        "AddDefaultCharset UTF-8\n"
-        "DefaultType application/octet-stream\n"
-        "Satisfy Any\n";
+TEST_F(ParserTest, Phase1RoundTrip)
+{
+    const char *input = "AddDefaultCharset UTF-8\n"
+                        "DefaultType application/octet-stream\n"
+                        "Satisfy Any\n";
     auto *d = parse(input);
     ASSERT_NE(d, nullptr);
 
@@ -1241,14 +1360,14 @@ TEST_F(ParserTest, Phase1RoundTrip) {
  * INNER RequireAll (AND), not leak them into the outer RequireAny (OR).
  * Regression: previously the leaf-routing checked in_require_any first, so
  * the inner RequireAll ended up empty and the rules became OR (security). */
-TEST_F(ParserTest, NestedRequireAllInsideRequireAnyKeepsAndLogic) {
-    const char *input =
-        "<RequireAny>\n"
-        "<RequireAll>\n"
-        "Require ip 10.0.0.0/8\n"
-        "Require ip 192.168.0.0/16\n"
-        "</RequireAll>\n"
-        "</RequireAny>\n";
+TEST_F(ParserTest, NestedRequireAllInsideRequireAnyKeepsAndLogic)
+{
+    const char *input = "<RequireAny>\n"
+                        "<RequireAll>\n"
+                        "Require ip 10.0.0.0/8\n"
+                        "Require ip 192.168.0.0/16\n"
+                        "</RequireAll>\n"
+                        "</RequireAny>\n";
     auto *d = parse(input);
     ASSERT_NE(d, nullptr);
     EXPECT_EQ(d->type, DIR_REQUIRE_ANY_OPEN);
@@ -1272,11 +1391,10 @@ TEST_F(ParserTest, NestedRequireAllInsideRequireAnyKeepsAndLogic) {
 /* BotChallenge family round-trips (v1.1 additions) */
 TEST(BotChallengeParse, NewDirectivesSurviveParse)
 {
-    const char *input =
-        "BotChallenge On\n"
-        "BotChallengeTrustedProxy \"10.0.0.0/8 192.168.0.0/16\"\n"
-        "BotChallengePage challenge.html\n"
-        "BotChallengeIf \"%{REQUEST_URI} =~ /gated/\"\n";
+    const char *input = "BotChallenge On\n"
+                        "BotChallengeTrustedProxy \"10.0.0.0/8 192.168.0.0/16\"\n"
+                        "BotChallengePage challenge.html\n"
+                        "BotChallengeIf \"%{REQUEST_URI} =~ /gated/\"\n";
     auto *d = htaccess_parse(input, strlen(input), "<test>");
     ASSERT_NE(d, nullptr);
     int seen_tp = 0, seen_page = 0, seen_if = 0;

@@ -46,6 +46,29 @@ else
     echo "Module already enabled in $CONF"
 fi
 
+# ── BotChallenge runtime dir (Scheme A1) ──
+BCDIR=/run/litehttpd
+BCGROUP=$(awk '$1=="group"{print $2; exit}' "$CONF" 2>/dev/null || true)
+BCGROUP=${BCGROUP:-nogroup}
+if ! getent group "$BCGROUP" >/dev/null 2>&1; then
+    if getent group nobody >/dev/null 2>&1; then
+        BCGROUP=nobody
+    else
+        BCGROUP=root
+    fi
+fi
+if [ ! -L "$BCDIR" ]; then
+    install -d -m 0750 -o root -g "$BCGROUP" "$BCDIR"
+    chown root:"$BCGROUP" "$BCDIR" 2>/dev/null || true
+    chmod 0750 "$BCDIR" 2>/dev/null || true
+fi
+if [ -d /etc/tmpfiles.d ] || [ -d /run/systemd/system ]; then
+    mkdir -p /etc/tmpfiles.d 2>/dev/null || true
+    cat > /etc/tmpfiles.d/litehttpd.conf <<TMPF 2>/dev/null || true
+d $BCDIR 0750 root $BCGROUP -
+TMPF
+fi
+
 echo ""
 echo "=== litehttpd_htaccess module installed onto $PREFIX ==="
 echo "Restart OpenLiteSpeed: $PREFIX/bin/lswsctrl restart"

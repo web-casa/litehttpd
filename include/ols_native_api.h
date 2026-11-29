@@ -16,6 +16,7 @@
 #define OLS_NATIVE_API_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -25,8 +26,8 @@ extern "C" {
 /*  ls_hash — in-process hash table (for .htaccess cache)              */
 /* ------------------------------------------------------------------ */
 
-typedef void *ls_hash_t;           /* opaque hash table handle */
-typedef void *ls_hashentry_t;      /* opaque hash entry handle */
+typedef void *ls_hash_t;      /* opaque hash table handle */
+typedef void *ls_hashentry_t; /* opaque hash entry handle */
 
 /* Hash/compare function types */
 typedef unsigned long (*ls_hash_fn)(const void *key);
@@ -47,9 +48,9 @@ typedef int (*ls_hash_cmpstring_fn)(const void *key1, const void *key2);
 /*  ls_shmhash — shared memory hash table (for brute force IP track)   */
 /* ------------------------------------------------------------------ */
 
-typedef void *ls_shmpool_t;        /* opaque SHM pool handle */
-typedef void *ls_shmhash_t;        /* opaque SHM hash table handle */
-typedef long  ls_shmoff_t;         /* SHM offset type */
+typedef void *ls_shmpool_t;   /* opaque SHM pool handle */
+typedef void *ls_shmhash_t;   /* opaque SHM hash table handle */
+typedef uint32_t ls_shmoff_t; /* SHM offset type (matches OLS ls_shm_off_t) */
 
 /* Function pointer types — signatures MUST match OLS ls_shm.h exactly.
  * The previous 4-arg shmhash_get mismatched the real 5-arg API: OLS
@@ -61,16 +62,17 @@ typedef long  ls_shmoff_t;         /* SHM offset type */
  * returned is the VALUE offset; *pvalLen in = value size to allocate for
  * new entries, out = actual length; *pFlags out carries LSI_SHM_CREATED.
  */
-#define OLS_LSI_SHM_INIT    0x0001u /* in: zero a newly created entry   */
-#define OLS_LSI_SHM_SETTOP  0x0002u /* in: move entry to list top       */
+#define OLS_LSI_SHM_INIT 0x0001u    /* in: zero a newly created entry   */
+#define OLS_LSI_SHM_SETTOP 0x0002u  /* in: move entry to list top       */
 #define OLS_LSI_SHM_CREATED 0x0001u /* out: a new entry was created     */
 
 typedef ls_shmpool_t (*ls_shm_opengpool_fn)(const char *name, size_t size);
-typedef ls_shmhash_t (*ls_shmhash_open_fn)(ls_shmpool_t pool, const char *name,
-                                            size_t init_size,
-                                            void *hash_pf, void *comp_pf);
-typedef ls_shmoff_t (*ls_shmhash_get_fn)(ls_shmhash_t ht, const void *key,
-                                          int key_len, int *val_len, int *flags);
+typedef ls_shmhash_t (*ls_shmhash_open_fn)(ls_shmpool_t pool, const char *name, size_t init_size,
+                                           void *hash_pf, void *comp_pf);
+typedef ls_shmoff_t (*ls_shmhash_find_fn)(ls_shmhash_t ht, const void *key, int key_len,
+                                          int *val_len);
+typedef ls_shmoff_t (*ls_shmhash_get_fn)(ls_shmhash_t ht, const void *key, int key_len,
+                                         int *val_len, int *flags);
 typedef void *(*ls_shmhash_off2ptr_fn)(ls_shmhash_t ht, ls_shmoff_t offset);
 typedef int (*ls_shmhash_lock_fn)(ls_shmhash_t ht);
 typedef int (*ls_shmhash_unlock_fn)(ls_shmhash_t ht);
@@ -81,21 +83,22 @@ typedef int (*ls_shmhash_unlock_fn)(ls_shmhash_t ht);
 
 typedef struct {
     /* ls_hash functions */
-    ls_hash_new_fn          hash_new;
-    ls_hash_find_fn         hash_find;
-    ls_hash_insert_fn       hash_insert;
-    ls_hash_getdata_fn      hash_getdata;
-    ls_hash_delete_fn       hash_delete;
-    ls_hash_hfstring_fn     hash_hfstring;
-    ls_hash_cmpstring_fn    hash_cmpstring;
+    ls_hash_new_fn hash_new;
+    ls_hash_find_fn hash_find;
+    ls_hash_insert_fn hash_insert;
+    ls_hash_getdata_fn hash_getdata;
+    ls_hash_delete_fn hash_delete;
+    ls_hash_hfstring_fn hash_hfstring;
+    ls_hash_cmpstring_fn hash_cmpstring;
 
     /* ls_shmhash functions */
-    ls_shm_opengpool_fn     shm_opengpool;
-    ls_shmhash_open_fn      shmhash_open;
-    ls_shmhash_get_fn       shmhash_get;
-    ls_shmhash_off2ptr_fn   shmhash_off2ptr;
-    ls_shmhash_lock_fn      shmhash_lock;
-    ls_shmhash_unlock_fn    shmhash_unlock;
+    ls_shm_opengpool_fn shm_opengpool;
+    ls_shmhash_open_fn shmhash_open;
+    ls_shmhash_find_fn shmhash_find;
+    ls_shmhash_get_fn shmhash_get;
+    ls_shmhash_off2ptr_fn shmhash_off2ptr;
+    ls_shmhash_lock_fn shmhash_lock;
+    ls_shmhash_unlock_fn shmhash_unlock;
 } ols_native_api_t;
 
 /**

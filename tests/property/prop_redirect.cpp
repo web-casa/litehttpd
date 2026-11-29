@@ -27,8 +27,7 @@ extern "C" {
 /*  Helpers                                                            */
 /* ------------------------------------------------------------------ */
 
-static htaccess_directive_t *make_redirect_dir(const std::string &prefix,
-                                               const std::string &target,
+static htaccess_directive_t *make_redirect_dir(const std::string &prefix, const std::string &target,
                                                int status_code)
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
@@ -43,8 +42,7 @@ static htaccess_directive_t *make_redirect_dir(const std::string &prefix,
 }
 
 static htaccess_directive_t *make_redirect_match_dir(const std::string &pattern,
-                                                     const std::string &target,
-                                                     int status_code)
+                                                     const std::string &target, int status_code)
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_REDIRECT_MATCH;
@@ -57,8 +55,7 @@ static htaccess_directive_t *make_redirect_match_dir(const std::string &pattern,
     return d;
 }
 
-static htaccess_directive_t *make_header_dir(const std::string &name,
-                                             const std::string &value)
+static htaccess_directive_t *make_header_dir(const std::string &name, const std::string &value)
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_HEADER_SET;
@@ -71,7 +68,8 @@ static htaccess_directive_t *make_header_dir(const std::string &name,
 
 static void free_dir(htaccess_directive_t *d)
 {
-    if (!d) return;
+    if (!d)
+        return;
     free(d->name);
     free(d->value);
     if (d->type == DIR_REDIRECT_MATCH)
@@ -103,49 +101,39 @@ inline rc::Gen<int> redirectStatus()
 /** Generate a URI path segment (alphanumeric, 1-8 chars). */
 inline rc::Gen<std::string> pathSegment()
 {
-    static const std::string kPathChars =
-        "abcdefghijklmnopqrstuvwxyz0123456789";
-    return rc::gen::mapcat(
-        rc::gen::inRange(1, 9),
-        [](int len) {
-            return rc::gen::map(
-                rc::gen::container<std::vector<char>>(
-                    (std::size_t)len,
-                    rc::gen::elementOf(kPathChars)),
-                [](const std::vector<char> &v) {
-                    return std::string(v.begin(), v.end());
-                });
-        });
+    static const std::string kPathChars = "abcdefghijklmnopqrstuvwxyz0123456789";
+    return rc::gen::mapcat(rc::gen::inRange(1, 9), [](int len) {
+        return rc::gen::map(
+            rc::gen::container<std::vector<char>>((std::size_t)len, rc::gen::elementOf(kPathChars)),
+            [](const std::vector<char> &v) { return std::string(v.begin(), v.end()); });
+    });
 }
 
 /** Generate a URI path like /foo or /foo/bar. */
 inline rc::Gen<std::string> uriPath()
 {
-    return rc::gen::mapcat(
-        rc::gen::inRange(1, 4),
-        [](int depth) {
-            return rc::gen::map(
-                rc::gen::container<std::vector<std::string>>(
-                    (std::size_t)depth, pathSegment()),
-                [](const std::vector<std::string> &segs) {
-                    std::string path = "/";
-                    for (size_t i = 0; i < segs.size(); i++) {
-                        if (i > 0) path += "/";
-                        path += segs[i];
-                    }
-                    return path;
-                });
-        });
+    return rc::gen::mapcat(rc::gen::inRange(1, 4), [](int depth) {
+        return rc::gen::map(
+            rc::gen::container<std::vector<std::string>>((std::size_t)depth, pathSegment()),
+            [](const std::vector<std::string> &segs) {
+                std::string path = "/";
+                for (size_t i = 0; i < segs.size(); i++) {
+                    if (i > 0)
+                        path += "/";
+                    path += segs[i];
+                }
+                return path;
+            });
+    });
 }
 
 /** Generate a target URL (absolute URL). */
 inline rc::Gen<std::string> targetUrl()
 {
-    return rc::gen::map(
-        rc::gen::pair(pathSegment(), uriPath()),
-        [](const std::pair<std::string, std::string> &p) {
-            return "https://" + p.first + ".example.com" + p.second;
-        });
+    return rc::gen::map(rc::gen::pair(pathSegment(), uriPath()),
+                        [](const std::pair<std::string, std::string> &p) {
+                            return "https://" + p.first + ".example.com" + p.second;
+                        });
 }
 
 } /* namespace gen */
@@ -155,14 +143,14 @@ inline rc::Gen<std::string> targetUrl()
 /* ------------------------------------------------------------------ */
 
 class RedirectPropertyFixture : public ::testing::Test {
-public:
+  public:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
 
-protected:
+  protected:
     MockSession session_;
 };
 
@@ -176,9 +164,7 @@ protected:
 /*  **Validates: Requirement 7.1**                                     */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(RedirectPropertyFixture,
-                      RedirectSetsStatusAndLocation,
-                      ())
+RC_GTEST_FIXTURE_PROP(RedirectPropertyFixture, RedirectSetsStatusAndLocation, ())
 {
     auto prefix = *gen::uriPath();
     auto target = *gen::targetUrl();
@@ -203,9 +189,7 @@ RC_GTEST_FIXTURE_PROP(RedirectPropertyFixture,
 }
 
 /* Also test default 302 when status_code is 0 */
-RC_GTEST_FIXTURE_PROP(RedirectPropertyFixture,
-                      RedirectDefaultsTo302,
-                      ())
+RC_GTEST_FIXTURE_PROP(RedirectPropertyFixture, RedirectDefaultsTo302, ())
 {
     auto prefix = *gen::uriPath();
     auto target = *gen::targetUrl();
@@ -235,9 +219,7 @@ RC_GTEST_FIXTURE_PROP(RedirectPropertyFixture,
 /*  **Validates: Requirements 7.3, 7.4**                               */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(RedirectPropertyFixture,
-                      RedirectMatchSubstitutesBackrefs,
-                      ())
+RC_GTEST_FIXTURE_PROP(RedirectPropertyFixture, RedirectMatchSubstitutesBackrefs, ())
 {
     /* Generate two path segments to use as capture groups */
     auto seg1 = *gen::pathSegment();
@@ -266,9 +248,7 @@ RC_GTEST_FIXTURE_PROP(RedirectPropertyFixture,
 }
 
 /* Test single capture group */
-RC_GTEST_FIXTURE_PROP(RedirectPropertyFixture,
-                      RedirectMatchSingleCapture,
-                      ())
+RC_GTEST_FIXTURE_PROP(RedirectPropertyFixture, RedirectMatchSingleCapture, ())
 {
     auto seg = *gen::pathSegment();
 
@@ -300,9 +280,7 @@ RC_GTEST_FIXTURE_PROP(RedirectPropertyFixture,
 /*  **Validates: Requirement 7.5**                                     */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(RedirectPropertyFixture,
-                      RedirectShortCircuitsPreventsSubsequent,
-                      ())
+RC_GTEST_FIXTURE_PROP(RedirectPropertyFixture, RedirectShortCircuitsPreventsSubsequent, ())
 {
     auto prefix = *gen::uriPath();
     auto target = *gen::targetUrl();
@@ -352,9 +330,7 @@ RC_GTEST_FIXTURE_PROP(RedirectPropertyFixture,
 }
 
 /* Also test short-circuit with RedirectMatch */
-RC_GTEST_FIXTURE_PROP(RedirectPropertyFixture,
-                      RedirectMatchShortCircuitsPreventsSubsequent,
-                      ())
+RC_GTEST_FIXTURE_PROP(RedirectPropertyFixture, RedirectMatchShortCircuitsPreventsSubsequent, ())
 {
     auto seg = *gen::pathSegment();
     auto target = *gen::targetUrl();

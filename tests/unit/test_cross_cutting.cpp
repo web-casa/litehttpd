@@ -29,15 +29,15 @@ extern "C" {
 /*  Helper: build a directive node                                     */
 /* ================================================================== */
 
-static htaccess_directive_t *make_dir(directive_type_t type,
-                                      const char *name,
-                                      const char *value)
+static htaccess_directive_t *make_dir(directive_type_t type, const char *name, const char *value)
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = type;
     d->line_number = 1;
-    if (name)  d->name = strdup(name);
-    if (value) d->value = strdup(value);
+    if (name)
+        d->name = strdup(name);
+    if (value)
+        d->value = strdup(value);
     return d;
 }
 
@@ -46,15 +46,17 @@ static htaccess_directive_t *make_dir(directive_type_t type,
 /* ================================================================== */
 
 class DirectiveOrderTest : public ::testing::Test {
-protected:
-    void SetUp() override {
+  protected:
+    void SetUp() override
+    {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
     MockSession session_;
 };
 
-TEST_F(DirectiveOrderTest, ForceTypeThenExpiresByType) {
+TEST_F(DirectiveOrderTest, ForceTypeThenExpiresByType)
+{
     /* ForceType sets Content-Type to text/css,
      * then ExpiresByType text/css should match */
     session_.set_request_uri("/app/style.txt");
@@ -66,8 +68,8 @@ TEST_F(DirectiveOrderTest, ForceTypeThenExpiresByType) {
 
     /* Verify Content-Type was set */
     int ct_len = 0;
-    const char *ct = lsi_session_get_resp_header_by_name(
-        session_.handle(), "Content-Type", 12, &ct_len);
+    const char *ct =
+        lsi_session_get_resp_header_by_name(session_.handle(), "Content-Type", 12, &ct_len);
     ASSERT_NE(ct, nullptr);
     EXPECT_EQ(std::string(ct, ct_len), "text/css");
 
@@ -81,8 +83,8 @@ TEST_F(DirectiveOrderTest, ForceTypeThenExpiresByType) {
     exec_expires(session_.handle(), ea, "text/css");
 
     /* Verify Cache-Control was set with max-age=604800 */
-    const char *cc = lsi_session_get_resp_header_by_name(
-        session_.handle(), "Cache-Control", 13, nullptr);
+    const char *cc =
+        lsi_session_get_resp_header_by_name(session_.handle(), "Cache-Control", 13, nullptr);
     ASSERT_NE(cc, nullptr);
     EXPECT_NE(std::string(cc).find("604800"), std::string::npos);
 
@@ -93,10 +95,10 @@ TEST_F(DirectiveOrderTest, ForceTypeThenExpiresByType) {
 /*  2. Cache deep-copy: env_condition preserved                        */
 /* ================================================================== */
 
-TEST_F(DirectiveOrderTest, EnvConditionSurvivesCopy) {
+TEST_F(DirectiveOrderTest, EnvConditionSurvivesCopy)
+{
     /* Create a Header set with env=HTTPS condition */
-    auto *d = make_dir(DIR_HEADER_SET, "Strict-Transport-Security",
-                       "max-age=31536000");
+    auto *d = make_dir(DIR_HEADER_SET, "Strict-Transport-Security", "max-age=31536000");
     d->env_condition = strdup("HTTPS");
 
     /* Simulate what dirwalker copy_directive does */
@@ -124,7 +126,8 @@ TEST_F(DirectiveOrderTest, EnvConditionSurvivesCopy) {
 /*  3. Cache deep-copy: edit_pattern preserved                         */
 /* ================================================================== */
 
-TEST_F(DirectiveOrderTest, EditPatternSurvivesCopy) {
+TEST_F(DirectiveOrderTest, EditPatternSurvivesCopy)
+{
     auto *d = make_dir(DIR_HEADER_EDIT, "Cache-Control", "s-maxage=\\d+");
     d->data.header_ext.edit_pattern = strdup("s-maxage=\\d+");
 
@@ -135,13 +138,12 @@ TEST_F(DirectiveOrderTest, EditPatternSurvivesCopy) {
     copy->name = d->name ? strdup(d->name) : nullptr;
     copy->value = d->value ? strdup(d->value) : nullptr;
     copy->data = d->data;
-    copy->data.header_ext.edit_pattern = d->data.header_ext.edit_pattern
-        ? strdup(d->data.header_ext.edit_pattern) : nullptr;
+    copy->data.header_ext.edit_pattern =
+        d->data.header_ext.edit_pattern ? strdup(d->data.header_ext.edit_pattern) : nullptr;
 
     ASSERT_NE(copy->data.header_ext.edit_pattern, nullptr);
     EXPECT_STREQ(copy->data.header_ext.edit_pattern, "s-maxage=\\d+");
-    EXPECT_NE(copy->data.header_ext.edit_pattern,
-              d->data.header_ext.edit_pattern);
+    EXPECT_NE(copy->data.header_ext.edit_pattern, d->data.header_ext.edit_pattern);
 
     htaccess_directives_free(d);
     EXPECT_STREQ(copy->data.header_ext.edit_pattern, "s-maxage=\\d+");
@@ -152,7 +154,8 @@ TEST_F(DirectiveOrderTest, EditPatternSurvivesCopy) {
 /*  4. RequestHeader sets HTTP_* env var                               */
 /* ================================================================== */
 
-TEST_F(DirectiveOrderTest, RequestHeaderSetsEnvVar) {
+TEST_F(DirectiveOrderTest, RequestHeaderSetsEnvVar)
+{
     auto *d = make_dir(DIR_REQUEST_HEADER_SET, "X-Forwarded-Proto", "https");
     exec_request_header(session_.handle(), d);
 
@@ -168,18 +171,24 @@ TEST_F(DirectiveOrderTest, RequestHeaderSetsEnvVar) {
 /* ================================================================== */
 
 class BruteForceCountingTest : public ::testing::Test {
-protected:
-    void SetUp() override {
+  protected:
+    void SetUp() override
+    {
         mock_lsiapi::reset_global_state();
         session_.reset();
+        session_.set_doc_root("/var/www/cc-bf");
         shm_destroy();
         shm_init(nullptr, 1024);
     }
-    void TearDown() override { shm_destroy(); }
+    void TearDown() override
+    {
+        shm_destroy();
+    }
     MockSession session_;
 };
 
-TEST_F(BruteForceCountingTest, GetRequestDoesNotCount) {
+TEST_F(BruteForceCountingTest, GetRequestDoesNotCount)
+{
     session_.set_method("GET");
     session_.set_client_ip("10.0.0.1");
     session_.set_request_uri("/wp-login.php");
@@ -192,7 +201,9 @@ TEST_F(BruteForceCountingTest, GetRequestDoesNotCount) {
     d3->data.brute_force.window_sec = 300;
     auto *d4 = make_dir(DIR_BRUTE_FORCE_ACTION, nullptr, nullptr);
     d4->data.brute_force.action = BF_ACTION_BLOCK;
-    d->next = d2; d2->next = d3; d3->next = d4;
+    d->next = d2;
+    d2->next = d3;
+    d3->next = d4;
 
     /* 10 GET requests should NOT trigger block */
     for (int i = 0; i < 10; i++) {
@@ -203,7 +214,8 @@ TEST_F(BruteForceCountingTest, GetRequestDoesNotCount) {
     htaccess_directives_free(d);
 }
 
-TEST_F(BruteForceCountingTest, PostRequestCounts) {
+TEST_F(BruteForceCountingTest, PostRequestCounts)
+{
     session_.set_method("POST");
     session_.set_client_ip("10.0.0.1");
     session_.set_request_uri("/wp-login.php");
@@ -216,7 +228,9 @@ TEST_F(BruteForceCountingTest, PostRequestCounts) {
     d3->data.brute_force.window_sec = 300;
     auto *d4 = make_dir(DIR_BRUTE_FORCE_ACTION, nullptr, nullptr);
     d4->data.brute_force.action = BF_ACTION_BLOCK;
-    d->next = d2; d2->next = d3; d3->next = d4;
+    d->next = d2;
+    d2->next = d3;
+    d3->next = d4;
 
     /* 3 POST requests should pass */
     for (int i = 0; i < 3; i++) {
@@ -236,7 +250,8 @@ TEST_F(BruteForceCountingTest, PostRequestCounts) {
 /*  6. ErrorDocument local-path sets internal redirect URI             */
 /* ================================================================== */
 
-TEST_F(DirectiveOrderTest, ErrorDocumentLocalPathSetsInternalURI) {
+TEST_F(DirectiveOrderTest, ErrorDocumentLocalPathSetsInternalURI)
+{
     session_.set_status_code(404);
 
     auto *d = make_dir(DIR_ERROR_DOCUMENT, nullptr, "/errors/404.html");

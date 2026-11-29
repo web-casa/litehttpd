@@ -32,9 +32,12 @@ install -m 644 firewalld/litehttpd-firewalld.service /etc/systemd/system/
 systemctl daemon-reload && systemctl enable --now litehttpd-firewalld
 ```
 
-守护进程需要 root（nftables）。其 socket 位于
-`/var/run/litehttpd/firewall.sock`，属组为 `nobody`/`nogroup` 以便 OLS
-worker 连接；可用 `LITEHTTPD_FW_SOCK_GID` 覆盖。
+守护进程需要 root（nftables/iptables）。其独立运行目录
+`/run/litehttpd-firewalld`（`0750 root:<worker_group>`，与 BotChallenge
+的 `/run/litehttpd` 隔离）下创建 socket `/run/litehttpd-firewalld/firewall.sock`
+（权限 `0660`，并在 Linux 上通过 `SO_PEERCRED` 校验连接对端身份），
+仅授权 OLS worker 连接；可用 `LITEHTTPD_FW_SOCK_GID` 或
+`LITEHTTPD_FW_ALLOWED_UID` 覆盖。
 
 ## 内核布局
 
@@ -48,13 +51,16 @@ table inet litehttpd {
 ```
 
 两条钩子链是因为 DNAT 流量（容器端口映射、NAT 网关）走 FORWARD 而非
-INPUT——与 fail2ban 相同的双链做法。逐块 TTL 是内核 element 超时，
-即使守护进程死亡规则也会自动过期。
+INPUT——与 fail2ban 相同的双链做法。逐块 TTL 是内核 element 超时
+（上限 30 天），即使守护进程死亡规则也会自动过期。无 `nftables` 时
+自动回退到 `iptables` + `ip6tables`（`INPUT` + `FORWARD` 去重）。
+回环、链路本地、多播、未指定、广播地址及运维配置的保护 IP 一律拒绝封禁。
 
 ## 持久化
 
-封禁持久化到 `/var/lib/litehttpd/firewall.db`（防抖写入），守护进程
-启动时重新应用。
+封禁以原子写（`0600` 权限、10 秒防抖清理）持久化到
+`/var/lib/litehttpd/firewall.db`，守护进程重启时按剩余 TTL 重新下发，
+已过期条目自动丢弃。
 
 ## 已验证行为
 
@@ -72,7 +78,9 @@ TTL 后:    流量恢复（内核超时 + 守护进程清理）
 
 | 变量 | 默认值 | 用途 |
 |------|--------|------|
-| `LITEHTTPD_FW_SOCK` | `/var/run/litehttpd/firewall.sock` | socket 路径（两侧一致） |
-| `LITEHTTPD_FW_DB` | `/var/lib/litehttpd/firewall.db` | 持久化文件 |
-| `LITEHTTPD_FW_SOCK_GROUP` | `nobody` / `nogroup` | 授予 socket 访问的组 |
-| `LITEHTTPD_FW_SOCK_GID` | （按组名查找） | 数字覆盖 |
+| `LITEHTTPD_FW_SOCK` | `/run/litehttpd-firewalld/firewall.sock` | socket 路径（两侧一致） |
+| `LITEHTTPD_FW_DB` | `/var/lib/litehttpd/firewall.db` | 持久化文件（`0600`） |
+| `LITEHTTPD_FW_SOCK_GROUP` | `nogroup,nobody` | 授予 socket 访问的组 |
+| `LITEHTTPD_FW_SOCK_GID` | （按组名查找） | 数字组覆盖 |
+| `LITEHTTPD_FW_ALLOWED_UID` | （未设置） | 允许通过 `SO_PEERCRED` 的额外 UID |
+| `LITEHTTPD_FW_PROTECTED_IPS` | （未设置） | 逗号/空格分隔的保护 IP 列表（拒绝封禁） |

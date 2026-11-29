@@ -32,7 +32,8 @@ static htaccess_directive_t *make_dir(directive_type_t type, const char *val = n
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = type;
-    if (val) d->value = strdup(val);
+    if (val)
+        d->value = strdup(val);
     return d;
 }
 
@@ -52,10 +53,8 @@ static void free_dirs(htaccess_directive_t *head)
 
 static std::string ip_to_string(uint32_t ip)
 {
-    return std::to_string((ip >> 24) & 0xFF) + "." +
-           std::to_string((ip >> 16) & 0xFF) + "." +
-           std::to_string((ip >> 8) & 0xFF) + "." +
-           std::to_string(ip & 0xFF);
+    return std::to_string((ip >> 24) & 0xFF) + "." + std::to_string((ip >> 16) & 0xFF) + "." +
+           std::to_string((ip >> 8) & 0xFF) + "." + std::to_string(ip & 0xFF);
 }
 
 /* Generate a random IPv4 address as uint32_t */
@@ -73,27 +72,28 @@ struct CidrInfo {
 
 static rc::Gen<CidrInfo> genCidr()
 {
-    return rc::gen::map(
-        rc::gen::pair(rc::gen::arbitrary<uint32_t>(), rc::gen::inRange(8, 33)),
-        [](const std::pair<uint32_t, int> &p) -> CidrInfo {
-            uint32_t ip = p.first;
-            int prefix = p.second;
-            uint32_t mask = (prefix == 0) ? 0 : (~0U << (32 - prefix));
-            uint32_t network = ip & mask;
-            std::string s = ip_to_string(network) + "/" + std::to_string(prefix);
-            return {s, network, mask};
-        });
+    return rc::gen::map(rc::gen::pair(rc::gen::arbitrary<uint32_t>(), rc::gen::inRange(8, 33)),
+                        [](const std::pair<uint32_t, int> &p) -> CidrInfo {
+                            uint32_t ip = p.first;
+                            int prefix = p.second;
+                            uint32_t mask = (prefix == 0) ? 0 : (~0U << (32 - prefix));
+                            uint32_t network = ip & mask;
+                            std::string s = ip_to_string(network) + "/" + std::to_string(prefix);
+                            return {s, network, mask};
+                        });
 }
 
 /* ---- Fixture ---- */
 
 class RequirePropFixture : public ::testing::Test {
-public:
-    void SetUp() override {
+  public:
+    void SetUp() override
+    {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
-protected:
+
+  protected:
     MockSession session_;
 };
 
@@ -140,15 +140,21 @@ RC_GTEST_FIXTURE_PROP(RequirePropFixture, RequireIpGrantsIffInCidr, ())
     free_dirs(d);
 }
 
-/* Property 33d: Require not ip denies iff IP in CIDR */
+/* Property 33d: <RequireAll> Require all granted + Require not ip denies iff IP in CIDR */
 RC_GTEST_FIXTURE_PROP(RequirePropFixture, RequireNotIpDeniesIffInCidr, ())
 {
     auto cidr = *genCidr();
     auto ip = *genIPv4();
     std::string ip_str = ip_to_string(ip);
 
-    auto *d = make_dir(DIR_REQUIRE_NOT_IP, cidr.str.c_str());
-    int rc = exec_require(session_.handle(), d, ip_str.c_str(), 0);
+    auto *grant = make_dir(DIR_REQUIRE_ALL_GRANTED);
+    auto *not_ip = make_dir(DIR_REQUIRE_NOT_IP, cidr.str.c_str());
+    grant->next = not_ip;
+
+    auto *container = make_dir(DIR_REQUIRE_ALL_OPEN);
+    container->data.require_container.children = grant;
+
+    int rc = exec_require(session_.handle(), container, ip_str.c_str(), 0);
 
     bool in_range = ((ip & cidr.mask) == cidr.network);
     if (in_range)
@@ -156,7 +162,7 @@ RC_GTEST_FIXTURE_PROP(RequirePropFixture, RequireNotIpDeniesIffInCidr, ())
     else
         RC_ASSERT(rc == LSI_OK);
 
-    free_dirs(d);
+    free_dirs(container);
 }
 
 /* Property 34a: RequireAny grants if at least one child grants */

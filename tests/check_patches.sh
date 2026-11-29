@@ -10,7 +10,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-TARGET_OLS_VERSION="1.9.4"
+TARGET_OLS_VERSION="1.9.5"
 FAIL=0
 
 fail() {
@@ -25,6 +25,7 @@ echo "========================================"
 SPEC="$ROOT/packaging/openlitespeed-litehttpd.spec"
 RELEASE_YML="$ROOT/.github/workflows/release.yml"
 REWRITE_PATCH="$ROOT/patches/0002-lsiapi-rewrite.patch"
+READAPACHE_PATCH="$ROOT/patches/0003-readapacheconf.patch"
 ASSET_ARCH_TGZ_LITERAL="\${ASSET_ARCH}-linux.tgz"
 HAS_RELEASE_PACKAGING=0
 if [ -f "$SPEC" ] &&
@@ -61,17 +62,17 @@ mapfile -t build_critical_files < <(existing_files \
     "$ROOT/patches/README.md")
 
 if [ "${#build_critical_files[@]}" -gt 0 ] &&
-    grep -Eq 'v1\.8\.5|openlitespeed-1\.8\.5|/tmp/v1\.8\.5\.tar\.gz|libpcre3-dev' \
+    grep -Eq 'v1\.8\.5|openlitespeed-1\.8\.5|/tmp/v1\.8\.5\.tar\.gz|v1\.9\.4|openlitespeed-1\.9\.4|/tmp/v1\.9\.4\.tar\.gz|libpcre3-dev' \
         "${build_critical_files[@]}"; then
-    fail "build-critical files still contain stale OLS 1.8.5 or system PCRE1 references"
+    fail "build-critical files still contain stale OLS 1.8.5/1.9.4 or system PCRE1 references"
 elif [ "$HAS_RELEASE_PACKAGING" = "1" ] && awk '
     /^%changelog/ { in_changelog = 1 }
-    !in_changelog && /v1\.8\.5|openlitespeed-1\.8\.5|\/tmp\/v1\.8\.5\.tar\.gz|libpcre3-dev/ { bad = 1 }
+    !in_changelog && /v1\.8\.5|openlitespeed-1\.8\.5|\/tmp\/v1\.8\.5\.tar\.gz|v1\.9\.4|openlitespeed-1\.9\.4|\/tmp\/v1\.9\.4\.tar\.gz|libpcre3-dev/ { bad = 1 }
     END { exit bad ? 0 : 1 }
 ' "$SPEC"; then
-    fail "active spec sections still contain stale OLS 1.8.5 or system PCRE1 references"
+    fail "active spec sections still contain stale OLS 1.8.5/1.9.4 or system PCRE1 references"
 else
-    echo "OK: build-critical files no longer reference OLS 1.8.5/system PCRE1"
+    echo "OK: build-critical files no longer reference stale OLS 1.8.5/1.9.4 or system PCRE1"
 fi
 
 if [ "$HAS_RELEASE_PACKAGING" = "1" ]; then
@@ -92,6 +93,13 @@ if [ "$HAS_RELEASE_PACKAGING" = "1" ]; then
         fail "release packaging is missing build-time WebAdmin password removal/checks"
     else
         echo "OK: release packaging removes build-time WebAdmin password"
+    fi
+
+    if ! grep -Eq '^Requires:[[:space:]]+libcrypt\.so\.1\(\)\(64bit\)$' "$SPEC" ||
+    grep -Eq '^%if[[:space:]]+0%\{\?el10\}' "$SPEC"; then
+        fail "spec must require libcrypt.so.1()(64bit) unconditionally instead of %if 0%{?el10}"
+    else
+        echo "OK: spec requires libcrypt.so.1()(64bit) for EL8/EL9/EL10 runtime compatibility"
     fi
 fi
 
@@ -126,6 +134,12 @@ else
     echo "OK: rewrite patch guard is braced/structured"
 fi
 
+if grep -q 'LOG_LEVEL_WARN' "$READAPACHE_PATCH"; then
+    fail "readapacheconf patch uses LOG_LEVEL_WARN (plainconf.h only defines LOG_LEVEL_ERR and LOG_LEVEL_INFO)"
+else
+    echo "OK: readapacheconf patch uses valid plainconf LOG_LEVEL constants"
+fi
+
 if [ -n "${OLS_SOURCE_DIR:-}" ]; then
     if [ ! -d "$OLS_SOURCE_DIR" ]; then
         fail "OLS_SOURCE_DIR does not exist: $OLS_SOURCE_DIR"
@@ -133,70 +147,78 @@ if [ -n "${OLS_SOURCE_DIR:-}" ]; then
         tmpdir="$(mktemp -d)"
         trap 'rm -rf "$tmpdir"' EXIT
         cp -a "$OLS_SOURCE_DIR/." "$tmpdir/src/"
-        for patch_file in "$ROOT"/patches/000{1,2,3,4}-*.patch; do
-            echo "Dry-run apply: $(basename "$patch_file")"
-            (cd "$tmpdir/src" && patch -p1 --dry-run < "$patch_file" >/dev/null)
-            (cd "$tmpdir/src" && patch -p1 < "$patch_file" >/dev/null)
+        for patch_file in "$ROOT"/patches/000{1,2,3}-*.patch; do
+            patch_name="$(basename "$patch_file")"
+            echo "Dry-run apply (0 fuzz, 0 offset): $patch_name"
+            if ! dry_out="$(cd "$tmpdir/src" && patch -p1 --dry-run --fuzz=0 < "$patch_file" 2>&1)"; then
+                echo "$dry_out" >&2
+                fail "patch dry-run failed: $patch_name"
+                break
+            fi
+            if printf '%s\n' "$dry_out" | grep -Eiq 'offset|fuzz'; then
+                echo "$dry_out" >&2
+                fail "patch dry-run had non-zero offset or fuzz: $patch_name"
+                break
+            fi
+            if ! apply_out="$(cd "$tmpdir/src" && patch -p1 --fuzz=0 < "$patch_file" 2>&1)"; then
+                echo "$apply_out" >&2
+                fail "patch apply failed: $patch_name"
+                break
+            fi
+            if printf '%s\n' "$apply_out" | grep -Eiq 'offset|fuzz'; then
+                echo "$apply_out" >&2
+                fail "patch apply had non-zero offset or fuzz: $patch_name"
+                break
+            fi
         done
-        echo "OK: patches dry-run apply to OLS_SOURCE_DIR"
+        echo "OK: patches apply cleanly (0 fuzz, 0 offset) to OLS_SOURCE_DIR"
 
         APPLIED="$tmpdir/src"
         if ! grep -q 'set_php_config_value' "$APPLIED/include/ls.h" ||
             ! grep -q 'set_php_config_flag' "$APPLIED/include/ls.h" ||
+            ! grep -q 'litehttpd_get_abi_info' "$APPLIED/src/lsiapi/lsiapilib.cpp" ||
             ! grep -q 'litehttpd_lsiapi_extensions_v1' "$APPLIED/src/lsiapi/lsiapilib.cpp" ||
+            ! grep -q 'getReqPHPConfig' "$APPLIED/src/lsiapi/lsiapilib.cpp" ||
+            ! grep -q 'getReqPHPConfig' "$APPLIED/src/extensions/lsapi/lsapireq.cpp" ||
             ! grep -q 'pCfg->buildLsapiEnv();' "$APPLIED/src/lsiapi/lsiapilib.cpp"; then
-            fail "patch 0001 semantic check failed: PHPConfig LSIAPI path is incomplete"
+            fail "patch 0001 semantic check failed: per-request PHPConfig / ABI handshake path is incomplete"
         else
-            echo "OK: patch 0001 exposes PHPConfig LSIAPI, ABI marker, and rebuilds LSAPI env"
+            echo "OK: patch 0001 exposes per-request PHPConfig, ABI handshake, and rebuilds LSAPI env"
         fi
 
         if ! grep -q 'parse_rewrite_rules' "$APPLIED/include/ls.h" ||
             ! grep -q 'exec_rewrite_rules' "$APPLIED/include/ls.h" ||
             ! grep -q 'getStatusCode()' "$APPLIED/src/http/rewriteengine.h" ||
+            ! grep -q 'clearContextState(REWRITE_REDIR)' "$APPLIED/src/lsiapi/lsiapilib.cpp" ||
             ! grep -q 'pReq->postRewriteProcess' "$APPLIED/src/lsiapi/lsiapilib.cpp" ||
             ! grep -q 'REWRITE_REDIR' "$APPLIED/src/lsiapi/lsiapilib.cpp"; then
             fail "patch 0002 semantic check failed: Rewrite LSIAPI path is incomplete"
         else
-            echo "OK: patch 0002 exposes rewrite parse/exec/free and redirect status flow"
+            echo "OK: patch 0002 exposes rewrite parse/exec/free, RewriteBase override, and redirect flow"
         fi
 
         if ! grep -q 'apacheconf_parser.c' "$APPLIED/src/main/CMakeLists.txt" ||
             ! grep -q 'ols_config_writer.c' "$APPLIED/src/main/CMakeLists.txt" ||
             ! grep -q 'readApacheConf: parsing' "$APPLIED/src/main/plainconf.cpp" ||
+            ! grep -q 'calloc(1, sizeof(ap_config_t))' "$APPLIED/src/main/plainconf.cpp" ||
             ! grep -q 'ap_parse_config' "$APPLIED/src/main/plainconf.cpp" ||
             ! grep -q 'ols_write_config' "$APPLIED/src/main/plainconf.cpp" ||
             ! grep -q 'loadConfFile(outputDir)' "$APPLIED/src/main/plainconf.cpp"; then
             fail "patch 0003 semantic check failed: readApacheConf integration is incomplete"
+        elif awk '
+            /ap_parse_config\(apachePath/ { parse_line = NR }
+            /strncmp\(portmapArg, "portmap=", 8\)/ { portmap_line = NR }
+            END { exit (parse_line > 0 && portmap_line > parse_line) ? 1 : 0 }
+        ' "$APPLIED/src/main/plainconf.cpp"; then
+            fail "patch 0003 applies portmap before ap_parse_config (would be wiped by memset)"
         else
-            echo "OK: patch 0003 wires readApacheConf parser/writer into OLS startup config"
+            echo "OK: patch 0003 wires heap-allocated readApacheConf and applies portmap after parse"
         fi
 
-        if ! grep -q 'indexes_disabled' "$APPLIED/src/http/httpreq.cpp" ||
-            ! grep -q 'Options -Indexes' "$APPLIED/src/http/httpreq.cpp" ||
-            ! grep -q 'm_pContext->isAutoIndexOff()' "$APPLIED/src/http/httpreq.cpp" ||
-            ! grep -q 'return SC_403;' "$APPLIED/src/http/httpreq.cpp"; then
-            fail "patch 0004 semantic check failed: autoindex 403 path is incomplete"
-        elif ! awk '
-            /if \(!m_pContext->isAppContext\(\)\)/ {
-                pending = 1
-                next
-            }
-            pending && /^[[:space:]]*\{/ {
-                braced = 1
-                pending = 0
-                next
-            }
-            pending && /^[[:space:]]*$/ {
-                next
-            }
-            pending {
-                pending = 0
-            }
-            END { exit braced ? 0 : 1 }
-        ' "$APPLIED/src/http/httpreq.cpp"; then
-            fail "patch 0004 leaves if (!isAppContext()) unbraced around autoindex handling"
+        if [ -f "$ROOT/patches/0004-autoindex-403.patch" ]; then
+            fail "deprecated patches/0004-autoindex-403.patch must not exist (Options -Indexes handled in module)"
         else
-            echo "OK: patch 0004 keeps autoindex 403 handling explicit and braced"
+            echo "OK: deprecated patch 0004 removed (Options -Indexes enforced by module)"
         fi
     fi
 fi

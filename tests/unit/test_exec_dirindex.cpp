@@ -11,15 +11,17 @@ extern "C" {
 }
 
 class DirIndexTest : public ::testing::Test {
-protected:
-    void SetUp() override {
+  protected:
+    void SetUp() override
+    {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
     MockSession session_;
 };
 
-TEST_F(DirIndexTest, SingleFileExists) {
+TEST_F(DirIndexTest, SingleFileExists)
+{
     session_.set_request_uri("/app/");
     session_.add_existing_file("/var/www/html/app/index.html");
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
@@ -32,7 +34,8 @@ TEST_F(DirIndexTest, SingleFileExists) {
     htaccess_directives_free(d);
 }
 
-TEST_F(DirIndexTest, FirstExistingFileSelected) {
+TEST_F(DirIndexTest, FirstExistingFileSelected)
+{
     /* index.html doesn't exist, index.php does */
     session_.set_request_uri("/");
     session_.add_existing_file("/var/www/html/index.php");
@@ -46,7 +49,8 @@ TEST_F(DirIndexTest, FirstExistingFileSelected) {
     htaccess_directives_free(d);
 }
 
-TEST_F(DirIndexTest, NoFileExistsFallback) {
+TEST_F(DirIndexTest, NoFileExistsFallback)
+{
     session_.set_request_uri("/");
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_DIRECTORY_INDEX;
@@ -58,7 +62,8 @@ TEST_F(DirIndexTest, NoFileExistsFallback) {
     htaccess_directives_free(d);
 }
 
-TEST_F(DirIndexTest, TrailingSlashInDir) {
+TEST_F(DirIndexTest, TrailingSlashInDir)
+{
     session_.set_request_uri("/subdir/");
     session_.add_existing_file("/var/www/html/subdir/index.html");
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));

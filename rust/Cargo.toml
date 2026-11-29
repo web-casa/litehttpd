@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "litehttpd-core",
+    "litehttpd-audit",
+]
+
+[profile.release]
+# Keep default panic = "unwind" so std::panic::catch_unwind() at the C FFI
+# boundary in litehttpd-core genuinely isolates OLS worker processes in Release.
+lto = true
+opt-level = "s"
+codegen-units = 1

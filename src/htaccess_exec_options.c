@@ -13,8 +13,7 @@
  * Apply a single option flag to the session.
  * enabled: 1 = enable, 0 = disable.
  */
-static void apply_option(lsi_session_t *session,
-                         const char *name, int tri_state)
+static void apply_option(lsi_session_t *session, const char *name, int tri_state)
 {
     if (tri_state == 0)
         return; /* unchanged — skip */
@@ -28,9 +27,9 @@ int exec_options(lsi_session_t *session, const htaccess_directive_t *dir)
     if (dir->type != DIR_OPTIONS)
         return LSI_ERROR;
 
-    apply_option(session, "Indexes",        dir->data.options.indexes);
+    apply_option(session, "Indexes", dir->data.options.indexes);
     apply_option(session, "FollowSymLinks", dir->data.options.follow_symlinks);
-    apply_option(session, "MultiViews",     dir->data.options.multiviews);
+    apply_option(session, "MultiViews", dir->data.options.multiviews);
 
     /* ExecCGI is blocked in .htaccess (matches Apache security defaults) */
     if (dir->data.options.exec_cgi != 0) {

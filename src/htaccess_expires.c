@@ -13,12 +13,12 @@
 #include <strings.h>
 
 /* Time unit multipliers */
-#define SECS_PER_SECOND  1L
-#define SECS_PER_MINUTE  60L
-#define SECS_PER_HOUR    3600L
-#define SECS_PER_DAY     86400L
-#define SECS_PER_MONTH   2592000L   /* 30 days */
-#define SECS_PER_YEAR    31536000L  /* 365 days */
+#define SECS_PER_SECOND 1L
+#define SECS_PER_MINUTE 60L
+#define SECS_PER_HOUR 3600L
+#define SECS_PER_DAY 86400L
+#define SECS_PER_MONTH 2592000L /* 30 days */
+#define SECS_PER_YEAR 31536000L /* 365 days */
 
 /**
  * Skip whitespace characters, returning a pointer to the first
@@ -62,22 +62,17 @@ static long unit_to_seconds(const char *unit, size_t unit_len)
     /* Table of recognised units (singular form, length, multiplier) */
     static const struct {
         const char *name;
-        size_t      base_len;   /* length of singular form */
-        long        multiplier;
+        size_t base_len; /* length of singular form */
+        long multiplier;
     } units[] = {
-        { "second", 6, SECS_PER_SECOND },
-        { "minute", 6, SECS_PER_MINUTE },
-        { "hour",   4, SECS_PER_HOUR   },
-        { "day",    3, SECS_PER_DAY    },
-        { "month",  5, SECS_PER_MONTH  },
-        { "year",   4, SECS_PER_YEAR   },
+        {"second", 6, SECS_PER_SECOND}, {"minute", 6, SECS_PER_MINUTE}, {"hour", 4, SECS_PER_HOUR},
+        {"day", 3, SECS_PER_DAY},       {"month", 5, SECS_PER_MONTH},   {"year", 4, SECS_PER_YEAR},
     };
     size_t i;
 
     for (i = 0; i < sizeof(units) / sizeof(units[0]); i++) {
         /* Accept exact singular match */
-        if (unit_len == units[i].base_len &&
-            strncasecmp(unit, units[i].name, unit_len) == 0)
+        if (unit_len == units[i].base_len && strncasecmp(unit, units[i].name, unit_len) == 0)
             return units[i].multiplier;
 
         /* Accept plural form (singular + 's') */
@@ -96,7 +91,7 @@ long parse_expires_duration(const char *duration_str)
 {
     const char *p;
     long total = 0;
-    int  found_pair = 0;
+    int found_pair = 0;
 
     if (!duration_str)
         return -1;
@@ -106,13 +101,12 @@ long parse_expires_duration(const char *duration_str)
     /* Compact format: "A<seconds>" or "M<seconds>"
      * A = access time, M = modification time (treated as access time
      * since LSIAPI cannot retrieve file mtime). */
-    if ((*p == 'A' || *p == 'a' || *p == 'M' || *p == 'm') &&
-        isdigit((unsigned char)p[1])) {
+    if ((*p == 'A' || *p == 'a' || *p == 'M' || *p == 'm') && isdigit((unsigned char)p[1])) {
         char *ep;
         errno = 0;
         long secs = strtol(p + 1, &ep, 10);
-        if (ep > p + 1 && (*ep == '\0' || isspace((unsigned char)*ep)) &&
-            secs >= 0 && errno != ERANGE)
+        if (ep > p + 1 && (*ep == '\0' || isspace((unsigned char)*ep)) && secs >= 0 &&
+            errno != ERANGE)
             return secs;
     }
 
@@ -139,10 +133,10 @@ long parse_expires_duration(const char *duration_str)
     /* Parse one or more "<N> <unit>" pairs */
     while (*p) {
         char *ep;
-        long  n;
+        long n;
         const char *unit_start;
         size_t unit_len;
-        long   multiplier;
+        long multiplier;
 
         /* Parse the integer value */
         if (!isdigit((unsigned char)*p))

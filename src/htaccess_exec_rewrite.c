@@ -11,6 +11,7 @@
  */
 #include "htaccess_exec_rewrite.h"
 #include "htaccess_rewrite_native.h"
+#include "htaccess_exec_env.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,7 +22,7 @@
 #define REWRITE_TEXT_INIT_SIZE 2048
 
 /** Maximum rewrite text size to prevent abuse. */
-#define REWRITE_TEXT_MAX_SIZE  65536
+#define REWRITE_TEXT_MAX_SIZE 65536
 
 /* ------------------------------------------------------------------ */
 /*  Rewrite handle cache — avoids re-parsing on every request          */
@@ -34,9 +35,9 @@
  */
 static __thread struct {
     unsigned long fingerprint; /* lightweight identity check */
-    void         *handle;     /* opaque handle from parse_rewrite_rules */
-    int           valid;      /* 1 if cache entry is populated */
-} rw_cache = { 0, NULL, 0 };
+    void *handle;              /* opaque handle from parse_rewrite_rules */
+    int valid;                 /* 1 if cache entry is populated */
+} rw_cache = {0, NULL, 0};
 
 /**
  * Compute a lightweight fingerprint of rewrite directives.
@@ -61,8 +62,7 @@ static unsigned long rewrite_fingerprint(const htaccess_directive_t *directives)
                 for (const char *p = d->data.rewrite_rule.flags_raw; *p; p++)
                     fp = ((fp << 5) + fp) + (unsigned char)*p;
             /* Include attached RewriteCond content */
-            for (const htaccess_directive_t *c = d->data.rewrite_rule.conditions;
-                 c; c = c->next) {
+            for (const htaccess_directive_t *c = d->data.rewrite_rule.conditions; c; c = c->next) {
                 if (c->data.rewrite_cond.cond_pattern)
                     for (const char *p = c->data.rewrite_cond.cond_pattern; *p; p++)
                         fp = ((fp << 5) + fp) + (unsigned char)*p;
@@ -106,15 +106,16 @@ static unsigned long rewrite_fingerprint(const htaccess_directive_t *directives)
 /* ------------------------------------------------------------------ */
 
 typedef struct {
-    char  *buf;
-    int    len;
-    int    cap;
+    char *buf;
+    int len;
+    int cap;
 } textbuf_t;
 
 static int textbuf_init(textbuf_t *tb, int cap)
 {
     tb->buf = (char *)malloc((size_t)cap);
-    if (!tb->buf) return -1;
+    if (!tb->buf)
+        return -1;
     tb->len = 0;
     tb->cap = cap;
     return 0;
@@ -122,15 +123,17 @@ static int textbuf_init(textbuf_t *tb, int cap)
 
 static int textbuf_append(textbuf_t *tb, const char *s, int slen)
 {
-    if (slen <= 0) return 0;
-    if (slen > REWRITE_TEXT_MAX_SIZE - tb->len) return -1; /* overflow guard */
+    if (slen <= 0)
+        return 0;
+    if (slen > REWRITE_TEXT_MAX_SIZE - tb->len)
+        return -1; /* overflow guard */
     if (tb->len + slen >= tb->cap) {
-        int newcap = (tb->cap * 2 > tb->len + slen + 1)
-                     ? tb->cap * 2
-                     : tb->len + slen + 256;
-        if (newcap > REWRITE_TEXT_MAX_SIZE) return -1;
+        int newcap = (tb->cap * 2 > tb->len + slen + 1) ? tb->cap * 2 : tb->len + slen + 256;
+        if (newcap > REWRITE_TEXT_MAX_SIZE)
+            return -1;
         char *nb = (char *)realloc(tb->buf, (size_t)newcap);
-        if (!nb) return -1;
+        if (!nb)
+            return -1;
         tb->buf = nb;
         tb->cap = newcap;
     }
@@ -154,31 +157,88 @@ static int textbuf_append_str(textbuf_t *tb, const char *s)
  */
 static int append_cond_text(textbuf_t *tb, const htaccess_directive_t *cond)
 {
-    if (textbuf_append_str(tb, "RewriteCond ") != 0) return -1;
-    if (textbuf_append_str(tb, cond->name) != 0) return -1;
-    if (textbuf_append_str(tb, " ") != 0) return -1;
-    if (textbuf_append_str(tb, cond->data.rewrite_cond.cond_pattern) != 0) return -1;
+    if (textbuf_append_str(tb, "RewriteCond ") != 0)
+        return -1;
+    if (textbuf_append_str(tb, cond->name) != 0)
+        return -1;
+    if (textbuf_append_str(tb, " ") != 0)
+        return -1;
+    if (textbuf_append_str(tb, cond->data.rewrite_cond.cond_pattern) != 0)
+        return -1;
 
     /* Use stored raw flags for lossless pass-through;
      * fallback to reconstructing from parsed booleans */
     if (cond->data.rewrite_cond.flags_raw) {
-        if (textbuf_append_str(tb, " ") != 0) return -1;
+        if (textbuf_append_str(tb, " ") != 0)
+            return -1;
         if (textbuf_append_str(tb, cond->data.rewrite_cond.flags_raw) != 0)
             return -1;
     } else if (cond->data.rewrite_cond.nocase || cond->data.rewrite_cond.or_next) {
-        if (textbuf_append_str(tb, " [") != 0) return -1;
+        if (textbuf_append_str(tb, " [") != 0)
+            return -1;
         int need_comma = 0;
         if (cond->data.rewrite_cond.nocase) {
-            if (textbuf_append_str(tb, "NC") != 0) return -1;
+            if (textbuf_append_str(tb, "NC") != 0)
+                return -1;
             need_comma = 1;
         }
         if (cond->data.rewrite_cond.or_next) {
-            if (need_comma && textbuf_append_str(tb, ",") != 0) return -1;
-            if (textbuf_append_str(tb, "OR") != 0) return -1;
+            if (need_comma && textbuf_append_str(tb, ",") != 0)
+                return -1;
+            if (textbuf_append_str(tb, "OR") != 0)
+                return -1;
         }
-        if (textbuf_append_str(tb, "]") != 0) return -1;
+        if (textbuf_append_str(tb, "]") != 0)
+            return -1;
     }
-    if (textbuf_append_str(tb, "\n") != 0) return -1;
+    if (textbuf_append_str(tb, "\n") != 0)
+        return -1;
+    return 0;
+}
+
+/**
+ * Inspect RewriteRule flags_raw for directives forbidden in .htaccess:
+ *  - [P] / [proxy] (SSRF proxy in untrusted .htaccess)
+ *  - [E=NAME:...] / [env=NAME:...] targeting a blacklisted env var
+ */
+static int rewrite_flags_unsafe(const char *flags_raw)
+{
+    if (!flags_raw || !flags_raw[0])
+        return 0;
+    size_t n = strlen(flags_raw);
+    if (n < 2 || flags_raw[0] != '[' || flags_raw[n - 1] != ']')
+        return 1; /* fail closed on malformed/unbracketed flags */
+    char tmp[512];
+    if (n - 2 >= sizeof(tmp))
+        return 1; /* fail closed on huge flags string */
+    memcpy(tmp, flags_raw + 1, n - 2);
+    tmp[n - 2] = '\0';
+
+    char *saveptr = NULL;
+    for (char *tok = strtok_r(tmp, ",", &saveptr); tok; tok = strtok_r(NULL, ",", &saveptr)) {
+        while (*tok == ' ' || *tok == '\t')
+            tok++;
+        size_t tlen = strlen(tok);
+        while (tlen > 0 && (tok[tlen - 1] == ' ' || tok[tlen - 1] == '\t'))
+            tok[--tlen] = '\0';
+
+        if (strcasecmp(tok, "P") == 0 || strcasecmp(tok, "proxy") == 0)
+            return 1;
+        if (strncasecmp(tok, "E=", 2) == 0 || strncasecmp(tok, "env=", 4) == 0) {
+            const char *spec = (tok[1] == '=') ? tok + 2 : tok + 4;
+            if (*spec == '!')
+                spec++;
+            const char *colon = strchr(spec, ':');
+            size_t klen = colon ? (size_t)(colon - spec) : strlen(spec);
+            char env_name[128];
+            if (klen == 0 || klen >= sizeof(env_name))
+                return 1;
+            memcpy(env_name, spec, klen);
+            env_name[klen] = '\0';
+            if (htaccess_env_is_blacklisted(env_name))
+                return 1;
+        }
+    }
     return 0;
 }
 
@@ -193,59 +253,72 @@ char *rebuild_rewrite_text(const htaccess_directive_t *directives, int *out_len)
     for (const htaccess_directive_t *d = directives; d; d = d->next) {
         /* Emit RewriteBase so OLS engine knows the base path */
         if (d->type == DIR_REWRITE_BASE && d->value) {
-            if (textbuf_append_str(&tb, "RewriteBase ") != 0) goto fail;
-            if (textbuf_append_str(&tb, d->value) != 0) goto fail;
-            if (textbuf_append_str(&tb, "\n") != 0) goto fail;
+            if (textbuf_append_str(&tb, "RewriteBase ") != 0)
+                goto fail;
+            if (textbuf_append_str(&tb, d->value) != 0)
+                goto fail;
+            if (textbuf_append_str(&tb, "\n") != 0)
+                goto fail;
         }
 
-        /* Emit RewriteOptions so OLS engine sees them */
-        if (d->type == DIR_REWRITE_OPTIONS && d->value) {
-            if (textbuf_append_str(&tb, "RewriteOptions ") != 0) goto fail;
-            if (textbuf_append_str(&tb, d->value) != 0) goto fail;
-            if (textbuf_append_str(&tb, "\n") != 0) goto fail;
+        /* Emit RewriteOptions only for safe allowlisted options (blocks AllowAnyURI etc.) */
+        if (d->type == DIR_REWRITE_OPTIONS && d->value && !strchr(d->value, '\r') &&
+            !strchr(d->value, '\n')) {
+            if (strcasecmp(d->value, "Inherit") == 0 || strcasecmp(d->value, "InheritDown") == 0 ||
+                strcasecmp(d->value, "InheritDownBefore") == 0 ||
+                strcasecmp(d->value, "IgnoreInherit") == 0 ||
+                strncasecmp(d->value, "MaxRedirects=", 13) == 0) {
+                if (textbuf_append_str(&tb, "RewriteOptions ") != 0)
+                    goto fail;
+                if (textbuf_append_str(&tb, d->value) != 0)
+                    goto fail;
+                if (textbuf_append_str(&tb, "\n") != 0)
+                    goto fail;
+            }
         }
 
-        /* Emit RewriteMap definitions */
-        if (d->type == DIR_REWRITE_MAP && d->data.rewrite_map.map_name) {
-            /* H6: Only allow safe map types from .htaccess */
-            const char *mt = d->data.rewrite_map.map_type;
-            if (mt && strcmp(mt, "txt") != 0 &&
-                strcmp(mt, "rnd") != 0 &&
-                strcmp(mt, "int") != 0 &&
-                strcmp(mt, "dbm") != 0) {
-                /* Reject unsafe map type (e.g. prg:, fastdbd:) */
-                continue;
-            }
-            if (textbuf_append_str(&tb, "RewriteMap ") != 0) goto fail;
-            if (textbuf_append_str(&tb, d->data.rewrite_map.map_name) != 0) goto fail;
-            if (d->data.rewrite_map.map_type) {
-                if (textbuf_append_str(&tb, " ") != 0) goto fail;
-                if (textbuf_append_str(&tb, d->data.rewrite_map.map_type) != 0) goto fail;
-                if (d->data.rewrite_map.map_source) {
-                    if (textbuf_append_str(&tb, ":") != 0) goto fail;
-                    if (textbuf_append_str(&tb, d->data.rewrite_map.map_source) != 0) goto fail;
-                }
-            }
-            if (textbuf_append_str(&tb, "\n") != 0) goto fail;
+        /* Security: RewriteMap is forbidden in .htaccess (Apache server/vhost
+         * context only; txt:/dbm:/prg: maps would allow arbitrary file reads
+         * or command execution from untrusted .htaccess). */
+        if (d->type == DIR_REWRITE_MAP) {
+            lsi_log(NULL, LSI_LOG_WARN,
+                    "[htaccess] RewriteMap is not allowed in .htaccess, ignoring");
+            continue;
         }
 
         if (d->type == DIR_REWRITE_RULE) {
+            /* Security: reject [P] proxy rules and blacklisted [E=...] in .htaccess */
+            if (rewrite_flags_unsafe(d->data.rewrite_rule.flags_raw)) {
+                lsi_log(NULL, LSI_LOG_WARN,
+                        "[htaccess] RewriteRule with forbidden flag ([P] or blacklisted [E=...]) "
+                        "ignored");
+                continue;
+            }
+
             /* Print associated conditions first */
-            for (const htaccess_directive_t *cond = d->data.rewrite_rule.conditions;
-                 cond; cond = cond->next) {
-                if (append_cond_text(&tb, cond) != 0) goto fail;
+            for (const htaccess_directive_t *cond = d->data.rewrite_rule.conditions; cond;
+                 cond = cond->next) {
+                if (append_cond_text(&tb, cond) != 0)
+                    goto fail;
             }
 
             /* Print RewriteRule */
-            if (textbuf_append_str(&tb, "RewriteRule ") != 0) goto fail;
-            if (textbuf_append_str(&tb, d->data.rewrite_rule.pattern) != 0) goto fail;
-            if (textbuf_append_str(&tb, " ") != 0) goto fail;
-            if (textbuf_append_str(&tb, d->value) != 0) goto fail;
+            if (textbuf_append_str(&tb, "RewriteRule ") != 0)
+                goto fail;
+            if (textbuf_append_str(&tb, d->data.rewrite_rule.pattern) != 0)
+                goto fail;
+            if (textbuf_append_str(&tb, " ") != 0)
+                goto fail;
+            if (textbuf_append_str(&tb, d->value) != 0)
+                goto fail;
             if (d->data.rewrite_rule.flags_raw) {
-                if (textbuf_append_str(&tb, " ") != 0) goto fail;
-                if (textbuf_append_str(&tb, d->data.rewrite_rule.flags_raw) != 0) goto fail;
+                if (textbuf_append_str(&tb, " ") != 0)
+                    goto fail;
+                if (textbuf_append_str(&tb, d->data.rewrite_rule.flags_raw) != 0)
+                    goto fail;
             }
-            if (textbuf_append_str(&tb, "\n") != 0) goto fail;
+            if (textbuf_append_str(&tb, "\n") != 0)
+                goto fail;
         }
     }
 
@@ -268,8 +341,7 @@ fail:
 /*  Main execution entry point                                         */
 /* ------------------------------------------------------------------ */
 
-int exec_rewrite_rules(lsi_session_t *session,
-                       const htaccess_directive_t *directives)
+int exec_rewrite_rules(lsi_session_t *session, const htaccess_directive_t *directives)
 {
     /* 1. Check RewriteEngine On/Off */
     /* Handles: DIR_REWRITE_ENGINE, DIR_REWRITE_BASE, DIR_REWRITE_COND, DIR_REWRITE_RULE */
@@ -300,11 +372,13 @@ int exec_rewrite_rules(lsi_session_t *session,
 
     if (rw_cache.valid && rw_cache.fingerprint == fp) {
         /* Cache hit — skip text rebuild and re-parse */
-        int rc = lsiapi_exec_rewrite_rules(session, rw_cache.handle,
-                                           rewrite_base, base_len);
-        if (rc == 1) return 1;
-        if (rc >= 301 && rc <= 399) return rc;  /* Redirect with status */
-        if (rc == 403 || rc == 410) return rc;
+        int rc = lsiapi_exec_rewrite_rules(session, rw_cache.handle, rewrite_base, base_len);
+        if (rc == 1)
+            return 1;
+        if (rc >= 301 && rc <= 399)
+            return rc; /* Redirect with status */
+        if (rc == 403 || rc == 410)
+            return rc;
         return 0;
     }
 
@@ -331,13 +405,13 @@ int exec_rewrite_rules(lsi_session_t *session,
 
     /* 5. Interpret result (handle stays cached, not freed per-request) */
     if (rc == 1)
-        return 1;    /* URI rewritten internally */
+        return 1; /* URI rewritten internally */
     if (rc >= 301 && rc <= 399)
-        return rc;   /* External redirect — status code preserved */
+        return rc; /* External redirect — status code preserved */
     if (rc == 403 || rc == 410)
-        return rc;   /* Forbidden or Gone */
+        return rc; /* Forbidden or Gone */
 
-    return 0;        /* No match */
+    return 0; /* No match */
 }
 
 void rewrite_cache_cleanup(void)

@@ -22,9 +22,7 @@ extern "C" {
 /*  Helpers                                                            */
 /* ------------------------------------------------------------------ */
 
-static htaccess_directive_t *make_redirect(const char *prefix,
-                                           const char *target,
-                                           int status_code)
+static htaccess_directive_t *make_redirect(const char *prefix, const char *target, int status_code)
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_REDIRECT;
@@ -37,8 +35,7 @@ static htaccess_directive_t *make_redirect(const char *prefix,
     return d;
 }
 
-static htaccess_directive_t *make_redirect_match(const char *pattern,
-                                                 const char *target,
+static htaccess_directive_t *make_redirect_match(const char *pattern, const char *target,
                                                  int status_code)
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
@@ -65,7 +62,8 @@ static htaccess_directive_t *make_header_set(const char *name, const char *value
 
 static void free_dir(htaccess_directive_t *d)
 {
-    if (!d) return;
+    if (!d)
+        return;
     free(d->name);
     free(d->value);
     if (d->type == DIR_REDIRECT_MATCH)
@@ -78,7 +76,7 @@ static void free_dir(htaccess_directive_t *d)
 /* ------------------------------------------------------------------ */
 
 class ExecRedirectTest : public ::testing::Test {
-protected:
+  protected:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();
@@ -181,19 +179,17 @@ TEST_F(ExecRedirectTest, RedirectMatchNoMatch)
 TEST_F(ExecRedirectTest, RedirectMatchSingleBackref)
 {
     session_.set_request_uri("/old/page123");
-    auto *dir = make_redirect_match("^/old/(.+)$",
-                                    "https://example.com/new/$1", 302);
+    auto *dir = make_redirect_match("^/old/(.+)$", "https://example.com/new/$1", 302);
     EXPECT_EQ(exec_redirect_match(session_.handle(), dir), 1);
-    EXPECT_EQ(session_.get_response_header("Location"),
-              "https://example.com/new/page123");
+    EXPECT_EQ(session_.get_response_header("Location"), "https://example.com/new/page123");
     free_dir(dir);
 }
 
 TEST_F(ExecRedirectTest, RedirectMatchMultipleBackrefs)
 {
     session_.set_request_uri("/blog/2024/hello-world");
-    auto *dir = make_redirect_match("^/blog/([0-9]+)/(.+)$",
-                                    "https://example.com/posts/$1/$2", 301);
+    auto *dir =
+        make_redirect_match("^/blog/([0-9]+)/(.+)$", "https://example.com/posts/$1/$2", 301);
     EXPECT_EQ(exec_redirect_match(session_.handle(), dir), 1);
     EXPECT_EQ(session_.get_response_header("Location"),
               "https://example.com/posts/2024/hello-world");
@@ -203,11 +199,9 @@ TEST_F(ExecRedirectTest, RedirectMatchMultipleBackrefs)
 TEST_F(ExecRedirectTest, RedirectMatchBackrefReorder)
 {
     session_.set_request_uri("/a/b");
-    auto *dir = make_redirect_match("^/([a-z]+)/([a-z]+)$",
-                                    "https://example.com/$2/$1", 302);
+    auto *dir = make_redirect_match("^/([a-z]+)/([a-z]+)$", "https://example.com/$2/$1", 302);
     EXPECT_EQ(exec_redirect_match(session_.handle(), dir), 1);
-    EXPECT_EQ(session_.get_response_header("Location"),
-              "https://example.com/b/a");
+    EXPECT_EQ(session_.get_response_header("Location"), "https://example.com/b/a");
     free_dir(dir);
 }
 

@@ -67,8 +67,7 @@ int exec_set_handler(lsi_session_t *session, const htaccess_directive_t *dir)
     return LSI_OK;
 }
 
-int exec_add_type(lsi_session_t *session, const htaccess_directive_t *dir,
-                  const char *filename)
+int exec_add_type(lsi_session_t *session, const htaccess_directive_t *dir, const char *filename)
 {
     if (!dir || !dir->name || !filename)
         return LSI_OK;
@@ -87,9 +86,8 @@ int exec_add_type(lsi_session_t *session, const htaccess_directive_t *dir,
     while (tok) {
         if (has_extension(filename, tok)) {
             /* Match found — set Content-Type */
-            lsi_session_set_resp_header(session,
-                                        "Content-Type", 12,
-                                        dir->name, (int)strlen(dir->name));
+            lsi_session_set_resp_header(session, "Content-Type", 12, dir->name,
+                                        (int)strlen(dir->name));
             free(exts);
             return LSI_OK;
         }

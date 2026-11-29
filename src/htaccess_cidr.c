@@ -35,6 +35,9 @@ static int parse_ipv4(const char *str, uint32_t *out, const char **end)
             p++;
         }
 
+        /* Strictly require ASCII digit (reject leading whitespace or '+' sign) */
+        if (!isdigit((unsigned char)*p))
+            return -1;
         /* Reject leading zeros (e.g. "01") to avoid ambiguity */
         if (*p == '0' && isdigit((unsigned char)p[1]))
             return -1;
@@ -89,7 +92,7 @@ int cidr_parse(const char *cidr_str, cidr_v4_t *out)
         if (*p != '\0')
             return -1;
         out->network = 0;
-        out->mask    = 0;
+        out->mask = 0;
         return 0;
     }
 
@@ -98,11 +101,13 @@ int cidr_parse(const char *cidr_str, cidr_v4_t *out)
         return -1;
 
     if (*p == '/') {
-        /* CIDR notation: parse prefix length */
+        /* CIDR notation: parse prefix length (strictly non-negative ASCII digits) */
         char *ep;
         unsigned long val;
 
-        p++;  /* skip '/' */
+        p++; /* skip '/' */
+        if (!isdigit((unsigned char)*p))
+            return -1;
         val = strtoul(p, &ep, 10);
         if (ep == p || val > 32)
             return -1;
@@ -119,7 +124,7 @@ int cidr_parse(const char *cidr_str, cidr_v4_t *out)
     if (*p != '\0')
         return -1;
 
-    out->mask    = prefix_to_mask(prefix);
+    out->mask = prefix_to_mask(prefix);
     out->network = ip & out->mask;
     return 0;
 }
@@ -210,9 +215,11 @@ int cidr_v6_parse(const char *text, cidr_v6_t *out)
         if (ip_parse_v6(addr_buf, out->addr) != 0)
             return -1;
 
-        /* Parse prefix length */
+        /* Parse prefix length (strictly non-negative ASCII digits) */
         const char *p = slash + 1;
         char *ep;
+        if (!isdigit((unsigned char)*p))
+            return -1;
         unsigned long val = strtoul(p, &ep, 10);
         if (ep == p || val > 128)
             return -1;
@@ -268,4 +275,38 @@ int cidr_v6_match(const cidr_v6_t *cidr, const uint8_t addr[16])
     }
 
     return 1;
+}
+
+int cidr_unwrap_v4_mapped(const uint8_t v6[16], uint32_t *out_v4)
+{
+    static const uint8_t pfx[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    if (!v6 || memcmp(v6, pfx, 12) != 0)
+        return 0;
+    if (out_v4) {
+        *out_v4 = ((uint32_t)v6[12] << 24) | ((uint32_t)v6[13] << 16) | ((uint32_t)v6[14] << 8) |
+                  (uint32_t)v6[15];
+    }
+    return 1;
+}
+
+int cidr_normalize_ip(const char *raw, char *out, unsigned long out_sz)
+{
+    if (!raw || !out || out_sz < 2)
+        return -1;
+    uint32_t v4 = 0;
+    if (ip_parse(raw, &v4) == 0) {
+        struct in_addr a4;
+        a4.s_addr = htonl(v4);
+        return inet_ntop(AF_INET, &a4, out, (socklen_t)out_sz) ? 0 : -1;
+    }
+    uint8_t v6[16];
+    if (ip_parse_v6(raw, v6) == 0) {
+        if (cidr_unwrap_v4_mapped(v6, &v4)) {
+            struct in_addr a4;
+            a4.s_addr = htonl(v4);
+            return inet_ntop(AF_INET, &a4, out, (socklen_t)out_sz) ? 0 : -1;
+        }
+        return inet_ntop(AF_INET6, v6, out, (socklen_t)out_sz) ? 0 : -1;
+    }
+    return -1;
 }

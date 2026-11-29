@@ -42,15 +42,14 @@ static std::string extractBasename(const std::string &uri)
 /**
  * Create a Header set child directive (dynamically allocated).
  */
-static htaccess_directive_t *make_header_child(const std::string &name,
-                                               const std::string &value)
+static htaccess_directive_t *make_header_child(const std::string &name, const std::string &value)
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
-    d->type  = DIR_HEADER_SET;
+    d->type = DIR_HEADER_SET;
     d->line_number = 2;
-    d->name  = strdup(name.c_str());
+    d->name = strdup(name.c_str());
     d->value = strdup(value.c_str());
-    d->next  = nullptr;
+    d->next = nullptr;
     return d;
 }
 
@@ -63,10 +62,10 @@ static htaccess_directive_t *make_files_dir(const std::string &filename,
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = DIR_FILES;
     d->line_number = 1;
-    d->name  = strdup(filename.c_str());
+    d->name = strdup(filename.c_str());
     d->value = nullptr;
     d->data.files.children = child;
-    d->next  = nullptr;
+    d->next = nullptr;
     return d;
 }
 
@@ -75,8 +74,7 @@ static htaccess_directive_t *make_files_dir(const std::string &filename,
  * Files block filename exactly (case-sensitive), execute children.
  * This mirrors the intended mod_htaccess.c integration logic.
  */
-static int exec_files_block(lsi_session_t *session,
-                            const htaccess_directive_t *dir,
+static int exec_files_block(lsi_session_t *session, const htaccess_directive_t *dir,
                             const char *request_basename)
 {
     if (!session || !dir || !request_basename)
@@ -86,11 +84,10 @@ static int exec_files_block(lsi_session_t *session,
 
     /* Exact case-sensitive match */
     if (strcmp(dir->name, request_basename) != 0)
-        return 0;  /* No match — skip children */
+        return 0; /* No match — skip children */
 
     /* Match — execute children */
-    for (const htaccess_directive_t *child = dir->data.files.children;
-         child; child = child->next) {
+    for (const htaccess_directive_t *child = dir->data.files.children; child; child = child->next) {
         if (child->type == DIR_HEADER_SET)
             exec_header(session, child);
     }
@@ -110,23 +107,12 @@ namespace gen {
 inline rc::Gen<std::string> filename()
 {
     static const std::vector<std::string> kCommon = {
-        "wp-config.php", ".htaccess", "index.php", "index.html",
-        "config.php", "settings.php", ".env", "robots.txt",
-        "xmlrpc.php", "wp-login.php", "readme.html", "license.txt"
-    };
+        "wp-config.php", ".htaccess",  "index.php",  "index.html",   "config.php",  "settings.php",
+        ".env",          "robots.txt", "xmlrpc.php", "wp-login.php", "readme.html", "license.txt"};
     return rc::gen::oneOf(
         rc::gen::elementOf(kCommon),
-        rc::gen::map(
-            alphaIdent(),
-            [](const std::string &base) {
-                return base + ".php";
-            }),
-        rc::gen::map(
-            alphaIdent(),
-            [](const std::string &base) {
-                return base + ".txt";
-            })
-    );
+        rc::gen::map(alphaIdent(), [](const std::string &base) { return base + ".php"; }),
+        rc::gen::map(alphaIdent(), [](const std::string &base) { return base + ".txt"; }));
 }
 
 /**
@@ -135,15 +121,10 @@ inline rc::Gen<std::string> filename()
 inline rc::Gen<std::string> uriWithBasename(const std::string &basename)
 {
     static const std::vector<std::string> kPrefixes = {
-        "/", "/var/www/", "/home/user/public_html/",
-        "/wp-admin/", "/wp-content/", "/app/",
-        "/public/", "/site/"
-    };
-    return rc::gen::map(
-        rc::gen::elementOf(kPrefixes),
-        [basename](const std::string &prefix) {
-            return prefix + basename;
-        });
+        "/",        "/var/www/", "/home/user/public_html/", "/wp-admin/", "/wp-content/", "/app/",
+        "/public/", "/site/"};
+    return rc::gen::map(rc::gen::elementOf(kPrefixes),
+                        [basename](const std::string &prefix) { return prefix + basename; });
 }
 
 } /* namespace gen */
@@ -153,14 +134,14 @@ inline rc::Gen<std::string> uriWithBasename(const std::string &basename)
 /* ------------------------------------------------------------------ */
 
 class FilesPropertyFixture : public ::testing::Test {
-public:
+  public:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
 
-protected:
+  protected:
     MockSession session_;
 };
 
@@ -173,17 +154,15 @@ protected:
 /*  **Validates: Requirements 5.2**                                    */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(FilesPropertyFixture,
-                      MatchingBasenameAppliesChildren,
-                      ())
+RC_GTEST_FIXTURE_PROP(FilesPropertyFixture, MatchingBasenameAppliesChildren, ())
 {
     auto filesName = *gen::filename();
-    auto uri       = *gen::uriWithBasename(filesName);
-    auto hdrName   = *gen::headerName();
-    auto hdrValue  = *gen::headerValue();
+    auto uri = *gen::uriWithBasename(filesName);
+    auto hdrName = *gen::headerName();
+    auto hdrValue = *gen::headerValue();
 
     auto *child = make_header_child(hdrName, hdrValue);
-    auto *dir   = make_files_dir(filesName, child);
+    auto *dir = make_files_dir(filesName, child);
 
     std::string basename = extractBasename(uri);
     RC_ASSERT(basename == filesName);
@@ -206,21 +185,19 @@ RC_GTEST_FIXTURE_PROP(FilesPropertyFixture,
 /*  **Validates: Requirements 5.3**                                    */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(FilesPropertyFixture,
-                      NonMatchingBasenameSkipsChildren,
-                      ())
+RC_GTEST_FIXTURE_PROP(FilesPropertyFixture, NonMatchingBasenameSkipsChildren, ())
 {
-    auto filesName   = *gen::filename();
+    auto filesName = *gen::filename();
     auto requestName = *gen::filename();
 
     /* Ensure the two filenames differ */
     RC_PRE(filesName != requestName);
 
-    auto hdrName  = *gen::headerName();
+    auto hdrName = *gen::headerName();
     auto hdrValue = *gen::headerValue();
 
     auto *child = make_header_child(hdrName, hdrValue);
-    auto *dir   = make_files_dir(filesName, child);
+    auto *dir = make_files_dir(filesName, child);
 
     exec_files_block(session_.handle(), dir, requestName.c_str());
 
@@ -239,13 +216,11 @@ RC_GTEST_FIXTURE_PROP(FilesPropertyFixture,
 /*  **Validates: Requirements 5.2, 5.3**                               */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(FilesPropertyFixture,
-                      CaseSensitiveMatching,
-                      ())
+RC_GTEST_FIXTURE_PROP(FilesPropertyFixture, CaseSensitiveMatching, ())
 {
     auto filesName = *gen::filename();
-    auto hdrName   = *gen::headerName();
-    auto hdrValue  = *gen::headerValue();
+    auto hdrName = *gen::headerName();
+    auto hdrValue = *gen::headerValue();
 
     /* Create a case-altered version */
     std::string altered = filesName;
@@ -264,7 +239,7 @@ RC_GTEST_FIXTURE_PROP(FilesPropertyFixture,
     RC_PRE(changed && altered != filesName);
 
     auto *child = make_header_child(hdrName, hdrValue);
-    auto *dir   = make_files_dir(filesName, child);
+    auto *dir = make_files_dir(filesName, child);
 
     exec_files_block(session_.handle(), dir, altered.c_str());
 

@@ -21,6 +21,7 @@
 #include "ls.h"
 #include <dlfcn.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -28,7 +29,19 @@
 /* g_api is provided by OLS at runtime via dlopen */
 extern __thread const lsi_api_t *g_api;
 
+#define LITEHTTPD_ABI_INFO_FN_SYMBOL "litehttpd_get_abi_info"
 #define LITEHTTPD_LSIAPI_EXT_SYMBOL "litehttpd_lsiapi_extensions_v1"
+
+typedef const litehttpd_abi_info_t *(*litehttpd_abi_info_fn_t)(void);
+typedef int (*litehttpd_legacy_ext_fn_t)(void);
+
+#ifdef HTACCESS_UNIT_TEST
+/* Test seams allowing unit tests to exercise the real ABI handshake state
+ * machine in lsiapi_shim.c without dlopen side effects. */
+litehttpd_abi_info_fn_t lsiapi_test_abi_info_fn = NULL;
+litehttpd_legacy_ext_fn_t lsiapi_test_legacy_ext_fn = NULL;
+int lsiapi_test_disable_dlsym = 0;
+#endif
 
 /* Defensive NULL guard — all shim functions must check g_api before use.
  * In production OLS always sets g_api before hooks fire, but guard anyway. */
@@ -58,10 +71,12 @@ extern __thread const lsi_api_t *g_api;
  */
 static int contains_crlf(const char *s, int len)
 {
+    if (len < 0)
+        return 1; /* fail closed on negative length */
     if (!s)
         return 0;
     for (int i = 0; i < len; i++) {
-        if (s[i] == '\r' || s[i] == '\n')
+        if (s[i] == '\r' || s[i] == '\n' || s[i] == '\0')
             return 1;
     }
     return 0;
@@ -77,65 +92,140 @@ static unsigned int response_header_id_for_name(const char *name, int len)
         return LSI_RSPHDR_EXPIRES;
     if (len == 12 && strncasecmp(name, "Content-Type", 12) == 0)
         return LSI_RSPHDR_CONTENT_TYPE;
+    if (len == 14 && strncasecmp(name, "Content-Length", 14) == 0)
+        return LSI_RSPHDR_CONTENT_LENGTH;
+    if (len == 16 && strncasecmp(name, "Content-Encoding", 16) == 0)
+        return LSI_RSPHDR_CONTENT_ENCODING;
+    if (len == 25 && strncasecmp(name, "X-LiteSpeed-Cache-Control", 25) == 0)
+        return LSI_RSPHDR_LITESPEED_CACHE_CONTROL;
     return LSI_RSPHDR_UNKNOWN;
 }
 
 /* ABI-safe extension detection: validates magic, version, and struct size
  * before allowing any extension field access. Spec: docs/specs/abi-handshake.md */
-int lsiapi_has_custom_extensions(void)
+static int s_abi_resolved = 0;
+static int s_abi_valid = 0;
+static uint32_t s_abi_struct_size = 0;
+static uint32_t s_abi_bitmap = 0;
+
+#ifdef HTACCESS_UNIT_TEST
+void lsiapi_abi_reset_for_test(void)
 {
-    static int cached = -1;
-    if (cached < 0) {
-        cached = 0; /* fail-closed default */
-        /* Try the versioned ABI info first */
-        const litehttpd_abi_info_t **info_pp =
-            (const litehttpd_abi_info_t **)dlsym(RTLD_DEFAULT, "litehttpd_abi_info");
-        if (info_pp && *info_pp) {
-            const litehttpd_abi_info_t *info = *info_pp;
-            if (info->magic == LITEHTTPD_ABI_MAGIC &&
-                info->version >= LITEHTTPD_ABI_VERSION_1 &&
-                info->api_struct_size >= (uint32_t)sizeof(lsi_api_t)) {
-                cached = 1;
-            }
-        }
-        /* No legacy fallback: ABI info is the single source of truth. */
+    s_abi_resolved = 0;
+    s_abi_valid = 0;
+    s_abi_struct_size = 0;
+    s_abi_bitmap = 0;
+}
+#endif
+
+static void lsiapi_resolve_abi(void)
+{
+    if (s_abi_resolved)
+        return;
+
+    s_abi_resolved = 1;
+    s_abi_valid = 0;
+    s_abi_struct_size = 0;
+    s_abi_bitmap = 0;
+
+    litehttpd_abi_info_fn_t abi_fn = NULL;
+#ifdef HTACCESS_UNIT_TEST
+    abi_fn = lsiapi_test_abi_info_fn;
+    if (!abi_fn && !lsiapi_test_disable_dlsym)
+#endif
+    {
+        void *sym = dlsym(RTLD_DEFAULT, LITEHTTPD_ABI_INFO_FN_SYMBOL);
+        memcpy(&abi_fn, &sym, sizeof(abi_fn));
     }
-    return cached;
+
+    if (abi_fn) {
+        /* Primary versioned handshake found: validate strictly, never fall back. */
+        const litehttpd_abi_info_t *info = abi_fn();
+        uint32_t min_base_size = (uint32_t)offsetof(lsi_api_t, set_php_config_value);
+        if (info && info->magic == LITEHTTPD_ABI_MAGIC &&
+            info->version == LITEHTTPD_ABI_VERSION_1 && info->api_struct_size >= min_base_size) {
+            s_abi_valid = 1;
+            s_abi_struct_size = info->api_struct_size;
+            s_abi_bitmap = info->feature_bitmap;
+        }
+        return;
+    }
+
+    /* Deprecated legacy fallback: only when litehttpd_get_abi_info is absent.
+     * Legacy patch 0001 exported litehttpd_lsiapi_extensions_v1() without
+     * guaranteeing patch 0002 (rewrite) fields exist, so only expose
+     * PHP_CONFIG safely (never read past the PHPConfig fields!). */
+    litehttpd_legacy_ext_fn_t legacy_fn = NULL;
+#ifdef HTACCESS_UNIT_TEST
+    legacy_fn = lsiapi_test_legacy_ext_fn;
+    if (!legacy_fn && !lsiapi_test_disable_dlsym)
+#endif
+    {
+        void *sym = dlsym(RTLD_DEFAULT, LITEHTTPD_LSIAPI_EXT_SYMBOL);
+        memcpy(&legacy_fn, &sym, sizeof(legacy_fn));
+    }
+
+    if (legacy_fn && legacy_fn() == 1) {
+        lsi_log(NULL, LSI_LOG_WARN,
+                "mod_htaccess: detected legacy OLS patch marker '%s'; "
+                "enabling PHPConfig only (upgrade custom OLS to export '%s' "
+                "for Rewrite and RequestHeader extensions)",
+                LITEHTTPD_LSIAPI_EXT_SYMBOL, LITEHTTPD_ABI_INFO_FN_SYMBOL);
+        s_abi_valid = 1;
+        s_abi_struct_size =
+            (uint32_t)(offsetof(lsi_api_t, get_php_config) + sizeof(g_api->get_php_config));
+        s_abi_bitmap = LITEHTTPD_FEAT_PHP_CONFIG;
+    }
 }
 
-/* Returns the feature bitmap (0 on stock OLS). */
+int lsiapi_has_custom_extensions(void)
+{
+    lsiapi_resolve_abi();
+    return s_abi_valid;
+}
+
+/* Returns the validated feature bitmap (0 on stock OLS or ABI mismatch). */
 uint32_t lsiapi_feature_bitmap(void)
 {
-    const litehttpd_abi_info_t **info_pp =
-        (const litehttpd_abi_info_t **)dlsym(RTLD_DEFAULT, "litehttpd_abi_info");
-    if (info_pp && *info_pp &&
-        (*info_pp)->magic == LITEHTTPD_ABI_MAGIC &&
-        (*info_pp)->version >= LITEHTTPD_ABI_VERSION_1)
-        return (*info_pp)->feature_bitmap;
-    return 0;
+    lsiapi_resolve_abi();
+    return s_abi_valid ? s_abi_bitmap : 0u;
 }
 
 int lsiapi_has_php_config_extensions(void)
 {
     if (!g_api || !lsiapi_has_custom_extensions())
         return 0;
-    uint32_t bm = lsiapi_feature_bitmap();
-    if (bm & LITEHTTPD_FEAT_PHP_CONFIG)
-        return g_api->set_php_config_value && g_api->set_php_config_flag;
-    /* legacy: no bitmap, check NULL (pre-ABI-info builds) */
+    if ((s_abi_bitmap & LITEHTTPD_FEAT_PHP_CONFIG) == 0u)
+        return 0;
+    uint32_t need = (uint32_t)(offsetof(lsi_api_t, get_php_config) + sizeof(g_api->get_php_config));
+    if (s_abi_struct_size < need)
+        return 0;
     return g_api->set_php_config_value && g_api->set_php_config_flag;
+}
+
+int lsiapi_has_req_header_extensions(void)
+{
+    if (!g_api || !lsiapi_has_custom_extensions())
+        return 0;
+    if ((s_abi_bitmap & LITEHTTPD_FEAT_REQ_HEADER) == 0u)
+        return 0;
+    uint32_t need = (uint32_t)(offsetof(lsi_api_t, set_req_header) + sizeof(g_api->set_req_header));
+    if (s_abi_struct_size < need)
+        return 0;
+    return g_api->set_req_header != NULL;
 }
 
 int lsiapi_has_rewrite_extensions(void)
 {
     if (!g_api || !lsiapi_has_custom_extensions())
         return 0;
-    uint32_t bm = lsiapi_feature_bitmap();
-    if (bm & LITEHTTPD_FEAT_REWRITE)
-        return g_api->parse_rewrite_rules &&
-               g_api->exec_rewrite_rules &&
-               g_api->free_rewrite_rules;
-    return 0;
+    if ((s_abi_bitmap & LITEHTTPD_FEAT_REWRITE) == 0u)
+        return 0;
+    uint32_t need =
+        (uint32_t)(offsetof(lsi_api_t, free_rewrite_rules) + sizeof(g_api->free_rewrite_rules));
+    if (s_abi_struct_size < need)
+        return 0;
+    return g_api->parse_rewrite_rules && g_api->exec_rewrite_rules && g_api->free_rewrite_rules;
 }
 
 void *lsiapi_parse_rewrite_rules(const char *rules_text, int text_len)
@@ -145,8 +235,7 @@ void *lsiapi_parse_rewrite_rules(const char *rules_text, int text_len)
     return g_api->parse_rewrite_rules(rules_text, text_len);
 }
 
-int lsiapi_exec_rewrite_rules(lsi_session_t *session, void *handle,
-                              const char *base, int base_len)
+int lsiapi_exec_rewrite_rules(lsi_session_t *session, void *handle, const char *base, int base_len)
 {
     if (!lsiapi_has_rewrite_extensions())
         return -1;
@@ -180,8 +269,11 @@ const char *lsi_session_get_doc_root(lsi_session_t *session, int *len)
     /* OLS provides doc root via get_req_var_by_id with LSI_VAR_DOC_ROOT */
     static __thread char doc_root_buf[4096];
     int ret = g_api->get_req_var_by_id((const lsi_session_t *)session, LSI_VAR_DOC_ROOT,
-                                       doc_root_buf, sizeof(doc_root_buf));
+                                       doc_root_buf, (int)sizeof(doc_root_buf) - 1);
     if (ret > 0) {
+        if (ret >= (int)sizeof(doc_root_buf))
+            ret = (int)sizeof(doc_root_buf) - 1;
+        doc_root_buf[ret] = '\0';
         if (len)
             *len = ret;
         return doc_root_buf;
@@ -224,7 +316,7 @@ int lsi_session_set_req_header(lsi_session_t *session, const char *name, int nam
      * Example: RequestHeader set X-Forwarded-Proto https
      *   -> env var: HTTP_X_FORWARDED_PROTO = https
      */
-    if (!g_api || !name || name_len <= 0)
+    if (!g_api || !name || name_len <= 0 || val_len < 0 || (!val && val_len > 0))
         return -1;
     if (contains_crlf(val, val_len) || contains_crlf(name, name_len))
         return -1;
@@ -237,14 +329,21 @@ int lsi_session_set_req_header(lsi_session_t *session, const char *name, int nam
 
     memcpy(env_name, "HTTP_", 5);
     for (int i = 0; i < name_len; i++) {
-        char c = name[i];
+        unsigned char c = (unsigned char)name[i];
         if (c == '-')
             c = '_';
         else if (c >= 'a' && c <= 'z')
-            c = c - ('a' - 'A');
-        env_name[prefix_len + i] = c;
+            c = (unsigned char)(c - ('a' - 'A'));
+        else if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
+            return -1;
+        env_name[prefix_len + i] = (char)c;
     }
     env_name[prefix_len + name_len] = '\0';
+
+    if (lsiapi_has_req_header_extensions()) {
+        g_api->set_req_header((const lsi_session_t *)session, name, name_len, val, val_len,
+                              LSI_HEADEROP_SET);
+    }
 
     g_api->set_req_env((const lsi_session_t *)session, env_name, prefix_len + name_len, val,
                        val_len);
@@ -265,22 +364,45 @@ const char *lsi_session_get_resp_header_by_name(lsi_session_t *session, const ch
                                                 int name_len, int *val_len)
 {
     GUARD_API_PTR();
-    static __thread struct iovec iov[1];
+    if (!name || name_len <= 0) {
+        if (val_len)
+            *val_len = 0;
+        return NULL;
+    }
+    static __thread struct iovec iov[8];
     static __thread char hdr_buf[4096];
     unsigned int id = response_header_id_for_name(name, name_len);
     int count = g_api->get_resp_header((const lsi_session_t *)session, id,
                                        id == LSI_RSPHDR_UNKNOWN ? name : NULL,
-                                       id == LSI_RSPHDR_UNKNOWN ? name_len : 0, iov, 1);
-    if (count > 0 && iov[0].iov_len > 0) {
-        /* iov data is NOT null-terminated — copy to buffer */
-        int len = (int)iov[0].iov_len;
-        if (len >= (int)sizeof(hdr_buf))
-            len = (int)sizeof(hdr_buf) - 1;
-        memcpy(hdr_buf, iov[0].iov_base, len);
-        hdr_buf[len] = '\0';
-        if (val_len)
-            *val_len = len;
-        return hdr_buf;
+                                       id == LSI_RSPHDR_UNKNOWN ? name_len : 0, iov, 8);
+    if (count > 0) {
+        size_t pos = 0;
+        if (count > 8)
+            count = 8;
+        for (int i = 0; i < count; i++) {
+            if (!iov[i].iov_base || iov[i].iov_len == 0)
+                continue;
+            if (pos > 0) {
+                if (pos + 2 >= sizeof(hdr_buf))
+                    break;
+                hdr_buf[pos++] = ',';
+                hdr_buf[pos++] = ' ';
+            }
+            size_t avail = sizeof(hdr_buf) - 1 - pos;
+            size_t copy_len = iov[i].iov_len < avail ? iov[i].iov_len : avail;
+            if (copy_len > 0) {
+                memcpy(hdr_buf + pos, iov[i].iov_base, copy_len);
+                pos += copy_len;
+            }
+            if (pos >= sizeof(hdr_buf) - 1)
+                break;
+        }
+        if (pos > 0) {
+            hdr_buf[pos] = '\0';
+            if (val_len)
+                *val_len = (int)pos;
+            return hdr_buf;
+        }
     }
     if (val_len)
         *val_len = 0;
@@ -368,12 +490,15 @@ int lsi_session_remove_resp_header(lsi_session_t *session, const char *name, int
 {
     GUARD_API_INT();
     unsigned int id = response_header_id_for_name(name, name_len);
-    int rc = 0;
-    if (id != LSI_RSPHDR_UNKNOWN)
-        rc = g_api->remove_resp_header((const lsi_session_t *)session, id, NULL, 0);
-    int rc_name = g_api->remove_resp_header((const lsi_session_t *)session, LSI_RSPHDR_UNKNOWN,
-                                            name, name_len);
-    return rc != 0 ? rc : rc_name;
+    if (id != LSI_RSPHDR_UNKNOWN) {
+        int rc_id = g_api->remove_resp_header((const lsi_session_t *)session, id, NULL, 0);
+        int rc_name = g_api->remove_resp_header((const lsi_session_t *)session, LSI_RSPHDR_UNKNOWN,
+                                                name, name_len);
+        /* Succeed if either indexed or name-based storage contained/removed the header */
+        return (rc_id == 0 || rc_name == 0) ? 0 : rc_name;
+    }
+    return g_api->remove_resp_header((const lsi_session_t *)session, LSI_RSPHDR_UNKNOWN, name,
+                                     name_len);
 }
 
 int lsi_session_get_resp_header_count(lsi_session_t *session, const char *name, int name_len)
@@ -392,10 +517,21 @@ const char *lsi_session_get_env(lsi_session_t *session, const char *name, int na
                                 int *val_len)
 {
     GUARD_API_PTR();
+    if (!name || name_len <= 0) {
+        if (val_len)
+            *val_len = 0;
+        return NULL;
+    }
     static __thread char env_buf[4096];
+    /* Upstream OLS get_req_env() returns 0 when an environment variable does
+     * NOT exist (and > 0 with its length when present). Keep `ret > 0` so
+     * Require env / Header env= checks never treat missing vars as present. */
     int ret = g_api->get_req_env((const lsi_session_t *)session, name, (unsigned int)name_len,
-                                 env_buf, sizeof(env_buf));
+                                 env_buf, (int)sizeof(env_buf) - 1);
     if (ret > 0) {
+        if (ret >= (int)sizeof(env_buf))
+            ret = (int)sizeof(env_buf) - 1;
+        env_buf[ret] = '\0';
         if (val_len)
             *val_len = ret;
         return env_buf;
@@ -421,14 +557,20 @@ int lsi_session_redirect(lsi_session_t *session, int status_code, const char *ur
 {
     if (!g_api || !url || url_len <= 0)
         return -1;
+    if (contains_crlf(url, url_len))
+        return -1;
 
     /* Set status code and Location header, then end response.
      * set_uri_qs with redirect codes doesn't reliably bypass OLS's
      * file mapping stage when called from URI_MAP hook. Instead,
-     * directly set the response to a redirect. */
+     * directly set the response to a redirect.
+     * OLS 1.9.5+ returns the real respHeaders.add() status from set_resp_header;
+     * check rc before ending the response so a failed Location header does not
+     * emit an empty redirect. */
+    if (g_api->set_resp_header((const lsi_session_t *)session, LSI_RSPHDR_LOCATION, "Location", 8,
+                               url, url_len, LSI_HEADEROP_SET) != 0)
+        return -1;
     g_api->set_status_code((const lsi_session_t *)session, status_code);
-    g_api->set_resp_header((const lsi_session_t *)session, LSI_RSPHDR_LOCATION, "Location", 8, url,
-                           url_len, LSI_HEADEROP_SET);
     g_api->end_resp((const lsi_session_t *)session);
     return 0;
 }
@@ -473,6 +615,10 @@ int lsi_session_set_resp_body(lsi_session_t *session, const char *buf, int len)
 int lsi_session_set_php_ini(lsi_session_t *session, const char *name, const char *val, int type)
 {
     if (!g_api || !name || !name[0])
+        return -1;
+    if (strchr(name, '\r') || strchr(name, '\n') || strchr(name, '='))
+        return -1;
+    if (val && (strchr(val, '\r') || strchr(val, '\n')))
         return -1;
 
     /* Dual-mode PHPConfig (matches CyberPanel's custom OLS API):
@@ -527,9 +673,12 @@ int lsi_session_set_php_ini(lsi_session_t *session, const char *name, const char
     char existing_buf[4096] = {0};
     int existing_len =
         g_api->get_req_env((const lsi_session_t *)session, env_key, (unsigned int)env_key_len,
-                           existing_buf, (int)sizeof(existing_buf));
+                           existing_buf, (int)sizeof(existing_buf) - 1);
     if (existing_len < 0)
         existing_len = 0;
+    if (existing_len >= (int)sizeof(existing_buf))
+        existing_len = (int)sizeof(existing_buf) - 1;
+    existing_buf[existing_len] = '\0';
 
     /* Build "existing\nname=value" or just "name=value" if first */
     char php_val[4096];
@@ -603,22 +752,10 @@ void lsi_log(lsi_session_t *session, int level, const char *fmt, ...)
 int lsi_session_set_dir_option(lsi_session_t *session, const char *option, int enabled)
 {
     GUARD_API_INT();
-    /* Try native context option setter first (requires patched OLS).
-     * set_req_header is repurposed as context option setter in patch. */
-    if (lsiapi_has_custom_extensions() && g_api->set_req_header) {
-        const char *val = enabled ? "1" : "0";
-        if (strcasecmp(option, "Indexes") == 0) {
-            if (!enabled) {
-                g_api->set_req_header((const lsi_session_t *)session, "autoindex_off", 13, "1", 1,
-                                      0);
-            } else {
-                g_api->set_req_header((const lsi_session_t *)session, "autoindex_on", 12, "1", 1,
-                                      0);
-            }
-            return 0;
-        }
-    }
-    /* Fallback: set env var hint for non-patched OLS */
+    if (!option || !option[0])
+        return -1;
+    /* Set per-request env var hint; Options -Indexes / -FollowSymLinks are
+     * enforced directly by mod_htaccess on both stock and patched OLS. */
     char env_val[2] = {enabled ? '1' : '0', '\0'};
     char env_name[256];
     int n = snprintf(env_name, sizeof(env_name), "DIR_OPT_%s", option);
@@ -637,6 +774,8 @@ int lsi_session_get_dir_option(lsi_session_t *session, const char *option)
 int lsi_session_set_uri_internal(lsi_session_t *session, const char *uri, int uri_len)
 {
     GUARD_API_INT();
+    if (!uri || uri_len <= 0 || contains_crlf(uri, uri_len))
+        return -1;
     return g_api->set_uri_qs((const lsi_session_t *)session, 2 /* LSI_URL_REDIRECT_INTERNAL */, uri,
                              uri_len, NULL, 0);
 }
@@ -646,37 +785,43 @@ int lsi_session_set_uri_internal(lsi_session_t *session, const char *uri, int ur
  * lsi_session_set_uri_internal() alone PRESERVES the existing query
  * (LSI_URL_QS_NOCHANGE) — a __lhc-cleanup that only rewrites the path
  * is a no-op on the query. */
-int lsi_session_rewrite_uri_qs(lsi_session_t *session, const char *uri,
-                               int uri_len, const char *qs, int qs_len,
-                               int delete_qs)
+int lsi_session_rewrite_uri_qs(lsi_session_t *session, const char *uri, int uri_len, const char *qs,
+                               int qs_len, int delete_qs)
 {
     GUARD_API_INT();
+    if (!uri || uri_len <= 0 || contains_crlf(uri, uri_len))
+        return -1;
+    if (!delete_qs && qs && qs_len > 0 && contains_crlf(qs, qs_len))
+        return -1;
     /* LSI_URL_REWRITE=1; LSI_URL_QS_SET=2<<4, LSI_URL_QS_DELETE=3<<4 */
     int op = delete_qs ? (1 | (3 << 4)) : (1 | (2 << 4));
-    return g_api->set_uri_qs((const lsi_session_t *)session, op, uri,
-                             uri_len, delete_qs ? NULL : qs,
-                             delete_qs ? 0 : qs_len);
+    return g_api->set_uri_qs((const lsi_session_t *)session, op, uri, uri_len,
+                             delete_qs ? NULL : qs, delete_qs ? 0 : qs_len);
 }
 
 /* 302 to a path+query of our choosing. Used by the BotChallenge gate
  * after minting the credential: the browser (and any CDN) lands on the
  * CLEAN URL, so a ?__lhc=<nonce> request never yields a cacheable
  * credential-free 200. */
-int lsi_session_redirect_uri_qs(lsi_session_t *session, const char *uri,
-                                int uri_len, const char *qs, int qs_len,
-                                int delete_qs)
+int lsi_session_redirect_uri_qs(lsi_session_t *session, const char *uri, int uri_len,
+                                const char *qs, int qs_len, int delete_qs)
 {
     GUARD_API_INT();
+    if (!uri || uri_len <= 0 || contains_crlf(uri, uri_len))
+        return -1;
+    if (!delete_qs && qs && qs_len > 0 && contains_crlf(qs, qs_len))
+        return -1;
     /* LSI_URL_REDIRECT_302=4; QS_SET=2<<4, QS_DELETE=3<<4 */
     int op = delete_qs ? (4 | (3 << 4)) : (4 | (2 << 4));
-    return g_api->set_uri_qs((const lsi_session_t *)session, op, uri,
-                             uri_len, delete_qs ? NULL : qs,
-                             delete_qs ? 0 : qs_len);
+    return g_api->set_uri_qs((const lsi_session_t *)session, op, uri, uri_len,
+                             delete_qs ? NULL : qs, delete_qs ? 0 : qs_len);
 }
 
 int lsi_session_file_exists(lsi_session_t *session, const char *path)
 {
     GUARD_API_INT();
+    if (!path || !path[0])
+        return 0;
     struct stat st;
     int ret = g_api->get_file_stat((const lsi_session_t *)session, path, (int)strlen(path), &st);
     return (ret == 0) ? 1 : 0;
@@ -686,9 +831,12 @@ const char *lsi_session_get_method(lsi_session_t *session, int *len)
 {
     GUARD_API_PTR();
     static __thread char method_buf[32];
-    int ret = g_api->get_req_var_by_id((const lsi_session_t *)session, 5 /* LSI_VAR_REQ_METHOD */,
-                                       method_buf, sizeof(method_buf));
+    int ret = g_api->get_req_var_by_id((const lsi_session_t *)session, LSI_VAR_REQ_METHOD,
+                                       method_buf, (int)sizeof(method_buf) - 1);
     if (ret > 0) {
+        if (ret >= (int)sizeof(method_buf))
+            ret = (int)sizeof(method_buf) - 1;
+        method_buf[ret] = '\0';
         if (len)
             *len = ret;
         return method_buf;
@@ -701,8 +849,7 @@ const char *lsi_session_get_method(lsi_session_t *session, int *len)
 const char *lsi_session_get_auth_header(lsi_session_t *session, int *len)
 {
     GUARD_API_PTR();
-    return g_api->get_req_header_by_id((const lsi_session_t *)session,
-                                       4 /* LSI_HDR_AUTHORIZATION */, len);
+    return g_api->get_req_header_by_id((const lsi_session_t *)session, LSI_HDR_AUTHORIZATION, len);
 }
 
 const char *lsi_session_get_query_string(lsi_session_t *session, int *len)
@@ -719,6 +866,8 @@ const char *lsi_session_get_query_string(lsi_session_t *session, int *len)
 int lsi_session_set_www_authenticate(lsi_session_t *session, const char *realm, int realm_len)
 {
     GUARD_API_INT();
+    if (!realm || realm_len < 0)
+        return -1;
     /* Reject realm containing quotes, CR/LF, or backslash to prevent
      * header injection and malformed WWW-Authenticate values */
     for (int i = 0; i < realm_len; i++) {
@@ -731,4 +880,49 @@ int lsi_session_set_www_authenticate(lsi_session_t *session, const char *realm, 
         return -1;
     return g_api->set_resp_header((const lsi_session_t *)session, LSI_RSPHDR_WWW_AUTHENTICATE,
                                   "WWW-Authenticate", 16, buf, n, LSI_HEADEROP_SET);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Per-session module data (LSI_DATA_HTTP, etc.)                      */
+/* ------------------------------------------------------------------ */
+
+int lsi_init_module_data(const lsi_module_t *module, lsi_datarelease_pf release_cb, int level)
+{
+    GUARD_API_INT();
+    if (!module || !g_api->init_module_data)
+        return -1;
+    if (level < 0 || level >= LSI_DATA_COUNT)
+        return -1;
+    return g_api->init_module_data(module, release_cb, level);
+}
+
+void *lsi_session_get_module_data(lsi_session_t *session, const lsi_module_t *module, int level)
+{
+    GUARD_API_PTR();
+    if (!session || !module || !g_api->get_module_data)
+        return NULL;
+    if (level < 0 || level >= LSI_DATA_COUNT)
+        return NULL;
+    return g_api->get_module_data((const lsi_session_t *)session, module, level);
+}
+
+int lsi_session_set_module_data(lsi_session_t *session, const lsi_module_t *module, int level,
+                                void *data)
+{
+    GUARD_API_INT();
+    if (!session || !module || !g_api->set_module_data)
+        return -1;
+    if (level < 0 || level >= LSI_DATA_COUNT)
+        return -1;
+    return g_api->set_module_data((const lsi_session_t *)session, module, level, data);
+}
+
+void lsi_session_free_module_data(lsi_session_t *session, const lsi_module_t *module, int level,
+                                  lsi_datarelease_pf release_cb)
+{
+    if (!g_api || !session || !module || !g_api->free_module_data)
+        return;
+    if (level < 0 || level >= LSI_DATA_COUNT)
+        return;
+    g_api->free_module_data((const lsi_session_t *)session, module, level, release_cb);
 }

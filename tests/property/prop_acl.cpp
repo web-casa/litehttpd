@@ -31,9 +31,7 @@ extern "C" {
 /*  Helpers                                                            */
 /* ------------------------------------------------------------------ */
 
-static htaccess_directive_t *make_dir(directive_type_t type,
-                                      const char *name,
-                                      const char *value)
+static htaccess_directive_t *make_dir(directive_type_t type, const char *name, const char *value)
 {
     auto *d = (htaccess_directive_t *)calloc(1, sizeof(htaccess_directive_t));
     d->type = type;
@@ -72,10 +70,8 @@ static void free_dir_list(htaccess_directive_t *head)
  */
 static std::string ip_to_string(uint32_t ip)
 {
-    return std::to_string((ip >> 24) & 0xFF) + "." +
-           std::to_string((ip >> 16) & 0xFF) + "." +
-           std::to_string((ip >> 8) & 0xFF) + "." +
-           std::to_string(ip & 0xFF);
+    return std::to_string((ip >> 24) & 0xFF) + "." + std::to_string((ip >> 16) & 0xFF) + "." +
+           std::to_string((ip >> 8) & 0xFF) + "." + std::to_string(ip & 0xFF);
 }
 
 /**
@@ -83,10 +79,8 @@ static std::string ip_to_string(uint32_t ip)
  *
  * Returns true if access is ALLOWED, false if DENIED.
  */
-static bool reference_acl_eval(acl_order_t order,
-                               const std::vector<std::string> &allow_rules,
-                               const std::vector<std::string> &deny_rules,
-                               uint32_t client_ip)
+static bool reference_acl_eval(acl_order_t order, const std::vector<std::string> &allow_rules,
+                               const std::vector<std::string> &deny_rules, uint32_t client_ip)
 {
     /* Check if client IP matches any rule in a rule set */
     auto matches_any = [&](const std::vector<std::string> &rules) -> bool {
@@ -131,14 +125,10 @@ static rc::Gen<acl_order_t> genOrder()
  */
 static rc::Gen<std::vector<std::string>> genRuleSet()
 {
-    return rc::gen::mapcat(
-        rc::gen::inRange(0, 4),
-        [](int count) {
-            return rc::gen::container<std::vector<std::string>>(
-                static_cast<std::size_t>(count),
-                gen::cidrOrAll()
-            );
-        });
+    return rc::gen::mapcat(rc::gen::inRange(0, 4), [](int count) {
+        return rc::gen::container<std::vector<std::string>>(static_cast<std::size_t>(count),
+                                                            gen::cidrOrAll());
+    });
 }
 
 /* ------------------------------------------------------------------ */
@@ -146,14 +136,14 @@ static rc::Gen<std::vector<std::string>> genRuleSet()
 /* ------------------------------------------------------------------ */
 
 class AclPropertyFixture : public ::testing::Test {
-public:
+  public:
     void SetUp() override
     {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
 
-protected:
+  protected:
     MockSession session_;
 };
 
@@ -166,9 +156,7 @@ protected:
 /*  **Validates: Requirements 6.1, 6.2, 6.3, 6.4, 6.6**              */
 /* ------------------------------------------------------------------ */
 
-RC_GTEST_FIXTURE_PROP(AclPropertyFixture,
-                      AclEvaluationFollowsApacheSemantics,
-                      ())
+RC_GTEST_FIXTURE_PROP(AclPropertyFixture, AclEvaluationFollowsApacheSemantics, ())
 {
     auto order = *genOrder();
     auto allow_rules = *genRuleSet();
@@ -201,8 +189,7 @@ RC_GTEST_FIXTURE_PROP(AclPropertyFixture,
     int result = exec_access_control(session_.handle(), head);
 
     /* Compute expected result */
-    bool expected_allowed = reference_acl_eval(order, allow_rules, deny_rules,
-                                               client_ip);
+    bool expected_allowed = reference_acl_eval(order, allow_rules, deny_rules, client_ip);
 
     if (expected_allowed) {
         RC_ASSERT(result == LSI_OK);

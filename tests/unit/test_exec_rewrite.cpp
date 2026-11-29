@@ -24,15 +24,17 @@ extern "C" {
 }
 
 class ExecRewriteTest : public ::testing::Test {
-protected:
-    void SetUp() override {
+  protected:
+    void SetUp() override
+    {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
 
     MockSession session_;
 
-    htaccess_directive_t *parse(const std::string &content) {
+    htaccess_directive_t *parse(const std::string &content)
+    {
         return htaccess_parse(content.c_str(), content.size(), "/test/.htaccess");
     }
 };
@@ -41,11 +43,10 @@ protected:
 /*  RewriteEngine On/Off detection                                     */
 /* ================================================================== */
 
-TEST_F(ExecRewriteTest, EngineOffReturnsZero) {
-    auto *d = parse(
-        "RewriteEngine Off\n"
-        "RewriteRule ^/test$ /new [L]\n"
-    );
+TEST_F(ExecRewriteTest, EngineOffReturnsZero)
+{
+    auto *d = parse("RewriteEngine Off\n"
+                    "RewriteRule ^/test$ /new [L]\n");
     ASSERT_NE(d, nullptr);
 
     int rc = exec_rewrite_rules(session_.handle(), d);
@@ -54,7 +55,8 @@ TEST_F(ExecRewriteTest, EngineOffReturnsZero) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ExecRewriteTest, NoEngineDirectiveReturnsZero) {
+TEST_F(ExecRewriteTest, NoEngineDirectiveReturnsZero)
+{
     auto *d = parse("RewriteRule ^/test$ /new [L]\n");
     ASSERT_NE(d, nullptr);
 
@@ -64,14 +66,13 @@ TEST_F(ExecRewriteTest, NoEngineDirectiveReturnsZero) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ExecRewriteTest, EngineOnStockOlsRunsNativeEngine) {
+TEST_F(ExecRewriteTest, EngineOnStockOlsRunsNativeEngine)
+{
     /* g_api is NULL in test mode → stock OLS → the built-in engine runs.
      * This was previously -1 (unsupported); the native engine landed. */
     session_.set_request_uri("/test");
-    auto *d = parse(
-        "RewriteEngine On\n"
-        "RewriteRule ^/test$ /new [L]\n"
-    );
+    auto *d = parse("RewriteEngine On\n"
+                    "RewriteRule ^/test$ /new [L]\n");
     ASSERT_NE(d, nullptr);
 
     int rc = exec_rewrite_rules(session_.handle(), d);
@@ -81,7 +82,8 @@ TEST_F(ExecRewriteTest, EngineOnStockOlsRunsNativeEngine) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ExecRewriteTest, NoRewriteRulesReturnsZero) {
+TEST_F(ExecRewriteTest, NoRewriteRulesReturnsZero)
+{
     session_.set_request_uri("/x");
     auto *d = parse("RewriteEngine On\n");
     ASSERT_NE(d, nullptr);
@@ -96,16 +98,15 @@ TEST_F(ExecRewriteTest, NoRewriteRulesReturnsZero) {
 /*  Native engine behaviour                                            */
 /* ================================================================== */
 
-TEST_F(ExecRewriteTest, Native_WordPress_FrontController) {
+TEST_F(ExecRewriteTest, Native_WordPress_FrontController)
+{
     /* The single most important real-world pattern: everything that is
      * not a real file or dir goes to index.php. */
     session_.set_request_uri("/2026/10/some-post/");
-    auto *d = parse(
-        "RewriteEngine On\n"
-        "RewriteCond %{REQUEST_FILENAME} !-f\n"
-        "RewriteCond %{REQUEST_FILENAME} !-d\n"
-        "RewriteRule . /index.php [L]\n"
-    );
+    auto *d = parse("RewriteEngine On\n"
+                    "RewriteCond %{REQUEST_FILENAME} !-f\n"
+                    "RewriteCond %{REQUEST_FILENAME} !-d\n"
+                    "RewriteRule . /index.php [L]\n");
     ASSERT_NE(d, nullptr);
     /* docroot has no such file → conds pass */
     int rc = exec_rewrite_rules(session_.handle(), d);
@@ -114,12 +115,11 @@ TEST_F(ExecRewriteTest, Native_WordPress_FrontController) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ExecRewriteTest, Native_BackreferenceSubstitution) {
+TEST_F(ExecRewriteTest, Native_BackreferenceSubstitution)
+{
     session_.set_request_uri("/old/hello-world");
-    auto *d = parse(
-        "RewriteEngine On\n"
-        "RewriteRule ^/old/(.*)$ /new/$1 [L]\n"
-    );
+    auto *d = parse("RewriteEngine On\n"
+                    "RewriteRule ^/old/(.*)$ /new/$1 [L]\n");
     ASSERT_NE(d, nullptr);
     int rc = exec_rewrite_rules(session_.handle(), d);
     EXPECT_EQ(rc, 1);
@@ -127,12 +127,11 @@ TEST_F(ExecRewriteTest, Native_BackreferenceSubstitution) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ExecRewriteTest, Native_ExternalRedirectFlag) {
+TEST_F(ExecRewriteTest, Native_ExternalRedirectFlag)
+{
     session_.set_request_uri("/gone-page");
-    auto *d = parse(
-        "RewriteEngine On\n"
-        "RewriteRule ^/gone-page$ https://example.com/ [R=301,L]\n"
-    );
+    auto *d = parse("RewriteEngine On\n"
+                    "RewriteRule ^/gone-page$ https://example.com/ [R=301,L]\n");
     ASSERT_NE(d, nullptr);
     int rc = exec_rewrite_rules(session_.handle(), d);
     EXPECT_EQ(rc, 301);
@@ -141,24 +140,22 @@ TEST_F(ExecRewriteTest, Native_ExternalRedirectFlag) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ExecRewriteTest, Native_ForbiddenFlag) {
+TEST_F(ExecRewriteTest, Native_ForbiddenFlag)
+{
     session_.set_request_uri("/secret");
-    auto *d = parse(
-        "RewriteEngine On\n"
-        "RewriteRule ^/secret - [F]\n"
-    );
+    auto *d = parse("RewriteEngine On\n"
+                    "RewriteRule ^/secret - [F]\n");
     ASSERT_NE(d, nullptr);
     int rc = exec_rewrite_rules(session_.handle(), d);
     EXPECT_EQ(rc, 403);
     htaccess_directives_free(d);
 }
 
-TEST_F(ExecRewriteTest, Native_NoMatchLeavesUriAlone) {
+TEST_F(ExecRewriteTest, Native_NoMatchLeavesUriAlone)
+{
     session_.set_request_uri("/api/v1");
-    auto *d = parse(
-        "RewriteEngine On\n"
-        "RewriteRule ^/wp-admin /index.php [L]\n"
-    );
+    auto *d = parse("RewriteEngine On\n"
+                    "RewriteRule ^/wp-admin /index.php [L]\n");
     ASSERT_NE(d, nullptr);
     int rc = exec_rewrite_rules(session_.handle(), d);
     EXPECT_EQ(rc, 0);
@@ -166,17 +163,16 @@ TEST_F(ExecRewriteTest, Native_NoMatchLeavesUriAlone) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ExecRewriteTest, Native_CondBlocksRuleWhenFileExists) {
+TEST_F(ExecRewriteTest, Native_CondBlocksRuleWhenFileExists)
+{
     /* REQUEST_FILENAME -f: file exists → '!' fails → rule skipped */
     session_.set_doc_root("/tmp");
     session_.set_request_uri("/wp-content/uploads/2020/a.jpg");
     /* the engine stats the real filesystem — create the file for -f */
     system("mkdir -p /tmp/wp-content/uploads/2020 && touch /tmp/wp-content/uploads/2020/a.jpg");
-    auto *d = parse(
-        "RewriteEngine On\n"
-        "RewriteCond %{REQUEST_FILENAME} !-f\n"
-        "RewriteRule . /index.php [L]\n"
-    );
+    auto *d = parse("RewriteEngine On\n"
+                    "RewriteCond %{REQUEST_FILENAME} !-f\n"
+                    "RewriteRule . /index.php [L]\n");
     ASSERT_NE(d, nullptr);
     int rc = exec_rewrite_rules(session_.handle(), d);
     EXPECT_EQ(rc, 0);
@@ -185,13 +181,12 @@ TEST_F(ExecRewriteTest, Native_CondBlocksRuleWhenFileExists) {
     system("rm -rf /tmp/wp-content");
 }
 
-TEST_F(ExecRewriteTest, Native_QSAAppendsOriginalQuery) {
+TEST_F(ExecRewriteTest, Native_QSAAppendsOriginalQuery)
+{
     session_.set_request_uri("/search");
     session_.set_query_string("lang=zh");
-    auto *d = parse(
-        "RewriteEngine On\n"
-        "RewriteRule ^/search$ /results?mode=full [QSA,L]\n"
-    );
+    auto *d = parse("RewriteEngine On\n"
+                    "RewriteRule ^/search$ /results?mode=full [QSA,L]\n");
     ASSERT_NE(d, nullptr);
     int rc = exec_rewrite_rules(session_.handle(), d);
     EXPECT_EQ(rc, 1);
@@ -203,14 +198,13 @@ TEST_F(ExecRewriteTest, Native_QSAAppendsOriginalQuery) {
 /*  rebuild_rewrite_text() correctness                                 */
 /* ================================================================== */
 
-TEST_F(ExecRewriteTest, RebuildWordPress) {
-    auto *d = parse(
-        "RewriteEngine On\n"
-        "RewriteBase /\n"
-        "RewriteCond %{REQUEST_FILENAME} !-f\n"
-        "RewriteCond %{REQUEST_FILENAME} !-d\n"
-        "RewriteRule . /index.php [L]\n"
-    );
+TEST_F(ExecRewriteTest, RebuildWordPress)
+{
+    auto *d = parse("RewriteEngine On\n"
+                    "RewriteBase /\n"
+                    "RewriteCond %{REQUEST_FILENAME} !-f\n"
+                    "RewriteCond %{REQUEST_FILENAME} !-d\n"
+                    "RewriteRule . /index.php [L]\n");
     ASSERT_NE(d, nullptr);
 
     int text_len = 0;
@@ -232,12 +226,11 @@ TEST_F(ExecRewriteTest, RebuildWordPress) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ExecRewriteTest, RebuildHTTPSRedirect) {
-    auto *d = parse(
-        "RewriteEngine On\n"
-        "RewriteCond %{HTTPS} off\n"
-        "RewriteRule (.*) https://%{HTTP_HOST}/$1 [R=301,L]\n"
-    );
+TEST_F(ExecRewriteTest, RebuildHTTPSRedirect)
+{
+    auto *d = parse("RewriteEngine On\n"
+                    "RewriteCond %{HTTPS} off\n"
+                    "RewriteRule (.*) https://%{HTTP_HOST}/$1 [R=301,L]\n");
     ASSERT_NE(d, nullptr);
 
     int text_len = 0;
@@ -252,13 +245,12 @@ TEST_F(ExecRewriteTest, RebuildHTTPSRedirect) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ExecRewriteTest, RebuildCondFlags) {
-    auto *d = parse(
-        "RewriteEngine On\n"
-        "RewriteCond %{HTTP_HOST} ^www\\. [NC,OR]\n"
-        "RewriteCond %{HTTPS} off [NC]\n"
-        "RewriteRule (.*) https://example.com/$1 [R=301,L]\n"
-    );
+TEST_F(ExecRewriteTest, RebuildCondFlags)
+{
+    auto *d = parse("RewriteEngine On\n"
+                    "RewriteCond %{HTTP_HOST} ^www\\. [NC,OR]\n"
+                    "RewriteCond %{HTTPS} off [NC]\n"
+                    "RewriteRule (.*) https://example.com/$1 [R=301,L]\n");
     ASSERT_NE(d, nullptr);
 
     int text_len = 0;
@@ -273,7 +265,8 @@ TEST_F(ExecRewriteTest, RebuildCondFlags) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ExecRewriteTest, RebuildNoRulesReturnsNull) {
+TEST_F(ExecRewriteTest, RebuildNoRulesReturnsNull)
+{
     auto *d = parse("RewriteEngine On\n");
     ASSERT_NE(d, nullptr);
 
@@ -285,13 +278,12 @@ TEST_F(ExecRewriteTest, RebuildNoRulesReturnsNull) {
     htaccess_directives_free(d);
 }
 
-TEST_F(ExecRewriteTest, RebuildMultipleRules) {
-    auto *d = parse(
-        "RewriteEngine On\n"
-        "RewriteRule ^old1$ /new1 [R=301,L]\n"
-        "RewriteRule ^old2$ /new2 [R=302,L]\n"
-        "RewriteRule .* - [F]\n"
-    );
+TEST_F(ExecRewriteTest, RebuildMultipleRules)
+{
+    auto *d = parse("RewriteEngine On\n"
+                    "RewriteRule ^old1$ /new1 [R=301,L]\n"
+                    "RewriteRule ^old2$ /new2 [R=302,L]\n"
+                    "RewriteRule .* - [F]\n");
     ASSERT_NE(d, nullptr);
 
     int text_len = 0;
@@ -313,11 +305,10 @@ TEST_F(ExecRewriteTest, RebuildMultipleRules) {
 
 TEST_F(ExecRewriteTest, RebuildRewriteTextPreservesCondFlags)
 {
-    htaccess_directive_t *d = parse(
-        "RewriteEngine On\n"
-        "RewriteCond %{REQUEST_FILENAME} !-f [NC,OR]\n"
-        "RewriteCond %{REQUEST_FILENAME} !-d\n"
-        "RewriteRule ^(.*)$ index.php [L,QSA]\n");
+    htaccess_directive_t *d = parse("RewriteEngine On\n"
+                                    "RewriteCond %{REQUEST_FILENAME} !-f [NC,OR]\n"
+                                    "RewriteCond %{REQUEST_FILENAME} !-d\n"
+                                    "RewriteRule ^(.*)$ index.php [L,QSA]\n");
     ASSERT_NE(d, nullptr);
 
     int text_len = 0;
@@ -327,8 +318,7 @@ TEST_F(ExecRewriteTest, RebuildRewriteTextPreservesCondFlags)
     std::string t(text, text_len);
     EXPECT_NE(t.find("[NC,OR]"), std::string::npos)
         << "RewriteCond [NC,OR] flags should be preserved";
-    EXPECT_NE(t.find("RewriteCond %{REQUEST_FILENAME} !-d\n"),
-              std::string::npos)
+    EXPECT_NE(t.find("RewriteCond %{REQUEST_FILENAME} !-d\n"), std::string::npos)
         << "Unflagged RewriteCond should appear without flags";
 
     free(text);
@@ -341,12 +331,10 @@ TEST_F(ExecRewriteTest, RebuildRewriteTextPreservesCondFlags)
 
 TEST_F(ExecRewriteTest, DifferentRuleFlagsProduceDifferentText)
 {
-    htaccess_directive_t *d1 = parse(
-        "RewriteEngine On\n"
-        "RewriteRule ^(.*)$ /new [L]\n");
-    htaccess_directive_t *d2 = parse(
-        "RewriteEngine On\n"
-        "RewriteRule ^(.*)$ /new [R=301,L]\n");
+    htaccess_directive_t *d1 = parse("RewriteEngine On\n"
+                                     "RewriteRule ^(.*)$ /new [L]\n");
+    htaccess_directive_t *d2 = parse("RewriteEngine On\n"
+                                     "RewriteRule ^(.*)$ /new [R=301,L]\n");
     ASSERT_NE(d1, nullptr);
     ASSERT_NE(d2, nullptr);
 
@@ -367,14 +355,12 @@ TEST_F(ExecRewriteTest, DifferentRuleFlagsProduceDifferentText)
 
 TEST_F(ExecRewriteTest, DifferentCondPatternsProduceDifferentText)
 {
-    htaccess_directive_t *d1 = parse(
-        "RewriteEngine On\n"
-        "RewriteCond %{REQUEST_FILENAME} !-f\n"
-        "RewriteRule ^(.*)$ index.php [L]\n");
-    htaccess_directive_t *d2 = parse(
-        "RewriteEngine On\n"
-        "RewriteCond %{REQUEST_FILENAME} !-d\n"
-        "RewriteRule ^(.*)$ index.php [L]\n");
+    htaccess_directive_t *d1 = parse("RewriteEngine On\n"
+                                     "RewriteCond %{REQUEST_FILENAME} !-f\n"
+                                     "RewriteRule ^(.*)$ index.php [L]\n");
+    htaccess_directive_t *d2 = parse("RewriteEngine On\n"
+                                     "RewriteCond %{REQUEST_FILENAME} !-d\n"
+                                     "RewriteRule ^(.*)$ index.php [L]\n");
     ASSERT_NE(d1, nullptr);
     ASSERT_NE(d2, nullptr);
 

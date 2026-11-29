@@ -24,7 +24,6 @@ cmd_up() {
   cp "$PROJECT_ROOT/build/litehttpd_htaccess.so" "$SCRIPT_DIR/litehttpd_htaccess.so"
   cp "$PROJECT_ROOT/patches/0001-lsiapi-phpconfig.patch" "$SCRIPT_DIR/"
   cp "$PROJECT_ROOT/patches/0002-lsiapi-rewrite.patch" "$SCRIPT_DIR/"
-  cp "$PROJECT_ROOT/patches/0004-autoindex-403.patch" "$SCRIPT_DIR/"
 
   echo -e "${CYAN}[3/4] Building and starting four engines ...${NC}"
   docker compose -f "$COMPOSE_FILE" build --quiet
@@ -62,7 +61,7 @@ cmd_test() {
 cmd_down() {
   echo -e "${CYAN}Stopping services ...${NC}"
   docker compose -f "$COMPOSE_FILE" down -v --remove-orphans 2>/dev/null || true
-  rm -f "$SCRIPT_DIR/litehttpd_htaccess.so" "$SCRIPT_DIR"/0001-*.patch "$SCRIPT_DIR"/0002-*.patch "$SCRIPT_DIR"/0004-*.patch
+  rm -f "$SCRIPT_DIR/litehttpd_htaccess.so" "$SCRIPT_DIR"/0001-*.patch "$SCRIPT_DIR"/0002-*.patch
 }
 
 ACTION="${1:-full}"

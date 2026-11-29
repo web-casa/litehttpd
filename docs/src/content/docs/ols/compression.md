@@ -1,11 +1,11 @@
 ---
 title: "Compression"
-description: "Configuring Gzip and Brotli compression on OpenLiteSpeed"
+description: "Configuring Gzip, Brotli, and Zstd static compression on OpenLiteSpeed 1.9.5+"
 ---
 
 ## Overview
 
-OLS supports both **Gzip** and **Brotli** compression for HTTP responses. Compression reduces bandwidth usage and improves page load times, particularly for text-based content like HTML, CSS, JavaScript, and JSON.
+OpenLiteSpeed 1.9.5+ supports **Gzip**, **Brotli**, and **Zstd** (static `.lzs` cache) compression for HTTP responses. Compression reduces bandwidth usage and improves page load times for text-based content like HTML, CSS, JavaScript, JSON, and SVG.
 
 ## Enable Compression
 
@@ -14,13 +14,20 @@ Compression is configured in `httpd_config.conf` under the `tuning` section:
 ```apacheconf
 tuning {
   enableGzipCompress      1
-  enableBrotliCompress    1
   enableDynGzipCompress   1
   gzipCompressLevel       6
-  brotliCompressLevel     5
-  compressibleTypes       default
   gzipAutoUpdateStatic    1
   gzipStaticCompressLevel 6
+
+  enableBrCompress        1
+  brStaticCompressLevel   5
+
+  enableZstdCompress      1
+  zstdCompressLevel       3
+  zstdAutoUpdateStatic    1
+  zstdStaticCompressLevel 3
+
+  compressibleTypes       default
   gzipMaxFileSize         10M
   gzipMinFileSize         300
 }
@@ -31,15 +38,28 @@ tuning {
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `enableGzipCompress` | 1 | Enable Gzip for static files |
-| `enableBrotliCompress` | 1 | Enable Brotli compression |
-| `enableDynGzipCompress` | 1 | Enable Gzip for dynamic (PHP) responses |
+| `enableDynGzipCompress` | 1 | Enable Gzip/Brotli for dynamic (PHP) responses |
 | `gzipCompressLevel` | 6 | Gzip level for dynamic content (1-9) |
-| `brotliCompressLevel` | 5 | Brotli level for dynamic content (0-11) |
-| `compressibleTypes` | default | MIME types to compress |
-| `gzipAutoUpdateStatic` | 1 | Auto-create `.gz` files for static resources |
+| `gzipAutoUpdateStatic` | 1 | Auto-create `.gz` cached files for static resources |
 | `gzipStaticCompressLevel` | 6 | Gzip level for pre-compressed static files |
+| `enableBrCompress` | 1 | Enable Brotli compression (OLS key is `enableBrCompress`, not `enableBrotliCompress`) |
+| `brStaticCompressLevel` | 5 | Brotli level for static pre-compression (0-11) |
+| `enableZstdCompress` | 1 | Enable Zstd static compression (requires OLS built with `-DWITH_ZSTD=ON`, included in LiteHTTPD-Full) |
+| `zstdCompressLevel` | 3 | Zstd compression level (1-19) |
+| `zstdAutoUpdateStatic` | **0** | Auto-create `.lzs` static cache files (**must be explicitly set to `1`**; upstream OLS defaults to `0`) |
+| `zstdStaticCompressLevel` | 3 | Zstd level for auto-generated `.lzs` static files (1-19) |
+| `compressibleTypes` | default | MIME types to compress |
 | `gzipMaxFileSize` | 10M | Maximum file size to compress |
 | `gzipMinFileSize` | 300 | Minimum file size to compress (skip tiny files) |
+
+## Static Zstd Compression (`.lzs`) on OLS 1.9.5+
+
+LiteHTTPD-Full links static `libzstd 1.5.7` (`-DWITH_ZSTD=ON`, zero runtime `libzstd.so` dependency) and configures Zstd static auto-compression on fresh RPM installs:
+
+- **Cache file format**: OLS stores auto-compressed Zstd static files with the `.lzs` extension inside `gzipCacheDir` (defaults to OLS `swappingDir`).
+- **Critical default**: Upstream OLS defaults `zstdAutoUpdateStatic` to `0`. Unless `zstdAutoUpdateStatic 1` is present in `tuning {}`, OLS will not automatically generate `.lzs` files on first request.
+- **VHost toggle**: Inside a virtual host, ensure `enableZstd 1` is not disabled if you override compression per vhost.
+- **Current limitation**: OpenLiteSpeed 1.9.5 supports **static** Zstd (`.lzs`) responses. Streaming Zstd compression for dynamic (PHP/proxy) responses is not yet implemented in upstream OLS 1.9.5 — dynamic responses continue to use Brotli (`br`) or Gzip (`gzip`).
 
 ## Compression Levels
 
@@ -53,13 +73,21 @@ tuning {
 
 ### Brotli (0-11)
 
-Brotli provides better compression ratios than Gzip at similar CPU cost. However, levels above 6 become significantly more CPU-intensive and are only suitable for static pre-compression.
+Brotli provides better compression ratios than Gzip at similar CPU cost. Levels above 6 become significantly more CPU-intensive and are only suitable for static pre-compression.
 
 | Level | CPU usage | Compression ratio | Recommended for |
 |-------|-----------|-------------------|-----------------|
 | 1-4 | Low | Better than Gzip 6 | Dynamic content |
 | 5-6 | Moderate | Significantly better | General purpose (recommended) |
 | 7-11 | Very high | Maximum compression | Static pre-compression only |
+
+### Zstd (1-19)
+
+| Level | CPU usage | Decompression speed | Recommended for |
+|-------|-----------|---------------------|-----------------|
+| 1-3 | Very low | Very fast | Static auto-compression (recommended default: `3`) |
+| 4-9 | Moderate | Very fast | High-bandwidth static assets |
+| 10-19 | High | Very fast | Offline pre-compression only |
 
 ## Compressible MIME Types
 
@@ -77,13 +105,6 @@ tuning {
 }
 ```
 
-### Types to Compress
-
-- `text/html`, `text/css`, `text/javascript`, `text/xml`, `text/plain`
-- `application/javascript`, `application/json`, `application/xml`
-- `image/svg+xml` (SVG is text-based XML)
-- `application/x-font-ttf`, `font/woff` (some font formats benefit)
-
 ### Types NOT to Compress
 
 Do not compress already-compressed formats:
@@ -95,11 +116,9 @@ Do not compress already-compressed formats:
 
 ## Static File Pre-Compression
 
-OLS can pre-compress static files and serve the compressed version when available. This avoids runtime CPU usage.
+When `gzipAutoUpdateStatic 1` and `zstdAutoUpdateStatic 1` are enabled, OLS automatically creates `.gz` / `.br` / `.lzs` cached versions of static files on demand and refreshes them when the source file changes.
 
-When `gzipAutoUpdateStatic` is `1`, OLS automatically creates `.gz` versions of static files on first request. The pre-compressed file is updated when the original file changes.
-
-For Brotli pre-compression, use an external tool:
+You can also pre-compress Brotli assets offline:
 
 ```bash
 # Pre-compress static assets with Brotli
@@ -108,8 +127,6 @@ find /var/www/example.com -type f \
   -exec brotli -f -Z {} \;
 ```
 
-This creates `.br` files alongside the originals. OLS will serve these when the client supports Brotli.
-
 ## Per-VHost Compression
 
 Override compression settings for a specific virtual host:
@@ -117,29 +134,15 @@ Override compression settings for a specific virtual host:
 ```apacheconf
 virtualhost example {
   ...
-  tuning {
-    enableGzipCompress    1
-    enableDynGzipCompress 1
-    gzipCompressLevel     4
-  }
+  enableGzip              1
+  enableBr                1
+  enableZstd              1
 }
 ```
 
-## .htaccess Compression (LiteHTTPD)
+## .htaccess Compression Notes
 
-With the LiteHTTPD module, compression can also be configured via `.htaccess`:
-
-```apacheconf
-<IfModule mod_deflate.c>
-  AddOutputFilterByType DEFLATE text/html text/css text/javascript
-  AddOutputFilterByType DEFLATE application/javascript application/json
-  AddOutputFilterByType DEFLATE application/xml image/svg+xml
-</IfModule>
-```
-
-:::note
-OLS processes the `mod_deflate` directives from `.htaccess` for compatibility, but compression behavior is primarily controlled by the server-level configuration. The `.htaccess` directives serve as hints.
-:::
+Per-directory `mod_deflate` directives (`AddOutputFilterByType DEFLATE ...`) are server-level hints in OLS; compression is controlled by OLS `tuning {}` and vhost settings. Run `litehttpd-audit` to inspect `.htaccess` files for `mod_deflate` directives during migration.
 
 ## Verify Compression
 
@@ -147,37 +150,25 @@ Check that responses are compressed:
 
 ```bash
 # Test Gzip
-curl -H "Accept-Encoding: gzip" -I https://example.com
+curl -H "Accept-Encoding: gzip" -I https://example.com/style.css
 
 # Test Brotli
-curl -H "Accept-Encoding: br" -I https://example.com
+curl -H "Accept-Encoding: br" -I https://example.com/style.css
+
+# Test Zstd (static file >= gzipMinFileSize; second request serves cached .lzs)
+curl -H "Accept-Encoding: zstd" -I https://example.com/style.css
 ```
 
-Look for the `Content-Encoding` header:
-
-```
-Content-Encoding: gzip
-```
-
-or
-
-```
-Content-Encoding: br
-```
+Look for the `Content-Encoding` header (`gzip`, `br`, or `zstd`).
 
 ## Troubleshooting
 
-**Responses not compressed:**
-- Verify `enableGzipCompress` is `1`
-- Check that the response MIME type is in `compressibleTypes`
-- Ensure the response body is larger than `gzipMinFileSize`
-- Confirm the client sends `Accept-Encoding: gzip` or `Accept-Encoding: br`
+**Zstd responses return uncompressed:**
+- Confirm OLS was built with `-DWITH_ZSTD=ON` (included in `openlitespeed-litehttpd` 2.5.0+)
+- Verify **both** `enableZstdCompress 1` **and** `zstdAutoUpdateStatic 1` are set in `tuning {}`
+- Ensure the request targets a **static file** whose size is `>= gzipMinFileSize` (default 300 bytes) and MIME type is in `compressibleTypes`
+- On the very first request to a static file, OLS queues `.lzs` generation asynchronously; re-request once and verify `Content-Encoding: zstd`
 
 **High CPU usage from compression:**
-- Lower `gzipCompressLevel` (try 4) or `brotliCompressLevel` (try 3)
-- Disable dynamic compression (`enableDynGzipCompress 0`) and rely on pre-compressed static files
-- Use lower Brotli levels for dynamic content
-
-**Double compression artifacts:**
-- Ensure you are not compressing already-compressed formats
-- Check that your application is not compressing responses before OLS adds its compression
+- Lower `gzipCompressLevel` (try 4), `brStaticCompressLevel` (try 4), or `zstdStaticCompressLevel` (try 3)
+- Disable dynamic compression (`enableDynGzipCompress 0`) and rely on static pre-compressed files

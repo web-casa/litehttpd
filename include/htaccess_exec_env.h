@@ -21,6 +21,14 @@ extern "C" {
 #endif
 
 /**
+ * Check whether an environment variable name is blacklisted from being set
+ * by untrusted .htaccess directives (SetEnv, SetEnvIf, BrowserMatch,
+ * RewriteRule [E=...]).
+ * Returns 1 if blocked, 0 if allowed.
+ */
+int htaccess_env_is_blacklisted(const char *name);
+
+/**
  * Execute a SetEnv directive — unconditionally set an environment variable.
  *
  * @param session  LSIAPI session handle.

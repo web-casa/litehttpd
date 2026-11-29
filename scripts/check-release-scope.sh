@@ -65,7 +65,6 @@ is_release_scope() {
         patches/0001-lsiapi-phpconfig.patch | \
         patches/0002-lsiapi-rewrite.patch | \
         patches/0003-readapacheconf.patch | \
-        patches/0004-autoindex-403.patch | \
         patches/README.md | \
         packaging/litehttpd.spec | \
         packaging/openlitespeed-litehttpd.spec | \

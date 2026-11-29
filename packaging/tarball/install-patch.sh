@@ -116,6 +116,32 @@ if [ -f "$CONF" ] && ! grep -q '^module litehttpd_htaccess' "$CONF"; then
     printf '\nmodule litehttpd_htaccess {\n  ls_enabled 1\n}\n' >> "$CONF"
 fi
 
+# ── BotChallenge runtime dir (Scheme A1) ──
+BCDIR=/run/litehttpd
+BCGROUP=""
+if [ -f "$CONF" ]; then
+    BCGROUP=$(awk '$1=="group"{print $2; exit}' "$CONF" 2>/dev/null || true)
+fi
+BCGROUP=${BCGROUP:-nogroup}
+if ! getent group "$BCGROUP" >/dev/null 2>&1; then
+    if getent group nobody >/dev/null 2>&1; then
+        BCGROUP=nobody
+    else
+        BCGROUP=root
+    fi
+fi
+if [ ! -L "$BCDIR" ]; then
+    install -d -m 0750 -o root -g "$BCGROUP" "$BCDIR"
+    chown root:"$BCGROUP" "$BCDIR" 2>/dev/null || true
+    chmod 0750 "$BCDIR" 2>/dev/null || true
+fi
+if [ -d /etc/tmpfiles.d ] || [ -d /run/systemd/system ]; then
+    mkdir -p /etc/tmpfiles.d 2>/dev/null || true
+    cat > /etc/tmpfiles.d/litehttpd.conf <<TMPF 2>/dev/null || true
+d $BCDIR 0750 root $BCGROUP -
+TMPF
+fi
+
 echo ""
 echo "=== Patched binary + module installed onto $PREFIX ==="
 echo "Restart OpenLiteSpeed: $PREFIX/bin/lswsctrl restart"

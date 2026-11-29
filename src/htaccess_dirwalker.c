@@ -13,11 +13,15 @@
 #include "htaccess_expr.h"
 
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <ctype.h>
+#include <errno.h>
 #include <unistd.h>
 
 /* Maximum directory depth we support */
@@ -70,6 +74,7 @@ static htaccess_directive_t *copy_directive(const htaccess_directive_t *src)
 
     d->type = src->type;
     d->line_number = src->line_number;
+    d->source_hash = src->source_hash;
     d->next = NULL;
 
     if (src->name) {
@@ -92,10 +97,13 @@ static htaccess_directive_t *copy_directive(const htaccess_directive_t *src)
     /* Shallow copy the union first, then deep-copy heap fields */
     d->data = src->data;
 
-    /* Deep-copy type-specific heap fields */
+    /* Deep-copy type-specific heap fields.
+     * Always clear owned pointer fields BEFORE allocating so an OOM jump to
+     * `fail:` never double-frees pointers shallow-copied from `src`. */
     switch (src->type) {
     case DIR_REDIRECT:
     case DIR_REDIRECT_MATCH:
+        d->data.redirect.pattern = NULL;
         if (src->data.redirect.pattern) {
             d->data.redirect.pattern = strdup(src->data.redirect.pattern);
             if (!d->data.redirect.pattern)
@@ -117,6 +125,7 @@ static htaccess_directive_t *copy_directive(const htaccess_directive_t *src)
         }
         break;
     case DIR_FILES:
+        d->data.files.children = NULL;
         if (src->data.files.children) {
             d->data.files.children = copy_children(src->data.files.children);
             if (!d->data.files.children)
@@ -124,6 +133,7 @@ static htaccess_directive_t *copy_directive(const htaccess_directive_t *src)
         }
         break;
     case DIR_IFMODULE:
+        d->data.ifmodule.children = NULL;
         if (src->data.ifmodule.children) {
             d->data.ifmodule.children = copy_children(src->data.ifmodule.children);
             if (!d->data.ifmodule.children)
@@ -132,6 +142,7 @@ static htaccess_directive_t *copy_directive(const htaccess_directive_t *src)
         break;
     case DIR_REQUIRE_ANY_OPEN:
     case DIR_REQUIRE_ALL_OPEN:
+        d->data.require_container.children = NULL;
         if (src->data.require_container.children) {
             d->data.require_container.children =
                 copy_children(src->data.require_container.children);
@@ -174,6 +185,7 @@ static htaccess_directive_t *copy_directive(const htaccess_directive_t *src)
     case DIR_HEADER_EDIT_STAR:
     case DIR_HEADER_ALWAYS_EDIT:
     case DIR_HEADER_ALWAYS_EDIT_STAR:
+        d->data.header_ext.edit_pattern = NULL;
         if (src->data.header_ext.edit_pattern) {
             d->data.header_ext.edit_pattern = strdup(src->data.header_ext.edit_pattern);
             if (!d->data.header_ext.edit_pattern)
@@ -424,18 +436,84 @@ static int directives_match_for_override(const htaccess_directive_t *a,
     }
 }
 
+static int is_require_directive_type(directive_type_t t)
+{
+    switch (t) {
+    case DIR_REQUIRE_ALL_GRANTED:
+    case DIR_REQUIRE_ALL_DENIED:
+    case DIR_REQUIRE_IP:
+    case DIR_REQUIRE_NOT_IP:
+    case DIR_REQUIRE_ANY_OPEN:
+    case DIR_REQUIRE_ALL_OPEN:
+    case DIR_REQUIRE_ENV:
+    case DIR_REQUIRE_VALID_USER:
+    case DIR_REQUIRE_USER:
+    case DIR_REQUIRE_GROUP:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int is_legacy_acl_directive_type(directive_type_t t)
+{
+    return t == DIR_ORDER || t == DIR_ALLOW_FROM || t == DIR_DENY_FROM;
+}
+
+static htaccess_directive_t *strip_directive_pred(htaccess_directive_t *head,
+                                                  int (*pred)(directive_type_t))
+{
+    htaccess_directive_t *out = NULL;
+    htaccess_directive_t *tail = NULL;
+    htaccess_directive_t *cur = head;
+    while (cur) {
+        htaccess_directive_t *next = cur->next;
+        cur->next = NULL;
+        if (pred(cur->type)) {
+            htaccess_directives_free(cur);
+        } else {
+            if (!out)
+                out = cur;
+            else
+                tail->next = cur;
+            tail = cur;
+        }
+        cur = next;
+    }
+    return out;
+}
+
 /* ------------------------------------------------------------------ */
 /* Internal: merge child directives into parent list                   */
 /*                                                                     */
-/* For each child directive, if a matching parent directive exists,     */
-/* replace it. Otherwise, append the child directive to the end.       */
-/* Returns the merged list (may be a new head).                        */
+/* Apache directory-merge semantics for access control (Critical #10): */
+/*   - If a child .htaccess defines any top-level Require* directive,  */
+/*     it REPLACES all inherited parent Require* directives (so parent */
+/*     "Require all granted" never overrides child "Require all denied"*/
+/*     under implicit RequireAny OR!).                                 */
+/*   - Likewise, if child defines Order/Allow/Deny, inherited parent   */
+/*     Order/Allow/Deny directives are replaced by the child's set.    */
 /* ------------------------------------------------------------------ */
 static htaccess_directive_t *merge_directives(htaccess_directive_t *parent,
                                               const htaccess_directive_t *child)
 {
     if (!child)
         return parent;
+    if (!parent)
+        return copy_directive_list(child);
+
+    int child_has_require = 0;
+    int child_has_legacy_acl = 0;
+    for (const htaccess_directive_t *c = child; c; c = c->next) {
+        if (is_require_directive_type(c->type))
+            child_has_require = 1;
+        if (is_legacy_acl_directive_type(c->type))
+            child_has_legacy_acl = 1;
+    }
+    if (child_has_require)
+        parent = strip_directive_pred(parent, is_require_directive_type);
+    if (child_has_legacy_acl)
+        parent = strip_directive_pred(parent, is_legacy_acl_directive_type);
     if (!parent)
         return copy_directive_list(child);
 
@@ -485,45 +563,171 @@ static htaccess_directive_t *merge_directives(htaccess_directive_t *parent,
 }
 
 /* ------------------------------------------------------------------ */
+/* Internal: unified .htaccess file mode policy & source path hash     */
+/* ------------------------------------------------------------------ */
+static int htaccess_strict_group_write(void)
+{
+    const char *env = getenv("LITEHTTPD_STRICT_GROUP_WRITE");
+    return (env && (env[0] == '1' || strcasecmp(env, "on") == 0 || strcasecmp(env, "true") == 0));
+}
+
+/* Shared mode validation for BOTH pre-cache lstat() and post-open fstat().
+ * Decision 1A: fail closed (HTTP 500) on non-regular/symlink and world-writable
+ * (S_IWOTH); warn and allow group-writable (S_IWGRP, e.g. 0664 under umask 002)
+ * unless LITEHTTPD_STRICT_GROUP_WRITE=1 is set. */
+static int htaccess_check_file_mode(const char *path, mode_t mode)
+{
+    if (!S_ISREG(mode)) {
+        lsi_log(NULL, LSI_LOG_WARN,
+                "[htaccess] %s: non-regular file or symlink (mode %04o), failing closed", path,
+                (unsigned)(mode & 07777));
+        return -1;
+    }
+    if ((mode & S_IWOTH) != 0) {
+        lsi_log(NULL, LSI_LOG_WARN, "[htaccess] %s: world-writable (mode %04o), failing closed",
+                path, (unsigned)(mode & 0777));
+        return -1;
+    }
+    if ((mode & S_IWGRP) != 0) {
+        if (htaccess_strict_group_write()) {
+            lsi_log(NULL, LSI_LOG_WARN,
+                    "[htaccess] %s: group-writable (mode %04o), failing closed "
+                    "(LITEHTTPD_STRICT_GROUP_WRITE=1)",
+                    path, (unsigned)(mode & 0777));
+            return -1;
+        }
+        lsi_log(NULL, LSI_LOG_WARN,
+                "[htaccess] %s: group-writable (mode %04o), allowing for umask 002 "
+                "compatibility (ensure group is NOT the OLS worker or shared tenant group)",
+                path, (unsigned)(mode & 0777));
+    }
+    return 0;
+}
+
+static uint64_t htaccess_hash_source_path(const char *path)
+{
+    if (!path || !path[0])
+        return 0;
+    uint64_t h = 14695981039346656037ULL;
+    int prev_slash = 0;
+    for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
+        if (*p == '/') {
+            if (prev_slash)
+                continue;
+            prev_slash = 1;
+        } else {
+            prev_slash = 0;
+        }
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void htaccess_stamp_source_hash(htaccess_directive_t *head, uint64_t src_hash)
+{
+    for (htaccess_directive_t *d = head; d; d = d->next) {
+        d->source_hash = src_hash;
+        switch (d->type) {
+        case DIR_FILES_MATCH:
+            htaccess_stamp_source_hash(d->data.files_match.children, src_hash);
+            break;
+        case DIR_IFMODULE:
+            htaccess_stamp_source_hash(d->data.ifmodule.children, src_hash);
+            break;
+        case DIR_FILES:
+            htaccess_stamp_source_hash(d->data.files.children, src_hash);
+            break;
+        case DIR_REQUIRE_ANY_OPEN:
+        case DIR_REQUIRE_ALL_OPEN:
+            htaccess_stamp_source_hash(d->data.require_container.children, src_hash);
+            break;
+        case DIR_LIMIT:
+        case DIR_LIMIT_EXCEPT:
+            htaccess_stamp_source_hash(d->data.limit.children, src_hash);
+            break;
+        case DIR_IF:
+        case DIR_ELSEIF:
+        case DIR_ELSE:
+            htaccess_stamp_source_hash(d->data.if_block.children, src_hash);
+            break;
+        case DIR_REWRITE_RULE:
+            htaccess_stamp_source_hash(d->data.rewrite_rule.conditions, src_hash);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* Internal: try to read and parse a file, then cache it               */
 /* ------------------------------------------------------------------ */
-static htaccess_directive_t *read_and_cache(const char *htaccess_path)
+static htaccess_directive_t *read_and_cache(const char *htaccess_path, int *owned_out,
+                                            int *fatal_err_out)
 {
+    if (owned_out)
+        *owned_out = 0;
+    if (fatal_err_out)
+        *fatal_err_out = 0;
     /* Hardened open: O_NOFOLLOW rejects symlinked .htaccess, O_CLOEXEC for
-     * fork safety; fd-based fstat keeps the TOCTOU-free property. */
-    int fd = open(htaccess_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0)
+     * fork safety, O_NONBLOCK prevents hanging the worker if a FIFO/device is
+     * swapped in between lstat() and open(); fd-based fstat verifies S_ISREG. */
+    int fd = open(htaccess_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno != ENOENT && errno != ENOTDIR) {
+            lsi_log(NULL, LSI_LOG_WARN, "[htaccess] %s: open failed (errno=%d), failing closed",
+                    htaccess_path, errno);
+            if (fatal_err_out)
+                *fatal_err_out = 1;
+        }
         return NULL;
+    }
 
     struct stat st;
     if (fstat(fd, &st) != 0) {
         close(fd);
+        if (fatal_err_out)
+            *fatal_err_out = 1;
         return NULL;
     }
-    /* Only regular files owned by root or the server user are trusted;
-     * reject fifos/devices and group/world-writable files. */
-    if (!S_ISREG(st.st_mode)) {
+    if (htaccess_check_file_mode(htaccess_path, st.st_mode) != 0) {
         close(fd);
+        if (fatal_err_out)
+            *fatal_err_out = 1;
         return NULL;
     }
-    if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
-        lsi_log(NULL, LSI_LOG_WARN,
-                "[htaccess] %s: group/world writable, refusing", htaccess_path);
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) != 0) {
         close(fd);
+        if (fatal_err_out)
+            *fatal_err_out = 1;
         return NULL;
     }
     FILE *fp = fdopen(fd, "r");
     if (!fp) {
         close(fd);
+        if (fatal_err_out)
+            *fatal_err_out = 1;
         return NULL;
     }
 
     /* Read entire file */
-    fseek(fp, 0, SEEK_END);
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        if (fatal_err_out)
+            *fatal_err_out = 1;
+        return NULL;
+    }
     long fsize = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
+    if (fsize < 0 || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        if (fatal_err_out)
+            *fatal_err_out = 1;
+        return NULL;
+    }
 
-    if (fsize <= 0) {
+    if (fsize == 0) {
         fclose(fp);
         return NULL;
     }
@@ -532,12 +736,16 @@ static htaccess_directive_t *read_and_cache(const char *htaccess_path)
         lsi_log(NULL, LSI_LOG_WARN, "[htaccess] %s: file too large (%ld bytes, limit %d), skipping",
                 htaccess_path, fsize, htaccess_size_limit);
         fclose(fp);
+        if (fatal_err_out)
+            *fatal_err_out = 1;
         return NULL;
     }
 
     char *content = malloc((size_t)fsize + 1);
     if (!content) {
         fclose(fp);
+        if (fatal_err_out)
+            *fatal_err_out = 1;
         return NULL;
     }
 
@@ -547,9 +755,10 @@ static htaccess_directive_t *read_and_cache(const char *htaccess_path)
 
     /* File grew between stat and read: refuse rather than trust partial. */
     if (nread > (size_t)st.st_size) {
-        lsi_log(NULL, LSI_LOG_WARN, "[htaccess] %s: grew during read, refusing",
-                htaccess_path);
+        lsi_log(NULL, LSI_LOG_WARN, "[htaccess] %s: grew during read, refusing", htaccess_path);
         free(content);
+        if (fatal_err_out)
+            *fatal_err_out = 1;
         return NULL;
     }
 
@@ -557,6 +766,8 @@ static htaccess_directive_t *read_and_cache(const char *htaccess_path)
         lsi_log(NULL, LSI_LOG_WARN, "[htaccess] short read or I/O error on %s (got %zu of %ld)",
                 htaccess_path, nread, (long)fsize);
         free(content);
+        if (fatal_err_out)
+            *fatal_err_out = 1;
         return NULL;
     }
     content[nread] = '\0';
@@ -567,6 +778,9 @@ static htaccess_directive_t *read_and_cache(const char *htaccess_path)
     htaccess_directive_t *dirs = htaccess_parse(content, nread, htaccess_path);
     clock_gettime(CLOCK_MONOTONIC, &t_end);
     free(content);
+
+    if (dirs)
+        htaccess_stamp_source_hash(dirs, htaccess_hash_source_path(htaccess_path));
 
     long elapsed_ms =
         (t_end.tv_sec - t_start.tv_sec) * 1000 + (t_end.tv_nsec - t_start.tv_nsec) / 1000000;
@@ -587,13 +801,21 @@ static htaccess_directive_t *read_and_cache(const char *htaccess_path)
     ino_t cache_ino = st.st_ino ^ (ino_t)st.st_blocks;
     int put_rc = htaccess_cache_put(htaccess_path, st.st_mtime, st.st_size, cache_ino, dirs);
     if (put_rc != 0) {
-        /* Cache full or error — caller still owns dirs, return directly */
+        /* Cache error — caller owns dirs and MUST free after merging */
+        if (owned_out)
+            *owned_out = 1;
         return dirs;
     }
 
-    /* Cache took ownership; return pointer via cache_get */
+    /* Cache took ownership; return pointer via cache_get.
+     * Fail closed if concurrent eviction removed the entry right after put. */
     htaccess_directive_t *cached = NULL;
-    htaccess_cache_get(htaccess_path, st.st_mtime, st.st_size, cache_ino, &cached);
+    if (htaccess_cache_get(htaccess_path, st.st_mtime, st.st_size, cache_ino, &cached) != 0 ||
+        (dirs != NULL && cached == NULL)) {
+        if (fatal_err_out)
+            *fatal_err_out = 1;
+        return NULL;
+    }
     return cached;
 }
 
@@ -611,6 +833,10 @@ static htaccess_directive_t *read_and_cache(const char *htaccess_path)
 static htaccess_directive_t *filter_by_allow_override(htaccess_directive_t *head,
                                                       int allow_override, const char *path)
 {
+    if (allow_override == ALLOW_OVERRIDE_NONE) {
+        htaccess_directives_free(head);
+        return NULL;
+    }
     htaccess_directive_t *result = NULL;
     htaccess_directive_t *tail = NULL;
     htaccess_directive_t *cur = head;
@@ -618,6 +844,32 @@ static htaccess_directive_t *filter_by_allow_override(htaccess_directive_t *head
     while (cur) {
         htaccess_directive_t *next = cur->next;
         cur->next = NULL;
+
+        /* Special handling for DIR_OPTIONS: split Indexes flag vs other Options
+         * so AllowOverride Indexes permits Options -Indexes while blocking
+         * Options +ExecCGI, and AllowOverride Options permits non-Indexes. */
+        if (cur->type == DIR_OPTIONS) {
+            if (!(allow_override & ALLOW_OVERRIDE_INDEXES))
+                cur->data.options.indexes = 0;
+            if (!(allow_override & ALLOW_OVERRIDE_OPTIONS)) {
+                cur->data.options.follow_symlinks = 0;
+                cur->data.options.multiviews = 0;
+                cur->data.options.exec_cgi = 0;
+            }
+            if (cur->data.options.indexes == 0 && cur->data.options.follow_symlinks == 0 &&
+                cur->data.options.multiviews == 0 && cur->data.options.exec_cgi == 0) {
+                lsi_log(NULL, LSI_LOG_WARN, "[htaccess] %s:%d: Options blocked by AllowOverride",
+                        path ? path : "<unknown>", cur->line_number);
+                htaccess_directives_free(cur);
+                goto next_directive;
+            }
+            if (!result)
+                result = cur;
+            else
+                tail->next = cur;
+            tail = cur;
+            goto next_directive;
+        }
 
         int cat = directive_category(cur->type);
         if (cat != ALLOW_OVERRIDE_ALL && (allow_override & cat) != cat) {
@@ -690,9 +942,78 @@ static htaccess_directive_t *filter_by_allow_override(htaccess_directive_t *head
 /* ------------------------------------------------------------------ */
 
 /**
- * Recursively flatten DIR_IFMODULE in a directive list.
- * IfModule containers are spliced out, their children promoted in-place.
- * Then recurse into container children (Files, FilesMatch, If, Limit, etc.)
+ * Evaluate whether an Apache/LiteSpeed module name is supported by LiteHTTPD
+ * for <IfModule [!]name> evaluation.
+ */
+static int ifmodule_is_supported(const char *raw_name)
+{
+    if (!raw_name || !raw_name[0])
+        return 0;
+    const char *name = (raw_name[0] == '!') ? raw_name + 1 : raw_name;
+    static const char *const supported[] = {"core.c",
+                                            "core_module",
+                                            "litehttpd_htaccess",
+                                            "LiteSpeed",
+                                            "litespeed.c",
+                                            "mod_litespeed.c",
+                                            "mod_rewrite.c",
+                                            "rewrite_module",
+                                            "mod_headers.c",
+                                            "headers_module",
+                                            "mod_expires.c",
+                                            "expires_module",
+                                            "mod_setenvif.c",
+                                            "setenvif_module",
+                                            "mod_env.c",
+                                            "env_module",
+                                            "mod_alias.c",
+                                            "alias_module",
+                                            "mod_mime.c",
+                                            "mime_module",
+                                            "mod_dir.c",
+                                            "dir_module",
+                                            "mod_deflate.c",
+                                            "deflate_module",
+                                            "mod_brotli.c",
+                                            "brotli_module",
+                                            "mod_filter.c",
+                                            "filter_module",
+                                            "mod_authz_core.c",
+                                            "authz_core_module",
+                                            "mod_authz_host.c",
+                                            "authz_host_module",
+                                            "mod_authn_core.c",
+                                            "authn_core_module",
+                                            "mod_authn_file.c",
+                                            "authn_file_module",
+                                            "mod_auth_basic.c",
+                                            "auth_basic_module",
+                                            "mod_access_compat.c",
+                                            "access_compat_module",
+                                            "mod_security2.c",
+                                            "security2_module",
+                                            "mod_security.c",
+                                            "mod_php.c",
+                                            "mod_php5.c",
+                                            "mod_php7.c",
+                                            "mod_php8.c",
+                                            "php_module",
+                                            "php5_module",
+                                            "php7_module",
+                                            "php8_module",
+                                            "lsapi_module",
+                                            NULL};
+    for (int i = 0; supported[i] != NULL; i++) {
+        if (strcasecmp(name, supported[i]) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/**
+ * Recursively flatten DIR_IFMODULE in a directive list, evaluating module
+ * presence and negation (!mod_xxx.c) so e.g. <IfModule !mod_authz_core.c>
+ * Apache 2.2 fallback blocks do not conflict with Apache 2.4 Require rules.
  */
 static htaccess_directive_t *flatten_ifmodule(htaccess_directive_t *head)
 {
@@ -703,18 +1024,22 @@ static htaccess_directive_t *flatten_ifmodule(htaccess_directive_t *head)
     while (cur) {
         htaccess_directive_t *next = cur->next;
         if (cur->type == DIR_IFMODULE) {
-            /* Splice children (recursively flatten them too) */
-            htaccess_directive_t *ic = flatten_ifmodule(cur->data.ifmodule.children);
-            if (ic) {
-                if (!flat_head)
-                    flat_head = ic;
-                else
-                    flat_tail->next = ic;
-                while (ic->next)
-                    ic = ic->next;
-                flat_tail = ic;
+            int present = ifmodule_is_supported(cur->name);
+            int cond = cur->data.ifmodule.negated ? !present : present;
+            if (cond) {
+                /* Splice children (recursively flatten them too) */
+                htaccess_directive_t *ic = flatten_ifmodule(cur->data.ifmodule.children);
+                if (ic) {
+                    if (!flat_head)
+                        flat_head = ic;
+                    else
+                        flat_tail->next = ic;
+                    while (ic->next)
+                        ic = ic->next;
+                    flat_tail = ic;
+                }
+                cur->data.ifmodule.children = NULL;
             }
-            cur->data.ifmodule.children = NULL;
             cur->next = NULL;
             htaccess_directives_free(cur);
         } else {
@@ -758,9 +1083,85 @@ static htaccess_directive_t *flatten_ifmodule(htaccess_directive_t *head)
     return flat_head;
 }
 
-htaccess_directive_t *htaccess_dirwalk(lsi_session_t *session, const char *doc_root,
-                                       const char *target_dir)
+static int parse_allow_override_env(const char *ao_val, int val_len)
 {
+    if (!ao_val || val_len <= 0)
+        return ALLOW_OVERRIDE_ALL;
+
+    char buf[256];
+    size_t n = (size_t)val_len < sizeof(buf) - 1 ? (size_t)val_len : sizeof(buf) - 1;
+    memcpy(buf, ao_val, n);
+    buf[n] = '\0';
+
+    /* Trim leading/trailing whitespace */
+    char *p = buf;
+    while (*p && isspace((unsigned char)*p))
+        p++;
+    size_t plen = strlen(p);
+    while (plen > 0 && isspace((unsigned char)p[plen - 1]))
+        p[--plen] = '\0';
+    if (plen == 0)
+        return ALLOW_OVERRIDE_ALL;
+
+    /* Numeric bitmask form ("0".."255") */
+    if (isdigit((unsigned char)p[0])) {
+        char *ep = NULL;
+        long v = strtol(p, &ep, 10);
+        if (ep != p && *ep == '\0' && v >= 0 && v <= 255)
+            return (int)v;
+        return ALLOW_OVERRIDE_NONE; /* fail closed on malformed value */
+    }
+
+    /* Apache keyword form (e.g. "None", "All", "AuthConfig FileInfo") */
+    int mask = 0;
+    int recognized = 0;
+    char *saveptr = NULL;
+    for (char *tok = strtok_r(p, " \t,", &saveptr); tok; tok = strtok_r(NULL, " \t,", &saveptr)) {
+        if (strcasecmp(tok, "None") == 0) {
+            return ALLOW_OVERRIDE_NONE;
+        } else if (strcasecmp(tok, "All") == 0) {
+            mask = ALLOW_OVERRIDE_ALL;
+            recognized = 1;
+        } else if (strcasecmp(tok, "Limit") == 0) {
+            mask |= ALLOW_OVERRIDE_LIMIT;
+            recognized = 1;
+        } else if (strcasecmp(tok, "AuthConfig") == 0) {
+            mask |= ALLOW_OVERRIDE_AUTH;
+            recognized = 1;
+        } else if (strcasecmp(tok, "FileInfo") == 0) {
+            mask |= ALLOW_OVERRIDE_FILEINFO;
+            recognized = 1;
+        } else if (strcasecmp(tok, "Indexes") == 0) {
+            mask |= ALLOW_OVERRIDE_INDEXES;
+            recognized = 1;
+        } else if (strcasecmp(tok, "Options") == 0) {
+            mask |= ALLOW_OVERRIDE_OPTIONS;
+            recognized = 1;
+        } else {
+            return ALLOW_OVERRIDE_NONE; /* unknown token -> fail closed */
+        }
+    }
+    return recognized ? mask : ALLOW_OVERRIDE_NONE;
+}
+
+htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *doc_root,
+                                          const char *target_dir, int *err_out)
+{
+    if (err_out)
+        *err_out = 0;
+
+    /* Read AllowOverride FIRST: AllowOverride None (0) disables .htaccess
+     * completely — do not even stat/open/parse any .htaccess file. */
+    int allow_override = ALLOW_OVERRIDE_ALL;
+    if (session) {
+        int val_len = 0;
+        const char *ao_val = lsi_session_get_env(session, "HTACCESS_ALLOW_OVERRIDE", 23, &val_len);
+        if (ao_val && val_len > 0)
+            allow_override = parse_allow_override_env(ao_val, val_len);
+    }
+    if (allow_override == ALLOW_OVERRIDE_NONE)
+        return NULL;
+
     /* Configurable AccessFileName via env var (default: .htaccess).
      * OLS stores this per-vhost; we use an env var for simplicity.
      * Reject path separators and ".." to prevent traversal. */
@@ -885,19 +1286,6 @@ htaccess_directive_t *htaccess_dirwalk(lsi_session_t *session, const char *doc_r
     /* Now process each directory level */
     htaccess_directive_t *merged = NULL;
 
-    /* Read AllowOverride configuration (env var set by admin in vhconf.conf).
-     * Default ALLOW_OVERRIDE_ALL (255) for backward compatibility. */
-    int allow_override = ALLOW_OVERRIDE_ALL;
-    if (session) {
-        int val_len = 0;
-        const char *ao_val = lsi_session_get_env(session, "HTACCESS_ALLOW_OVERRIDE", 23, &val_len);
-        if (ao_val && val_len > 0) {
-            int v = atoi(ao_val);
-            if (v >= 0 && v <= 255)
-                allow_override = v;
-        }
-    }
-
     for (int i = 0; i < num_paths; i++) {
         /* Construct .htaccess path for this directory */
         char htaccess_path[MAX_PATH_LEN];
@@ -910,9 +1298,33 @@ htaccess_directive_t *htaccess_dirwalk(lsi_session_t *session, const char *doc_r
         struct stat st;
         int have_stat;
 
-        /* Always stat the access file. Caching a prior miss creates a
-         * security window where newly added .htaccess rules are ignored. */
-        have_stat = (stat(htaccess_path, &st) == 0);
+        /* Always lstat the access file (catches symlinks — including dangling
+         * symlinks — and unsafe mode transitions before cache lookup). */
+        int lstat_rc = lstat(htaccess_path, &st);
+        if (lstat_rc == 0) {
+            if (htaccess_check_file_mode(htaccess_path, st.st_mode) != 0) {
+                if (err_out)
+                    *err_out = 1;
+                htaccess_directives_free(merged);
+                if (heap_paths)
+                    free(paths);
+                return NULL;
+            }
+            have_stat = 1;
+        } else {
+            if (errno != ENOENT && errno != ENOTDIR) {
+                lsi_log(NULL, LSI_LOG_WARN,
+                        "[htaccess] %s: lstat failed (errno=%d), failing closed", htaccess_path,
+                        errno);
+                if (err_out)
+                    *err_out = 1;
+                htaccess_directives_free(merged);
+                if (heap_paths)
+                    free(paths);
+                return NULL;
+            }
+            have_stat = 0;
+        }
 
         time_t mtime = have_stat ? st.st_mtime : 0;
         off_t fsize = have_stat ? st.st_size : 0;
@@ -925,18 +1337,33 @@ htaccess_directive_t *htaccess_dirwalk(lsi_session_t *session, const char *doc_r
 
         /* Try cache first */
         int cache_hit = htaccess_cache_get(htaccess_path, mtime, fsize, inode, &level_dirs);
+        int level_owned = 0;
+        int fatal_err = 0;
 
         if (cache_hit != 0 && have_stat) {
             /* Cache miss but file exists — read and parse */
-            level_dirs = read_and_cache(htaccess_path);
+            level_dirs = read_and_cache(htaccess_path, &level_owned, &fatal_err);
+            if (fatal_err) {
+                if (err_out)
+                    *err_out = 1;
+                htaccess_directives_free(merged);
+                if (heap_paths)
+                    free(paths);
+                return NULL;
+            }
         }
 
         if (level_dirs) {
-            /* Merge this level's directives into the accumulated result.
-             * Note: merge_directives deep-copies from level_dirs, so cached
-             * data is never modified. AllowOverride filtering is applied
-             * after the merge loop on the final result (which we own). */
-            merged = merge_directives(merged, level_dirs);
+            /* Flatten <IfModule> BEFORE merging this level into `merged` so
+             * child directives inside <IfModule> properly override parent
+             * headers/Require/ACL directives. Copy first when borrowed from cache. */
+            htaccess_directive_t *level_flat =
+                level_owned ? flatten_ifmodule(level_dirs)
+                            : flatten_ifmodule(copy_directive_list(level_dirs));
+            if (level_flat) {
+                merged = merge_directives(merged, level_flat);
+                htaccess_directives_free(level_flat);
+            }
         }
         /* If no directives at this level, skip (doesn't affect inheritance) */
     }
@@ -949,22 +1376,19 @@ htaccess_directive_t *htaccess_dirwalk(lsi_session_t *session, const char *doc_r
     if (merged && allow_override != ALLOW_OVERRIDE_ALL)
         merged = filter_by_allow_override(merged, allow_override, "AllowOverride");
 
-    /* Flatten IfModule containers — expand ALL blocks unconditionally.
-     *
-     * OLS cannot query Apache's module registry, so we cannot determine
-     * whether a module is actually loaded. CyberPanel takes the same approach:
-     * treat all IfModule blocks (both positive and negated) as TRUE.
-     *
-     * This means:
-     *   <IfModule mod_headers.c>   → expand (module assumed loaded)
-     *   <IfModule !mod_headers.c>  → expand (cannot verify, safer to include)
-     *
-     * Rationale: dropping negated blocks breaks real configs like:
-     *   <IfModule !mod_nonexistent.c>
-     *     Header set X-Fallback "yes"
-     *   </IfModule>
-     * which should always execute since mod_nonexistent doesn't exist. */
-    merged = flatten_ifmodule(merged);
-
     return merged;
 }
+
+htaccess_directive_t *htaccess_dirwalk(lsi_session_t *session, const char *doc_root,
+                                       const char *target_dir)
+{
+    return htaccess_dirwalk_ex(session, doc_root, target_dir, NULL);
+}
+
+#ifdef HTACCESS_UNIT_TEST
+htaccess_directive_t *htaccess_dirwalker_test_read_and_cache(const char *htaccess_path,
+                                                             int *owned_out, int *fatal_err_out)
+{
+    return read_and_cache(htaccess_path, owned_out, fatal_err_out);
+}
+#endif

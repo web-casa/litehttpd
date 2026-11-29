@@ -103,7 +103,7 @@ Then configure separate external applications in `httpd_config.conf` for each ve
 ```apacheconf
 extprocessor lsphp83 {
   type                    lsapi
-  address                 uds://tmp/lshttpd/lsphp83.sock
+  address                 uds://usr/local/lsws/extapp-sock/lsphp83.sock
   maxConns                10
   env                     PHP_LSAPI_CHILDREN=10
   initTimeout             60

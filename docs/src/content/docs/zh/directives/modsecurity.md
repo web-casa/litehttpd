@@ -1,18 +1,18 @@
 ---
 title: ModSecurity 桥接
-description: 用 SecRuleEngine 实现目录级 WAF 控制 —— 将 LSWS 企业版特性带到 OpenLiteSpeed
+description: 用 SecRuleEngine 实现目录级 WAF 控制，以及 OLS 1.9.5 + ModSecurity 3.0.17 能力说明
 ---
 
 `.htaccess` 中的 `SecRuleEngine` 提供目录级 ModSecurity 控制——这是
 LiteSpeed 企业版具备而原版 OpenLiteSpeed 缺少的能力。LiteHTTPD 将其桥接到
-OLS 的 `mod_security` 模块。
+OLS 的 `mod_security` 模块（OLS 1.9.5 内置 `libmodsecurity 3.0.17`）。
 
-## 指令
+## `.htaccess` 指令
 
 | 指令 | 取值 | 效果 |
 |------|------|------|
 | `SecRuleEngine` | `On` | 无动作——引擎保持服务器配置的状态（默认） |
-| `SecRuleEngine` | `Off` | 该目录下的所有请求跳过 WAF |
+| `SecRuleEngine` | `Off` | 该目录下的所有请求跳过 WAF（需 OLS 配置 `modsecurity on`） |
 | `SecRuleEngine` | `DetectionOnly` | libmodsecurity 不支持逐请求设置；记录警告并按 `On` 处理（向保护侧失败） |
 
 ## 示例
@@ -35,16 +35,66 @@ OLS 自带的 `mod_security` 模块在请求环境变量 `modsecurity` 等于 `o
 合并遵循 Apache 目录语义：目录链中最深一级的 `SecRuleEngine` 生效
 （子目录 `On` 覆盖父目录 `Off`）。
 
+## ModSecurity 3.0.17 能力（服务器 / 虚拟主机规则）
+
+LiteHTTPD-Full 在 OpenLiteSpeed 1.9.5 上内置 **`libmodsecurity 3.0.17`**，
+在 OLS 服务器或虚拟主机的 `modsecurity_rules` / `modsecurity_rules_file` 中可直接使用以下高级能力：
+
+### JSON 与 XML 请求体解析
+```apacheconf
+SecRequestBodyAccess On
+SecRequestBodyJsonDepthLimit 512
+SecParseXmlIntoArgs On
+
+# 对 application/json 启用 JSON 解析器
+SecRule REQUEST_HEADERS:Content-Type "^application/json" \
+    "id:200001,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=JSON"
+
+# 对 XML 请求启用 XML 解析器
+SecRule REQUEST_HEADERS:Content-Type "^(?:application|text)/xml" \
+    "id:200002,phase:1,t:none,t:lowercase,pass,nolog,ctl:requestBodyProcessor=XML"
+```
+
+### 按规则/标签精细排除参数（`ctl:ruleRemoveTargetById` / `ctl:ruleRemoveTargetByTag`）
+无需对整个目录关闭 WAF，可仅对特定路径的指定参数放行单条规则或规则标签：
+
+```apacheconf
+# 对 /wp-admin/post.php 的 ARGS:html_body 排除规则 942100
+# 注意：ctl:ruleRemoveTargetById 仅接受单个规则 ID（不支持 942100-942199 区间写法），
+# 多条规则请重复写多个 ctl 动作。
+SecRule REQUEST_URI "@beginsWith /wp-admin/post.php" \
+    "id:200010,phase:1,pass,nolog,ctl:ruleRemoveTargetById=942100;ARGS:html_body"
+
+# 按标签整组排除指定参数
+SecRule REQUEST_URI "@beginsWith /api/webhook" \
+    "id:200011,phase:1,pass,nolog,ctl:ruleRemoveTargetByTag=attack-sqli;ARGS:payload"
+```
+
+### 能力边界矩阵
+
+| 能力项 | `.htaccess`（LiteHTTPD 桥接） | OLS 服务器 / VHost（`mod_security`） |
+|--------|-------------------------------|-------------------------------------|
+| `SecRuleEngine Off`（目录级旁路） | 支持（需 OLS 为 `modsecurity on`） | 支持 |
+| `SecRuleEngine DetectionOnly` | 按 `On` 处理（fail-safe） | 支持（`SecRuleEngine DetectionOnly` / `ctl:ruleEngine=DetectionOnly`） |
+| `modsecurity always` 三态（OLS 1.9.5+） | 不可旁路（忽略 `modsecurity=off` 环境变量） | 支持（`off` / `on` / `always`） |
+| JSON / XML 解析（`SecRequestBodyJsonDepthLimit`、`SecParseXmlIntoArgs`） | 不适用 | 支持（libmodsecurity 3.0.17） |
+| `ctl:ruleRemoveTargetById`（单 ID）/ `ByTag` | 不桥接（可用 `litehttpd-audit` 扫描检出） | 支持（libmodsecurity 3.0.17） |
+| `SecRuleRemoveById` | 不桥接 | 服务器/虚拟主机规则文件支持 |
+
 ## 已验证行为
 
-在 OLS 1.9.4 + libmodsecurity 3.0.15 + 真实 SQLi 规则下：
+在 OLS 1.9.5 + libmodsecurity 3.0.17 下验证：
 
-| 请求 | 结果 |
-|------|------|
-| `/?s=1' OR '1'='1`（无指令） | **403** —— 规则拦截 |
-| 同一请求在 `SecRuleEngine Off` 目录下 | **200** —— 旁路生效 |
+| 请求 / 配置 | 结果 |
+|-------------|------|
+| `/?s=1' OR '1'='1`（WAF `modsecurity on`） | **403** —— 规则拦截 |
+| 同一请求在 `SecRuleEngine Off` 目录下（OLS `modsecurity on`） | **200** —— 旁路生效 |
+| 同一请求在 `SecRuleEngine Off` 目录下（OLS `modsecurity always`） | **403** —— 旁路被强制忽略 |
+| `POST` 含 SQLi 的 JSON 请求（`requestBodyProcessor=JSON`） | **403** —— JSON 字段被检测 |
+| 同上 JSON 请求配合 `ctl:ruleRemoveTargetById=<id>;ARGS:json.field` | **200** —— 目标字段放行 |
 
 ## 限制
 
-- `SecRuleRemoveById` 与目录级规则排除在 libmodsecurity 中无逐请求接口，未被桥接。
+- **OLS 1.9.5 `modsecurity always` 三态边界**：OLS 1.9.5 引入了 `off` / `on` / `always` 三态配置。当站点或服务器配置为 `modsecurity always` 时，OLS 会刻意跳过请求环境变量 `modsecurity=off` 的检查，此时 `.htaccess` 中的 `SecRuleEngine Off` 不会生效。如需允许目录级关闭 WAF，请配置为 `modsecurity on`。
+- `SecRuleRemoveById` 与目录级规则排除在 libmodsecurity 中无逐请求接口，未被桥接。迁移前可运行 `litehttpd-audit` 扫描 `.htaccess` 中的规则修改指令并获取改写建议。
 - 需要 OLS 已安装并启用 `mod_security` 模块；未安装时指令被接受但无可旁路对象。

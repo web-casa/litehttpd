@@ -15,6 +15,7 @@
 #include "htaccess_exec_modsec.h"
 
 #include <string.h>
+#include <strings.h>
 
 int exec_modsec_bridge(lsi_session_t *session, const htaccess_directive_t *directives)
 {
@@ -33,23 +34,25 @@ int exec_modsec_bridge(lsi_session_t *session, const htaccess_directive_t *direc
     if (!effective)
         return LSI_OK;
 
-    if (strcmp(effective->value, "off") == 0) {
+    if (strcasecmp(effective->value, "off") == 0) {
         lsi_session_set_env(session, "modsecurity", 11, "off", 3);
         lsi_log(session, LSI_LOG_INFO,
                 "[htaccess] SecRuleEngine Off: modsecurity bypassed for "
                 "this request via env contract");
-    } else if (strcmp(effective->value, "detectiononly") == 0) {
-        /* libmodsecurity keeps the engine mode in the parsed rules set;
-         * there is no per-transaction override in its API, so a
-         * per-directory DetectionOnly cannot be honoured. Fail toward
-         * protection (treat as On) and say so — silently claiming
-         * detection-only would be worse than not supporting it. */
-        lsi_log(session, LSI_LOG_WARN,
-                "[htaccess] SecRuleEngine DetectionOnly is not supported "
-                "by the OLS bridge; treating as On (rules enforced)");
+    } else {
+        if (strcasecmp(effective->value, "detectiononly") == 0) {
+            lsi_log(session, LSI_LOG_WARN,
+                    "[htaccess] SecRuleEngine DetectionOnly is not supported "
+                    "by the OLS bridge; treating as On (rules enforced)");
+        }
+        /* If an earlier hook/vhost already set modsecurity=off on this session,
+         * explicitly re-enable it via modsecurity=on; otherwise leave env
+         * untouched so clean/cache-served requests keep their existing state. */
+        int cur_len = 0;
+        const char *cur = lsi_session_get_env(session, "modsecurity", 11, &cur_len);
+        if (cur && cur_len == 3 && strncasecmp(cur, "off", 3) == 0) {
+            lsi_session_set_env(session, "modsecurity", 11, "on", 2);
+        }
     }
-    /* "on" — nothing to do: an absent variable already means normal
-     * processing, and clearing it could undo the cache module's own
-     * bypass for cache-served responses. */
     return LSI_OK;
 }

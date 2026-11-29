@@ -30,40 +30,36 @@ LiteHTTPD 提供两个版本，均为免费开源。
 | SetEnv/SetEnvIf/BrowserMatch | 支持 | 支持 |
 | DirectoryIndex | 支持 | 支持 |
 | LSBruteForceProtection | 支持 | 支持 |
-| Options -Indexes（模块层面） | 支持 | 支持 |
-| **RewriteRule 执行** | 仅解析 | **完整执行** |
-| **php_value / php_flag** | 仅解析 | **传递给 lsphp** |
-| **Options -Indexes（引擎层面 403）** | 模块回退 | **原生 403** |
-| **Apache 配置自动转换** | 手动 | **启动时自动** |
+| Options -Indexes（返回 403） | 支持（模块执行） | 支持（模块执行） |
+| **RewriteRule 执行** | 内置 PCRE2 引擎执行 | **OLS 原生 RewriteEngine 快路径** |
+| **php_value / php_flag** | 环境变量降级 | **逐请求 PHPConfig 传递给 lsphp** |
+| **Apache 配置自动转换** | 手动（`litehttpd-confconv`） | **启动时自动（`readApacheConf`）** |
 
 ## 如何选择
 
 ### LiteHTTPD-Thin
 
 适用于：
-- 为原生 OLS 添加安全头、ACL 和缓存
-- 不需要 .htaccess 中 RewriteRule 的站点（WordPress 重写由 OLS 原生 `RewriteFile` 处理）
+- 为原生 OLS 添加安全头、ACL、缓存、`Options -Indexes` 与内置 PCRE2 `RewriteRule` 执行
 - 快速评估，无需重新编译 OLS
 - 使用官方 OLS 镜像的 Docker/容器环境
 - 无法修改 OLS 二进制文件的托管服务商
 
 局限性：
-- `.htaccess` 中的 `RewriteRule [R=301,L]` 会被解析但不会执行。OLS 回退到原生 `RewriteFile` 处理，可以处理基本的 WordPress 永久链接，但不支持高级重定向规则。
-- `php_value` 和 `php_flag` 会被解析但对 lsphp 没有效果。
+- `php_value` 和 `php_flag` 仅回退为请求环境变量，无法通过 OLS `PHPConfig` 逐请求直传 `lsphp`。
+- 不支持 `readApacheConf`（可使用独立 `litehttpd-confconv` 命令行工具）。
 
 ### LiteHTTPD-Full
 
 适用于：
 - 完整的 Apache 到 OLS 迁移，90%+ 兼容性
-- 使用 RewriteRule 重定向的 WordPress 插件站点（Redirection、Yoast、Rank Math）
-- 使用 `php_value` 进行目录级 PHP 配置的站点
-- 替代 Apache 或 LSWS Enterprise 的生产环境
+- 需要 OLS 原生 `RewriteEngine` 与目录级 `php_value`/`php_flag` 的站点
+- 替代 Apache 或 LSWS Enterprise 的生产环境（基于 OLS 1.9.5，内置静态 `zstd 1.5.7` 与 `libmodsecurity 3.0.17`）
 
-包含 4 个补丁：
-- **Patch 0001**（PHPConfig）：通过 LSIAPI 启用 `php_value`/`php_flag`
-- **Patch 0002**（Rewrite）：启用完整的 `RewriteRule` 执行
-- **Patch 0003**（readApacheConf）：OLS 启动时自动转换 Apache 配置
-- **Patch 0004**（autoIndex）：在引擎层面对 `Options -Indexes` 返回 403
+包含 3 个应用到 OLS 1.9.5 源码的补丁（`Options -Indexes` 403 已由 `litehttpd_htaccess.so` 在两个版本统一执行）：
+- **Patch 0001**（PHPConfig 与 ABI）：通过 LSIAPI 启用逐请求 `php_value`/`php_flag`、`set_req_header` 与版本化 `litehttpd_get_abi_info()` 握手
+- **Patch 0002**（Rewrite）：启用 OLS 原生 `RewriteEngine` 执行与 `RewriteBase` 覆盖
+- **Patch 0003**（readApacheConf）：OLS 启动时进程内自动转换 Apache `httpd.conf`
 
 ## 安装
 

@@ -26,7 +26,8 @@ extern "C" {
 #include "htaccess_exec_expires.h"
 }
 
-static std::string read_file(const std::string &path) {
+static std::string read_file(const std::string &path)
+{
     std::string full = std::string(COMPAT_SAMPLES_DIR) + "/" + path;
     std::ifstream f(full);
     EXPECT_TRUE(f.is_open()) << "Cannot open: " << full;
@@ -35,7 +36,8 @@ static std::string read_file(const std::string &path) {
     return ss.str();
 }
 
-static int count_directives_recursive(const htaccess_directive_t *head) {
+static int count_directives_recursive(const htaccess_directive_t *head)
+{
     int n = 0;
     for (const htaccess_directive_t *d = head; d; d = d->next) {
         n++;
@@ -64,38 +66,42 @@ static int count_directives_recursive(const htaccess_directive_t *head) {
     return n;
 }
 
-static bool has_type(const htaccess_directive_t *head, directive_type_t type) {
+static bool has_type(const htaccess_directive_t *head, directive_type_t type)
+{
     for (const htaccess_directive_t *d = head; d; d = d->next)
-        if (d->type == type) return true;
+        if (d->type == type)
+            return true;
     return false;
 }
 
-static bool directives_equivalent(const htaccess_directive_t *a,
-                                  const htaccess_directive_t *b);
+static bool directives_equivalent(const htaccess_directive_t *a, const htaccess_directive_t *b);
 
-static bool compare_children(const htaccess_directive_t *a,
-                             const htaccess_directive_t *b) {
+static bool compare_children(const htaccess_directive_t *a, const htaccess_directive_t *b)
+{
     return directives_equivalent(a, b);
 }
 
-static bool directives_equivalent(const htaccess_directive_t *a,
-                                  const htaccess_directive_t *b) {
+static bool directives_equivalent(const htaccess_directive_t *a, const htaccess_directive_t *b)
+{
     while (a && b) {
-        if (a->type != b->type) return false;
-        if ((a->name == nullptr) != (b->name == nullptr)) return false;
-        if (a->name && b->name && strcmp(a->name, b->name) != 0) return false;
-        if ((a->value == nullptr) != (b->value == nullptr)) return false;
-        if (a->value && b->value && strcmp(a->value, b->value) != 0) return false;
+        if (a->type != b->type)
+            return false;
+        if ((a->name == nullptr) != (b->name == nullptr))
+            return false;
+        if (a->name && b->name && strcmp(a->name, b->name) != 0)
+            return false;
+        if ((a->value == nullptr) != (b->value == nullptr))
+            return false;
+        if (a->value && b->value && strcmp(a->value, b->value) != 0)
+            return false;
 
         switch (a->type) {
         case DIR_IFMODULE:
-            if (!compare_children(a->data.ifmodule.children,
-                                  b->data.ifmodule.children))
+            if (!compare_children(a->data.ifmodule.children, b->data.ifmodule.children))
                 return false;
             break;
         case DIR_FILES:
-            if (!compare_children(a->data.files.children,
-                                  b->data.files.children))
+            if (!compare_children(a->data.files.children, b->data.files.children))
                 return false;
             break;
         case DIR_REQUIRE_ANY_OPEN:
@@ -106,14 +112,12 @@ static bool directives_equivalent(const htaccess_directive_t *a,
             break;
         case DIR_LIMIT:
         case DIR_LIMIT_EXCEPT:
-            if ((a->data.limit.methods == nullptr) !=
-                (b->data.limit.methods == nullptr))
+            if ((a->data.limit.methods == nullptr) != (b->data.limit.methods == nullptr))
                 return false;
             if (a->data.limit.methods && b->data.limit.methods &&
                 strcmp(a->data.limit.methods, b->data.limit.methods) != 0)
                 return false;
-            if (!compare_children(a->data.limit.children,
-                                  b->data.limit.children))
+            if (!compare_children(a->data.limit.children, b->data.limit.children))
                 return false;
             break;
         case DIR_FILES_MATCH:
@@ -121,18 +125,18 @@ static bool directives_equivalent(const htaccess_directive_t *a,
                 (b->data.files_match.pattern == nullptr))
                 return false;
             if (a->data.files_match.pattern && b->data.files_match.pattern &&
-                strcmp(a->data.files_match.pattern,
-                       b->data.files_match.pattern) != 0)
+                strcmp(a->data.files_match.pattern, b->data.files_match.pattern) != 0)
                 return false;
-            if (!compare_children(a->data.files_match.children,
-                                  b->data.files_match.children))
+            if (!compare_children(a->data.files_match.children, b->data.files_match.children))
                 return false;
             break;
         case DIR_ORDER:
-            if (a->data.acl.order != b->data.acl.order) return false;
+            if (a->data.acl.order != b->data.acl.order)
+                return false;
             break;
         case DIR_EXPIRES_ACTIVE:
-            if (a->data.expires.active != b->data.expires.active) return false;
+            if (a->data.expires.active != b->data.expires.active)
+                return false;
             break;
         case DIR_EXPIRES_BY_TYPE:
         case DIR_EXPIRES_DEFAULT:
@@ -145,12 +149,14 @@ static bool directives_equivalent(const htaccess_directive_t *a,
                 return false;
             break;
         case DIR_OPTIONS:
-            if (a->data.options.indexes != b->data.options.indexes) return false;
+            if (a->data.options.indexes != b->data.options.indexes)
+                return false;
             if (a->data.options.follow_symlinks != b->data.options.follow_symlinks)
                 return false;
             if (a->data.options.multiviews != b->data.options.multiviews)
                 return false;
-            if (a->data.options.exec_cgi != b->data.options.exec_cgi) return false;
+            if (a->data.options.exec_cgi != b->data.options.exec_cgi)
+                return false;
             break;
         default:
             break;
@@ -166,8 +172,9 @@ static bool directives_equivalent(const htaccess_directive_t *a,
 /* ------------------------------------------------------------------ */
 
 class CompatV2Test : public ::testing::Test {
-protected:
-    void SetUp() override {
+  protected:
+    void SetUp() override
+    {
         mock_lsiapi::reset_global_state();
         session_.reset();
     }
@@ -183,14 +190,14 @@ struct V2ParseSample {
     int expected_count;
 };
 
-class V2ParseTest : public CompatV2Test,
-                    public ::testing::WithParamInterface<V2ParseSample> {};
+class V2ParseTest : public CompatV2Test, public ::testing::WithParamInterface<V2ParseSample> {};
 
-TEST_P(V2ParseTest, AllDirectivesParsed) {
+TEST_P(V2ParseTest, AllDirectivesParsed)
+{
     auto &p = GetParam();
     std::string content = read_file(p.filename);
-    htaccess_directive_t *head = htaccess_parse(
-        content.c_str(), content.size(), p.filename.c_str());
+    htaccess_directive_t *head =
+        htaccess_parse(content.c_str(), content.size(), p.filename.c_str());
     ASSERT_NE(head, nullptr);
     EXPECT_EQ(count_directives_recursive(head), p.expected_count)
         << "Directive count mismatch for " << p.filename;
@@ -198,33 +205,29 @@ TEST_P(V2ParseTest, AllDirectivesParsed) {
 }
 
 INSTANTIATE_TEST_SUITE_P(V2Samples, V2ParseTest,
-    ::testing::Values(
-        V2ParseSample{"wordpress_ifmodule.htaccess", 5},
-        V2ParseSample{"cpanel_auth_basic.htaccess", 4},
-        V2ParseSample{"apache24_require.htaccess", 3},
-        V2ParseSample{"security_headers.htaccess", 5},
-        V2ParseSample{"laravel_options.htaccess", 4},
-        V2ParseSample{"cyberpanel_full.htaccess", 19}
-    ));
+                         ::testing::Values(V2ParseSample{"wordpress_ifmodule.htaccess", 5},
+                                           V2ParseSample{"cpanel_auth_basic.htaccess", 4},
+                                           V2ParseSample{"apache24_require.htaccess", 3},
+                                           V2ParseSample{"security_headers.htaccess", 5},
+                                           V2ParseSample{"laravel_options.htaccess", 4},
+                                           V2ParseSample{"cyberpanel_full.htaccess", 19}));
 
 /* ================================================================== */
 /*  Round-trip tests                                                   */
 /* ================================================================== */
 
-class V2RoundTripTest : public CompatV2Test,
-                        public ::testing::WithParamInterface<std::string> {};
+class V2RoundTripTest : public CompatV2Test, public ::testing::WithParamInterface<std::string> {};
 
-TEST_P(V2RoundTripTest, ParsePrintReparse) {
+TEST_P(V2RoundTripTest, ParsePrintReparse)
+{
     std::string content = read_file(GetParam());
-    htaccess_directive_t *p1 = htaccess_parse(
-        content.c_str(), content.size(), GetParam().c_str());
+    htaccess_directive_t *p1 = htaccess_parse(content.c_str(), content.size(), GetParam().c_str());
     ASSERT_NE(p1, nullptr);
 
     char *printed = htaccess_print(p1);
     ASSERT_NE(printed, nullptr);
 
-    htaccess_directive_t *p2 = htaccess_parse(
-        printed, strlen(printed), "reparse");
+    htaccess_directive_t *p2 = htaccess_parse(printed, strlen(printed), "reparse");
     ASSERT_NE(p2, nullptr);
     EXPECT_TRUE(directives_equivalent(p1, p2));
 
@@ -234,30 +237,25 @@ TEST_P(V2RoundTripTest, ParsePrintReparse) {
 }
 
 INSTANTIATE_TEST_SUITE_P(V2Samples, V2RoundTripTest,
-    ::testing::Values(
-        "wordpress_ifmodule.htaccess",
-        "cpanel_auth_basic.htaccess",
-        "apache24_require.htaccess",
-        "security_headers.htaccess",
-        "laravel_options.htaccess",
-        "cyberpanel_full.htaccess"
-    ));
+                         ::testing::Values("wordpress_ifmodule.htaccess",
+                                           "cpanel_auth_basic.htaccess",
+                                           "apache24_require.htaccess", "security_headers.htaccess",
+                                           "laravel_options.htaccess", "cyberpanel_full.htaccess"));
 
 /* ================================================================== */
 /*  Execution correctness tests                                        */
 /* ================================================================== */
 
-TEST_F(CompatV2Test, WordPressIfModule_HeadersApplied) {
+TEST_F(CompatV2Test, WordPressIfModule_HeadersApplied)
+{
     std::string content = read_file("wordpress_ifmodule.htaccess");
-    htaccess_directive_t *head = htaccess_parse(
-        content.c_str(), content.size(), "wp_ifmod");
+    htaccess_directive_t *head = htaccess_parse(content.c_str(), content.size(), "wp_ifmod");
     ASSERT_NE(head, nullptr);
 
     /* Execute all directives including IfModule children */
     for (const htaccess_directive_t *d = head; d; d = d->next) {
         if (d->type == DIR_IFMODULE) {
-            for (const htaccess_directive_t *c = d->data.ifmodule.children;
-                 c; c = c->next) {
+            for (const htaccess_directive_t *c = d->data.ifmodule.children; c; c = c->next) {
                 exec_header(session_.handle(), c);
             }
         }
@@ -270,10 +268,10 @@ TEST_F(CompatV2Test, WordPressIfModule_HeadersApplied) {
     htaccess_directives_free(head);
 }
 
-TEST_F(CompatV2Test, SecurityHeaders_AllApplied) {
+TEST_F(CompatV2Test, SecurityHeaders_AllApplied)
+{
     std::string content = read_file("security_headers.htaccess");
-    htaccess_directive_t *head = htaccess_parse(
-        content.c_str(), content.size(), "sec_hdr");
+    htaccess_directive_t *head = htaccess_parse(content.c_str(), content.size(), "sec_hdr");
     ASSERT_NE(head, nullptr);
 
     for (const htaccess_directive_t *d = head; d; d = d->next)
@@ -289,10 +287,10 @@ TEST_F(CompatV2Test, SecurityHeaders_AllApplied) {
     htaccess_directives_free(head);
 }
 
-TEST_F(CompatV2Test, Apache24Require_ParseTypes) {
+TEST_F(CompatV2Test, Apache24Require_ParseTypes)
+{
     std::string content = read_file("apache24_require.htaccess");
-    htaccess_directive_t *head = htaccess_parse(
-        content.c_str(), content.size(), "req24");
+    htaccess_directive_t *head = htaccess_parse(content.c_str(), content.size(), "req24");
     ASSERT_NE(head, nullptr);
 
     EXPECT_TRUE(has_type(head, DIR_REQUIRE_ALL_GRANTED));
@@ -302,10 +300,10 @@ TEST_F(CompatV2Test, Apache24Require_ParseTypes) {
     htaccess_directives_free(head);
 }
 
-TEST_F(CompatV2Test, LaravelOptions_ExecutionCorrect) {
+TEST_F(CompatV2Test, LaravelOptions_ExecutionCorrect)
+{
     std::string content = read_file("laravel_options.htaccess");
-    htaccess_directive_t *head = htaccess_parse(
-        content.c_str(), content.size(), "laravel");
+    htaccess_directive_t *head = htaccess_parse(content.c_str(), content.size(), "laravel");
     ASSERT_NE(head, nullptr);
 
     for (const htaccess_directive_t *d = head; d; d = d->next) {
@@ -339,10 +337,10 @@ TEST_F(CompatV2Test, LaravelOptions_ExecutionCorrect) {
 /*  CyberPanel full sample test (Task 25.3)                            */
 /* ================================================================== */
 
-TEST_F(CompatV2Test, CyberPanelFull_AllDirectivesRecognized) {
+TEST_F(CompatV2Test, CyberPanelFull_AllDirectivesRecognized)
+{
     std::string content = read_file("cyberpanel_full.htaccess");
-    htaccess_directive_t *head = htaccess_parse(
-        content.c_str(), content.size(), "cyberpanel");
+    htaccess_directive_t *head = htaccess_parse(content.c_str(), content.size(), "cyberpanel");
     ASSERT_NE(head, nullptr);
 
     /* Verify all expected directive types are present */

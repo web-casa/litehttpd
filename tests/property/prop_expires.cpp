@@ -24,14 +24,11 @@ extern "C" {
 static const struct {
     const char *singular;
     const char *plural;
-    long        multiplier;
+    long multiplier;
 } kUnits[] = {
-    { "second",  "seconds",  1L        },
-    { "minute",  "minutes",  60L       },
-    { "hour",    "hours",    3600L     },
-    { "day",     "days",     86400L    },
-    { "month",   "months",   2592000L  },  /* 30 days */
-    { "year",    "years",    31536000L },  /* 365 days */
+    {"second", "seconds", 1L},    {"minute", "minutes", 60L},    {"hour", "hours", 3600L},
+    {"day", "days", 86400L},      {"month", "months", 2592000L}, /* 30 days */
+    {"year", "years", 31536000L},                                /* 365 days */
 };
 
 static constexpr int kNumUnits = 6;
@@ -70,7 +67,7 @@ RC_GTEST_PROP(ExpiresProperty, DurationParsingReturnsCorrectSeconds, ())
 
     /* Build "access plus" prefix with random casing */
     auto accessWord = *genRandomCase("access");
-    auto plusWord    = *genRandomCase("plus");
+    auto plusWord = *genRandomCase("plus");
     ss << accessWord << " " << plusWord;
 
     for (int i = 0; i < numPairs; i++) {
@@ -82,9 +79,7 @@ RC_GTEST_PROP(ExpiresProperty, DurationParsingReturnsCorrectSeconds, ())
 
         /* Randomly choose singular or plural form */
         auto usePlural = *rc::gen::arbitrary<bool>();
-        std::string unitStr = usePlural
-            ? kUnits[unitIdx].plural
-            : kUnits[unitIdx].singular;
+        std::string unitStr = usePlural ? kUnits[unitIdx].plural : kUnits[unitIdx].singular;
 
         /* Apply random casing to the unit */
         auto casedUnit = *genRandomCase(unitStr);
