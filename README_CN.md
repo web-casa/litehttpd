@@ -19,8 +19,10 @@ RPM 包含：基于 OLS 1.9.5 的打补丁二进制（含静态链接 `zstd 1.5.
 ## 功能特性
 
 - **116 种 .htaccess 指令类型** — Header、Redirect、RewriteRule/RewriteCond（含 `[E=verifycaptcha]`）、SetEnv、Expires、php_value/php_flag、Options（含 `-Indexes` / `-FollowSymLinks`）、Require、加固版 AuthType Basic（bcrypt cost 上限 + 正向 HMAC 缓存）、DirectoryIndex、FilesMatch、ESI、5 维 BotChallenge + ALTCHA v1、RateLimit（`action=challenge|ban`）、LSCache、ModSecurity 桥接等
+- **纯 `std` Rust 安全核心（`litehttpd-core`）** — 零外部 crate、静态链接进 `litehttpd_htaccess.so`（`catch_unwind` FFI 隔离），驱动 ALTCHA v1、引号感知 ESI 流式状态机与单趟 `ap_expr` 词法/AST 解析器
+- **零侵入安全可观测性** — Master-`mmap` `0640` 无锁原子 SHM 指标页（`/run/litehttpd/metrics.shm`，`fork()` 前立即 `close(fd)`）、`litehttpd-firewalld metrics [--prometheus|--json]` CLI 与默认关闭的纯数字回环 HTTP `/metrics` Exporter（绝不暴露 IP 列表）
 - **原生 5 维人机防御与纯 `std` Rust ALTCHA v1** — `BotChallengeMode on-demand`、`RateLimit action=challenge|ban`、可选 `BotChallengeFailLimit`、`BotChallengeConnLimit`、`BruteForceAction challenge|challenge-drop`、`BotChallengePreset`、`BotChallengeEscalate firewall`、`BotChallengeDebugHeader`，以及零 CDN 的 SHA-256 `BotChallengeProvider altcha`
-- **Rust 运维与迁移工具链** — `litehttpd-firewalld status [--json]`（按来源分类的内核封禁观测）与 `litehttpd-audit [--json] [--strict]`（只读 `.htaccess` 兼容性审计器）
+- **Rust 运维与迁移工具链** — `litehttpd-firewalld status [--json]`、`litehttpd-firewalld metrics [--prometheus|--json]` 与 `litehttpd-audit [--json] [--strict]`（只读 `.htaccess` 兼容性审计器）
 - **If/ElseIf/Else** 条件块 + 完整 **ap_expr** 表达式引擎
 - **RewriteOptions** inherit/IgnoreInherit（`RewriteMap` 出于安全防御在 `.htaccess` 模块引擎中禁用，请改用 OLS 原生 vhost 配置）
 - **IPv4/IPv6 CIDR** 访问控制，支持 `::ffff:` 映射解包与 `Require ip`/`Require not ip` 前缀匹配

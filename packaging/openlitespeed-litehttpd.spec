@@ -1,5 +1,5 @@
 %global ols_version  1.9.5
-%global litehttpd_version 2.6.1
+%global litehttpd_version 2.7.0
 %global install_dir  /usr/local/lsws
 %global third_party_commit 2f45015407c5c4baa5bbe30d7a37c2f82ec050a3
 %global php_version 7.4.33
@@ -35,7 +35,7 @@
 
 Name:           openlitespeed-litehttpd
 Version:        %{ols_version}
-Release:        3.litehttpd%{?dist}
+Release:        4.litehttpd%{?dist}
 Summary:        OpenLiteSpeed with LiteHTTPD patches (fully static, like official)
 AutoReqProv:    no
 
@@ -1414,6 +1414,15 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Mon Nov 30 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.5-4.litehttpd
+- LiteHTTPD 2.7.0 on OpenLiteSpeed 1.9.5 (Rust Wave 2 + B2 Observability):
+  - Migrated ESI streaming state machine and ap_expr lexer/AST parser into
+    statically linked pure-std Rust litehttpd-core (ABI v2)
+  - Added Master-mmap 0640 lock-free SHM security metrics (/run/litehttpd/metrics.shm,
+    fd closed before worker fork) with hot-path instrumentation
+  - Upgraded litehttpd-firewalld with metrics [--prometheus|--json] CLI and
+    opt-in loopback Prometheus/JSON HTTP exporter (ReadOnlyPaths=-/run/litehttpd)
+
 * Sun Nov 29 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.5-3.litehttpd
 - Maintenance release LiteHTTPD 2.6.1 on OpenLiteSpeed 1.9.5:
   - Dynamic ESI loopback fetcher upgraded to staggered hedged connections with

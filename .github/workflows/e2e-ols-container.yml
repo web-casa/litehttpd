@@ -96,9 +96,14 @@ jobs:
 
       - name: Start firewall daemon
         run: |
-          docker exec -d "$CT" sh -c '/usr/local/bin/litehttpd-firewalld > /tmp/fwd.log 2>&1'
-          sleep 2
-          docker exec "$CT" sh -c 'grep -q "backend: nftables" /tmp/fwd.log && test -S /run/litehttpd-firewalld/firewall.sock && [ "$(stat -c %a /run/litehttpd-firewalld)" = 750 ] && [ "$(stat -c %a /run/litehttpd-firewalld/firewall.sock)" = 660 ]'
+          docker exec -d "$CT" sh -c 'LITEHTTPD_METRICS_LISTEN=127.0.0.1:9199 /usr/local/bin/litehttpd-firewalld > /tmp/fwd.log 2>&1'
+          for i in $(seq 1 15); do
+            if docker exec "$CT" sh -eu -c 'grep -q "backend: nftables" /tmp/fwd.log && grep -q "metrics HTTP listening on http://127.0.0.1:9199/metrics" /tmp/fwd.log && test -S /run/litehttpd-firewalld/firewall.sock'; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec "$CT" sh -eu -c 'grep -q "backend: nftables" /tmp/fwd.log && grep -q "metrics HTTP listening on http://127.0.0.1:9199/metrics" /tmp/fwd.log && test -S /run/litehttpd-firewalld/firewall.sock && [ "$(stat -c %a /run/litehttpd-firewalld)" = 750 ] && [ "$(stat -c %a /run/litehttpd-firewalld/firewall.sock)" = 660 ]'
 
       # ── Check 1: module processes .htaccess ─────────────────────────
       - name: E2E-1 htaccess Header directive
@@ -424,6 +429,81 @@ jobs:
           docker exec "$CT" /usr/local/bin/litehttpd-firewalld status | grep -q "LiteHTTPD Firewalld Status"
           docker exec "$CT" /usr/local/bin/litehttpd-audit --json /var/www/vhosts/localhost/html/v26-altcha/.htaccess | python3 -m json.tool >/dev/null
           echo "E2E-9 passed: 5D triggers, HTTPS ALTCHA v1, firewalld status & litehttpd-audit OK"
+
+      # ── Check 10: v2.7.0 lock-free Master-mmap 0640 SHM metrics & loopback exporter ──
+      - name: E2E-10 v2.7.0 Master-mmap 0640 SHM metrics, CLI & loopback HTTP exporter
+        run: |
+          set -e
+          # 1. Verify Scheme A1 root:worker 0640 4096B metrics.shm exists and OLS holds ZERO open fds
+          docker exec "$CT" sh -eu -c '
+            test -f /run/litehttpd/metrics.shm
+            [ "$(stat -c %s /run/litehttpd/metrics.shm)" = 4096 ]
+            [ "$(stat -c %U /run/litehttpd/metrics.shm)" = root ]
+            MODE=$(stat -c %a /run/litehttpd/metrics.shm)
+            [ "$MODE" = 640 ]
+            for proc_dir in /proc/[0-9]*; do
+              [ -r "$proc_dir/comm" ] || continue
+              comm=$(cat "$proc_dir/comm" 2>/dev/null || true)
+              case "$comm" in
+                openlitespeed|lshttpd|litespeed)
+                  for fd in "$proc_dir"/fd/*; do
+                    [ -L "$fd" ] || continue
+                    tgt=$(readlink "$fd" 2>/dev/null || true)
+                    if [ "$tgt" = "/run/litehttpd/metrics.shm" ]; then
+                      echo "FAIL: OLS process $comm leaked open fd to metrics.shm at $fd"
+                      exit 1
+                    fi
+                  done
+                  ;;
+              esac
+            done'
+
+          # 2. CLI Prometheus & JSON output reflect real traffic from E2E-1..E2E-9 (zero IP lists)
+          PROM_CLI=$(docker exec "$CT" /usr/local/bin/litehttpd-firewalld metrics --prometheus)
+          echo "$PROM_CLI" | grep -q '^litehttpd_metrics_available 1$'
+          echo "$PROM_CLI" | grep -Eq '^litehttpd_requests_total [1-9][0-9]*$'
+          echo "$PROM_CLI" | grep -Eq '^litehttpd_htaccess_evals_total [1-9][0-9]*$'
+          echo "$PROM_CLI" | grep -Eq '^litehttpd_botchallenge_triggered_total [1-9][0-9]*$'
+          echo "$PROM_CLI" | grep -Eq '^litehttpd_altcha_passed_total [1-9][0-9]*$'
+          echo "$PROM_CLI" | grep -Eq '^litehttpd_esi_responses_total [1-9][0-9]*$'
+          echo "$PROM_CLI" | grep -Eq '^litehttpd_esi_includes_total\{kind="static"\} [1-9][0-9]*$'
+          echo "$PROM_CLI" | grep -Eq '^litehttpd_esi_includes_total\{kind="dynamic"\} [1-9][0-9]*$'
+
+          JSON_CLI=$(docker exec "$CT" /usr/local/bin/litehttpd-firewalld metrics --json)
+          echo "$JSON_CLI" | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          assert d["shm"]["available"] is True
+          assert d["shm"]["requests"]["total"] > 0
+          assert d["shm"]["botchallenge"]["triggered"] > 0
+          assert d["shm"]["altcha"]["passed"] > 0
+          assert d["shm"]["esi"]["includes_static"] > 0
+          assert d["shm"]["esi"]["includes_dynamic"] > 0
+          assert d["firewalld"]["available"] is True
+          assert "entries" not in d["firewalld"]
+          '
+
+          # 3. Opt-in loopback HTTP exporter (/metrics, /metrics.json, 405 on POST)
+          HTTP_PROM=$(docker exec "$CT" curl -sf -m 5 http://127.0.0.1:9199/metrics)
+          echo "$HTTP_PROM" | grep -q '^litehttpd_metrics_available 1$'
+          echo "$HTTP_PROM" | grep -Eq '^litehttpd_requests_total [1-9][0-9]*$'
+          docker exec "$CT" curl -sf -m 5 http://127.0.0.1:9199/metrics.json | python3 -m json.tool >/dev/null
+          POST_CODE=$(docker exec "$CT" curl -s -m 5 -X POST -o /dev/null -w '%{http_code}' http://127.0.0.1:9199/metrics)
+          [ "$POST_CODE" = 405 ]
+
+          # 4. Graceful OLS restart reuses inode without O_TRUNC (generation >= 2, counters preserved)
+          BEFORE_REQS=$(echo "$PROM_CLI" | awk '/^litehttpd_requests_total / {print $2}')
+          BEFORE_INO=$(docker exec "$CT" stat -c %i /run/litehttpd/metrics.shm)
+          docker exec "$CT" /usr/local/lsws/bin/lswsctrl restart
+          sleep 3
+          AFTER_INO=$(docker exec "$CT" stat -c %i /run/litehttpd/metrics.shm)
+          [ "$BEFORE_INO" = "$AFTER_INO" ]
+          AFTER_PROM=$(docker exec "$CT" /usr/local/bin/litehttpd-firewalld metrics --prometheus)
+          AFTER_GEN=$(echo "$AFTER_PROM" | awk '/^litehttpd_metrics_generation / {print $2}')
+          AFTER_REQS=$(echo "$AFTER_PROM" | awk '/^litehttpd_requests_total / {print $2}')
+          [ "$AFTER_GEN" -ge 2 ]
+          [ "$AFTER_REQS" -ge "$BEFORE_REQS" ]
+          echo "E2E-10 passed: Master-mmap 0640 SHM metrics, reload generation=${AFTER_GEN}, CLI & loopback exporter OK"
 
       - name: Collect evidence on failure
         if: failure()

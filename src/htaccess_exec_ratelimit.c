@@ -5,6 +5,7 @@
 #include "htaccess_exec_ratelimit.h"
 #include "htaccess_cidr.h"
 #include "htaccess_firewall_client.h"
+#include "htaccess_metrics.h"
 #include "htaccess_shm.h"
 #include "ls.h"
 
@@ -307,11 +308,13 @@ int exec_ratelimit_scoped(lsi_session_t *session, const htaccess_directive_t *di
     int current = out.attempt_count;
     if (current > cfg.requests + cfg.burst) {
         if (cfg.action == RL_ACTION_DENY) {
+            LHT_METRICS_INC(ratelimit_blocked_total);
             lsi_log(session, LSI_LOG_WARN,
                     "[htaccess] RateLimit: %s exceeded %d/%ds (count=%d), denying", effective_ip,
                     cfg.requests, cfg.window_secs, current);
             return LSI_ERROR;
         } else if (cfg.action == RL_ACTION_THROTTLE) {
+            LHT_METRICS_INC(ratelimit_blocked_total);
             long elapsed = (long)now - (long)out.first_attempt;
             int retry = (int)(cfg.window_secs - elapsed);
             if (retry < 1)
@@ -332,10 +335,12 @@ int exec_ratelimit_scoped(lsi_session_t *session, const htaccess_directive_t *di
                     effective_ip, cfg.requests, cfg.window_secs, current);
             return RL_CHALLENGE_REQUIRED;
         } else if (cfg.action == RL_ACTION_BAN) {
+            LHT_METRICS_INC(ratelimit_blocked_total);
             int ban_ttl = cfg.window_secs >= 300 ? cfg.window_secs : 300;
             int retry_secs = ban_ttl;
             if (out.blocked_until <= now) {
                 if (fw_client_block_with_source(effective_ip, ban_ttl, "rate-limit") == 0) {
+                    LHT_METRICS_INC(ratelimit_fw_escalations_total);
                     (void)shm_set_blocked_until(rl_key, now + (time_t)ban_ttl);
                     lsi_log(session, LSI_LOG_WARN,
                             "[htaccess] RateLimit: %s exceeded %d/%ds (count=%d), escalated to "
@@ -366,6 +371,7 @@ int exec_ratelimit_scoped(lsi_session_t *session, const htaccess_directive_t *di
         /* RL_ACTION_LOG: log-only, fall through */
     }
 
+    LHT_METRICS_INC(ratelimit_allowed_total);
     return LSI_OK;
 }
 

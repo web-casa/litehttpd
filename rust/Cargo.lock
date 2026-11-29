@@ -4,8 +4,8 @@ version = 3
 
 [[package]]
 name = "litehttpd-audit"
-version = "2.6.1"
+version = "2.7.0"
 
 [[package]]
 name = "litehttpd-core"
-version = "2.6.1"
+version = "2.7.0"

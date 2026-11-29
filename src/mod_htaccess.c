@@ -41,6 +41,7 @@
 #include "htaccess_exec_forcetype.h"
 #include "htaccess_exec_encoding.h"
 #include "htaccess_expr.h"
+#include "htaccess_metrics.h"
 #include "htaccess_regex.h"
 #include "htaccess_req_ctx.h"
 
@@ -384,6 +385,10 @@ static void esi_dyn_join(lsi_param_t *param, htaccess_req_ctx_t *rctx)
         char *body = NULL;
         if (esi_dyn_fetch_fn)
             body = esi_dyn_fetch_fn(c->dyn_uri[i], host, cookie, budget);
+        if (body)
+            LHT_METRICS_INC(esi_includes_dynamic_total);
+        else
+            LHT_METRICS_INC(esi_includes_failed_total);
         esi_dyn_splice(c, i, body, body ? strlen(body) : 0);
         free(body);
     }
@@ -408,6 +413,7 @@ int on_recv_resp_body_esi_hook(lsi_param_t *param)
                 esi_ctx_init(rctx->esi_ctx, dr, (size_t)(dr_len > 0 ? dr_len : 0));
                 rctx->esi_ctx->subrequest = rctx->esi_subrequest;
                 rctx->esi_bypass = 0;
+                LHT_METRICS_INC(esi_responses_total);
             } else {
                 rctx->esi_bypass = 1; /* OOM: pass through unchanged */
             }
@@ -1346,6 +1352,17 @@ static int mod_htaccess_init(lsi_module_t *module)
                 (bc_env && bc_env[0]) ? bc_env : BC_SECRET_PATH);
     }
 
+    /* Initialize Master-mmap 0640 lock-free security metrics SHM page BEFORE
+     * OLS forks worker processes (fd is closed immediately after mmap so
+     * workers inherit write mapping without any writable fd or 0660 disk bits). */
+    if (lht_metrics_init_master() != 0) {
+        lsi_log(NULL, LSI_LOG_WARN,
+                "mod_htaccess: shared metrics SHM unavailable at %s; "
+                "falling back to per-worker local counters (provision /run/litehttpd "
+                "as 0750 root:<worker_group>)",
+                lht_metrics_path());
+    }
+
     /* Hooks are registered via the serverhook array in the module descriptor,
      * not via lsi_register_hook() calls.  OLS reads the array at load time. */
 
@@ -1480,7 +1497,12 @@ static int eval_scope_acl_and_auth(lsi_session_t *session, const htaccess_direct
     if (has_modern_require || (has_auth_require && !has_legacy_acl)) {
         int rc = exec_require_with_auth(session, directives, client_ip, parent_auth_cfg,
                                         auth_failed_out);
-        return (rc == LSI_ERROR) ? 1 : 0;
+        if (rc == LSI_ERROR) {
+            LHT_METRICS_INC(auth_denied_total);
+            return 1;
+        }
+        LHT_METRICS_INC(auth_passed_total);
+        return 0;
     }
 
     /* Case 2: Legacy Order/Allow/Deny combined with Require valid-user/user
@@ -1488,30 +1510,46 @@ static int eval_scope_acl_and_auth(lsi_session_t *session, const htaccess_direct
     if (has_legacy_acl && has_auth_require) {
         int acl_rc = exec_access_control(session, directives);
         if (satisfy_any) {
-            if (acl_rc == LSI_OK)
+            if (acl_rc == LSI_OK) {
+                LHT_METRICS_INC(auth_passed_total);
                 return 0; /* Satisfy Any: IP/ACL passed, skip auth */
+            }
             /* ACL failed (403 set); auth must pass */
             int auth_rc = exec_require_with_auth(session, directives, client_ip, parent_auth_cfg,
                                                  auth_failed_out);
             if (auth_rc == LSI_OK) {
                 lsi_session_set_status(session, 200);
+                LHT_METRICS_INC(auth_passed_total);
                 return 0;
             }
+            LHT_METRICS_INC(auth_denied_total);
             return 1;
         }
         /* Satisfy All: both ACL and Auth must pass */
-        if (acl_rc == LSI_ERROR)
+        if (acl_rc == LSI_ERROR) {
+            LHT_METRICS_INC(auth_denied_total);
             return 1; /* 403 already set */
+        }
         int auth_rc = exec_require_with_auth(session, directives, client_ip, parent_auth_cfg,
                                              auth_failed_out);
-        return (auth_rc == LSI_ERROR) ? 1 : 0;
+        if (auth_rc == LSI_ERROR) {
+            LHT_METRICS_INC(auth_denied_total);
+            return 1;
+        }
+        LHT_METRICS_INC(auth_passed_total);
+        return 0;
     }
 
     /* Case 3: Legacy Order/Allow/Deny ONLY (no Auth configured).
      * Even if "Satisfy Any" is present, unconfigured Auth MUST NOT satisfy
      * the request (fixes fail-open bypass C7). */
     int acl_rc = exec_access_control(session, directives);
-    return (acl_rc == LSI_ERROR) ? 1 : 0;
+    if (acl_rc == LSI_ERROR) {
+        LHT_METRICS_INC(auth_denied_total);
+        return 1;
+    }
+    LHT_METRICS_INC(auth_passed_total);
+    return 0;
 }
 
 /**
@@ -2080,6 +2118,7 @@ static int on_uri_map_early(lsi_session_t *session)
 
 static int on_uri_map(lsi_session_t *session)
 {
+    LHT_METRICS_INC(requests_total);
     /* Reset this session's LSI_DATA_HTTP context (isolated from all other
      * concurrent HTTP sessions running on the same OLS event-loop thread). */
     htaccess_req_ctx_t *rctx = htaccess_req_ctx_get(session, 1);
@@ -2210,6 +2249,7 @@ static int on_uri_map(lsi_session_t *session)
         return LSI_OK;
     }
 
+    LHT_METRICS_INC(htaccess_evals_total);
     const htaccess_directive_t *dir;
 
     /* (0) Conditional environment variables (SetEnvIf/BrowserMatch — Apache

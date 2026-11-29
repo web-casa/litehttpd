@@ -6,10 +6,12 @@
 
 mod altcha;
 mod b64;
+mod esi;
+mod expr;
 mod json;
 mod sha256;
 
-use std::panic::catch_unwind;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
 pub const LHT_RS_OK: i32 = 0;
@@ -50,7 +52,7 @@ unsafe fn write_c_buf(src: &[u8], dst: *mut u8, cap: usize, out_len: *mut usize)
 
 #[no_mangle]
 pub extern "C" fn lht_rs_abi_version() -> u32 {
-    1
+    2
 }
 
 /// # Safety
@@ -258,12 +260,375 @@ pub unsafe extern "C" fn lht_altcha_render_page(
     res.unwrap_or(LHT_RS_ERR_PANIC)
 }
 
+/* ── Wave 2A: ESI FFI entrypoints ─────────────────────────────────── */
+
+pub type LhtEsiEmitCb =
+    Option<unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, usize) -> i32>;
+pub type LhtEsiIncludeCb =
+    Option<unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, usize) -> i32>;
+
+/// # Safety
+/// Caller must pass valid pointer/length pair.
+#[no_mangle]
+pub unsafe extern "C" fn lht_esi_content_has_tags(data_ptr: *const u8, len: usize) -> i32 {
+    catch_unwind(|| unsafe {
+        match slice_from_raw(data_ptr, len) {
+            Ok(s) => i32::from(esi::content_has_tags(s)),
+            Err(_) => 0,
+        }
+    })
+    .unwrap_or(0)
+}
+
+/// # Safety
+/// Caller must pass valid pointer/length pairs.
+#[no_mangle]
+pub unsafe extern "C" fn lht_esi_should_process(
+    ct_ptr: *const u8,
+    ct_len: usize,
+    ce_ptr: *const u8,
+    ce_len: usize,
+) -> i32 {
+    catch_unwind(|| unsafe {
+        let ct = match slice_from_raw(ct_ptr, ct_len) {
+            Ok(s) => s,
+            Err(_) => return 0,
+        };
+        let ce = match slice_from_raw(ce_ptr, ce_len) {
+            Ok(s) => s,
+            Err(_) => &[],
+        };
+        i32::from(esi::should_process(ct, ce))
+    })
+    .unwrap_or(0)
+}
+
+/// # Safety
+/// Caller must pass valid pointer/length pair.
+#[no_mangle]
+pub unsafe extern "C" fn lht_esi_dyn_uri_valid(uri_ptr: *const u8, uri_len: usize) -> i32 {
+    catch_unwind(|| unsafe {
+        match slice_from_raw(uri_ptr, uri_len) {
+            Ok(s) => i32::from(esi::dyn_uri_valid(s)),
+            Err(_) => 0,
+        }
+    })
+    .unwrap_or(0)
+}
+
+/// # Safety
+/// `nonce_ptr` must point to 8 readable bytes and `out_ph` to 16 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn lht_esi_format_placeholder(
+    nonce_ptr: *const u8,
+    idx: i32,
+    out_ph: *mut u8,
+) -> i32 {
+    catch_unwind(|| unsafe {
+        if nonce_ptr.is_null() || out_ph.is_null() {
+            return LHT_RS_ERR_ARG;
+        }
+        let mut nonce = [0u8; esi::ESI_PH_NONCE_LEN];
+        core::ptr::copy_nonoverlapping(nonce_ptr, nonce.as_mut_ptr(), esi::ESI_PH_NONCE_LEN);
+        match esi::format_placeholder(&nonce, idx) {
+            Some(ph) => {
+                core::ptr::copy_nonoverlapping(ph.as_ptr(), out_ph, esi::ESI_PH_LEN);
+                LHT_RS_OK
+            }
+            None => LHT_RS_ERR_ARG,
+        }
+    })
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
+/// # Safety
+/// `nonce_ptr` must point to 8 readable bytes and `at_ptr` to `at_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn lht_esi_match_placeholder(
+    nonce_ptr: *const u8,
+    at_ptr: *const u8,
+    at_len: usize,
+) -> i32 {
+    catch_unwind(|| unsafe {
+        if nonce_ptr.is_null() || at_ptr.is_null() || at_len < esi::ESI_PH_LEN {
+            return -1;
+        }
+        let mut nonce = [0u8; esi::ESI_PH_NONCE_LEN];
+        core::ptr::copy_nonoverlapping(nonce_ptr, nonce.as_mut_ptr(), esi::ESI_PH_NONCE_LEN);
+        let at = slice::from_raw_parts(at_ptr, at_len);
+        esi::match_placeholder(&nonce, at).unwrap_or(-1)
+    })
+    .unwrap_or(-1)
+}
+
+/// # Safety
+/// Caller must pass valid pointers for input, vars, and output buffer.
+#[no_mangle]
+pub unsafe extern "C" fn lht_esi_substitute_vars(
+    input_ptr: *const u8,
+    input_len: usize,
+    vars_ptr: *const esi::LhtEsiVars,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if out_buf.is_null() || out_cap == 0 || out_len.is_null() {
+            return LHT_RS_ERR_ARG;
+        }
+        let input = match slice_from_raw(input_ptr, input_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let out = slice::from_raw_parts_mut(out_buf, out_cap);
+        let vars_ref = if vars_ptr.is_null() {
+            None
+        } else {
+            Some(&*vars_ptr)
+        };
+        let written = esi::substitute_vars(
+            input,
+            |name| {
+                let v = vars_ref?;
+                let (ptr, len) = if name.eq_ignore_ascii_case(b"HTTP_USER_AGENT") {
+                    (v.user_agent, v.user_agent_len)
+                } else if name.eq_ignore_ascii_case(b"HTTP_COOKIE") {
+                    (v.cookie, v.cookie_len)
+                } else if name.eq_ignore_ascii_case(b"HTTP_REFERER") {
+                    (v.referer, v.referer_len)
+                } else if name.eq_ignore_ascii_case(b"HTTP_HOST") {
+                    (v.host, v.host_len)
+                } else if name.eq_ignore_ascii_case(b"QUERY_STRING") {
+                    (v.query_string, v.query_string_len)
+                } else if name.eq_ignore_ascii_case(b"REQUEST_METHOD") {
+                    (v.request_method, v.request_method_len)
+                } else if name.eq_ignore_ascii_case(b"REMOTE_ADDR") {
+                    (v.remote_addr, v.remote_addr_len)
+                } else {
+                    return None;
+                };
+                if ptr.is_null() {
+                    None
+                } else {
+                    Some(slice::from_raw_parts(ptr, len))
+                }
+            },
+            out,
+        );
+        *out_len = written;
+        LHT_RS_OK
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
+/// # Safety
+/// Caller must pass valid state, hold buffer, input slice, callbacks, and output consumed pointer.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn lht_esi_process_chunk(
+    st_ptr: *mut esi::LhtEsiState,
+    hold_buf: *mut u8,
+    hold_cap: usize,
+    hold_len_ptr: *mut usize,
+    input_ptr: *const u8,
+    input_len: usize,
+    max_emit: usize,
+    emit_cb: LhtEsiEmitCb,
+    include_cb: LhtEsiIncludeCb,
+    user: *mut core::ffi::c_void,
+    out_consumed: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if st_ptr.is_null()
+            || hold_buf.is_null()
+            || hold_len_ptr.is_null()
+            || out_consumed.is_null()
+        {
+            return LHT_RS_ERR_ARG;
+        }
+        let emit_fn = match emit_cb {
+            Some(f) => f,
+            None => return LHT_RS_ERR_ARG,
+        };
+        let input = match slice_from_raw(input_ptr, input_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let st = &mut *st_ptr;
+        let hold = slice::from_raw_parts_mut(hold_buf, hold_cap);
+        let hold_len = &mut *hold_len_ptr;
+
+        let res = esi::process_chunk(
+            st,
+            hold,
+            hold_len,
+            input,
+            max_emit,
+            |bytes| {
+                let rc = emit_fn(user, bytes.as_ptr(), bytes.len());
+                if rc == LHT_RS_OK {
+                    Ok(())
+                } else {
+                    Err(rc)
+                }
+            },
+            |src| {
+                if let Some(inc_fn) = include_cb {
+                    let rc = inc_fn(user, src.as_ptr(), src.len());
+                    if rc == LHT_RS_OK {
+                        Ok(())
+                    } else {
+                        Err(rc)
+                    }
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        match res {
+            Ok(consumed) => {
+                *out_consumed = consumed;
+                LHT_RS_OK
+            }
+            Err(code) => {
+                *out_consumed = 0;
+                code
+            }
+        }
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
+/// # Safety
+/// Caller must pass valid nonce, hold slice, and output pointers.
+#[no_mangle]
+pub unsafe extern "C" fn lht_esi_dyn_splice_calc(
+    nonce_ptr: *const u8,
+    idx: i32,
+    hold_ptr: *const u8,
+    hold_len: usize,
+    body_len: usize,
+    out_matches: *mut usize,
+    out_cap: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if nonce_ptr.is_null() || out_matches.is_null() || out_cap.is_null() {
+            return LHT_RS_ERR_ARG;
+        }
+        let hold = match slice_from_raw(hold_ptr, hold_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let mut nonce = [0u8; esi::ESI_PH_NONCE_LEN];
+        core::ptr::copy_nonoverlapping(nonce_ptr, nonce.as_mut_ptr(), esi::ESI_PH_NONCE_LEN);
+        let (matches, cap) = match esi::dyn_splice_calc(&nonce, idx, hold, body_len) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        *out_matches = matches;
+        *out_cap = cap;
+        LHT_RS_OK
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
+/// # Safety
+/// Caller must pass valid nonce, hold, body, and caller-owned output buffer.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn lht_esi_dyn_splice(
+    nonce_ptr: *const u8,
+    idx: i32,
+    hold_ptr: *const u8,
+    hold_len: usize,
+    body_ptr: *const u8,
+    body_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if nonce_ptr.is_null() || out_buf.is_null() || out_len.is_null() {
+            return LHT_RS_ERR_ARG;
+        }
+        let hold = match slice_from_raw(hold_ptr, hold_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let body = match slice_from_raw(body_ptr, body_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let mut nonce = [0u8; esi::ESI_PH_NONCE_LEN];
+        core::ptr::copy_nonoverlapping(nonce_ptr, nonce.as_mut_ptr(), esi::ESI_PH_NONCE_LEN);
+        let out = slice::from_raw_parts_mut(out_buf, out_cap);
+        *out_len = esi::dyn_splice_into(&nonce, idx, hold, body, out);
+        LHT_RS_OK
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
+/// # Safety
+/// Caller must pass valid nonce, mutable buffer, and output length pointer.
+#[no_mangle]
+pub unsafe extern "C" fn lht_esi_dyn_strip_remaining(
+    nonce_ptr: *const u8,
+    buf_ptr: *mut u8,
+    len: usize,
+    out_len: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if nonce_ptr.is_null() || out_len.is_null() {
+            return LHT_RS_ERR_ARG;
+        }
+        if len == 0 {
+            *out_len = 0;
+            return LHT_RS_OK;
+        }
+        if buf_ptr.is_null() {
+            return LHT_RS_ERR_ARG;
+        }
+        let mut nonce = [0u8; esi::ESI_PH_NONCE_LEN];
+        core::ptr::copy_nonoverlapping(nonce_ptr, nonce.as_mut_ptr(), esi::ESI_PH_NONCE_LEN);
+        let buf = slice::from_raw_parts_mut(buf_ptr, len);
+        *out_len = esi::dyn_strip_remaining_in_place(&nonce, buf);
+        LHT_RS_OK
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
+/* ── Wave 2B: Pure-std Rust ap_expr parser FFI ──────────────────────────── */
+
+/// # Safety
+/// Caller must pass a valid input slice (may be empty) and non-null `out` IR buffer.
+#[no_mangle]
+pub unsafe extern "C" fn lht_expr_parse(
+    input_ptr: *const u8,
+    input_len: usize,
+    out: *mut expr::LhtExprIr,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if out.is_null() {
+            return LHT_RS_ERR_ARG;
+        }
+        let input = match slice_from_raw(input_ptr, input_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        match expr::parse_expr(input, &mut *out) {
+            Ok(()) => LHT_RS_OK,
+            Err(code) => code,
+        }
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn ffi_abi_version() {
-        assert_eq!(lht_rs_abi_version(), 1);
+        assert_eq!(lht_rs_abi_version(), 2);
     }
 }

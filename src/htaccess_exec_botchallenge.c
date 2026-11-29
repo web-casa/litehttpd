@@ -11,6 +11,7 @@
 #include "htaccess_exec_altcha.h"
 #include "htaccess_expr.h"
 #include "htaccess_firewall_client.h"
+#include "htaccess_metrics.h"
 #include "htaccess_regex.h"
 #include "htaccess_req_ctx.h"
 #include "htaccess_shm.h"
@@ -1373,6 +1374,7 @@ static void bc_set_debug_reason(lsi_session_t *session, htaccess_req_ctx_t *rctx
 static void bc_emit_deny(lsi_session_t *session, htaccess_req_ctx_t *rctx, int drop_conn,
                          int debug_header, const char *reason)
 {
+    LHT_METRICS_INC(bc_denied_total);
     if (rctx)
         rctx->challenge_self_denied = 1;
     lsi_session_set_status(session, 403);
@@ -1402,6 +1404,7 @@ int bc_record_challenge_failure(lsi_session_t *session, const char *ip_key, cons
         (void)shm_set_blocked_until(ip_key, now + (time_t)block_ttl);
         if ((escalate_fw || drop_conn) && client_ip && client_ip[0]) {
             if (fw_client_block_with_source(client_ip, block_ttl, "bot-challenge") == 0) {
+                LHT_METRICS_INC(bc_fw_escalations_total);
                 lsi_log(session, LSI_LOG_INFO,
                         "[htaccess] BotChallenge: %s exceeded max_tries=%d, escalated to "
                         "firewalld (ttl=%ds)",
@@ -1740,6 +1743,7 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
         }
 
         if (ok) {
+            LHT_METRICS_INC(pow_passed_total);
             (void)shm_atomic_clear_challenge_state(ip_key);
             char cookie_val[128];
             bc_mint_cookie_scoped(ip, host, cfg.difficulty, cfg.ttl, cookie_val,
@@ -1767,6 +1771,7 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
             return BC_PASS;
         }
         /* Wrong/malformed __lhc nonce: record failure (unless pure non-deny verifycaptcha). */
+        LHT_METRICS_INC(pow_failed_total);
         int pure_nodeny_vc = (cfg.mode == BC_MODE_ON_DEMAND && vc_state == 1 &&
                               !in->rl_challenge_required && !in->bf_challenge_required &&
                               !(cfg.conn_limit > 0 && cur_inflight >= cfg.conn_limit) &&
@@ -1862,6 +1867,19 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
         reason = "robot-limit";
     }
 
+    /* Record effective trigger & orthogonal dimension in lock-free metrics. */
+    LHT_METRICS_INC(bc_triggered_total);
+    if (strcmp(reason, "rate-limit") == 0)
+        LHT_METRICS_INC(bc_trigger_rate_total);
+    else if (strcmp(reason, "brute-force") == 0)
+        LHT_METRICS_INC(bc_trigger_bruteforce_total);
+    else if (strcmp(reason, "conn-limit") == 0)
+        LHT_METRICS_INC(bc_trigger_conn_total);
+    else if (strcmp(reason, "fail-limit") == 0)
+        LHT_METRICS_INC(bc_trigger_error_total);
+    else
+        LHT_METRICS_INC(bc_trigger_preset_total);
+
     /* 7. BotChallengeAction deny -> immediate 403 (+ optional deduplicated firewalld ban). */
     if (cfg.action == BC_ACTION_DENY) {
         if (cfg.escalate_fw) {
@@ -1870,6 +1888,7 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
                 (shm_get_or_create(ip_key, now, &cur_rec) == 0 && cur_rec.blocked_until > now);
             if (!already_blocked) {
                 if (fw_client_block_with_source(norm_ip, cfg.block_ttl, "bot-challenge") == 0) {
+                    LHT_METRICS_INC(bc_fw_escalations_total);
                     (void)shm_set_blocked_until(ip_key, now + (time_t)cfg.block_ttl);
                 } else {
                     int cooldown = cfg.block_ttl < 30 ? cfg.block_ttl : 30;
@@ -1940,6 +1959,7 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
 
     char salt[32];
     if (bc_make_salt(ip, host, cfg.difficulty, now_bucket, salt, sizeof(salt)) < 0) {
+        LHT_METRICS_INC(bc_fail_closed_total);
         lsi_log(session, LSI_LOG_WARN,
                 "[htaccess] BotChallenge: failed to derive salt — failing closed (503)");
         lsi_session_set_status(session, 503);
@@ -1965,6 +1985,7 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
     }
     if (page_len < 0) {
         if (bc_build_challenge_page(page, sizeof(page), uribuf, salt, cfg.difficulty) < 0) {
+            LHT_METRICS_INC(bc_fail_closed_total);
             lsi_log(
                 session, LSI_LOG_WARN,
                 "[htaccess] BotChallenge: challenge page render overflow — failing closed (503)");
@@ -1975,6 +1996,7 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
         }
     }
 
+    LHT_METRICS_INC(pow_issued_total);
     lsi_session_set_status(session, 200);
     lsi_session_add_resp_header(session, "Cache-Control", 13, "no-store", 8);
     bc_set_debug_reason(session, rctx, cfg.debug_header, reason, 1);

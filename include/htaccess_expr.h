@@ -25,6 +25,10 @@ extern "C" {
 
 /**
  * AST node type enumeration.
+ *
+ * ABI CONTRACT (append-only): Numeric ordinals 0..28 are mirrored in
+ * rust/litehttpd-core/src/expr.rs (`lht_expr_ir_node_t.kind`) and verified by
+ * `_Static_assert` in src/htaccess_expr.c. Never reorder or remove entries.
  */
 typedef enum {
     /* Leaf nodes */

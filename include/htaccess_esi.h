@@ -40,6 +40,7 @@ char *esi_dyn_fetch_default(const char *uri, const char *host_hdr, const char *c
                             int deadline_ms);
 
 #define ESI_SCAN_WINDOW 4096 /* first-N-bytes bypass check */
+#define ESI_HOLD_MAX 8192    /* split-tag reassembly hold buffer */
 
 typedef enum {
     ESI_STATE_PASSTHROUGH, /* normal content, stream through */
@@ -63,7 +64,7 @@ typedef struct {
     size_t docroot_len;
     /* Chunk-boundary hold-back for split tags (see ESI docs). */
     size_t hold_len;
-    char hold[8192];
+    char hold[ESI_HOLD_MAX];
     /* Downstream backpressure: unwritten output parked at buf[0..pend_len].
      * Kept separate from buf_len, which esi_process clears per call. */
     size_t pend_len;
@@ -72,8 +73,9 @@ typedef struct {
     uint8_t dyn_nonce[ESI_PH_NONCE_LEN];
     char *dyn_uri[ESI_DYN_MAX]; /* owned URIs, indexed by placeholder */
     int dyn_count;
-    int dyn_holding; /* 1 once the first dynamic tag was seen */
-    char *dyn_hold;  /* held output (malloc'd, <= ESI_MAX_BUFFER) */
+    int dyn_holding;  /* 1 once the first dynamic tag was seen */
+    int dyn_disabled; /* 1 if OS CSPRNG failed -> disable dynamic includes (no predictable nonce) */
+    char *dyn_hold;   /* held output (malloc'd, <= ESI_MAX_BUFFER) */
     size_t dyn_hold_len, dyn_hold_cap;
     int subrequest; /* loop guard: this request IS a fragment */
 } esi_ctx_t;
@@ -86,7 +88,8 @@ void esi_ctx_free(esi_ctx_t *ctx);
 /**
  * Feed a body chunk into the ESI processor.
  * Returns: number of bytes consumed from input (caller advances ptr).
- * Output: transformed bytes are placed in *out_buf (ctx-owned).
+ * Output: read-only transformed bytes placed in *out_buf (ctx-owned, or
+ * aliasing input verbatim on fail-open bypass — callers MUST NOT mutate *out_buf).
  */
 size_t esi_process(esi_ctx_t *ctx, const char *input, size_t input_len, char **out_buf,
                    size_t *out_len);

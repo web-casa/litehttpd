@@ -22,10 +22,12 @@
 #endif
 #include "htaccess_expr.h"
 #include "htaccess_cidr.h"
+#include "litehttpd_rs.h"
 
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "htaccess_regex.h"
 #include <stdio.h>
@@ -230,757 +232,51 @@ const char *expr_expand_var(lsi_session_t *session, const char *var_ref)
 #undef EXPR_COPY_VAL
 
 /* ================================================================== */
-/*  Tokenizer                                                          */
+/*  Rust ap_expr IR ABI contract & post-order AST materializer         */
 /* ================================================================== */
 
-typedef enum {
-    TOK_EOF,
-    TOK_STRING,  /* 'value' or "value" or unquoted word */
-    TOK_VAR,     /* %{NAME} */
-    TOK_REGEX,   /* /pattern/ or /pattern/i */
-    TOK_INTEGER, /* numeric literal */
+_Static_assert(sizeof(lht_expr_ir_node_t) == 16, "lht_expr_ir_node_t ABI size mismatch");
+_Static_assert(offsetof(lht_expr_ir_node_t, kind) == 0, "lht_expr_ir_node_t.kind offset");
+_Static_assert(offsetof(lht_expr_ir_node_t, regex_flags) == 1,
+               "lht_expr_ir_node_t.regex_flags offset");
+_Static_assert(offsetof(lht_expr_ir_node_t, left) == 2, "lht_expr_ir_node_t.left offset");
+_Static_assert(offsetof(lht_expr_ir_node_t, right) == 4, "lht_expr_ir_node_t.right offset");
+_Static_assert(offsetof(lht_expr_ir_node_t, str_off) == 8, "lht_expr_ir_node_t.str_off offset");
+_Static_assert(offsetof(lht_expr_ir_node_t, str_len) == 12, "lht_expr_ir_node_t.str_len offset");
+_Static_assert(sizeof(lht_expr_ir_t) <= 16384, "lht_expr_ir_t size sanity cap");
+_Static_assert(LHT_EXPR_REGEX_ICASE == HTRE_ICASE, "LHT_EXPR_REGEX_ICASE must equal HTRE_ICASE");
+_Static_assert(LHT_EXPR_MAX_DEPTH == EXPR_MAX_DEPTH, "LHT_EXPR_MAX_DEPTH mismatch");
+_Static_assert(LHT_EXPR_MAX_NODES == EXPR_MAX_NODES, "LHT_EXPR_MAX_NODES mismatch");
 
-    TOK_AND, /* && */
-    TOK_OR,  /* || */
-    TOK_NOT, /* ! (standalone, not part of != or !~) */
-
-    TOK_EQ,            /* == */
-    TOK_NE,            /* != */
-    TOK_LT,            /* < */
-    TOK_GT,            /* > */
-    TOK_LE,            /* <= */
-    TOK_GE,            /* >= */
-    TOK_REGEX_MATCH,   /* =~ */
-    TOK_REGEX_NOMATCH, /* !~ */
-
-    TOK_INT_EQ, /* -eq */
-    TOK_INT_NE, /* -ne */
-    TOK_INT_LT, /* -lt */
-    TOK_INT_LE, /* -le */
-    TOK_INT_GT, /* -gt */
-    TOK_INT_GE, /* -ge */
-
-    TOK_FILE_F, /* -f */
-    TOK_FILE_D, /* -d */
-    TOK_FILE_S, /* -s */
-    TOK_FILE_L, /* -l */
-    TOK_FILE_E, /* -e */
-
-    TOK_IPMATCH, /* -ipmatch or -R */
-
-    TOK_LPAREN, /* ( */
-    TOK_RPAREN, /* ) */
-
-    TOK_FUNC_TOLOWER, /* tolower */
-    TOK_FUNC_TOUPPER, /* toupper */
-
-    TOK_ERROR,
-} token_type_t;
-
-typedef struct {
-    token_type_t type;
-    char *value; /* Allocated string value (if any) */
-    int flags;   /* Regex flags (HTRE_ICASE) for TOK_REGEX */
-} token_t;
-
-/** Tokenizer state */
-typedef struct {
-    const char *input;      /* Current position in input */
-    const char *end;        /* End of input */
-    token_t current;        /* Current (lookahead) token */
-    token_type_t last_type; /* Previous token type (for regex context) */
-    int error;              /* Error flag */
-    int depth;              /* Nesting depth tracker (parens/not/funcs) */
-    int node_count;         /* Total AST nodes allocated (flat chain cap) */
-} tokenizer_t;
-
-static void tok_free_value(token_t *tok)
-{
-    free(tok->value);
-    tok->value = NULL;
-}
-
-/**
- * Check if a character is valid in an unquoted word (not an operator char).
- */
-static int is_word_char(int c)
-{
-    return c && !isspace((unsigned char)c) && c != '(' && c != ')' && c != '!' && c != '=' &&
-           c != '<' && c != '>' && c != '&' && c != '|' && c != '\'' && c != '"';
-}
-
-/**
- * Advance tokenizer to produce the next token.
- */
-static void tok_next(tokenizer_t *t)
-{
-    t->last_type = t->current.type;
-    tok_free_value(&t->current);
-    t->current.flags = 0;
-
-    /* Skip whitespace */
-    while (t->input < t->end && isspace((unsigned char)*t->input))
-        t->input++;
-
-    if (t->input >= t->end) {
-        t->current.type = TOK_EOF;
-        return;
-    }
-
-    const char *p = t->input;
-    char c = *p;
-
-    /* Parentheses */
-    if (c == '(') {
-        t->current.type = TOK_LPAREN;
-        t->input++;
-        return;
-    }
-    if (c == ')') {
-        t->current.type = TOK_RPAREN;
-        t->input++;
-        return;
-    }
-
-    /* Two-character operators first */
-    if (p + 1 < t->end) {
-        if (c == '&' && p[1] == '&') {
-            t->current.type = TOK_AND;
-            t->input += 2;
-            return;
-        }
-        if (c == '|' && p[1] == '|') {
-            t->current.type = TOK_OR;
-            t->input += 2;
-            return;
-        }
-        if (c == '=' && p[1] == '=') {
-            t->current.type = TOK_EQ;
-            t->input += 2;
-            return;
-        }
-        if (c == '=' && p[1] == '~') {
-            t->current.type = TOK_REGEX_MATCH;
-            t->input += 2;
-            return;
-        }
-        if (c == '!' && p[1] == '=') {
-            t->current.type = TOK_NE;
-            t->input += 2;
-            return;
-        }
-        if (c == '!' && p[1] == '~') {
-            t->current.type = TOK_REGEX_NOMATCH;
-            t->input += 2;
-            return;
-        }
-        if (c == '<' && p[1] == '=') {
-            t->current.type = TOK_LE;
-            t->input += 2;
-            return;
-        }
-        if (c == '>' && p[1] == '=') {
-            t->current.type = TOK_GE;
-            t->input += 2;
-            return;
-        }
-    }
-
-    /* Single-character operators */
-    if (c == '!') {
-        t->current.type = TOK_NOT;
-        t->input++;
-        return;
-    }
-    if (c == '<') {
-        t->current.type = TOK_LT;
-        t->input++;
-        return;
-    }
-    if (c == '>') {
-        t->current.type = TOK_GT;
-        t->input++;
-        return;
-    }
-
-    /* Variable: %{NAME} */
-    if (c == '%' && p + 1 < t->end && p[1] == '{') {
-        const char *close = memchr(p + 2, '}', t->end - p - 2);
-        if (close) {
-            size_t len = (size_t)(close + 1 - p);
-            t->current.type = TOK_VAR;
-            t->current.value = strndup(p, len);
-            t->input = close + 1;
-            return;
-        }
-    }
-
-    /* Quoted string: 'value' or "value" */
-    if (c == '\'' || c == '"') {
-        const char *close = memchr(p + 1, c, t->end - p - 1);
-        if (close) {
-            size_t vlen = (size_t)(close - p - 1);
-            /* Apache ap_expr: double-quoted "%{VAR}" expands the variable,
-             * whereas single-quoted '%{VAR}' remains a literal string. */
-            if (c == '"' && vlen >= 4 && p[1] == '%' && p[2] == '{' && close[-1] == '}' &&
-                memchr(p + 3, '}', vlen - 2) == close - 1) {
-                t->current.type = TOK_VAR;
-            } else {
-                t->current.type = TOK_STRING;
-            }
-            t->current.value = strndup(p + 1, vlen);
-            t->input = close + 1;
-            return;
-        }
-        /* Unterminated quote -- treat rest as string */
-        t->current.type = TOK_STRING;
-        t->current.value = strndup(p + 1, t->end - p - 1);
-        t->input = t->end;
-        return;
-    }
-
-    /* Regex: /pattern/ or /pattern/i -- only after =~ or !~ operators */
-    if (c == '/' && (t->last_type == TOK_REGEX_MATCH || t->last_type == TOK_REGEX_NOMATCH)) {
-        const char *q = p + 1;
-        while (q < t->end) {
-            if (*q == '/' && (q == p + 1 || q[-1] != '\\'))
-                break;
-            q++;
-        }
-        if (q < t->end) {
-            t->current.type = TOK_REGEX;
-            t->current.value = strndup(p + 1, q - p - 1);
-            t->input = q + 1;
-            /* Capture optional flags (e.g. 'i' for case-insensitive) */
-            if (t->input < t->end && (*t->input == 'i' || *t->input == 'I')) {
-                t->current.flags |= HTRE_ICASE;
-                t->input++;
-            }
-            return;
-        }
-    }
-
-    /* Dash keywords: -f, -d, -s, -l, -e, -eq, -ne, -lt, -le, -gt, -ge, -ipmatch, -R */
-    if (c == '-' && p + 1 < t->end && isalpha((unsigned char)p[1])) {
-        const char *kw = p + 1;
-        /* Collect the keyword */
-        const char *kw_end = kw;
-        while (kw_end < t->end && (isalpha((unsigned char)*kw_end) || *kw_end == '_'))
-            kw_end++;
-        size_t kw_len = (size_t)(kw_end - kw);
-
-        /* Check if next char after keyword is a word char -- if so, not a keyword */
-        int next_is_word = (kw_end < t->end && is_word_char(*kw_end) && *kw_end != '-');
-
-        if (!next_is_word) {
-            if (kw_len == 1) {
-                switch (*kw) {
-                case 'f':
-                    t->current.type = TOK_FILE_F;
-                    t->input = kw_end;
-                    return;
-                case 'd':
-                    t->current.type = TOK_FILE_D;
-                    t->input = kw_end;
-                    return;
-                case 's':
-                    t->current.type = TOK_FILE_S;
-                    t->input = kw_end;
-                    return;
-                case 'l':
-                    t->current.type = TOK_FILE_L;
-                    t->input = kw_end;
-                    return;
-                case 'e':
-                    t->current.type = TOK_FILE_E;
-                    t->input = kw_end;
-                    return;
-                case 'R':
-                    t->current.type = TOK_IPMATCH;
-                    t->input = kw_end;
-                    return;
-                }
-            }
-            if (kw_len == 2) {
-                if (kw[0] == 'e' && kw[1] == 'q') {
-                    t->current.type = TOK_INT_EQ;
-                    t->input = kw_end;
-                    return;
-                }
-                if (kw[0] == 'n' && kw[1] == 'e') {
-                    t->current.type = TOK_INT_NE;
-                    t->input = kw_end;
-                    return;
-                }
-                if (kw[0] == 'l' && kw[1] == 't') {
-                    t->current.type = TOK_INT_LT;
-                    t->input = kw_end;
-                    return;
-                }
-                if (kw[0] == 'l' && kw[1] == 'e') {
-                    t->current.type = TOK_INT_LE;
-                    t->input = kw_end;
-                    return;
-                }
-                if (kw[0] == 'g' && kw[1] == 't') {
-                    t->current.type = TOK_INT_GT;
-                    t->input = kw_end;
-                    return;
-                }
-                if (kw[0] == 'g' && kw[1] == 'e') {
-                    t->current.type = TOK_INT_GE;
-                    t->input = kw_end;
-                    return;
-                }
-            }
-            if (kw_len == 7 && strncmp(kw, "ipmatch", 7) == 0) {
-                t->current.type = TOK_IPMATCH;
-                t->input = kw_end;
-                return;
-            }
-        }
-        /* Not a recognized keyword -- fall through to unquoted word */
-    }
-
-    /* Unquoted word: function names (tolower, toupper) or bare strings */
-    if (is_word_char(c) || (c == '-' && p + 1 < t->end)) {
-        const char *ws = p;
-        /* Special case: check for function names before consuming */
-        if (strncmp(p, "tolower", 7) == 0 && (p + 7 >= t->end || !isalpha((unsigned char)p[7]))) {
-            t->current.type = TOK_FUNC_TOLOWER;
-            t->input = p + 7;
-            return;
-        }
-        if (strncmp(p, "toupper", 7) == 0 && (p + 7 >= t->end || !isalpha((unsigned char)p[7]))) {
-            t->current.type = TOK_FUNC_TOUPPER;
-            t->input = p + 7;
-            return;
-        }
-        if (strncmp(p, "true", 4) == 0 && (p + 4 >= t->end || !isalpha((unsigned char)p[4]))) {
-            t->current.type = TOK_STRING;
-            t->current.value = strdup("true");
-            t->input = p + 4;
-            return;
-        }
-        if (strncmp(p, "false", 5) == 0 && (p + 5 >= t->end || !isalpha((unsigned char)p[5]))) {
-            t->current.type = TOK_STRING;
-            t->current.value = strdup("false");
-            t->input = p + 5;
-            return;
-        }
-
-        /* Consume unquoted word */
-        while (ws < t->end && is_word_char(*ws))
-            ws++;
-
-        /* Check if it's a pure integer */
-        const char *check = p;
-        int is_int = 1;
-        if (*check == '-' || *check == '+')
-            check++;
-        if (check == ws)
-            is_int = 0;
-        for (const char *ci = check; ci < ws && is_int; ci++) {
-            if (!isdigit((unsigned char)*ci))
-                is_int = 0;
-        }
-
-        if (is_int) {
-            t->current.type = TOK_INTEGER;
-        } else {
-            t->current.type = TOK_STRING;
-        }
-        t->current.value = strndup(p, ws - p);
-        t->input = ws;
-        return;
-    }
-
-    /* Unknown character -- error */
-    t->current.type = TOK_ERROR;
-    t->error = 1;
-    t->input++;
-}
-
-static void tok_init(tokenizer_t *t, const char *input, size_t len)
-{
-    t->input = input;
-    t->end = input + len;
-    t->current.type = TOK_EOF;
-    t->current.value = NULL;
-    t->current.flags = 0;
-    t->last_type = TOK_EOF;
-    t->error = 0;
-    t->depth = 0;
-    t->node_count = 0;
-    tok_next(t); /* Prime the first token */
-}
-
-static void tok_cleanup(tokenizer_t *t)
-{
-    tok_free_value(&t->current);
-}
-
-/* ================================================================== */
-/*  AST node helpers                                                   */
-/* ================================================================== */
-
-static expr_node_t *node_new(expr_node_type_t type)
-{
-    expr_node_t *n = calloc(1, sizeof(expr_node_t));
-    if (n)
-        n->type = type;
-    return n;
-}
-
-static expr_node_t *node_leaf(expr_node_type_t type, const char *val)
-{
-    expr_node_t *n = node_new(type);
-    if (!n)
-        return NULL;
-    if (val) {
-        n->str_val = strdup(val);
-        if (!n->str_val) {
-            free(n);
-            return NULL;
-        }
-    }
-    return n;
-}
-
-static expr_node_t *node_unary(expr_node_type_t type, expr_node_t *operand)
-{
-    expr_node_t *n = node_new(type);
-    if (!n) {
-        expr_free(operand);
-        return NULL;
-    }
-    n->left = operand;
-    return n;
-}
-
-static expr_node_t *node_binary(expr_node_type_t type, expr_node_t *left, expr_node_t *right)
-{
-    expr_node_t *n = node_new(type);
-    if (!n) {
-        expr_free(left);
-        expr_free(right);
-        return NULL;
-    }
-    n->left = left;
-    n->right = right;
-    return n;
-}
-
-/* ================================================================== */
-/*  Recursive descent parser                                           */
-/* ================================================================== */
-
-/* Forward declarations */
-static expr_node_t *parse_or(tokenizer_t *t);
-
-/**
- * value -> STRING | VAR | REGEX | INTEGER
- */
-static expr_node_t *parse_value(tokenizer_t *t)
-{
-    expr_node_t *n = NULL;
-    switch (t->current.type) {
-    case TOK_STRING:
-        n = node_leaf(NODE_STRING, t->current.value);
-        tok_next(t);
-        return n;
-    case TOK_VAR:
-        n = node_leaf(NODE_VAR, t->current.value);
-        tok_next(t);
-        return n;
-    case TOK_REGEX:
-        n = node_leaf(NODE_REGEX, t->current.value);
-        if (n)
-            n->regex_flags = t->current.flags;
-        tok_next(t);
-        return n;
-    case TOK_INTEGER:
-        n = node_leaf(NODE_INTEGER, t->current.value);
-        tok_next(t);
-        return n;
-    default:
-        return NULL;
-    }
-}
-
-/**
- * primary -> '(' expr ')'
- *          | FILE_TEST value
- *          | '-ipmatch' value | '-R' value
- *          | FUNC '(' value ')'
- *          | value
- */
-static expr_node_t *parse_primary(tokenizer_t *t)
-{
-    /* Parenthesized expression */
-    if (t->current.type == TOK_LPAREN) {
-        t->depth++;
-        if (t->depth > EXPR_MAX_DEPTH) {
-            t->error = 1;
-            return NULL;
-        }
-        tok_next(t);
-        expr_node_t *inner = parse_or(t);
-        if (t->current.type == TOK_RPAREN) {
-            tok_next(t);
-        } else {
-            /* Missing closing paren */
-            t->error = 1;
-            expr_free(inner);
-            return NULL;
-        }
-        t->depth--;
-        return inner;
-    }
-
-    /* File tests: -f, -d, -s, -l, -e */
-    if (t->current.type >= TOK_FILE_F && t->current.type <= TOK_FILE_E) {
-        expr_node_type_t ntype;
-        switch (t->current.type) {
-        case TOK_FILE_F:
-            ntype = NODE_FILE_F;
-            break;
-        case TOK_FILE_D:
-            ntype = NODE_FILE_D;
-            break;
-        case TOK_FILE_S:
-            ntype = NODE_FILE_S;
-            break;
-        case TOK_FILE_L:
-            ntype = NODE_FILE_L;
-            break;
-        case TOK_FILE_E:
-            ntype = NODE_FILE_E;
-            break;
-        default:
-            return NULL;
-        }
-        tok_next(t);
-        expr_node_t *operand = parse_value(t);
-        if (!operand) {
-            t->error = 1;
-            return NULL;
-        }
-        return node_unary(ntype, operand);
-    }
-
-    /* IP match: -ipmatch, -R */
-    if (t->current.type == TOK_IPMATCH) {
-        tok_next(t);
-        expr_node_t *operand = parse_value(t);
-        if (!operand) {
-            t->error = 1;
-            return NULL;
-        }
-        return node_unary(NODE_IPMATCH, operand);
-    }
-
-    /* Function calls: tolower(...), toupper(...) */
-    if (t->current.type == TOK_FUNC_TOLOWER || t->current.type == TOK_FUNC_TOUPPER) {
-        expr_node_type_t ntype =
-            (t->current.type == TOK_FUNC_TOLOWER) ? NODE_FUNC_TOLOWER : NODE_FUNC_TOUPPER;
-        /* Guard recursion depth: the function argument recurses into parse_or,
-         * so nested calls like tolower(tolower(...)) must be bounded to prevent
-         * stack-exhaustion DoS from a crafted .htaccess (the paren/not/and/or
-         * paths are guarded the same way). */
-        t->depth++;
-        if (t->depth > EXPR_MAX_DEPTH) {
-            t->error = 1;
-            return NULL;
-        }
-        tok_next(t);
-        if (t->current.type != TOK_LPAREN) {
-            t->error = 1;
-            return NULL;
-        }
-        tok_next(t);
-        expr_node_t *arg = parse_or(t);
-        if (!arg) {
-            t->error = 1;
-            return NULL;
-        }
-        if (t->current.type != TOK_RPAREN) {
-            t->error = 1;
-            expr_free(arg);
-            return NULL;
-        }
-        tok_next(t);
-        t->depth--;
-        return node_unary(ntype, arg);
-    }
-
-    /* Plain value */
-    return parse_value(t);
-}
-
-/**
- * Map comparison token types to AST node types.
- */
-static int is_cmp_op(token_type_t tt, expr_node_type_t *out)
-{
-    switch (tt) {
-    case TOK_EQ:
-        *out = NODE_CMP_EQ;
-        return 1;
-    case TOK_NE:
-        *out = NODE_CMP_NE;
-        return 1;
-    case TOK_LT:
-        *out = NODE_CMP_LT;
-        return 1;
-    case TOK_GT:
-        *out = NODE_CMP_GT;
-        return 1;
-    case TOK_LE:
-        *out = NODE_CMP_LE;
-        return 1;
-    case TOK_GE:
-        *out = NODE_CMP_GE;
-        return 1;
-    case TOK_REGEX_MATCH:
-        *out = NODE_REGEX_MATCH;
-        return 1;
-    case TOK_REGEX_NOMATCH:
-        *out = NODE_REGEX_NOMATCH;
-        return 1;
-    case TOK_INT_EQ:
-        *out = NODE_INT_EQ;
-        return 1;
-    case TOK_INT_NE:
-        *out = NODE_INT_NE;
-        return 1;
-    case TOK_INT_LT:
-        *out = NODE_INT_LT;
-        return 1;
-    case TOK_INT_LE:
-        *out = NODE_INT_LE;
-        return 1;
-    case TOK_INT_GT:
-        *out = NODE_INT_GT;
-        return 1;
-    case TOK_INT_GE:
-        *out = NODE_INT_GE;
-        return 1;
-    case TOK_IPMATCH:
-        *out = NODE_IPMATCH;
-        return 1;
-    default:
-        return 0;
-    }
-}
-
-/**
- * cmp_expr -> primary (CMP_OP primary)?
- */
-static expr_node_t *parse_cmp(tokenizer_t *t)
-{
-    expr_node_t *left = parse_primary(t);
-    if (!left)
-        return NULL;
-
-    expr_node_type_t ntype;
-    if (is_cmp_op(t->current.type, &ntype)) {
-        /* Special case: -ipmatch after a value becomes binary */
-        if (t->current.type == TOK_IPMATCH) {
-            tok_next(t);
-            expr_node_t *right = parse_value(t);
-            if (!right) {
-                t->error = 1;
-                expr_free(left);
-                return NULL;
-            }
-            return node_binary(NODE_IPMATCH, left, right);
-        }
-        tok_next(t);
-        expr_node_t *right = parse_primary(t);
-        if (!right) {
-            t->error = 1;
-            expr_free(left);
-            return NULL;
-        }
-        return node_binary(ntype, left, right);
-    }
-
-    return left;
-}
-
-/**
- * not_expr -> '!' not_expr | cmp_expr
- */
-static expr_node_t *parse_not(tokenizer_t *t)
-{
-    if (t->current.type == TOK_NOT) {
-        t->depth++;
-        if (t->depth > EXPR_MAX_DEPTH) {
-            t->error = 1;
-            return NULL;
-        }
-        tok_next(t);
-        expr_node_t *inner = parse_not(t);
-        t->depth--;
-        if (!inner)
-            return NULL;
-        return node_unary(NODE_NOT, inner);
-    }
-    return parse_cmp(t);
-}
-
-/**
- * and_expr -> not_expr ('&&' not_expr)*
- */
-static expr_node_t *parse_and(tokenizer_t *t)
-{
-    expr_node_t *left = parse_not(t);
-    if (!left)
-        return NULL;
-
-    while (t->current.type == TOK_AND) {
-        if (++t->node_count > EXPR_MAX_NODES) {
-            t->error = 1;
-            expr_free(left);
-            return NULL;
-        }
-        tok_next(t);
-        expr_node_t *right = parse_not(t);
-        if (!right) {
-            expr_free(left);
-            return NULL;
-        }
-        left = node_binary(NODE_AND, left, right);
-    }
-    return left;
-}
-
-/**
- * or_expr -> and_expr ('||' and_expr)*
- */
-static expr_node_t *parse_or(tokenizer_t *t)
-{
-    expr_node_t *left = parse_and(t);
-    if (!left)
-        return NULL;
-
-    while (t->current.type == TOK_OR) {
-        if (++t->node_count > EXPR_MAX_NODES) {
-            t->error = 1;
-            expr_free(left);
-            return NULL;
-        }
-        tok_next(t);
-        expr_node_t *right = parse_and(t);
-        if (!right) {
-            expr_free(left);
-            return NULL;
-        }
-        left = node_binary(NODE_OR, left, right);
-    }
-    return left;
-}
+_Static_assert(NODE_STRING == 0, "NODE_STRING ordinal mismatch");
+_Static_assert(NODE_VAR == 1, "NODE_VAR ordinal mismatch");
+_Static_assert(NODE_REGEX == 2, "NODE_REGEX ordinal mismatch");
+_Static_assert(NODE_INTEGER == 3, "NODE_INTEGER ordinal mismatch");
+_Static_assert(NODE_CMP_EQ == 4, "NODE_CMP_EQ ordinal mismatch");
+_Static_assert(NODE_CMP_NE == 5, "NODE_CMP_NE ordinal mismatch");
+_Static_assert(NODE_CMP_LT == 6, "NODE_CMP_LT ordinal mismatch");
+_Static_assert(NODE_CMP_GT == 7, "NODE_CMP_GT ordinal mismatch");
+_Static_assert(NODE_CMP_LE == 8, "NODE_CMP_LE ordinal mismatch");
+_Static_assert(NODE_CMP_GE == 9, "NODE_CMP_GE ordinal mismatch");
+_Static_assert(NODE_REGEX_MATCH == 10, "NODE_REGEX_MATCH ordinal mismatch");
+_Static_assert(NODE_REGEX_NOMATCH == 11, "NODE_REGEX_NOMATCH ordinal mismatch");
+_Static_assert(NODE_INT_EQ == 12, "NODE_INT_EQ ordinal mismatch");
+_Static_assert(NODE_INT_NE == 13, "NODE_INT_NE ordinal mismatch");
+_Static_assert(NODE_INT_LT == 14, "NODE_INT_LT ordinal mismatch");
+_Static_assert(NODE_INT_LE == 15, "NODE_INT_LE ordinal mismatch");
+_Static_assert(NODE_INT_GT == 16, "NODE_INT_GT ordinal mismatch");
+_Static_assert(NODE_INT_GE == 17, "NODE_INT_GE ordinal mismatch");
+_Static_assert(NODE_AND == 18, "NODE_AND ordinal mismatch");
+_Static_assert(NODE_OR == 19, "NODE_OR ordinal mismatch");
+_Static_assert(NODE_NOT == 20, "NODE_NOT ordinal mismatch");
+_Static_assert(NODE_FILE_F == 21, "NODE_FILE_F ordinal mismatch");
+_Static_assert(NODE_FILE_D == 22, "NODE_FILE_D ordinal mismatch");
+_Static_assert(NODE_FILE_S == 23, "NODE_FILE_S ordinal mismatch");
+_Static_assert(NODE_FILE_L == 24, "NODE_FILE_L ordinal mismatch");
+_Static_assert(NODE_FILE_E == 25, "NODE_FILE_E ordinal mismatch");
+_Static_assert(NODE_IPMATCH == 26, "NODE_IPMATCH ordinal mismatch");
+_Static_assert(NODE_FUNC_TOLOWER == 27, "NODE_FUNC_TOLOWER ordinal mismatch");
+_Static_assert(NODE_FUNC_TOUPPER == 28, "NODE_FUNC_TOUPPER ordinal mismatch");
 
 /* ================================================================== */
 /*  Public parse API                                                   */
@@ -991,59 +287,95 @@ expr_node_t *expr_parse(const char *text)
     if (!text || !text[0])
         return NULL;
 
-    /* Skip leading whitespace */
-    const char *s = text;
-    while (*s && isspace((unsigned char)*s))
-        s++;
-    if (!*s)
+    size_t len = strlen(text);
+    if (len > LHT_EXPR_MAX_INPUT_LEN)
         return NULL;
 
-    /* Find end, skip trailing whitespace */
-    size_t len = strlen(s);
-    const char *end = s + len;
-    while (end > s && isspace((unsigned char)end[-1]))
-        end--;
-    len = (size_t)(end - s);
-    if (len == 0)
+    /* Heap-allocate flat IR (~12.3 KiB) to stay well below the 8 KB worker stack cap. */
+    lht_expr_ir_t *ir = malloc(sizeof(*ir));
+    if (!ir)
         return NULL;
 
-    /* Strip outer quotes ONLY when they wrap the entire expression cleanly
-     * (i.e. no inner '"' appears between them; preserves '"a" == "a"'). */
-    if (len >= 2 && s[0] == '"' && end[-1] == '"') {
-        int has_inner_quote = 0;
-        for (size_t i = 1; i + 1 < len; i++) {
-            if (s[i] == '"') {
-                has_inner_quote = 1;
+    int rc = lht_expr_parse((const uint8_t *)text, len, ir);
+    if (rc != LHT_RS_OK || ir->node_count == 0 || ir->node_count > LHT_EXPR_MAX_NODES ||
+        ir->root >= ir->node_count || ir->str_used > LHT_EXPR_STR_POOL_CAP) {
+        free(ir);
+        return NULL;
+    }
+
+    expr_node_t **built = calloc(ir->node_count, sizeof(expr_node_t *));
+    if (!built) {
+        free(ir);
+        return NULL;
+    }
+
+    int ok = 1;
+    for (uint16_t i = 0; i < ir->node_count; i++) {
+        const lht_expr_ir_node_t *in = &ir->nodes[i];
+        if (in->kind > NODE_FUNC_TOUPPER) {
+            ok = 0;
+            break;
+        }
+        /* Post-order invariant: every child index must be < i and owned once. */
+        if (in->left != LHT_EXPR_NODE_NONE && (in->left >= i || !built[in->left])) {
+            ok = 0;
+            break;
+        }
+        if (in->right != LHT_EXPR_NODE_NONE &&
+            (in->right >= i || !built[in->right] || in->right == in->left)) {
+            ok = 0;
+            break;
+        }
+
+        expr_node_t *n = calloc(1, sizeof(expr_node_t));
+        if (!n) {
+            ok = 0;
+            break;
+        }
+        n->type = (expr_node_type_t)in->kind;
+        n->regex_flags = (int)in->regex_flags;
+
+        if (in->kind <= NODE_INTEGER) {
+            if (in->str_off > ir->str_used || in->str_len > ir->str_used - in->str_off) {
+                free(n);
+                ok = 0;
                 break;
             }
+            n->str_val = malloc((size_t)in->str_len + 1);
+            if (!n->str_val) {
+                free(n);
+                ok = 0;
+                break;
+            }
+            if (in->str_len > 0)
+                memcpy(n->str_val, ir->str_pool + in->str_off, in->str_len);
+            n->str_val[in->str_len] = '\0';
         }
-        if (!has_inner_quote) {
-            s++;
-            end--;
-            len -= 2;
+
+        if (in->left != LHT_EXPR_NODE_NONE) {
+            n->left = built[in->left];
+            built[in->left] = NULL;
         }
-    }
-    if (len == 0)
-        return NULL;
-
-    tokenizer_t tok;
-    tok_init(&tok, s, len);
-
-    expr_node_t *ast = parse_or(&tok);
-
-    if (tok.error || (tok.current.type != TOK_EOF && ast)) {
-        /* Parse error or unconsumed tokens */
-        expr_free(ast);
-        tok_cleanup(&tok);
-        return NULL;
+        if (in->right != LHT_EXPR_NODE_NONE) {
+            n->right = built[in->right];
+            built[in->right] = NULL;
+        }
+        built[i] = n;
     }
 
-    tok_cleanup(&tok);
+    expr_node_t *root = NULL;
+    if (ok && built[ir->root]) {
+        root = built[ir->root];
+        built[ir->root] = NULL;
+    }
+    for (uint16_t i = 0; i < ir->node_count; i++) {
+        if (built[i])
+            expr_free(built[i]);
+    }
 
-    /* Leave bare leaf nodes (NODE_STRING / NODE_INTEGER / NODE_VAR) unwrapped
-     * so expr_eval() applies true/false/0/empty truthiness semantics directly
-     * (e.g. <If "false"> and <If "0"> evaluate to FALSE). */
-    return ast;
+    free(built);
+    free(ir);
+    return root;
 }
 
 /* ================================================================== */
@@ -1130,10 +462,22 @@ static int expr_path_within_root(const char *target, const char *real_root, size
            (target[rr_len] == '\0' || target[rr_len] == '/');
 }
 
+typedef struct {
+    char dr_buf[PATH_MAX];
+    char real_root[PATH_MAX];
+    char cand[PATH_MAX];
+    char parent[PATH_MAX];
+    char real_parent[PATH_MAX];
+    char final_path[PATH_MAX];
+    char real_target[PATH_MAX];
+} expr_file_scratch_t;
+
 /**
  * Evaluate a file test (-f/-d/-s/-l/-e) confined strictly within doc_root.
  * Fails closed when doc_root is missing or the resolved path escapes doc_root
  * (blocks arbitrary filesystem existence oracle like -f /etc/shadow).
+ * Uses a single heap-allocated scratch struct to keep worker hook stack frames
+ * well under 8 KB (AGENTS.md §4.3).
  */
 static int eval_file_test(lsi_session_t *session, expr_node_type_t type, const expr_node_t *operand)
 {
@@ -1149,94 +493,103 @@ static int eval_file_test(lsi_session_t *session, expr_node_type_t type, const e
     if (!doc_root || dr_len <= 0)
         return 0;
 
-    char dr_buf[PATH_MAX];
-    if ((size_t)dr_len >= sizeof(dr_buf))
+    expr_file_scratch_t *sc = (expr_file_scratch_t *)malloc(sizeof(*sc));
+    if (!sc)
         return 0;
-    memcpy(dr_buf, doc_root, (size_t)dr_len);
-    dr_buf[dr_len] = '\0';
 
-    char real_root[PATH_MAX];
-    if (!realpath(dr_buf, real_root))
-        return 0;
-    size_t rr_len = strlen(real_root);
-    while (rr_len > 1 && real_root[rr_len - 1] == '/')
-        real_root[--rr_len] = '\0';
+    int result = 0;
+    if ((size_t)dr_len >= sizeof(sc->dr_buf))
+        goto done;
+    memcpy(sc->dr_buf, doc_root, (size_t)dr_len);
+    sc->dr_buf[dr_len] = '\0';
+
+    if (!realpath(sc->dr_buf, sc->real_root))
+        goto done;
+    size_t rr_len = strlen(sc->real_root);
+    while (rr_len > 1 && sc->real_root[rr_len - 1] == '/')
+        sc->real_root[--rr_len] = '\0';
 
     /* Build candidate path (relative paths resolved against real_root) */
-    char cand[PATH_MAX];
     if (path_raw[0] == '/') {
-        int n = snprintf(cand, sizeof(cand), "%s", path_raw);
-        if (n <= 0 || (size_t)n >= sizeof(cand))
-            return 0;
+        int n = snprintf(sc->cand, sizeof(sc->cand), "%s", path_raw);
+        if (n <= 0 || (size_t)n >= sizeof(sc->cand))
+            goto done;
     } else {
-        int n = snprintf(cand, sizeof(cand), "%s/%s", real_root, path_raw);
-        if (n <= 0 || (size_t)n >= sizeof(cand))
-            return 0;
+        int n = snprintf(sc->cand, sizeof(sc->cand), "%s/%s", sc->real_root, path_raw);
+        if (n <= 0 || (size_t)n >= sizeof(sc->cand))
+            goto done;
     }
 
     struct stat st;
     if (type == NODE_FILE_L) {
         /* For -l (symlink test), resolve parent directory without dereferencing
          * the final component, and verify the parent lies inside real_root. */
-        size_t clen = strlen(cand);
-        while (clen > 1 && cand[clen - 1] == '/')
-            cand[--clen] = '\0';
-        char *slash = strrchr(cand, '/');
+        size_t clen = strlen(sc->cand);
+        while (clen > 1 && sc->cand[clen - 1] == '/')
+            sc->cand[--clen] = '\0';
+        char *slash = strrchr(sc->cand, '/');
         if (!slash)
-            return 0;
+            goto done;
         const char *base = slash + 1;
         if (!base[0] || strcmp(base, ".") == 0 || strcmp(base, "..") == 0)
-            return 0;
+            goto done;
 
-        char parent[PATH_MAX];
-        if (slash == cand) {
-            parent[0] = '/';
-            parent[1] = '\0';
+        if (slash == sc->cand) {
+            sc->parent[0] = '/';
+            sc->parent[1] = '\0';
         } else {
-            size_t plen = (size_t)(slash - cand);
-            if (plen >= sizeof(parent))
-                return 0;
-            memcpy(parent, cand, plen);
-            parent[plen] = '\0';
+            size_t plen = (size_t)(slash - sc->cand);
+            if (plen >= sizeof(sc->parent))
+                goto done;
+            memcpy(sc->parent, sc->cand, plen);
+            sc->parent[plen] = '\0';
         }
-        char real_parent[PATH_MAX];
-        if (!realpath(parent, real_parent))
-            return 0;
-        if (!expr_path_within_root(real_parent, real_root, rr_len))
-            return 0;
+        if (!realpath(sc->parent, sc->real_parent))
+            goto done;
+        if (!expr_path_within_root(sc->real_parent, sc->real_root, rr_len))
+            goto done;
 
-        char final_path[PATH_MAX];
-        int fn = (strcmp(real_parent, "/") == 0)
-                     ? snprintf(final_path, sizeof(final_path), "/%s", base)
-                     : snprintf(final_path, sizeof(final_path), "%s/%s", real_parent, base);
-        if (fn <= 0 || (size_t)fn >= sizeof(final_path))
-            return 0;
-        if (lstat(final_path, &st) != 0)
-            return 0;
-        return S_ISLNK(st.st_mode) ? 1 : 0;
+        int fn =
+            (strcmp(sc->real_parent, "/") == 0)
+                ? snprintf(sc->final_path, sizeof(sc->final_path), "/%s", base)
+                : snprintf(sc->final_path, sizeof(sc->final_path), "%s/%s", sc->real_parent, base);
+        if (fn <= 0 || (size_t)fn >= sizeof(sc->final_path))
+            goto done;
+        if (lstat(sc->final_path, &st) != 0)
+            goto done;
+        result = S_ISLNK(st.st_mode) ? 1 : 0;
+        goto done;
     }
 
-    char real_target[PATH_MAX];
-    if (!realpath(cand, real_target))
-        return 0;
-    if (!expr_path_within_root(real_target, real_root, rr_len))
-        return 0;
+    if (!realpath(sc->cand, sc->real_target))
+        goto done;
+    if (!expr_path_within_root(sc->real_target, sc->real_root, rr_len))
+        goto done;
 
-    if (stat(real_target, &st) != 0)
-        return 0;
+    if (stat(sc->real_target, &st) != 0)
+        goto done;
 
     switch (type) {
     case NODE_FILE_F:
-        return S_ISREG(st.st_mode) ? 1 : 0;
+        result = S_ISREG(st.st_mode) ? 1 : 0;
+        break;
     case NODE_FILE_D:
-        return S_ISDIR(st.st_mode) ? 1 : 0;
+        result = S_ISDIR(st.st_mode) ? 1 : 0;
+        break;
     case NODE_FILE_S:
-        return (S_ISREG(st.st_mode) && st.st_size > 0) ? 1 : 0;
+        result = (S_ISREG(st.st_mode) && st.st_size > 0) ? 1 : 0;
+        break;
     case NODE_FILE_E:
-        return 1; /* stat succeeded, file exists */
+        result = 1; /* stat succeeded, file exists */
+        break;
     default:
-        return 0;
+        result = 0;
+        break;
     }
+
+done:
+    free(sc);
+    return result;
 }
 
 /**

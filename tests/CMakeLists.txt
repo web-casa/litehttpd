@@ -92,10 +92,17 @@ target_link_libraries(test_cidr_table gtest_main)
 gtest_discover_tests(test_cidr_table)
 
 add_executable(test_esi test_esi.cpp)
-target_sources(test_esi PRIVATE ../src/htaccess_esi.c)
+target_sources(test_esi PRIVATE ../src/htaccess_esi.c ../src/htaccess_metrics.c)
 target_include_directories(test_esi PRIVATE ../include)
+litehttpd_link_rust_core(test_esi)
 target_link_libraries(test_esi gtest_main)
 gtest_discover_tests(test_esi)
+
+add_executable(test_metrics test_metrics.cpp)
+target_sources(test_metrics PRIVATE ../src/htaccess_metrics.c)
+target_include_directories(test_metrics PRIVATE ../include)
+target_link_libraries(test_metrics gtest_main pthread)
+gtest_discover_tests(test_metrics)
 
 add_executable(test_shm_fork test_shm_fork.cpp)
 target_sources(test_shm_fork PRIVATE ../src/htaccess_shm.c ../src/ols_native_api.c)
@@ -158,6 +165,7 @@ gtest_discover_tests(test_firewall_client)
 add_executable(test_ratelimit test_ratelimit.cpp)
 target_sources(test_ratelimit PRIVATE ../src/htaccess_exec_ratelimit.c
                                       ../src/htaccess_firewall_client.c
+                                      ../src/htaccess_metrics.c
                                       ../src/htaccess_shm.c
                                       ../src/ols_native_api.c
                                       ../src/htaccess_cidr.c

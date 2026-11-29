@@ -1,13 +1,14 @@
 mod backend;
+mod metrics;
 mod persist;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_SOCK_PATH: &str = "/run/litehttpd-firewalld/firewall.sock";
@@ -141,11 +142,62 @@ fn new_totals() -> HashMap<String, u64> {
 struct DaemonCtx {
     op_lock: Arc<Mutex<()>>,
     state: Arc<Mutex<State>>,
+    agg_snapshot: Arc<RwLock<metrics::FirewalldAggregateSnapshot>>,
     backend: Arc<dyn backend::FirewallBackend + Send + Sync>,
     allowed_gid: Option<u32>,
     allowed_uid: Option<u32>,
     protected_ips: Arc<Vec<IpAddr>>,
     started_at: SystemTime,
+}
+
+fn build_aggregate_snapshot(
+    state: &State,
+    backend_name: &str,
+    started_at: SystemTime,
+    now: SystemTime,
+) -> metrics::FirewalldAggregateSnapshot {
+    let uptime_secs = now
+        .duration_since(started_at)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    metrics::FirewalldAggregateSnapshot {
+        available: true,
+        backend: backend_name.to_string(),
+        uptime_secs,
+        active_bans: state.blocked.len() as u64,
+        total_bot_challenge: state.totals.get("bot-challenge").copied().unwrap_or(0),
+        total_brute_force: state.totals.get("brute-force").copied().unwrap_or(0),
+        total_rate_limit: state.totals.get("rate-limit").copied().unwrap_or(0),
+        total_manual: state.totals.get("manual").copied().unwrap_or(0),
+    }
+}
+
+fn publish_aggregate_snapshot(
+    agg: &Arc<RwLock<metrics::FirewalldAggregateSnapshot>>,
+    snap: metrics::FirewalldAggregateSnapshot,
+) {
+    match agg.write() {
+        Ok(mut g) => *g = snap,
+        Err(poisoned) => *poisoned.into_inner() = snap,
+    }
+}
+
+fn build_aggregate_json(ctx: &DaemonCtx, now: SystemTime) -> String {
+    let snap = {
+        let st = lock_state(&ctx.state);
+        build_aggregate_snapshot(&st, ctx.backend.name(), ctx.started_at, now)
+    };
+    publish_aggregate_snapshot(&ctx.agg_snapshot, snap.clone());
+    format!(
+        "{{\"backend\":\"{}\",\"uptime_secs\":{},\"active_count\":{},\"totals\":{{\"bot-challenge\":{},\"brute-force\":{},\"manual\":{},\"rate-limit\":{}}}}}\n",
+        json_escape(&snap.backend),
+        snap.uptime_secs,
+        snap.active_bans,
+        snap.total_bot_challenge,
+        snap.total_brute_force,
+        snap.total_manual,
+        snap.total_rate_limit
+    )
 }
 
 struct ConnSlot {
@@ -851,13 +903,13 @@ fn render_status_table(json_line: &str) -> Result<String, String> {
     Ok(out)
 }
 
-fn query_status_json(sock_path: &Path) -> Result<String, String> {
+fn query_uds_line(sock_path: &Path, cmd: &[u8]) -> Result<String, String> {
     let mut stream = UnixStream::connect(sock_path)
         .map_err(|e| format!("cannot connect to {}: {}", sock_path.display(), e))?;
     let _ = stream.set_read_timeout(Some(CONN_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CONN_IO_TIMEOUT));
     stream
-        .write_all(b"sj\n")
+        .write_all(cmd)
         .map_err(|e| format!("write error on {}: {}", sock_path.display(), e))?;
     let mut reader = BufReader::new(stream);
     match read_bounded_line(&mut reader, MAX_STATUS_RESPONSE_BYTES) {
@@ -873,11 +925,133 @@ fn query_status_json(sock_path: &Path) -> Result<String, String> {
     }
 }
 
+fn query_status_json(sock_path: &Path) -> Result<String, String> {
+    query_uds_line(sock_path, b"sj\n")
+}
+
+fn parse_aggregate_from_json(json_line: &str) -> Option<metrics::FirewalldAggregateSnapshot> {
+    let trimmed = json_line.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return None;
+    }
+    let backend = extract_json_str(trimmed, "backend")
+        .unwrap_or("unknown")
+        .to_string();
+    let uptime_secs = extract_json_val(trimmed, "uptime_secs")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let active_bans = extract_json_val(trimmed, "active_count")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let totals_slice = trimmed
+        .find("\"totals\":{")
+        .and_then(|pos| {
+            let sub = &trimmed[pos + "\"totals\":{".len()..];
+            sub.find('}').map(|end| &sub[..end])
+        })
+        .unwrap_or("");
+    let total_bot_challenge = extract_json_val(totals_slice, "bot-challenge")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let total_brute_force = extract_json_val(totals_slice, "brute-force")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let total_rate_limit = extract_json_val(totals_slice, "rate-limit")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let total_manual = extract_json_val(totals_slice, "manual")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    Some(metrics::FirewalldAggregateSnapshot {
+        available: true,
+        backend,
+        uptime_secs,
+        active_bans,
+        total_bot_challenge,
+        total_brute_force,
+        total_rate_limit,
+        total_manual,
+    })
+}
+
+fn query_aggregate_snapshot(sock_path: &Path) -> metrics::FirewalldAggregateSnapshot {
+    if let Ok(line) = query_uds_line(sock_path, b"sa\n") {
+        if let Some(snap) = parse_aggregate_from_json(&line) {
+            return snap;
+        }
+    }
+    if let Ok(line) = query_status_json(sock_path) {
+        if let Some(snap) = parse_aggregate_from_json(&line) {
+            return snap;
+        }
+    }
+    metrics::FirewalldAggregateSnapshot::default()
+}
+
 fn print_usage() {
     eprintln!(
-        "litehttpd-firewalld {}\n\nUsage:\n  litehttpd-firewalld                       Run firewall daemon\n  litehttpd-firewalld status [OPTIONS]      Query active bans and source totals\n\nStatus options:\n  --json              Emit raw JSON status from daemon (UDS 'sj' command)\n  --sock <PATH>       Override Unix domain socket path (default: $LITEHTTPD_FW_SOCK or {})\n  -V, --version       Print version\n  -h, --help          Show this help message",
-        VERSION, DEFAULT_SOCK_PATH
+        "litehttpd-firewalld {}\n\nUsage:\n  litehttpd-firewalld                       Run firewall daemon\n  litehttpd-firewalld status [OPTIONS]      Query active bans and source totals\n  litehttpd-firewalld metrics [OPTIONS]     Read OLS SHM & firewalld aggregate metrics\n\nStatus options:\n  --json                  Emit raw JSON status from daemon (UDS 'sj' command)\n  --sock <PATH>           Override Unix domain socket path (default: $LITEHTTPD_FW_SOCK or {})\n\nMetrics options:\n  --prometheus            Emit Prometheus text format (default)\n  --json                  Emit JSON metrics (no IP lists)\n  --metrics-shm <PATH>    Override OLS SHM metrics path (default: $LITEHTTPD_METRICS_PATH or {})\n  --sock <PATH>           Override Unix domain socket path\n\nGeneral options:\n  -V, --version           Print version\n  -h, --help              Show this help message",
+        VERSION, DEFAULT_SOCK_PATH, metrics::DEFAULT_METRICS_SHM_PATH
     );
+}
+
+fn run_metrics_cli(args: &[String]) -> i32 {
+    let mut json_mode = false;
+    let mut sock_override: Option<String> = None;
+    let mut shm_override: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--prometheus" => json_mode = false,
+            "--json" => json_mode = true,
+            "--sock" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --sock requires a path argument");
+                    return 1;
+                }
+                sock_override = Some(args[i].clone());
+            }
+            s if s.starts_with("--sock=") => {
+                sock_override = Some(s["--sock=".len()..].to_string());
+            }
+            "--metrics-shm" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --metrics-shm requires a path argument");
+                    return 1;
+                }
+                shm_override = Some(PathBuf::from(&args[i]));
+            }
+            s if s.starts_with("--metrics-shm=") => {
+                shm_override = Some(PathBuf::from(&s["--metrics-shm=".len()..]));
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return 0;
+            }
+            other => {
+                eprintln!("error: unknown metrics option '{}'", other);
+                print_usage();
+                return 1;
+            }
+        }
+        i += 1;
+    }
+
+    let shm_path = shm_override.unwrap_or_else(metrics::ShmReader::default_path);
+    let sock_path_str = sock_override.unwrap_or_else(|| {
+        std::env::var("LITEHTTPD_FW_SOCK").unwrap_or_else(|_| DEFAULT_SOCK_PATH.to_string())
+    });
+
+    let shm = metrics::ShmReader::read_once(&shm_path);
+    let fw = query_aggregate_snapshot(Path::new(&sock_path_str));
+    if json_mode {
+        print!("{}", metrics::render_json(shm.as_ref(), &fw));
+    } else {
+        print!("{}", metrics::render_prometheus(shm.as_ref(), &fw));
+    }
+    0
 }
 
 fn run_status_cli(args: &[String]) -> i32 {
@@ -944,6 +1118,7 @@ fn main() {
     if let Some(first) = args.first().map(String::as_str) {
         match first {
             "status" => std::process::exit(run_status_cli(&args[1..])),
+            "metrics" => std::process::exit(run_metrics_cli(&args[1..])),
             "-V" | "--version" => {
                 println!("litehttpd-firewalld {}", VERSION);
                 return;
@@ -966,6 +1141,19 @@ fn main() {
     let sock_gid = sock_group_gid();
     let allowed_uid = allowed_peer_uid();
     let protected_ips = Arc::new(load_protected_ips());
+
+    // Validate opt-in loopback metrics HTTP config BEFORE binding UDS so
+    // invalid/non-loopback values fail closed immediately at startup.
+    let metrics_listen_addr = match std::env::var("LITEHTTPD_METRICS_LISTEN") {
+        Ok(raw) if !raw.trim().is_empty() => match metrics::parse_loopback_listen_addr(&raw) {
+            Ok(addr) => Some(addr),
+            Err(e) => {
+                eprintln!("fatal: {}", e);
+                std::process::exit(1);
+            }
+        },
+        _ => None,
+    };
 
     let listener = match bind_secure_socket(sock_path, sock_gid) {
         Ok(l) => l,
@@ -991,14 +1179,18 @@ fn main() {
     }
 
     let op_lock = Arc::new(Mutex::new(()));
-    let state = Arc::new(Mutex::new(State {
+    let initial_state = State {
         blocked: restored,
         totals: initial_totals,
         dirty: restored_dirty,
-    }));
+    };
+    let initial_agg = build_aggregate_snapshot(&initial_state, fw_backend.name(), now, now);
+    let state = Arc::new(Mutex::new(initial_state));
+    let agg_snapshot = Arc::new(RwLock::new(initial_agg));
     let ctx = DaemonCtx {
         op_lock: op_lock.clone(),
         state: state.clone(),
+        agg_snapshot: agg_snapshot.clone(),
         backend: fw_backend.clone(),
         allowed_gid: sock_gid,
         allowed_uid,
@@ -1008,15 +1200,43 @@ fn main() {
     let shutdown = Arc::new(AtomicBool::new(false));
     let active_conns = Arc::new(AtomicUsize::new(0));
 
+    let http_handle = match metrics_listen_addr {
+        Some(listen_addr) => {
+            let shm_path = metrics::ShmReader::default_path();
+            match metrics::spawn_http_exporter(
+                listen_addr,
+                shm_path.clone(),
+                agg_snapshot.clone(),
+                shutdown.clone(),
+            ) {
+                Ok((bound, h)) => {
+                    eprintln!(
+                        "litehttpd-firewalld metrics HTTP listening on http://{}/metrics (shm: {})",
+                        bound,
+                        shm_path.display()
+                    );
+                    Some(h)
+                }
+                Err(e) => {
+                    eprintln!("fatal: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        None => None,
+    };
+
     #[cfg(unix)]
     sys::install_shutdown_signals();
 
-    // Debounced persistence + TTL cleanup (every 2s; wakes promptly on shutdown)
+    // Debounced persistence + TTL cleanup + 2s aggregate snapshot refresh
     let sweep_handle = {
         let op = op_lock.clone();
         let st = state.clone();
+        let agg = agg_snapshot.clone();
         let be = fw_backend.clone();
         let sd = shutdown.clone();
+        let started = now;
         std::thread::spawn(move || loop {
             for _ in 0..10 {
                 if sd.load(Ordering::SeqCst) {
@@ -1027,10 +1247,16 @@ fn main() {
             if sd.load(Ordering::SeqCst) {
                 return;
             }
-            let (expired, to_save) = sweep_expired(&op, &st, be.as_ref(), SystemTime::now());
+            let tick_now = SystemTime::now();
+            let (expired, to_save) = sweep_expired(&op, &st, be.as_ref(), tick_now);
             for ip in expired {
                 eprintln!("expired: {}", ip);
             }
+            let snap = {
+                let guard = lock_state(&st);
+                build_aggregate_snapshot(&guard, be.name(), started, tick_now)
+            };
+            publish_aggregate_snapshot(&agg, snap);
             if let Some(entries) = to_save {
                 if !persist::save(&entries) {
                     lock_state(&st).dirty = true;
@@ -1077,6 +1303,9 @@ fn main() {
     }
     shutdown.store(true, Ordering::SeqCst);
     let _ = sweep_handle.join();
+    if let Some(h) = http_handle {
+        let _ = h.join();
+    }
     let (_expired, to_save) =
         sweep_expired(&op_lock, &state, fw_backend.as_ref(), SystemTime::now());
     if let Some(entries) = to_save {
@@ -1205,19 +1434,23 @@ fn process_command(cmd: &str, ctx: &DaemonCtx) -> String {
                 return format!("err b {}: {}\n", canonical, e);
             }
 
-            let mut st = lock_state(&ctx.state);
-            *st.totals.entry(source.clone()).or_insert(0) += 1;
-            st.blocked.insert(
-                canonical.clone(),
-                BlockEntry {
-                    ip: canonical.clone(),
-                    blocked_at: now,
-                    ttl,
-                    expires_at: expires,
-                    source,
-                },
-            );
-            st.dirty = true;
+            let snap = {
+                let mut st = lock_state(&ctx.state);
+                *st.totals.entry(source.clone()).or_insert(0) += 1;
+                st.blocked.insert(
+                    canonical.clone(),
+                    BlockEntry {
+                        ip: canonical.clone(),
+                        blocked_at: now,
+                        ttl,
+                        expires_at: expires,
+                        source,
+                    },
+                );
+                st.dirty = true;
+                build_aggregate_snapshot(&st, ctx.backend.name(), ctx.started_at, now)
+            };
+            publish_aggregate_snapshot(&ctx.agg_snapshot, snap);
             format!("ok b {}\n", canonical)
         }
         "u" if parts.len() == 2 => {
@@ -1233,10 +1466,19 @@ fn process_command(cmd: &str, ctx: &DaemonCtx) -> String {
             let _op_guard = lock_op(&ctx.op_lock);
             match ctx.backend.unblock(&canonical) {
                 Ok(_) => {
-                    let mut st = lock_state(&ctx.state);
-                    if st.blocked.remove(&canonical).is_some() {
-                        st.dirty = true;
-                    }
+                    let snap = {
+                        let mut st = lock_state(&ctx.state);
+                        if st.blocked.remove(&canonical).is_some() {
+                            st.dirty = true;
+                        }
+                        build_aggregate_snapshot(
+                            &st,
+                            ctx.backend.name(),
+                            ctx.started_at,
+                            SystemTime::now(),
+                        )
+                    };
+                    publish_aggregate_snapshot(&ctx.agg_snapshot, snap);
                     format!("ok u {}\n", canonical)
                 }
                 Err(e) => format!("err u {}: {}\n", canonical, e),
@@ -1254,6 +1496,7 @@ fn process_command(cmd: &str, ctx: &DaemonCtx) -> String {
             format!("ok s {} entries\n{}", st.blocked.len(), lines.join(""))
         }
         "sj" if parts.len() == 1 => build_status_json(ctx, SystemTime::now()),
+        "sa" if parts.len() == 1 => build_aggregate_json(ctx, SystemTime::now()),
         "q" if parts.len() == 1 => "ok q\n".to_string(),
         _ => format!("err unknown: {}\n", cmd),
     }
@@ -1301,6 +1544,7 @@ mod tests {
                 totals: new_totals(),
                 dirty: false,
             })),
+            agg_snapshot: Arc::new(RwLock::new(metrics::FirewalldAggregateSnapshot::default())),
             backend: be,
             allowed_gid: None,
             allowed_uid: None,
@@ -1587,6 +1831,27 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_command_tracks_totals_without_exposing_ip_list() {
+        let be = MockBackend::new();
+        let ctx = make_test_ctx(be);
+        assert_eq!(
+            process_command("b,203.0.113.55,120,bot-challenge", &ctx),
+            "ok b 203.0.113.55\n"
+        );
+        let sa = process_command("sa", &ctx);
+        assert!(sa.contains("\"active_count\":1"));
+        assert!(sa.contains("\"bot-challenge\":1"));
+        assert!(!sa.contains("203.0.113.55"));
+        assert!(!sa.contains("\"entries\""));
+
+        let snap = parse_aggregate_from_json(&sa).unwrap();
+        assert!(snap.available);
+        assert_eq!(snap.active_bans, 1);
+        assert_eq!(snap.total_bot_challenge, 1);
+        assert_eq!(ctx.agg_snapshot.read().unwrap().active_bans, 1);
+    }
+
+    #[test]
     fn backend_error_does_not_insert_into_state_on_block() {
         let ctx = DaemonCtx {
             op_lock: Arc::new(Mutex::new(())),
@@ -1595,6 +1860,7 @@ mod tests {
                 totals: new_totals(),
                 dirty: false,
             })),
+            agg_snapshot: Arc::new(RwLock::new(metrics::FirewalldAggregateSnapshot::default())),
             backend: Arc::new(FailingBackend),
             allowed_gid: None,
             allowed_uid: None,

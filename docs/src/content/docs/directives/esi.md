@@ -64,10 +64,13 @@ never to compressed bodies. Other content types pass through untouched.
 
 ## Chunk-Boundary Correctness
 
-Tags split across response chunks (streamed output) are reassembled before
-processing; a page whose last chunk ends mid-tag is completed on the next
-chunk or flushed literally at stream end. ESI markup never leaks to the
-client as visible text.
+Since LiteHTTPD v2.7.0, the ESI tag state machine, quote-aware `<esi:include src>`
+attribute parser, `$(VARIABLE)` expander, URI validator, and dynamic placeholder
+splicer run inside the pure-`std` Rust core (`rust/litehttpd-core/src/esi.rs`)
+statically linked into `litehttpd_htaccess.so`. Tags split across response chunks
+(streamed output) are reassembled before processing, full-response tag scanning
+never misses tags past 4 KB, and `data-src=` / `>` inside quoted attributes are
+handled safely without leaking ESI markup.
 
 ## Dynamic Includes
 

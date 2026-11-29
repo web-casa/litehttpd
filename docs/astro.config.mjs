@@ -110,6 +110,8 @@ export default defineConfig({
             { slug: "ols/security-access-control" },
             { slug: "ols/security-recaptcha" },
             { slug: "ols/security-headers" },
+            { slug: "ols/firewall" },
+            { slug: "ols/metrics" },
           ],
         },
         {

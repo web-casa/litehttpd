@@ -92,8 +92,10 @@ EsiEnable On
   `$_SERVER` 中看到）；带标记的请求拒绝进一步的**动态** include——
   片段内的静态 ESI 照常工作。
 - **处理器文件绝不作为源码内联**：`.php` 等后缀无条件跳过静态快径。
-- **Worker 数**：join 期间由**另一个** OLS worker 服务片段（带重试以
-  对抗连接路由竞态）。OLS 需 **Children ≥ 2**；单 worker 实例上所有
-  片段都会超时并按 fail-open 完成页面。
+- **Worker 数**：join 期间由**另一个** OLS worker 服务片段（采用错峰对冲连接与
+  `SO_LINGER(1, 0)` RST 清理以彻底消除 2-worker `SO_REUSEPORT` 自落盘竞态）。
+  自 v2.7.0 起，ESI 标签状态机、引号感知 `src` 属性解析、变量展开与占位符拼接均
+  由静态链接的纯 `std` Rust 核心（`litehttpd-core/src/esi.rs`）驱动。OLS 需
+  **Children ≥ 2**；单 worker 实例上所有片段都会超时并按 fail-open 完成页面。
 - 回环目标默认 `127.0.0.1:80`；用 `LITEHTTPD_ESI_LOOPBACK=host:port`
   覆盖。

@@ -14,13 +14,15 @@ Apache .htaccess compatibility module for OpenLiteSpeed, plus the `litehttpd-con
 
 **LiteHTTPD-Thin** works on any stock OLS -- just copy the `.so` and restart. All 116 security, header, caching, ESI, 5D BotChallenge + ALTCHA v1, RateLimit, `Options -Indexes`, and built-in PCRE2 `RewriteRule` directives work immediately (`php_value` falls back to LSAPI env variables where supported).
 
-**LiteHTTPD-Full** compiles OLS v1.9.5 with 3 patches (`0001`–`0003`), static `libzstd 1.5.7` (`-DWITH_ZSTD=ON`, `zstdAutoUpdateStatic 1`), `libmodsecurity 3.0.17`, pure-`std` Rust `litehttpd-core` (statically linked ALTCHA v1), `litehttpd-firewalld`, `litehttpd-audit`, and a versioned ABI handshake (`litehttpd_get_abi_info`).
+**LiteHTTPD-Full** compiles OLS v1.9.5 with 3 patches (`0001`–`0003`), static `libzstd 1.5.7` (`-DWITH_ZSTD=ON`, `zstdAutoUpdateStatic 1`), `libmodsecurity 3.0.17`, pure-`std` Rust `litehttpd-core` (statically linked ALTCHA v1, ESI state machine, and `ap_expr` parser), lock-free Master-`mmap` `0640` SHM security metrics, `litehttpd-firewalld` (with `metrics` CLI + opt-in loopback Prometheus/JSON exporter), `litehttpd-audit`, and a versioned ABI handshake (`litehttpd_get_abi_info`).
 
 ## Features
 
 - **116 .htaccess directives** -- Header, Redirect, RewriteRule/RewriteCond (`[E=verifycaptcha]`), SetEnv, Expires, php\_value/php\_flag, Options (`-Indexes`, `-FollowSymLinks`), Require, hardened AuthType Basic (`$apr1$`/`{SHA}`/`crypt` + bcrypt cost cap & HMAC-keyed positive cache), DirectoryIndex, FilesMatch, ESI, 5D BotChallenge + ALTCHA v1, RateLimit (`action=challenge|ban`), LSCache, ModSecurity bridge, and more
+- **Pure-`std` Rust Security Core (`litehttpd-core`)** -- Statically linked into `litehttpd_htaccess.so` (zero external crates, MSRV 1.75.0, `catch_unwind` FFI isolation) powering ALTCHA v1 PoW/HMAC, the quote-aware ESI streaming state machine, and the single-pass `ap_expr` lexer/AST parser
+- **Zero-Intrusion Security Observability** -- 4 KB cacheline-aligned atomic SHM page (`/run/litehttpd/metrics.shm`, Master-`mmap` `0640` with immediate `close(fd)` before `fork()`), `litehttpd-firewalld metrics [--prometheus|--json]` CLI, and opt-in non-blocking loopback HTTP `/metrics` exporter (zero IP lists exposed)
 - **Native 5D Bot Defense & Pure-`std` Rust ALTCHA v1** -- `BotChallengeMode on-demand`, `RateLimit action=challenge|ban`, opt-in `BotChallengeFailLimit`, `BotChallengeConnLimit`, `BruteForceAction challenge|challenge-drop`, `[E=verifycaptcha]`, `BotChallengePreset`, `BotChallengeEscalate firewall`, `BotChallengeDebugHeader`, and zero-CDN SHA-256 `BotChallengeProvider altcha`
-- **Rust Ops & Migration CLI** -- `litehttpd-firewalld status [--json]` (source-tagged kernel bans) and `litehttpd-audit [--json] [--strict]` (read-only `.htaccess` compatibility auditor)
+- **Rust Ops & Migration CLI** -- `litehttpd-firewalld status [--json]` (source-tagged kernel bans), `litehttpd-firewalld metrics [--prometheus|--json]`, and `litehttpd-audit [--json] [--strict]` (read-only `.htaccess` compatibility auditor)
 - **If/ElseIf/Else** conditional blocks with **ap\_expr** engine (`&&`, `||`, `!`, `-f`, `-d`, `-ipmatch`, regex, functions)
 - **RewriteOptions** inherit/IgnoreInherit and native/OLS RewriteEngine execution
 - **IPv4/IPv6 CIDR** access control with IPv4-mapped IPv6 unwrapping (`::ffff:`), `Require ip`/`Require not ip`, `Require env`, and `Satisfy`

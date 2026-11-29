@@ -7,6 +7,7 @@
 
 #include "htaccess_exec_altcha.h"
 #include "htaccess_exec_botchallenge.h"
+#include "htaccess_metrics.h"
 #include "htaccess_shm.h"
 #include "litehttpd_rs.h"
 
@@ -41,6 +42,7 @@ extern lsi_module_t MNAME;
  * internally (NEVER return BC_OFF, which mod_htaccess treats as disabled). */
 static int altcha_emit_internal_error(lsi_session_t *session, const char *stage)
 {
+    LHT_METRICS_INC(bc_fail_closed_total);
     if (session) {
         lsi_log(session, LSI_LOG_WARN,
                 "[htaccess] ALTCHA internal error during %s — failing closed (503)",
@@ -228,6 +230,7 @@ int altcha_serve_page(lsi_session_t *session, const altcha_ctx_params_t *p)
     }
     lsi_session_set_resp_body(session, html, (int)hlen);
     free(html);
+    LHT_METRICS_INC(altcha_issued_total);
     lsi_session_end_resp(session);
     return BC_CHALLENGE;
 }
@@ -339,6 +342,7 @@ int altcha_verify_and_respond(lsi_session_t *session, htaccess_req_ctx_t *rctx, 
     rctx->altcha_responded = 1;
 
     if (!body || body_len == 0 || body_len > ALTCHA_MAX_POST_BYTES) {
+        LHT_METRICS_INC(altcha_failed_total);
         lsi_session_set_status(session, body_len > ALTCHA_MAX_POST_BYTES ? 413 : 400);
         lsi_session_add_resp_header(session, "Cache-Control", 13, "no-store", 8);
         lsi_session_end_resp(session);
@@ -348,6 +352,7 @@ int altcha_verify_and_respond(lsi_session_t *session, htaccess_req_ctx_t *rctx, 
     size_t slen = 0;
     const uint8_t *secret = bc_secret(&slen);
     if (!secret || slen == 0) {
+        LHT_METRICS_INC(bc_fail_closed_total);
         lsi_session_set_status(session, 500);
         lsi_session_end_resp(session);
         return LSI_DENY;
@@ -373,6 +378,7 @@ int altcha_verify_and_respond(lsi_session_t *session, htaccess_req_ctx_t *rctx, 
     }
 
     if (vrc == LHT_RS_OK && replay_ok) {
+        LHT_METRICS_INC(altcha_passed_total);
         (void)shm_atomic_clear_challenge_state(rctx->altcha_ip_key);
 
         /* Mint unified BotChallenge cookie bound to directory's effective difficulty */
@@ -404,6 +410,9 @@ int altcha_verify_and_respond(lsi_session_t *session, htaccess_req_ctx_t *rctx, 
     }
 
     /* Verification or replay check failed -> unified MaxTries / firewalld escalation */
+    if (vrc == LHT_RS_OK && !replay_ok)
+        LHT_METRICS_INC(altcha_replay_total);
+    LHT_METRICS_INC(altcha_failed_total);
     int frc = bc_record_challenge_failure(
         session, rctx->altcha_ip_key, rctx->altcha_ip, rctx->altcha_max_tries,
         rctx->altcha_block_ttl, rctx->altcha_fail_window, rctx->altcha_escalate_fw,

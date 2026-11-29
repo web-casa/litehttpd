@@ -1,8 +1,8 @@
 [package]
 name = "litehttpd-core"
-version = "2.6.1"
+version = "2.7.0"
 edition = "2021"
-description = "Zero-dependency pure-std Rust security core (ALTCHA v1 engine) for litehttpd_htaccess.so"
+description = "Zero-dependency pure-std Rust security core (ALTCHA v1, ESI, ap_expr) for litehttpd_htaccess.so"
 
 [lib]
 name = "litehttpd_core"

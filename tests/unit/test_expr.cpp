@@ -802,6 +802,35 @@ TEST_F(ExprTest, ParseMaxDepth)
     EXPECT_EQ(expr_parse(deep.c_str()), nullptr);
 }
 
+TEST_F(ExprTest, ParseWave2BContextRegexAndBounds)
+{
+    /* Context-sensitive regex: /admin/ after == must stay NODE_STRING, not NODE_REGEX */
+    expr_node_t *eq = expr_parse("%{REQUEST_URI} == /admin/");
+    ASSERT_NE(eq, nullptr);
+    EXPECT_EQ(eq->type, NODE_CMP_EQ);
+    ASSERT_NE(eq->right, nullptr);
+    EXPECT_EQ(eq->right->type, NODE_STRING);
+    EXPECT_STREQ(eq->right->str_val, "/admin/");
+    expr_free(eq);
+
+    /* Double-quoted "%{VAR}" expands as NODE_VAR; single-quoted '%{VAR}' stays literal */
+    expr_node_t *qcmp = expr_parse("\"%{HTTP_HOST}\" == '%{HTTP_HOST}'");
+    ASSERT_NE(qcmp, nullptr);
+    EXPECT_EQ(qcmp->left->type, NODE_VAR);
+    EXPECT_EQ(qcmp->right->type, NODE_STRING);
+    expr_free(qcmp);
+
+    /* Node cap (> 256 total AST nodes) must fail closed */
+    std::string many = "true";
+    for (int i = 0; i < 130; i++)
+        many += " && true";
+    EXPECT_EQ(expr_parse(many.c_str()), nullptr);
+
+    /* String pool overflow (> 8192 bytes) must fail closed (never truncate) */
+    std::string huge = "'" + std::string(8200, 'a') + "'";
+    EXPECT_EQ(expr_parse(huge.c_str()), nullptr);
+}
+
 /* ================================================================== */
 /*  Deep copy (expr_clone)                                             */
 /* ================================================================== */

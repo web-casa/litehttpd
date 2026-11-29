@@ -8,6 +8,7 @@
 #include "htaccess_exec_brute_force.h"
 #include "htaccess_cidr.h"
 #include "htaccess_firewall_client.h"
+#include "htaccess_metrics.h"
 #include "htaccess_shm.h"
 
 #include <arpa/inet.h>
@@ -327,6 +328,7 @@ int exec_brute_force(lsi_session_t *session, const htaccess_directive_t *directi
             free(xff_ip);
             return LSI_OK;
         }
+        LHT_METRICS_INC(bruteforce_failures_total);
         if ((cur.blocked_until > now) || cur.attempt_count > allowed_attempts) {
             over_limit = 1;
             first_crossing =
@@ -349,8 +351,10 @@ int exec_brute_force(lsi_session_t *session, const htaccess_directive_t *directi
 
     if (over_limit) {
         if (action == BF_ACTION_BLOCK) {
+            LHT_METRICS_INC(bruteforce_blocked_total);
             if (first_crossing &&
                 fw_client_block_with_source(effective_ip, window_sec, "brute-force") == 0) {
+                LHT_METRICS_INC(bruteforce_fw_escalations_total);
                 lsi_log(session, LSI_LOG_INFO,
                         "[htaccess] brute force: %s escalated to "
                         "firewall daemon (ttl %ds)",
@@ -367,6 +371,7 @@ int exec_brute_force(lsi_session_t *session, const htaccess_directive_t *directi
             free(xff_ip);
             return BF_CHALLENGE_DROP_REQUIRED;
         } else if (action == BF_ACTION_THROTTLE) {
+            LHT_METRICS_INC(bruteforce_blocked_total);
             /* Non-blocking throttle: NEVER usleep() in OLS's single-threaded
              * worker event loop (a 30s sleep freezes every vhost on the worker).
              * Return 429 + Retry-After immediately and export BF_THROTTLE_MS. */

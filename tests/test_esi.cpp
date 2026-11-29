@@ -575,3 +575,23 @@ TEST(EsiDynTest, StripRemainingRemovesAllPlaceholders)
     ctx.dyn_hold_len = 0;
     esi_ctx_free(&ctx);
 }
+
+TEST_F(EsiTest, QuoteAwareIncludeIgnoresDataSrcAndLateTagsDetected)
+{
+    /* data-src must never be treated as src= */
+    auto r1 = process("A<esi:include data-src=\"/evil.html\"/>B");
+    EXPECT_EQ(r1, "AB");
+    EXPECT_EQ(ctx.dyn_count, 0);
+
+    /* '>' inside attribute quotes must not prematurely split the tag */
+    auto r2 = process("X<esi:include alt=\"1>0\" src=\"/dyn/ok.php\"/>Y");
+    EXPECT_EQ(ctx.dyn_count, 1);
+    ASSERT_NE(ctx.dyn_uri[0], nullptr);
+    EXPECT_STREQ(ctx.dyn_uri[0], "/dyn/ok.php");
+    EXPECT_EQ(r2.size(), 2U + (size_t)ESI_PH_LEN);
+
+    /* Full-slice scan finds ESI tags past the 4KB prefix window */
+    std::string late(6000, 'a');
+    late += "<esi:remove>secret</esi:remove>";
+    EXPECT_EQ(esi_content_has_tags(late.data(), late.size()), 1);
+}

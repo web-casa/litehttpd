@@ -153,7 +153,7 @@ class AltchaTest : public ::testing::Test {
 
 TEST_F(AltchaTest, RustAbiVersionAndHttpFallbackToBuiltin)
 {
-    EXPECT_EQ(lht_rs_abi_version(), 1u);
+    EXPECT_EQ(lht_rs_abi_version(), 2u);
 
     const char *cfg = "BotChallenge On\n"
                       "BotChallengeProvider altcha\n"

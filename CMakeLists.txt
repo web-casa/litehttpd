@@ -178,6 +178,7 @@ set(MODULE_SOURCES
     src/htaccess_cidr_table.c
     src/htaccess_regex.c
     src/htaccess_printer.c
+    src/htaccess_metrics.c
     src/htaccess_req_ctx.c
     src/htaccess_shm.c
     src/lsiapi_shim.c

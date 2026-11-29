@@ -23,6 +23,7 @@
  * Validates: Requirements 3.1, 3.2, 3.3, 3.4, 3.6
  */
 #include "htaccess_cache.h"
+#include "htaccess_metrics.h"
 #include "ols_native_api.h"
 #include <stdlib.h>
 #include <string.h>
@@ -453,10 +454,15 @@ int htaccess_cache_init(size_t initial_buckets)
 int htaccess_cache_get(const char *filepath, time_t current_mtime, off_t current_size,
                        ino_t current_inode, htaccess_directive_t **out_directives)
 {
-    if (g_use_native)
-        return native_cache_get(filepath, current_mtime, current_size, current_inode,
-                                out_directives);
-    return builtin_cache_get(filepath, current_mtime, current_size, current_inode, out_directives);
+    int rc = g_use_native ? native_cache_get(filepath, current_mtime, current_size, current_inode,
+                                             out_directives)
+                          : builtin_cache_get(filepath, current_mtime, current_size, current_inode,
+                                              out_directives);
+    if (rc == 0)
+        LHT_METRICS_INC(htaccess_cache_hits_total);
+    else
+        LHT_METRICS_INC(htaccess_cache_misses_total);
+    return rc;
 }
 
 int htaccess_cache_put(const char *filepath, time_t mtime, off_t file_size, ino_t inode,

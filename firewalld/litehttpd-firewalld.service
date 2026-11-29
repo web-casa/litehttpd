@@ -12,12 +12,18 @@ Environment=LITEHTTPD_FW_SOCK=/run/litehttpd-firewalld/firewall.sock
 # Environment=LITEHTTPD_FW_SOCK_GROUP=www-data
 # Environment=LITEHTTPD_FW_SOCK_GID=33
 Environment=LITEHTTPD_FW_DB=/var/lib/litehttpd/firewall.db
+# Must match OLS's LITEHTTPD_METRICS_PATH if overridden from the default:
+Environment=LITEHTTPD_METRICS_PATH=/run/litehttpd/metrics.shm
+# Optional loopback-only Prometheus/JSON HTTP exporter (disabled by default).
+# Only numeric loopback addresses (127.0.0.0/8 or [::1]) are accepted:
+# Environment=LITEHTTPD_METRICS_LISTEN=127.0.0.1:9199
 Restart=always
 RestartSec=5
 RuntimeDirectory=litehttpd-firewalld
 RuntimeDirectoryMode=0750
 StateDirectory=litehttpd
 StateDirectoryMode=0700
+ReadOnlyPaths=-/run/litehttpd
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

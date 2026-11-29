@@ -1,0 +1,250 @@
+/**
+ * test_metrics.cpp — Unit & fork() integration tests for Master-mmap 0640
+ * lock-free shared-memory security metrics (include/htaccess_metrics.h).
+ */
+#include <gtest/gtest.h>
+
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <string>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
+
+extern "C" {
+#include "htaccess_metrics.h"
+}
+
+namespace {
+
+std::string make_temp_dir()
+{
+    char tmpl[] = "/tmp/lht_metrics_test_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    return dir ? std::string(dir) : std::string();
+}
+
+void remove_dir_recursive(const std::string &dir)
+{
+    if (dir.empty() || dir.rfind("/tmp/lht_metrics_test_", 0) != 0)
+        return;
+    DIR *dp = opendir(dir.c_str());
+    if (!dp)
+        return;
+    struct dirent *ent = nullptr;
+    while ((ent = readdir(dp)) != nullptr) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+            continue;
+        std::string p = dir + "/" + ent->d_name;
+        unlink(p.c_str());
+    }
+    closedir(dp);
+    rmdir(dir.c_str());
+}
+
+bool has_open_fd_for_path(const std::string &target_path)
+{
+    DIR *dp = opendir("/proc/self/fd");
+    if (!dp)
+        return false;
+    bool found = false;
+    struct dirent *ent = nullptr;
+    char linkbuf[512];
+    while ((ent = readdir(dp)) != nullptr) {
+        if (ent->d_name[0] == '.')
+            continue;
+        std::string fdpath = std::string("/proc/self/fd/") + ent->d_name;
+        ssize_t n = readlink(fdpath.c_str(), linkbuf, sizeof(linkbuf) - 1);
+        if (n > 0) {
+            linkbuf[n] = '\0';
+            if (target_path == linkbuf) {
+                found = true;
+                break;
+            }
+        }
+    }
+    closedir(dp);
+    return found;
+}
+
+class MetricsTest : public ::testing::Test {
+  protected:
+    void SetUp() override
+    {
+        dir_ = make_temp_dir();
+        ASSERT_FALSE(dir_.empty());
+        unsetenv("LITEHTTPD_METRICS_PATH");
+        lht_metrics_reset_for_test();
+    }
+
+    void TearDown() override
+    {
+        lht_metrics_reset_for_test();
+        unsetenv("LITEHTTPD_METRICS_PATH");
+        remove_dir_recursive(dir_);
+    }
+
+    std::string dir_;
+};
+
+TEST_F(MetricsTest, AbiLayoutAndCachelineAlignment)
+{
+    static_assert(sizeof(lht_metrics_shm_t) == 4096, "metrics SHM page must be 4096 bytes");
+    static_assert(alignof(lht_metrics_shm_t) == 64, "metrics SHM page must be 64-byte aligned");
+    static_assert(offsetof(lht_metrics_shm_t, magic) % 64 == 0, "cl0");
+    static_assert(offsetof(lht_metrics_shm_t, requests_total) % 64 == 0, "cl1");
+    static_assert(offsetof(lht_metrics_shm_t, bc_triggered_total) % 64 == 0, "cl2");
+    static_assert(offsetof(lht_metrics_shm_t, pow_issued_total) % 64 == 0, "cl3");
+    static_assert(offsetof(lht_metrics_shm_t, ratelimit_allowed_total) % 64 == 0, "cl4");
+    static_assert(offsetof(lht_metrics_shm_t, auth_passed_total) % 64 == 0, "cl5");
+    static_assert(offsetof(lht_metrics_shm_t, _reserved) % 64 == 0, "tail");
+    EXPECT_EQ(sizeof(lht_metrics_shm_t), 4096u);
+}
+
+TEST_F(MetricsTest, MasterMmapClosesFdAndSharesAtomicIncrementsAcrossFork)
+{
+    std::string path = dir_ + "/metrics.shm";
+    ASSERT_EQ(setenv("LITEHTTPD_METRICS_PATH", path.c_str(), 1), 0);
+
+    ASSERT_EQ(lht_metrics_init_master(), 0);
+    ASSERT_EQ(lht_metrics_is_shared(), 1);
+
+    /* Verify file size, permissions (no group/other write bits!), and closed fd. */
+    struct stat st = {};
+    ASSERT_EQ(stat(path.c_str(), &st), 0);
+    EXPECT_TRUE(S_ISREG(st.st_mode));
+    EXPECT_EQ(st.st_size, 4096);
+    EXPECT_EQ(st.st_mode & 0027, 0u); /* never group-writable (0660) or world-accessible */
+    EXPECT_FALSE(has_open_fd_for_path(path))
+        << "Master MUST close(fd) immediately after mmap() before fork()";
+
+    EXPECT_EQ(lht_metrics_get()->magic, LHT_METRICS_MAGIC);
+    EXPECT_EQ(lht_metrics_get()->version, LHT_METRICS_VERSION);
+    EXPECT_EQ(lht_metrics_get()->struct_size, LHT_METRICS_STRUCT_SIZE);
+    EXPECT_EQ(lht_metrics_get()->generation, 1u);
+    EXPECT_GT(lht_metrics_get()->started_at, 0u);
+
+    /* Fork 4 workers inheriting the MAP_SHARED page with zero writable fds. */
+    constexpr int kWorkers = 4;
+    constexpr int kIters = 5000;
+    std::vector<pid_t> pids;
+    for (int w = 0; w < kWorkers; w++) {
+        pid_t pid = fork();
+        ASSERT_GE(pid, 0);
+        if (pid == 0) {
+            for (int i = 0; i < kIters; i++) {
+                LHT_METRICS_INC(requests_total);
+                LHT_METRICS_INC(bc_triggered_total);
+                LHT_METRICS_INC(altcha_passed_total);
+            }
+            _exit(0);
+        }
+        pids.push_back(pid);
+    }
+    for (pid_t pid : pids) {
+        int status = 0;
+        ASSERT_EQ(waitpid(pid, &status, 0), pid);
+        ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+
+    const uint64_t expected = static_cast<uint64_t>(kWorkers) * kIters;
+    EXPECT_EQ(LHT_METRICS_LOAD(requests_total), expected);
+    EXPECT_EQ(LHT_METRICS_LOAD(bc_triggered_total), expected);
+    EXPECT_EQ(LHT_METRICS_LOAD(altcha_passed_total), expected);
+
+    /* Verify an external read-only consumer sees the exact same bytes via read(). */
+    int rfd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    ASSERT_GE(rfd, 0);
+    lht_metrics_shm_t snap = {};
+    ssize_t n = read(rfd, &snap, sizeof(snap));
+    close(rfd);
+    ASSERT_EQ(n, static_cast<ssize_t>(sizeof(snap)));
+    EXPECT_EQ(snap.magic, LHT_METRICS_MAGIC);
+    EXPECT_EQ(snap.generation, 1u);
+    EXPECT_EQ(snap.requests_total, expected);
+    EXPECT_EQ(snap.bc_triggered_total, expected);
+    EXPECT_EQ(snap.altcha_passed_total, expected);
+}
+
+TEST_F(MetricsTest, MasterReloadReusesInodeIncrementsGenerationAndPreservesCounters)
+{
+    std::string path = dir_ + "/metrics.shm";
+    ASSERT_EQ(setenv("LITEHTTPD_METRICS_PATH", path.c_str(), 1), 0);
+
+    ASSERT_EQ(lht_metrics_init_master(), 0);
+    struct stat st1 = {};
+    ASSERT_EQ(stat(path.c_str(), &st1), 0);
+    LHT_METRICS_INC(requests_total);
+    LHT_METRICS_INC(ratelimit_blocked_total);
+
+    /* Simulate OLS graceful reload re-calling init_module(): must NEVER O_TRUNC. */
+    ASSERT_EQ(lht_metrics_init_master(), 0);
+    struct stat st2 = {};
+    ASSERT_EQ(stat(path.c_str(), &st2), 0);
+    EXPECT_EQ(st1.st_ino, st2.st_ino);
+    EXPECT_EQ(lht_metrics_get()->generation, 2u);
+    EXPECT_EQ(LHT_METRICS_LOAD(requests_total), 1u);
+    EXPECT_EQ(LHT_METRICS_LOAD(ratelimit_blocked_total), 1u);
+}
+
+TEST_F(MetricsTest, RejectsSymlinkFifoAndTraversalFallingBackSafely)
+{
+    /* 1. Symlink refusal */
+    std::string target = dir_ + "/real_target";
+    int fd = open(target.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(write(fd, "sentinel", 8), 8);
+    close(fd);
+
+    std::string link_path = dir_ + "/metrics.shm";
+    ASSERT_EQ(symlink(target.c_str(), link_path.c_str()), 0);
+    ASSERT_EQ(setenv("LITEHTTPD_METRICS_PATH", link_path.c_str(), 1), 0);
+
+    EXPECT_EQ(lht_metrics_init_master(), -1);
+    EXPECT_EQ(lht_metrics_is_shared(), 0);
+    /* Verify symlink target was untouched */
+    struct stat tst = {};
+    ASSERT_EQ(stat(target.c_str(), &tst), 0);
+    EXPECT_EQ(tst.st_size, 8);
+    /* Process-local fallback still works cleanly */
+    LHT_METRICS_INC(requests_total);
+    EXPECT_EQ(LHT_METRICS_LOAD(requests_total), 1u);
+    unlink(link_path.c_str());
+
+    /* 2. FIFO refusal (must NOT block on open!) */
+    std::string fifo_path = dir_ + "/metrics.fifo";
+    ASSERT_EQ(mkfifo(fifo_path.c_str(), 0600), 0);
+    ASSERT_EQ(setenv("LITEHTTPD_METRICS_PATH", fifo_path.c_str(), 1), 0);
+    EXPECT_EQ(lht_metrics_init_master(), -1);
+    EXPECT_EQ(lht_metrics_is_shared(), 0);
+
+    /* 3. Traversal & relative paths */
+    ASSERT_EQ(setenv("LITEHTTPD_METRICS_PATH", "relative/metrics.shm", 1), 0);
+    EXPECT_EQ(lht_metrics_init_master(), -1);
+    std::string trav = dir_ + "/../metrics.shm";
+    ASSERT_EQ(setenv("LITEHTTPD_METRICS_PATH", trav.c_str(), 1), 0);
+    EXPECT_EQ(lht_metrics_init_master(), -1);
+}
+
+TEST_F(MetricsTest, ReplacesCorruptRegularFileAtomically)
+{
+    std::string path = dir_ + "/metrics.shm";
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(write(fd, "badheader", 9), 9);
+    close(fd);
+
+    ASSERT_EQ(setenv("LITEHTTPD_METRICS_PATH", path.c_str(), 1), 0);
+    ASSERT_EQ(lht_metrics_init_master(), 0);
+    EXPECT_EQ(lht_metrics_is_shared(), 1);
+    EXPECT_EQ(lht_metrics_get()->magic, LHT_METRICS_MAGIC);
+    EXPECT_EQ(lht_metrics_get()->generation, 1u);
+}
+
+} // namespace

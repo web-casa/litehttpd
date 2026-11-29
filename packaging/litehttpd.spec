@@ -5,7 +5,7 @@
 %global _lto_cflags %{nil}
 
 Name:           litehttpd
-Version:        2.6.1
+Version:        2.7.0
 Release:        1%{?dist}
 Summary:        Apache .htaccess compatibility module for OpenLiteSpeed
 
@@ -171,6 +171,17 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Mon Nov 30 2026 LiteHTTPD <noreply@litehttpd.com> - 2.7.0-1
+- Release LiteHTTPD 2.7.0 (Rust Wave 2 + Zero-Intrusion Security Observability):
+  - Migrated ESI streaming state machine (quote-aware src parser, full-slice
+    tag scan, heap-allocated static include scratch) and ap_expr single-pass
+    lexer/AST parser into pure-std Rust litehttpd-core (ABI v2)
+  - Added Master-mmap 0640 lock-free 4 KB SHM security metrics page
+    (/run/litehttpd/metrics.shm, fd closed before fork, generation tracking)
+  - Added litehttpd-firewalld metrics [--prometheus|--json] CLI and opt-in
+    non-blocking loopback HTTP exporter (LITEHTTPD_METRICS_LISTEN, max 8 conns,
+    zero IP lists exposed)
+
 * Sun Nov 29 2026 LiteHTTPD <noreply@litehttpd.com> - 2.6.1-1
 - Maintenance release LiteHTTPD 2.6.1:
   - Dynamic ESI loopback fetcher upgraded to staggered hedged connections with

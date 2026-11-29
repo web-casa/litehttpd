@@ -2,6 +2,68 @@
 
 All notable changes to litehttpd will be documented in this file.
 
+## [2.7.0] - 2026-11-30
+
+Dual-track Rust Wave 2 (migrating the ESI streaming state machine and `ap_expr`
+lexer/AST parser into pure-`std` `litehttpd-core`) and zero-intrusion lock-free
+security observability (Master-`mmap` `0640` SHM metrics + `litehttpd-firewalld`
+Prometheus/JSON CLI and opt-in loopback HTTP exporter).
+
+### Added — Zero-Intrusion Security Observability (B2)
+- **Master-`mmap` `0640` lock-free SHM metrics (`include/htaccess_metrics.h`,
+  `src/htaccess_metrics.c`)**:
+  - Provisioned in OLS master `init_module()` before `fork()` at
+    `/run/litehttpd/metrics.shm` (4 KB, `_Alignas(64)` cacheline-partitioned
+    counters, Scheme A1 `0640 root:<worker_group>`).
+  - Master calls `mmap(MAP_SHARED)` and **immediately closes `fd` before
+    `fork()`**, so worker processes inherit the writable mapping with zero
+    writable file descriptors and zero `0660` disk write bits (eliminating
+    `ftruncate` SIGBUS and same-group tampering).
+  - Master reloads reuse valid existing inodes without `O_TRUNC`, incrementing
+    `generation` while preserving cumulative counters; symlinks, FIFOs, and
+    unsafe custom paths fail safely to process-local atomic fallback.
+  - Hot-path instrumentation (~2 ns relaxed atomic fetch-add) across requests,
+    `.htaccess` cache hits/misses, 5D BotChallenge triggers/denies/fail-closed,
+    Builtin PoW & ALTCHA v1 outcomes/replays, RateLimit, BruteForce, Auth/ACL,
+    and ESI static/dynamic/failed includes.
+- **Rust `litehttpd-firewalld` metrics CLI & opt-in loopback exporter
+  (`firewalld/src/metrics.rs`, `firewalld/src/main.rs`)**:
+  - Pure-`std`, zero-`unsafe` SHM reader using `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`
+    (architecture-accurate Linux flags for x86_64/aarch64), `fstat(S_ISREG, 4096)`,
+    `(st_dev, st_ino, generation)` tracking, and double-read consistency validation.
+  - New `litehttpd-firewalld metrics [--prometheus|--json] [--sock PATH] [--metrics-shm PATH]`
+    CLI subcommand and lightweight UDS `sa` aggregate query (zero IP lists exposed).
+  - Opt-in loopback-only HTTP exporter (`LITEHTTPD_METRICS_LISTEN`, disabled by
+    default): strictly requires numeric loopback (`127.0.0.0/8` or `[::1]`),
+    isolated 8-connection cap separate from UDS 64-slot budget, non-blocking
+    accept loop with prompt SIGTERM/SIGINT shutdown, 500 ms I/O timeouts, 4 KB
+    header cap, `GET`/`HEAD` only, rejects `Content-Length`/`Transfer-Encoding`.
+  - Updated `firewalld/litehttpd-firewalld.service` with `ReadOnlyPaths=-/run/litehttpd`
+    and documented opt-in `LITEHTTPD_METRICS_LISTEN`.
+- **Documentation & E2E**: Added English and Chinese observability guides
+  (`docs/src/content/docs/ols/metrics.md`, `zh/ols/metrics.md`) and live container
+  verification (`E2E-10`).
+
+### Changed — Rust Wave 2 Parser & State-Machine Migration (`litehttpd-core` ABI v2)
+- **Wave 2A — Pure-`std` Rust ESI engine (`rust/litehttpd-core/src/esi.rs`)**:
+  - Migrated full-slice ESI tag detection, quote-aware `<esi:include src>`
+    attribute parsing (rejects `data-src=`/`x-src=` and handles `>` inside
+    quotes), `$(VAR)` expansion, URI security validation, streaming state machine,
+    and nonce placeholder splicing into `litehttpd-core` (`catch_unwind` FFI).
+  - Reduced `src/htaccess_esi.c` to a thin C11 adapter retaining all buffer
+    ownership, OS-CSPRNG-only nonces (disabling dynamic includes if entropy is
+    unavailable), and heap-allocated path scratch in `esi_include_read()`
+    (eliminating ~20 KB stack frames to obey `AGENTS.md` §4.3).
+- **Wave 2B — Pure-`std` Rust `ap_expr` lexer & AST parser (`rust/litehttpd-core/src/expr.rs`)**:
+  - Replaced ~800 lines of hand-written C tokenizer/parser in `src/htaccess_expr.c`
+    with a zero-allocation single-pass Rust parser emitting a post-order flat IR
+    (`lht_expr_ir_t`) into a heap-allocated C buffer, materialized iteratively
+    with compile-time `_Static_assert` verification of every struct offset and
+    all 29 `expr_node_type_t` ordinals.
+  - Enforces hard fail-closed bounds on all AST nodes (`256`), nesting depth
+    (`32`), string pool (`8192`, zero silent truncation), input length (`16384`),
+    and embedded NUL bytes.
+
 ## [2.6.1] - 2026-11-29
 
 Maintenance and reliability release fixing 2-worker `SO_REUSEPORT` dynamic ESI
