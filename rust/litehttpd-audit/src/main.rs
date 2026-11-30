@@ -1,14 +1,14 @@
 //! Read-only `.htaccess` compatibility auditor CLI for LiteHTTPD (pure std).
 //!
 //! Usage:
-//!   litehttpd-audit [--json] [--strict] <file-or-dir>...
+//!   litehttpd-audit [--format text|json|sarif] [--json] [--strict] <file-or-dir>...
 //!
 //! Exit codes:
 //!   0  - Completed (and zero unsupported directives when --strict is set)
 //!   1  - CLI usage or I/O error
 //!   2  - --strict specified and at least one unsupported directive was found
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,13 @@ use std::process;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_WALK_DEPTH: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Text,
+    Json,
+    Sarif,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FindingStatus {
@@ -31,12 +38,40 @@ impl FindingStatus {
             FindingStatus::Unsupported => "unsupported",
         }
     }
+
+    fn sarif_level(self) -> &'static str {
+        match self {
+            FindingStatus::Partial => "warning",
+            FindingStatus::Unsupported => "error",
+        }
+    }
+}
+
+fn rule_short_description(rule_id: &str) -> &'static str {
+    match rule_id {
+        "LHT-EXPR-001" => "Invalid Apache ap_expr syntax in conditional directive",
+        "LHT-CONT-001" => "Server/vhost-scope container not allowed in .htaccess",
+        "LHT-CONT-002" => "Unsupported or unknown Apache container in .htaccess",
+        "LHT-MODSEC-001" => "SecRuleEngine caveat or invalid mode",
+        "LHT-MODSEC-002" => "ModSecurity rule mutation not supported in .htaccess",
+        "LHT-AUTH-001" => "Unsupported authentication or authorization provider",
+        "LHT-REWRITE-001" => "RewriteRule flag caveat or unsupported flag",
+        "LHT-REWRITE-002" => "RewriteMap pass-through caveat in .htaccess",
+        "LHT-HDR-001" => "Unsupported Header condition modifier",
+        "LHT-COMP-001" => "Compression directive managed at OLS server/vhost layer",
+        "LHT-BC-001" => "Unsupported BotChallengeSensitivity directive",
+        "LHT-CACHE-001" => "Unsupported LSWS-specific cache directive",
+        "LHT-PROXY-001" => "Reverse proxy directive not supported in .htaccess",
+        "LHT-SCOPE-001" => "Server-scope directive not executed in .htaccess",
+        _ => "Unsupported or unknown .htaccess directive",
+    }
 }
 
 #[derive(Debug, Clone)]
 struct Finding {
     line: usize,
     status: FindingStatus,
+    rule_id: &'static str,
     directive: String,
     raw: String,
     message: String,
@@ -124,6 +159,123 @@ fn tokenize_line(line: &str) -> Vec<String> {
     tokens
 }
 
+/// Exact Rust mirror of `rest_of_line_expr()` in `src/htaccess_parser.c`.
+/// Unwraps an outer `"..."` pair ONLY when there are no unescaped inner `"`
+/// bytes, preserving `"%{REQUEST_URI}" == "/admin"` while unwrapping
+/// `"%{REQUEST_URI} =~ /admin/"`.
+fn extract_rest_of_line_expr(args: &str) -> Option<&str> {
+    let p = args.trim_matches(|c: char| c.is_ascii_whitespace());
+    if p.is_empty() {
+        return None;
+    }
+    let b = p.as_bytes();
+    if b.len() >= 2 && b[0] == b'"' && b[b.len() - 1] == b'"' {
+        let mut inner_quote = false;
+        let mut i = 1usize;
+        while i + 1 < b.len() {
+            if b[i] == b'\\' && i + 2 < b.len() {
+                i += 2;
+                continue;
+            }
+            if b[i] == b'"' {
+                inner_quote = true;
+                break;
+            }
+            i += 1;
+        }
+        if !inner_quote {
+            let inner = &p[1..p.len() - 1];
+            return if inner.is_empty() { None } else { Some(inner) };
+        }
+    }
+    Some(p)
+}
+
+/// Exact Rust mirror of `is_if_open()` / `is_elseif_open()` in
+/// `src/htaccess_parser.c` (requires whitespace after keyword, locates last
+/// `>`, trims trailing whitespace, strips outer `"..."` pair when present).
+fn extract_if_tag_expr<'a>(trimmed: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = trimmed.strip_prefix('<')?;
+    let kw_len = keyword.len();
+    if rest.len() < kw_len || !rest[..kw_len].eq_ignore_ascii_case(keyword) {
+        return None;
+    }
+    let after = &rest[kw_len..];
+    if let Some(first_byte) = after.as_bytes().first() {
+        if !first_byte.is_ascii_whitespace() {
+            return None;
+        }
+    }
+    let p = after.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let end = p.rfind('>')?;
+    if end == 0 {
+        return None;
+    }
+    let expr = p[..end].trim_end_matches(|c: char| c.is_ascii_whitespace());
+    let b = expr.as_bytes();
+    if b.len() >= 2 && b[0] == b'"' && b[b.len() - 1] == b'"' {
+        Some(&expr[1..expr.len() - 1])
+    } else {
+        Some(expr)
+    }
+}
+
+fn validate_ap_expr_finding(
+    line_no: usize,
+    directive: String,
+    raw: &str,
+    expr_opt: Option<&str>,
+    is_if_tag: bool,
+) -> Option<Finding> {
+    let expr = match expr_opt {
+        Some(e) if !e.trim_matches(|c: char| c.is_ascii_whitespace()).is_empty() => e,
+        _ => {
+            return Some(Finding {
+                line: line_no,
+                status: FindingStatus::Unsupported,
+                rule_id: "LHT-EXPR-001",
+                directive: directive.clone(),
+                raw: raw.to_string(),
+                message: format!("Missing or empty ap_expr condition in {}", directive),
+                suggestion: if is_if_tag {
+                    "Provide a valid expression, e.g. <If \"%{REQUEST_URI} == '/admin'\">."
+                        .to_string()
+                } else {
+                    "Provide a valid ap_expr condition, e.g. \"%{REQUEST_URI} =~ m#^/login#\"."
+                        .to_string()
+                },
+            });
+        }
+    };
+
+    match litehttpd_core::validate_expr(expr.as_bytes()) {
+        Ok(()) => None,
+        Err(code) => {
+            let reason = if code == litehttpd_core::LHT_RS_ERR_BUF {
+                "exceeds LiteHTTPD ap_expr parser limits (max 256 AST nodes / 8192 B string pool)"
+            } else {
+                "failed LiteHTTPD ap_expr syntax validation"
+            };
+            let suggestion = if is_if_tag && expr.contains('"') {
+                "In <If>/<ElseIf>, wrap the entire expression in outer double quotes and use single quotes inside (e.g. <If \"%{REQUEST_URI} == '/admin'\">), or omit outer quotes."
+                    .to_string()
+            } else {
+                "Check Apache ap_expr syntax (supported operators: ==, !=, <, >, <=, >=, =~, !~, -eq/-ne/-lt/-le/-gt/-ge, &&, ||, !, -f/-d/-s/-l/-e, -ipmatch/-R, tolower/toupper)."
+                    .to_string()
+            };
+            Some(Finding {
+                line: line_no,
+                status: FindingStatus::Unsupported,
+                rule_id: "LHT-EXPR-001",
+                directive,
+                raw: raw.to_string(),
+                message: format!("Invalid ap_expr condition ({})", reason),
+                suggestion,
+            })
+        }
+    }
+}
+
 fn is_supported_container(tag_lower: &str) -> bool {
     matches!(
         tag_lower,
@@ -207,7 +359,6 @@ fn is_supported_simple_directive(name_lower: &str) -> bool {
             | "botchallengeexempt"
             | "botchallengetrustedproxy"
             | "botchallengepage"
-            | "botchallengeif"
             | "botchallengemode"
             | "botchallengeconnlimit"
             | "botchallengemaxtries"
@@ -225,7 +376,6 @@ fn is_supported_simple_directive(name_lower: &str) -> bool {
             | "altchamaxnumber"
             | "altchattl"
             | "altchainvisible"
-            | "altchaif"
     )
 }
 
@@ -276,7 +426,21 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
             let tag_name = tag_body.split_whitespace().next().unwrap_or("").to_string();
             let tag_lower = tag_name.to_ascii_lowercase();
 
-            if is_supported_container(&tag_lower) {
+            if !is_close && (tag_lower == "if" || tag_lower == "elseif") {
+                let expr_opt = extract_if_tag_expr(trimmed, &tag_lower);
+                if let Some(finding) = validate_ap_expr_finding(
+                    l.line_no,
+                    format!("<{}>", tag_name),
+                    trimmed,
+                    expr_opt,
+                    true,
+                ) {
+                    report.unsupported += 1;
+                    report.findings.push(finding);
+                } else {
+                    report.supported += 1;
+                }
+            } else if is_supported_container(&tag_lower) {
                 report.supported += 1;
             } else if matches!(
                 tag_lower.as_str(),
@@ -287,6 +451,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                     report.findings.push(Finding {
                         line: l.line_no,
                         status: FindingStatus::Unsupported,
+                        rule_id: "LHT-CONT-001",
                         directive: format!("<{}>", tag_name),
                         raw: trimmed.to_string(),
                         message: format!(
@@ -304,6 +469,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                     report.findings.push(Finding {
                         line: l.line_no,
                         status: FindingStatus::Unsupported,
+                        rule_id: "LHT-CONT-002",
                         directive: format!("<{}>", tag_name),
                         raw: trimmed.to_string(),
                         message: format!("Container <{}> is not supported by LiteHTTPD", tag_name),
@@ -318,6 +484,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                     report.findings.push(Finding {
                         line: l.line_no,
                         status: FindingStatus::Unsupported,
+                        rule_id: "LHT-CONT-002",
                         directive: format!("<{}>", tag_name),
                         raw: trimmed.to_string(),
                         message: format!("Unknown or unsupported container <{}>", tag_name),
@@ -337,8 +504,23 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
         let name = &tokens[0];
         let name_lower = name.to_ascii_lowercase();
 
-        // Special-case directives with semantic/partial checks
+        // Special-case directives with semantic/partial/ap_expr checks
         match name_lower.as_str() {
+            "botchallengeif" | "altchaif" => {
+                let raw_args = trimmed
+                    .find(|c: char| c.is_ascii_whitespace())
+                    .map(|idx| &trimmed[idx..])
+                    .unwrap_or("");
+                let expr_opt = extract_rest_of_line_expr(raw_args);
+                if let Some(finding) =
+                    validate_ap_expr_finding(l.line_no, name.clone(), trimmed, expr_opt, false)
+                {
+                    report.unsupported += 1;
+                    report.findings.push(finding);
+                } else {
+                    report.supported += 1;
+                }
+            }
             "secruleengine" => {
                 let mode = tokens.get(1).map(String::as_str).unwrap_or("");
                 if mode.eq_ignore_ascii_case("Off") {
@@ -346,6 +528,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                     report.findings.push(Finding {
                         line: l.line_no,
                         status: FindingStatus::Partial,
+                        rule_id: "LHT-MODSEC-001",
                         directive: "SecRuleEngine Off".to_string(),
                         raw: trimmed.to_string(),
                         message:
@@ -360,6 +543,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                     report.findings.push(Finding {
                         line: l.line_no,
                         status: FindingStatus::Partial,
+                        rule_id: "LHT-MODSEC-001",
                         directive: "SecRuleEngine DetectionOnly".to_string(),
                         raw: trimmed.to_string(),
                         message:
@@ -376,6 +560,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                     report.findings.push(Finding {
                         line: l.line_no,
                         status: FindingStatus::Unsupported,
+                        rule_id: "LHT-MODSEC-001",
                         directive: name.clone(),
                         raw: trimmed.to_string(),
                         message: format!("Invalid SecRuleEngine value '{}'", mode),
@@ -392,6 +577,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                     report.findings.push(Finding {
                         line: l.line_no,
                         status: FindingStatus::Unsupported,
+                        rule_id: "LHT-AUTH-001",
                         directive: format!("AuthType {}", kind),
                         raw: trimmed.to_string(),
                         message: format!(
@@ -421,6 +607,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                         report.findings.push(Finding {
                             line: l.line_no,
                             status: FindingStatus::Unsupported,
+                            rule_id: "LHT-AUTH-001",
                             directive: "Require group".to_string(),
                             raw: trimmed.to_string(),
                             message:
@@ -436,6 +623,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                         report.findings.push(Finding {
                             line: l.line_no,
                             status: FindingStatus::Unsupported,
+                            rule_id: "LHT-AUTH-001",
                             directive: format!(
                                 "Require {}",
                                 tokens.get(1).map(String::as_str).unwrap_or("")
@@ -460,6 +648,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                         report.findings.push(Finding {
                             line: l.line_no,
                             status: FindingStatus::Partial,
+                            rule_id: "LHT-REWRITE-001",
                             directive: "RewriteRule [E=verifycaptcha: ...]".to_string(),
                             raw: trimmed.to_string(),
                             message:
@@ -474,6 +663,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                         report.findings.push(Finding {
                             line: l.line_no,
                             status: FindingStatus::Unsupported,
+                            rule_id: "LHT-REWRITE-001",
                             directive: "RewriteRule [P]".to_string(),
                             raw: trimmed.to_string(),
                             message:
@@ -488,6 +678,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                         report.findings.push(Finding {
                             line: l.line_no,
                             status: FindingStatus::Unsupported,
+                            rule_id: "LHT-REWRITE-001",
                             directive: "RewriteRule [E=Cache-Control:...]".to_string(),
                             raw: trimmed.to_string(),
                             message:
@@ -512,6 +703,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                 report.findings.push(Finding {
                     line: l.line_no,
                     status: FindingStatus::Partial,
+                    rule_id: "LHT-REWRITE-002",
                     directive: "RewriteMap".to_string(),
                     raw: trimmed.to_string(),
                     message:
@@ -538,6 +730,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                     report.findings.push(Finding {
                         line: l.line_no,
                         status: FindingStatus::Partial,
+                        rule_id: "LHT-HDR-001",
                         directive: "Header early".to_string(),
                         raw: trimmed.to_string(),
                         message: "'early' condition on Header is not supported by LiteHTTPD."
@@ -559,6 +752,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                 report.findings.push(Finding {
                     line: l.line_no,
                     status: FindingStatus::Partial,
+                    rule_id: "LHT-COMP-001",
                     directive: name.clone(),
                     raw: trimmed.to_string(),
                     message:
@@ -574,10 +768,11 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                 report.findings.push(Finding {
                     line: l.line_no,
                     status: FindingStatus::Unsupported,
+                    rule_id: "LHT-BC-001",
                     directive: name.clone(),
                     raw: trimmed.to_string(),
                     message:
-                        "Black-box BotChallengeSensitivity (0-100) is intentionally not supported in LiteHTTPD v2.6.0."
+                        "Black-box BotChallengeSensitivity (0-100) is intentionally not supported in LiteHTTPD."
                             .to_string(),
                     suggestion:
                         "Use 'BotChallengeMode on-demand' with explicit orthogonal triggers: RateLimit action=challenge, BotChallengeFailLimit, BotChallengeConnLimit, BruteForceAction challenge, or RewriteRule [E=verifycaptcha]."
@@ -594,6 +789,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                 report.findings.push(Finding {
                     line: l.line_no,
                     status: FindingStatus::Unsupported,
+                    rule_id: "LHT-MODSEC-002",
                     directive: name.clone(),
                     raw: trimmed.to_string(),
                     message:
@@ -609,6 +805,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                 report.findings.push(Finding {
                     line: l.line_no,
                     status: FindingStatus::Unsupported,
+                    rule_id: "LHT-CACHE-001",
                     directive: name.clone(),
                     raw: trimmed.to_string(),
                     message: format!("LSWS-specific cache directive '{}' is not supported", name),
@@ -622,6 +819,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                 report.findings.push(Finding {
                     line: l.line_no,
                     status: FindingStatus::Unsupported,
+                    rule_id: "LHT-PROXY-001",
                     directive: name.clone(),
                     raw: trimmed.to_string(),
                     message: format!(
@@ -638,6 +836,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                 report.findings.push(Finding {
                     line: l.line_no,
                     status: FindingStatus::Unsupported,
+                    rule_id: "LHT-AUTH-001",
                     directive: name.clone(),
                     raw: trimmed.to_string(),
                     message: format!("Directive '{}' is not supported by LiteHTTPD", name),
@@ -651,6 +850,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                 report.findings.push(Finding {
                     line: l.line_no,
                     status: FindingStatus::Unsupported,
+                    rule_id: "LHT-SCOPE-001",
                     directive: name.clone(),
                     raw: trimmed.to_string(),
                     message: format!(
@@ -670,6 +870,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                 report.findings.push(Finding {
                     line: l.line_no,
                     status: FindingStatus::Unsupported,
+                    rule_id: "LHT-DIR-001",
                     directive: name.clone(),
                     raw: trimmed.to_string(),
                     message: format!("Directive '{}' is not supported by LiteHTTPD", name),
@@ -687,6 +888,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
             report.findings.push(Finding {
                 line: line_no,
                 status: FindingStatus::Partial,
+                rule_id: "LHT-REWRITE-001",
                 directive: "RewriteRule [E=verifycaptcha]".to_string(),
                 raw,
                 message:
@@ -810,9 +1012,10 @@ fn format_json(reports: &[FileReport], strict: bool) -> String {
                 out.push(',');
             }
             out.push_str(&format!(
-                "{{\"line\":{},\"status\":\"{}\",\"directive\":\"{}\",\"raw\":\"{}\",\"message\":\"{}\",\"suggestion\":\"{}\"}}",
+                "{{\"line\":{},\"status\":\"{}\",\"rule_id\":\"{}\",\"directive\":\"{}\",\"raw\":\"{}\",\"message\":\"{}\",\"suggestion\":\"{}\"}}",
                 f.line,
                 f.status.as_str(),
+                f.rule_id,
                 json_escape(&f.directive),
                 json_escape(&f.raw),
                 json_escape(&f.message),
@@ -822,6 +1025,61 @@ fn format_json(reports: &[FileReport], strict: bool) -> String {
         out.push_str("]}");
     }
     out.push_str("]}");
+    out
+}
+
+/// Format audit reports as OASIS SARIF 2.1.0 JSON for GitHub Code Scanning and
+/// CI static-analysis ingestion (zero external dependencies).
+fn format_sarif(reports: &[FileReport]) -> String {
+    let mut rules: BTreeMap<&'static str, &'static str> = BTreeMap::new();
+    for r in reports {
+        for f in &r.findings {
+            let entry = rules.entry(f.rule_id).or_insert(f.status.sarif_level());
+            if f.status == FindingStatus::Unsupported {
+                *entry = "error";
+            }
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{{\"tool\":{{\"driver\":{{\"name\":\"litehttpd-audit\",\"version\":\"{}\",\"informationUri\":\"https://github.com/web-casa/litehttpd\",\"rules\":[",
+        json_escape(VERSION)
+    ));
+    for (idx, (rule_id, default_level)) in rules.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"id\":\"{}\",\"shortDescription\":{{\"text\":\"{}\"}},\"defaultConfiguration\":{{\"level\":\"{}\"}}}}",
+            json_escape(rule_id),
+            json_escape(rule_short_description(rule_id)),
+            default_level
+        ));
+    }
+    out.push_str("]}},\"results\":[");
+
+    let mut first_result = true;
+    for r in reports {
+        let uri = r.path.replace('\\', "/");
+        for f in &r.findings {
+            if !first_result {
+                out.push(',');
+            }
+            first_result = false;
+            let start_line = if f.line == 0 { 1 } else { f.line };
+            let full_msg = format!("{} — {} Hint: {}", f.directive, f.message, f.suggestion);
+            out.push_str(&format!(
+                "{{\"ruleId\":\"{}\",\"level\":\"{}\",\"message\":{{\"text\":\"{}\"}},\"locations\":[{{\"physicalLocation\":{{\"artifactLocation\":{{\"uri\":\"{}\"}},\"region\":{{\"startLine\":{}}}}}}}]}}",
+                json_escape(f.rule_id),
+                f.status.sarif_level(),
+                json_escape(&full_msg),
+                json_escape(&uri),
+                start_line
+            ));
+        }
+    }
+    out.push_str("]}]}");
     out
 }
 
@@ -846,8 +1104,8 @@ fn format_text(reports: &[FileReport]) -> String {
                 FindingStatus::Unsupported => "UNSUPPORTED",
             };
             out.push_str(&format!(
-                "  L{}: [{}] {} — {}\n      hint: {}\n",
-                f.line, tag, f.directive, f.message, f.suggestion
+                "  L{}: [{}] {} ({}) — {}\n      hint: {}\n",
+                f.line, tag, f.directive, f.rule_id, f.message, f.suggestion
             ));
         }
     }
@@ -871,41 +1129,95 @@ fn format_text(reports: &[FileReport]) -> String {
 
 fn print_usage() {
     eprintln!(
-        "litehttpd-audit {}\n\nUsage:\n  litehttpd-audit [--json] [--strict] <file-or-dir>...\n\nOptions:\n  --json       Emit machine-readable JSON output\n  --strict     Exit with status 2 if any unsupported directive is found\n  -V, --version  Print version\n  -h, --help   Show this help message",
+        "litehttpd-audit {}\n\nUsage:\n  litehttpd-audit [--format text|json|sarif] [--json] [--strict] <file-or-dir>...\n\nOptions:\n  --format <FMT>  Output format: text (default), json, or sarif (SARIF 2.1.0)\n  --json          Shorthand for --format json\n  --strict        Exit with status 2 if any unsupported directive or invalid ap_expr is found\n  -V, --version   Print version\n  -h, --help      Show this help message",
         VERSION
     );
 }
 
-fn main() {
-    let mut json_mode = false;
-    let mut strict_mode = false;
-    let mut inputs: Vec<String> = Vec::new();
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    Run {
+        format: OutputFormat,
+        strict: bool,
+        inputs: Vec<String>,
+    },
+    Version,
+    Help,
+}
 
-    for arg in env::args().skip(1) {
-        match arg.as_str() {
-            "--json" => json_mode = true,
-            "--strict" => strict_mode = true,
-            "-V" | "--version" => {
-                println!("litehttpd-audit {}", VERSION);
-                return;
+fn parse_format_value(raw: &str) -> Result<OutputFormat, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "text" => Ok(OutputFormat::Text),
+        "json" => Ok(OutputFormat::Json),
+        "sarif" => Ok(OutputFormat::Sarif),
+        other => Err(format!(
+            "unsupported --format '{}' (expected: text, json, sarif)",
+            other
+        )),
+    }
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
+    let mut format = OutputFormat::Text;
+    let mut strict = false;
+    let mut inputs: Vec<String> = Vec::new();
+    let mut i = 0usize;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => format = OutputFormat::Json,
+            "--format" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--format requires a value (text, json, sarif)".to_string());
+                }
+                format = parse_format_value(&args[i])?;
             }
-            "-h" | "--help" => {
-                print_usage();
-                return;
+            s if s.starts_with("--format=") => {
+                format = parse_format_value(&s["--format=".len()..])?;
             }
-            s if s.starts_with('-') => {
-                eprintln!("error: unknown option '{}'", s);
-                print_usage();
-                process::exit(1);
-            }
-            _ => inputs.push(arg),
+            "--strict" => strict = true,
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "-h" | "--help" => return Ok(CliAction::Help),
+            s if s.starts_with('-') => return Err(format!("unknown option '{}'", s)),
+            _ => inputs.push(args[i].clone()),
         }
+        i += 1;
     }
 
     if inputs.is_empty() {
-        print_usage();
-        process::exit(1);
+        return Err("at least one file or directory argument is required".to_string());
     }
+
+    Ok(CliAction::Run {
+        format,
+        strict,
+        inputs,
+    })
+}
+
+fn main() {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let (format, strict_mode, inputs) = match parse_cli_args(&raw_args) {
+        Ok(CliAction::Version) => {
+            println!("litehttpd-audit {}", VERSION);
+            return;
+        }
+        Ok(CliAction::Help) => {
+            print_usage();
+            return;
+        }
+        Ok(CliAction::Run {
+            format,
+            strict,
+            inputs,
+        }) => (format, strict, inputs),
+        Err(msg) => {
+            eprintln!("error: {}", msg);
+            print_usage();
+            process::exit(1);
+        }
+    };
 
     let files = match collect_targets(&inputs) {
         Ok(f) => f,
@@ -949,10 +1261,10 @@ fn main() {
         reports.push(audit_content(&file.display().to_string(), &content));
     }
 
-    if json_mode {
-        println!("{}", format_json(&reports, strict_mode));
-    } else {
-        print!("{}", format_text(&reports));
+    match format {
+        OutputFormat::Text => print!("{}", format_text(&reports)),
+        OutputFormat::Json => println!("{}", format_json(&reports, strict_mode)),
+        OutputFormat::Sarif => println!("{}", format_sarif(&reports)),
     }
 
     let total_unsupported: usize = reports.iter().map(|r| r.unsupported).sum();
@@ -1027,6 +1339,16 @@ RewriteRule ^api/(.*)$ http://127.0.0.1:8080/$1 [P,L]
         assert!(json.contains("BotChallengeMode on-demand"));
         assert!(json.contains("CacheEnable"));
 
+        let sarif = format_sarif(std::slice::from_ref(&rep));
+        assert!(sarif.contains("\"version\":\"2.1.0\""));
+        assert!(sarif.contains("sarif-2.1.0.json"));
+        assert!(sarif.contains("\"name\":\"litehttpd-audit\""));
+        assert!(sarif.contains("\"ruleId\":\"LHT-MODSEC-001\""));
+        assert!(sarif.contains("\"ruleId\":\"LHT-CONT-001\""));
+        assert!(sarif.contains("\"level\":\"warning\""));
+        assert!(sarif.contains("\"level\":\"error\""));
+        assert!(sarif.contains("\"uri\":\"mixed/.htaccess\""));
+
         let text = format_text(&[rep]);
         assert!(text.contains("[WARN]"));
         assert!(text.contains("[UNSUPPORTED]"));
@@ -1039,6 +1361,359 @@ RewriteRule ^api/(.*)$ http://127.0.0.1:8080/$1 [P,L]
         assert_eq!(rep.unsupported, 0);
         assert_eq!(rep.partial, 1);
         assert!(rep.findings[0].message.contains("BotChallenge On"));
+    }
+
+    #[test]
+    fn validates_ap_expr_with_c_parser_parity_for_if_elseif_and_challenge_if() {
+        // Valid expressions matching C htaccess_parser.c extraction rules:
+        let valid_ht = r#"
+<If "%{REQUEST_URI} == '/admin'">
+  Header set X-Admin 1
+</If>
+<ElseIf %{REQUEST_METHOD} == "POST" && !(-f %{REQUEST_FILENAME})>
+  Header set X-Post 1
+</ElseIf>
+<Else>
+  Header set X-Other 1
+</Else>
+BotChallengeIf "%{REQUEST_URI}" == "/admin"
+BotChallengeIf "%{REQUEST_URI} =~ /wp-login/"
+AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
+"#;
+        let ok_rep = audit_content("expr-ok/.htaccess", valid_ht);
+        assert_eq!(ok_rep.unsupported, 0, "findings: {:?}", ok_rep.findings);
+        assert_eq!(ok_rep.partial, 0, "findings: {:?}", ok_rep.findings);
+
+        // Invalid expressions that C htaccess_parser.c + litehttpd-core reject:
+        let invalid_cases = [
+            // In <If>, C is_if_open strips first/last '"' unconditionally -> broken syntax
+            "<If \"%{REQUEST_URI}\" == \"/admin\">\n</If>\n",
+            "<If \"\">\n</If>\n",
+            "<If >\n</If>\n",
+            "<ElseIf \"%{REQUEST_URI} ==\">\n</ElseIf>\n",
+            "BotChallengeIf\n",
+            "BotChallengeIf \"%{REQUEST_URI}\" ==\n",
+            "AltchaIf ((((%{HTTPS} == 'on')\n",
+            // Depth overflow (> 32 nested parentheses)
+            &format!(
+                "BotChallengeIf {}{}{}\n",
+                "(".repeat(35),
+                "%{HTTPS} == 'on'",
+                ")".repeat(35)
+            ),
+        ];
+        for case in &invalid_cases {
+            let rep = audit_content("expr-bad/.htaccess", case);
+            assert!(
+                rep.unsupported >= 1,
+                "expected invalid ap_expr rejection for {:?}, got {:?}",
+                case,
+                rep
+            );
+            assert!(
+                rep.findings.iter().any(|f| f.rule_id == "LHT-EXPR-001"),
+                "expected LHT-EXPR-001 finding for {:?}, got {:?}",
+                case,
+                rep.findings
+            );
+        }
+
+        // Verify <If> quote-stripping hint specifically guides users to single quotes inside.
+        let quote_err = audit_content("q/.htaccess", "<If \"%{REQUEST_URI}\" == \"/admin\">\n");
+        assert!(quote_err.findings[0].suggestion.contains("single quotes"));
+    }
+
+    #[test]
+    fn cli_format_flag_parsing_supports_text_json_sarif_and_legacy_json() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_string()).collect() };
+        assert_eq!(
+            parse_cli_args(&s(&["--format", "sarif", "--strict", ".htaccess"])).unwrap(),
+            CliAction::Run {
+                format: OutputFormat::Sarif,
+                strict: true,
+                inputs: s(&[".htaccess"]),
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["--format=json", "a"])).unwrap(),
+            CliAction::Run {
+                format: OutputFormat::Json,
+                strict: false,
+                inputs: s(&["a"]),
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&s(&["--json", "a"])).unwrap(),
+            CliAction::Run {
+                format: OutputFormat::Json,
+                strict: false,
+                inputs: s(&["a"]),
+            }
+        );
+        assert!(parse_cli_args(&s(&["--format", "xml", "a"])).is_err());
+        assert!(parse_cli_args(&s(&["--format"])).is_err());
+        assert!(parse_cli_args(&s(&[])).is_err());
+    }
+
+    #[test]
+    fn all_116_c_enum_directives_are_explicitly_classified() {
+        // Parse every DIR_* enumerator directly from include/htaccess_directive.h
+        // so adding any new directive to C without classifying it in litehttpd-audit
+        // immediately fails this test.
+        let hdr_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../include/htaccess_directive.h");
+        let hdr = fs::read_to_string(&hdr_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {}", hdr_path.display(), e));
+
+        let mut in_enum = false;
+        let mut enum_names: Vec<String> = Vec::new();
+        for line in hdr.lines() {
+            let t = line.trim();
+            if t.starts_with("typedef enum") {
+                in_enum = true;
+                continue;
+            }
+            if in_enum {
+                if t.contains("} directive_type_t;") {
+                    break;
+                }
+                if t.starts_with("DIR_") {
+                    let ident = t
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .next()
+                        .unwrap_or("");
+                    if !ident.is_empty() {
+                        enum_names.push(ident.to_string());
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            enum_names.len(),
+            116,
+            "expected 116 DIR_* items in htaccess_directive.h; update classification table if new directives were added"
+        );
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Expected {
+            Supported,
+            Partial,
+            Unsupported,
+        }
+
+        let classify_sample = |dir_enum: &str| -> (&'static str, Expected) {
+            match dir_enum {
+                "DIR_HEADER_SET" => ("Header set X-A 1", Expected::Supported),
+                "DIR_HEADER_UNSET" => ("Header unset X-A", Expected::Supported),
+                "DIR_HEADER_APPEND" => ("Header append X-A 1", Expected::Supported),
+                "DIR_HEADER_MERGE" => ("Header merge X-A 1", Expected::Supported),
+                "DIR_HEADER_ADD" => ("Header add X-A 1", Expected::Supported),
+                "DIR_REQUEST_HEADER_SET" => ("RequestHeader set X-R 1", Expected::Supported),
+                "DIR_REQUEST_HEADER_UNSET" => ("RequestHeader unset X-R", Expected::Supported),
+                "DIR_PHP_VALUE" => ("php_value memory_limit 256M", Expected::Supported),
+                "DIR_PHP_FLAG" => ("php_flag display_errors Off", Expected::Supported),
+                "DIR_PHP_ADMIN_VALUE" => {
+                    ("php_admin_value open_basedir /var/www", Expected::Supported)
+                }
+                "DIR_PHP_ADMIN_FLAG" => ("php_admin_flag engine On", Expected::Supported),
+                "DIR_ORDER" => ("Order allow,deny", Expected::Supported),
+                "DIR_ALLOW_FROM" => ("Allow from all", Expected::Supported),
+                "DIR_DENY_FROM" => ("Deny from 203.0.113.1", Expected::Supported),
+                "DIR_REDIRECT" => ("Redirect 301 /old /new", Expected::Supported),
+                "DIR_REDIRECT_MATCH" => {
+                    ("RedirectMatch 301 ^/old/(.*)$ /new/$1", Expected::Supported)
+                }
+                "DIR_ERROR_DOCUMENT" => ("ErrorDocument 404 /404.html", Expected::Supported),
+                "DIR_FILES_MATCH" => ("<FilesMatch \"\\.php$\">", Expected::Supported),
+                "DIR_EXPIRES_ACTIVE" => ("ExpiresActive On", Expected::Supported),
+                "DIR_EXPIRES_BY_TYPE" => (
+                    "ExpiresByType text/css \"access plus 1 week\"",
+                    Expected::Supported,
+                ),
+                "DIR_SETENV" => ("SetEnv APP_ENV prod", Expected::Supported),
+                "DIR_SETENVIF" => ("SetEnvIf Request_URI ^/api API=1", Expected::Supported),
+                "DIR_BROWSER_MATCH" => ("BrowserMatch MSIE old_ie=1", Expected::Supported),
+                "DIR_BRUTE_FORCE_PROTECTION" => ("BruteForceProtection On", Expected::Supported),
+                "DIR_BRUTE_FORCE_ALLOWED_ATTEMPTS" => {
+                    ("BruteForceAllowedAttempts 5", Expected::Supported)
+                }
+                "DIR_BRUTE_FORCE_WINDOW" => ("BruteForceWindow 300", Expected::Supported),
+                "DIR_BRUTE_FORCE_ACTION" => ("BruteForceAction block", Expected::Supported),
+                "DIR_BRUTE_FORCE_THROTTLE_DURATION" => {
+                    ("BruteForceThrottleDuration 30", Expected::Supported)
+                }
+                "DIR_IFMODULE" => ("<IfModule mod_rewrite.c>", Expected::Supported),
+                "DIR_OPTIONS" => ("Options -Indexes", Expected::Supported),
+                "DIR_FILES" => ("<Files wp-config.php>", Expected::Supported),
+                "DIR_HEADER_ALWAYS_SET" => ("Header always set X-F DENY", Expected::Supported),
+                "DIR_HEADER_ALWAYS_UNSET" => ("Header always unset Server", Expected::Supported),
+                "DIR_HEADER_ALWAYS_APPEND" => {
+                    ("Header always append Vary Origin", Expected::Supported)
+                }
+                "DIR_HEADER_ALWAYS_MERGE" => (
+                    "Header always merge Vary Accept-Encoding",
+                    Expected::Supported,
+                ),
+                "DIR_HEADER_ALWAYS_ADD" => ("Header always add X-A 1", Expected::Supported),
+                "DIR_EXPIRES_DEFAULT" => {
+                    ("ExpiresDefault \"access plus 1 day\"", Expected::Supported)
+                }
+                "DIR_REQUIRE_ALL_GRANTED" => ("Require all granted", Expected::Supported),
+                "DIR_REQUIRE_ALL_DENIED" => ("Require all denied", Expected::Supported),
+                "DIR_REQUIRE_IP" => ("Require ip 203.0.113.0/24", Expected::Supported),
+                "DIR_REQUIRE_NOT_IP" => ("Require not ip 198.51.100.1", Expected::Supported),
+                "DIR_REQUIRE_ANY_OPEN" => ("<RequireAny>", Expected::Supported),
+                "DIR_REQUIRE_ALL_OPEN" => ("<RequireAll>", Expected::Supported),
+                "DIR_LIMIT" => ("<Limit POST PUT>", Expected::Supported),
+                "DIR_LIMIT_EXCEPT" => ("<LimitExcept GET HEAD>", Expected::Supported),
+                "DIR_AUTH_TYPE" => ("AuthType Basic", Expected::Supported),
+                "DIR_AUTH_NAME" => ("AuthName \"Admin\"", Expected::Supported),
+                "DIR_AUTH_USER_FILE" => ("AuthUserFile /var/www/.htpasswd", Expected::Supported),
+                "DIR_REQUIRE_VALID_USER" => ("Require valid-user", Expected::Supported),
+                "DIR_ADD_HANDLER" => (
+                    "AddHandler application/x-httpd-php .php",
+                    Expected::Supported,
+                ),
+                "DIR_SET_HANDLER" => ("SetHandler default-handler", Expected::Supported),
+                "DIR_ADD_TYPE" => ("AddType image/webp .webp", Expected::Supported),
+                "DIR_DIRECTORY_INDEX" => {
+                    ("DirectoryIndex index.php index.html", Expected::Supported)
+                }
+                "DIR_FORCE_TYPE" => ("ForceType text/plain", Expected::Supported),
+                "DIR_ADD_ENCODING" => ("AddEncoding gzip .gz", Expected::Supported),
+                "DIR_ADD_CHARSET" => ("AddCharset UTF-8 .html", Expected::Supported),
+                "DIR_BRUTE_FORCE_X_FORWARDED_FOR" => {
+                    ("BruteForceXForwardedFor On", Expected::Supported)
+                }
+                "DIR_BRUTE_FORCE_WHITELIST" => {
+                    ("BruteForceWhitelist 127.0.0.1", Expected::Supported)
+                }
+                "DIR_BRUTE_FORCE_PROTECT_PATH" => {
+                    ("BruteForceProtectPath /wp-login.php", Expected::Supported)
+                }
+                "DIR_SETENVIF_NOCASE" => (
+                    "SetEnvIfNoCase Host example\\.com OK=1",
+                    Expected::Supported,
+                ),
+                "DIR_HEADER_EDIT" => (
+                    "Header edit Set-Cookie ^(.*)$ $1;Secure",
+                    Expected::Supported,
+                ),
+                "DIR_HEADER_EDIT_STAR" => ("Header edit* X-A foo bar", Expected::Supported),
+                "DIR_HEADER_ALWAYS_EDIT" => (
+                    "Header always edit Set-Cookie ^(.*)$ $1;HttpOnly",
+                    Expected::Supported,
+                ),
+                "DIR_HEADER_ALWAYS_EDIT_STAR" => {
+                    ("Header always edit* X-A foo bar", Expected::Supported)
+                }
+                "DIR_REWRITE_ENGINE" => ("RewriteEngine On", Expected::Supported),
+                "DIR_REWRITE_BASE" => ("RewriteBase /", Expected::Supported),
+                "DIR_REWRITE_COND" => ("RewriteCond %{REQUEST_FILENAME} !-f", Expected::Supported),
+                "DIR_REWRITE_RULE" => ("RewriteRule ^index\\.php$ - [L]", Expected::Supported),
+                "DIR_ADD_DEFAULT_CHARSET" => ("AddDefaultCharset UTF-8", Expected::Supported),
+                "DIR_DEFAULT_TYPE" => ("DefaultType text/plain", Expected::Supported),
+                "DIR_SATISFY" => ("Satisfy Any", Expected::Supported),
+                "DIR_REWRITE_OPTIONS" => ("RewriteOptions inherit", Expected::Supported),
+                "DIR_REWRITE_MAP" => ("RewriteMap lc int:tolower", Expected::Partial),
+                "DIR_IF" => ("<If \"%{REQUEST_URI} == '/a'\">", Expected::Supported),
+                "DIR_ELSEIF" => ("<ElseIf \"%{REQUEST_URI} == '/b'\">", Expected::Supported),
+                "DIR_ELSE" => ("<Else>", Expected::Supported),
+                "DIR_REQUIRE_ENV" => ("Require env TRUSTED", Expected::Supported),
+                "DIR_REMOVE_TYPE" => ("RemoveType .php", Expected::Supported),
+                "DIR_REMOVE_HANDLER" => ("RemoveHandler .php", Expected::Supported),
+                "DIR_ACTION" => ("Action text/html /cgi-bin/render.cgi", Expected::Supported),
+                "DIR_REQUIRE_USER" => ("Require user alice bob", Expected::Supported),
+                "DIR_REQUIRE_GROUP" => ("Require group admins", Expected::Unsupported),
+                "DIR_BRUTE_FORCE_TRUSTED_PROXY" => {
+                    ("BruteForceTrustedProxy 10.0.0.0/8", Expected::Supported)
+                }
+                "DIR_FALLBACK_RESOURCE" => ("FallbackResource /index.php", Expected::Supported),
+                "DIR_CACHE_ENABLE" => ("CacheEnable public /", Expected::Supported),
+                "DIR_CACHE_DISABLE" => ("CacheDisable /admin", Expected::Supported),
+                "DIR_CACHE_MAX_EXPIRE" => ("CacheMaxExpire 3600", Expected::Supported),
+                "DIR_CACHE_DEFAULT_EXPIRE" => ("CacheDefaultExpire 300", Expected::Supported),
+                "DIR_RATE_LIMIT" => ("RateLimit 60/60s", Expected::Supported),
+                "DIR_SEC_RULE_ENGINE" => ("SecRuleEngine On", Expected::Supported),
+                "DIR_ESI_ENABLE" => ("EsiEnable On", Expected::Supported),
+                "DIR_BOT_CHALLENGE" => ("BotChallenge On", Expected::Supported),
+                "DIR_BOT_CHALLENGE_TTL" => ("BotChallengeTTL 3600", Expected::Supported),
+                "DIR_BOT_CHALLENGE_DIFFICULTY" => {
+                    ("BotChallengeDifficulty 16", Expected::Supported)
+                }
+                "DIR_BOT_CHALLENGE_EXEMPT" => ("BotChallengeExempt ^/health$", Expected::Supported),
+                "DIR_BOT_CHALLENGE_TRUSTED_PROXY" => {
+                    ("BotChallengeTrustedProxy 10.0.0.0/8", Expected::Supported)
+                }
+                "DIR_BOT_CHALLENGE_PAGE" => (
+                    "BotChallengePage /var/www/challenge.html",
+                    Expected::Supported,
+                ),
+                "DIR_BOT_CHALLENGE_IF" => (
+                    "BotChallengeIf \"%{REQUEST_URI}\" == \"/login\"",
+                    Expected::Supported,
+                ),
+                "DIR_BOT_CHALLENGE_MODE" => ("BotChallengeMode on-demand", Expected::Supported),
+                "DIR_BOT_CHALLENGE_CONN_LIMIT" => ("BotChallengeConnLimit 50", Expected::Supported),
+                "DIR_BOT_CHALLENGE_MAX_TRIES" => ("BotChallengeMaxTries 5", Expected::Supported),
+                "DIR_BOT_CHALLENGE_BLOCK_TTL" => ("BotChallengeBlockTTL 600", Expected::Supported),
+                "DIR_BOT_CHALLENGE_FAIL_LIMIT" => ("BotChallengeFailLimit 10", Expected::Supported),
+                "DIR_BOT_CHALLENGE_FAIL_WINDOW" => {
+                    ("BotChallengeFailWindow 60", Expected::Supported)
+                }
+                "DIR_BOT_CHALLENGE_ROBOT_LIST" => {
+                    ("BotChallengeRobotList Googlebot", Expected::Supported)
+                }
+                "DIR_BOT_CHALLENGE_ROBOT_HITS" => ("BotChallengeRobotHits 20", Expected::Supported),
+                "DIR_BOT_CHALLENGE_VERIFY_CAPTCHA" => {
+                    ("BotChallengeVerifyCaptcha On", Expected::Supported)
+                }
+                "DIR_BOT_CHALLENGE_ACTION" => ("BotChallengeAction challenge", Expected::Supported),
+                "DIR_BOT_CHALLENGE_ESCALATE" => {
+                    ("BotChallengeEscalate firewall", Expected::Supported)
+                }
+                "DIR_BOT_CHALLENGE_PRESET" => ("BotChallengePreset wp-login", Expected::Supported),
+                "DIR_BOT_CHALLENGE_DEBUG_HEADER" => {
+                    ("BotChallengeDebugHeader On", Expected::Supported)
+                }
+                "DIR_BOT_CHALLENGE_PROVIDER" => {
+                    ("BotChallengeProvider altcha", Expected::Supported)
+                }
+                "DIR_ALTCHA_MAX_NUMBER" => ("AltchaMaxNumber 50000", Expected::Supported),
+                "DIR_ALTCHA_TTL" => ("AltchaTTL 300", Expected::Supported),
+                "DIR_ALTCHA_INVISIBLE" => ("AltchaInvisible On", Expected::Supported),
+                "DIR_ALTCHA_IF" => ("AltchaIf %{REQUEST_METHOD} == 'POST'", Expected::Supported),
+                other => panic!("Unclassified C directive enum '{}'", other),
+            }
+        };
+
+        for name in &enum_names {
+            let (sample, expected) = classify_sample(name);
+            let rep = audit_content("enum-check/.htaccess", sample);
+            match expected {
+                Expected::Supported => assert!(
+                    rep.supported == 1 && rep.partial == 0 && rep.unsupported == 0,
+                    "{} ({:?}) should be supported, got {:?}",
+                    name,
+                    sample,
+                    rep
+                ),
+                Expected::Partial => assert!(
+                    rep.partial == 1 && rep.unsupported == 0,
+                    "{} ({:?}) should be partial, got {:?}",
+                    name,
+                    sample,
+                    rep
+                ),
+                Expected::Unsupported => assert!(
+                    rep.unsupported == 1,
+                    "{} ({:?}) should be unsupported, got {:?}",
+                    name,
+                    sample,
+                    rep
+                ),
+            }
+        }
     }
 
     #[test]

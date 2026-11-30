@@ -305,17 +305,23 @@ static int exec_header_edit(lsi_session_t *session, const htaccess_directive_t *
             return LSI_ERROR;
     }
 
-    /* Copy cur_val into NUL-terminated buffer (cur_val may not be NUL-terminated at cur_len) */
-    char cur_buf[4096];
-    if (cur_len >= (int)sizeof(cur_buf))
+    /* Heap scratch keeps stack frame < 4 KB (AGENTS.md §4.3). */
+    struct {
+        char cur_buf[4096];
+        char result[4096];
+    } *ed = malloc(sizeof(*ed));
+    if (!ed)
         return LSI_ERROR;
-    memcpy(cur_buf, cur_val, (size_t)cur_len);
-    cur_buf[cur_len] = '\0';
+    if (cur_len >= (int)sizeof(ed->cur_buf)) {
+        free(ed);
+        return LSI_ERROR;
+    }
+    memcpy(ed->cur_buf, cur_val, (size_t)cur_len);
+    ed->cur_buf[cur_len] = '\0';
 
     int overflow = 0;
-    char result[4096];
     size_t result_len = 0;
-    const char *src = cur_buf;
+    const char *src = ed->cur_buf;
     int src_len = cur_len;
     htre_match_t matches[10]; /* $0..$9 */
 
@@ -333,30 +339,30 @@ static int exec_header_edit(lsi_session_t *session, const htaccess_directive_t *
 
         /* Copy text before match */
         size_t before_len = (size_t)matches[0].so;
-        if (result_len + before_len >= sizeof(result) - 1) {
+        if (result_len + before_len >= sizeof(ed->result) - 1) {
             overflow = 1;
             break;
         }
-        memcpy(result + result_len, src, before_len);
+        memcpy(ed->result + result_len, src, before_len);
         result_len += before_len;
 
         /* Copy replacement with $N backreference expansion */
         const char *rp = replacement ? replacement : "";
-        while (*rp && result_len < sizeof(result) - 1) {
+        while (*rp && result_len < sizeof(ed->result) - 1) {
             if (*rp == '$' && rp[1] >= '0' && rp[1] <= '9') {
                 int idx = rp[1] - '0';
                 rp += 2;
                 if (idx < 10 && matches[idx].so >= 0 && matches[idx].eo > matches[idx].so) {
                     size_t cap_len = (size_t)(matches[idx].eo - matches[idx].so);
-                    if (result_len + cap_len < sizeof(result) - 1) {
-                        memcpy(result + result_len, src + matches[idx].so, cap_len);
+                    if (result_len + cap_len < sizeof(ed->result) - 1) {
+                        memcpy(ed->result + result_len, src + matches[idx].so, cap_len);
                         result_len += cap_len;
                     } else {
                         overflow = 1;
                     }
                 }
             } else {
-                result[result_len++] = *rp++;
+                ed->result[result_len++] = *rp++;
             }
         }
         if (*rp)
@@ -369,8 +375,8 @@ static int exec_header_edit(lsi_session_t *session, const htaccess_directive_t *
         /* Prevent infinite loop on zero-length match */
         if (matches[0].so == matches[0].eo) {
             if (src_len > 0) {
-                if (result_len < sizeof(result) - 1)
-                    result[result_len++] = *src;
+                if (result_len < sizeof(ed->result) - 1)
+                    ed->result[result_len++] = *src;
                 src++;
                 src_len--;
             }
@@ -382,6 +388,7 @@ static int exec_header_edit(lsi_session_t *session, const htaccess_directive_t *
 
     if (hrc == HTRE_HIT_LIMIT || hrc == HTRE_ERROR) {
         /* Enable-class rule: log and leave header unedited. */
+        free(ed);
         lsi_log(session, LSI_LOG_WARN,
                 "[htaccess] Header edit: regex limit hit for %s, header left unedited",
                 dir->data.header_ext.edit_pattern);
@@ -389,21 +396,24 @@ static int exec_header_edit(lsi_session_t *session, const htaccess_directive_t *
     }
 
     /* Copy remaining text */
-    if (src_len > 0 && result_len + (size_t)src_len < sizeof(result) - 1) {
-        memcpy(result + result_len, src, (size_t)src_len);
+    if (src_len > 0 && result_len + (size_t)src_len < sizeof(ed->result) - 1) {
+        memcpy(ed->result + result_len, src, (size_t)src_len);
         result_len += (size_t)src_len;
     } else if (src_len > 0) {
         overflow = 1;
     }
-    result[result_len] = '\0';
+    ed->result[result_len] = '\0';
 
-    if (overflow)
+    if (overflow) {
+        free(ed);
         return LSI_ERROR;
+    }
 
     /* Set the modified header value */
-    int rc = lsi_session_set_resp_header(session, dir->name, name_len, result, (int)result_len);
+    int rc = lsi_session_set_resp_header(session, dir->name, name_len, ed->result, (int)result_len);
     if (rc == LSI_OK)
-        shadow_set(session, dir->name, name_len, result, (int)result_len);
+        shadow_set(session, dir->name, name_len, ed->result, (int)result_len);
+    free(ed);
     return rc;
 }
 

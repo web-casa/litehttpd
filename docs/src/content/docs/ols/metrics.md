@@ -86,7 +86,14 @@ Security constraints enforced by the HTTP exporter:
 | `litehttpd_ratelimit_{allowed,blocked,firewall_escalations}_total` | counter | RateLimit decisions and firewalld escalations |
 | `litehttpd_bruteforce_{failures,blocked,firewall_escalations}_total` | counter | BruteForce counts, blocks, and escalations |
 | `litehttpd_auth_{passed,denied}_total` | counter | Auth/ACL/Require pass and deny outcomes |
+| `litehttpd_auth_cache_{hits,misses}_total` | counter | Basic Auth 256-slot HMAC-keyed positive cache hits and misses (v2.8.0 Cacheline 6) |
 | `litehttpd_esi_responses_total` | counter | HTML responses processed by the Rust ESI engine |
-| `litehttpd_esi_includes_total{kind=...}` | counter | ESI includes (`static`, `dynamic`, `failed`) |
+| `litehttpd_esi_includes_total{kind=...}` | counter | ESI includes (`static`, `dynamic`, `failed`, `chunked`) |
+| `litehttpd_altcha_table_saturated_total` | counter | ALTCHA 4-way replay bucket saturation fail-closed rejections (v2.8.0 Cacheline 6) |
+| `litehttpd_firewalld_notify_errors_total` | counter | Worker-to-`firewalld` UDS notification errors (v2.8.0 Cacheline 6) |
 | `litehttpd_firewalld_available` / `_active_bans` / `_uptime_seconds` | gauge | `litehttpd-firewalld` health and active ban count |
 | `litehttpd_firewalld_bans_total{source=...}` | counter | Cumulative bans per source (`bot-challenge`, `brute-force`, `rate-limit`, `manual`) |
+
+## Rolling-Upgrade Compatibility (`feature_flags`)
+
+Since v2.8.0, SHM Header Cacheline 0 advertises `feature_flags` (`LHT_METRICS_FEAT_CL6 = 1 << 0`) while keeping `version = 1` and `4096 B` size. When a v2.8.0+ OLS master reuses an existing v2.7.0 inode (`feature_flags == 0`), it explicitly zeroes Cacheline 6 before `RELEASE`-setting `FEAT_CL6` and incrementing `generation`. Older pages without `FEAT_CL6` are read safely by `litehttpd-firewalld` with Cacheline 6 counters reported as `0`.

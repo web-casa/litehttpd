@@ -15,6 +15,7 @@
 #include "htaccess_regex.h"
 #include "htaccess_req_ctx.h"
 #include "htaccess_shm.h"
+#include "litehttpd_rs.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -373,42 +374,6 @@ const uint8_t *bc_secret(size_t *len)
 
 /* ── client-IP classing (/24 for v4, canonical /64 for v6) ───────── */
 
-static int bc_is_v4_mapped(const uint8_t v6[16])
-{
-    static const uint8_t prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
-    return memcmp(v6, prefix, 12) == 0;
-}
-
-static void ip_class(const char *ip, char *out, size_t out_size)
-{
-    if (!ip || !ip[0]) {
-        snprintf(out, out_size, "unknown");
-        return;
-    }
-
-    struct in_addr v4;
-    if (inet_pton(AF_INET, ip, &v4) == 1) {
-        const uint8_t *b = (const uint8_t *)&v4.s_addr;
-        snprintf(out, out_size, "%u.%u.%u", b[0], b[1], b[2]);
-        return;
-    }
-
-    struct in6_addr v6;
-    if (inet_pton(AF_INET6, ip, &v6) == 1) {
-        if (bc_is_v4_mapped(v6.s6_addr)) {
-            snprintf(out, out_size, "%u.%u.%u", v6.s6_addr[12], v6.s6_addr[13], v6.s6_addr[14]);
-            return;
-        }
-        /* Canonical /64 hex prefix so compressed/expanded IPv6 spellings match */
-        snprintf(out, out_size, "v6:%02x%02x:%02x%02x:%02x%02x:%02x%02x", v6.s6_addr[0],
-                 v6.s6_addr[1], v6.s6_addr[2], v6.s6_addr[3], v6.s6_addr[4], v6.s6_addr[5],
-                 v6.s6_addr[6], v6.s6_addr[7]);
-        return;
-    }
-
-    snprintf(out, out_size, "%s", ip);
-}
-
 /* Normalize Host header: lowercase, strip optional :port (preserving [v6]). */
 static void bc_normalize_host(const char *raw, int raw_len, char *out, size_t out_size)
 {
@@ -417,37 +382,8 @@ static void bc_normalize_host(const char *raw, int raw_len, char *out, size_t ou
     out[0] = '\0';
     if (!raw || raw_len <= 0)
         return;
-
-    int len = raw_len;
-    while (len > 0 && (raw[0] == ' ' || raw[0] == '\t')) {
-        raw++;
-        len--;
-    }
-    while (len > 0 && (raw[len - 1] == ' ' || raw[len - 1] == '\t'))
-        len--;
-    if (len <= 0)
-        return;
-
-    /* Strip :port */
-    int end = len;
-    if (raw[0] == '[') {
-        const char *rb = (const char *)memchr(raw, ']', (size_t)len);
-        if (rb)
-            end = (int)(rb - raw) + 1;
-    } else {
-        const char *colon = (const char *)memchr(raw, ':', (size_t)len);
-        if (colon)
-            end = (int)(colon - raw);
-    }
-
-    size_t o = 0;
-    for (int i = 0; i < end && o + 1 < out_size; i++) {
-        unsigned char c = (unsigned char)raw[i];
-        if (c < 0x20 || c == '|' || c == '\r' || c == '\n')
-            continue;
-        out[o++] = (char)tolower(c);
-    }
-    out[o] = '\0';
+    (void)lht_bc_normalize_host((const uint8_t *)raw, (size_t)raw_len, (uint8_t *)out, out_size,
+                                NULL);
 }
 
 /* ── dynamic context-bound PoW salt ──────────────────────────────── */
@@ -457,67 +393,34 @@ int bc_make_salt(const char *client_ip, const char *host, int difficulty, long b
 {
     if (!out || out_size < 18)
         return -1;
-    char cls[64];
-    ip_class(client_ip, cls, sizeof(cls));
-
     size_t slen = 0;
     const uint8_t *sec = bc_secret(&slen);
-    char msg[320];
-    int n =
-        snprintf(msg, sizeof(msg), "salt1|%s|%s|%d|%ld", cls, host ? host : "", difficulty, bucket);
-    if (n <= 0 || (size_t)n >= sizeof(msg))
-        return -1;
-
-    uint8_t mac[32];
-    bc_hmac_sha256(sec, slen, (const uint8_t *)msg, (size_t)n, mac);
-
-    out[0] = 's';
-    for (int i = 0; i < 8; i++)
-        sprintf(out + 1 + i * 2, "%02x", mac[i]);
-    out[17] = '\0';
-    return 17;
+    const char *ip_s = client_ip ? client_ip : "";
+    const char *host_s = host ? host : "";
+    size_t out_len = 0;
+    int rc = lht_bc_make_salt(sec, slen, (const uint8_t *)ip_s, strlen(ip_s),
+                              (const uint8_t *)host_s, strlen(host_s), (int32_t)difficulty,
+                              (int64_t)bucket, (uint8_t *)out, out_size, &out_len);
+    return (rc == LHT_RS_OK) ? (int)out_len : -1;
 }
 
 /* ── credential cookie ────────────────────────────────────────────── */
 
-static void mac_for_scoped(const char *ip_class_str, const char *host, int difficulty, long exp,
-                           uint8_t out[32])
-{
-    size_t slen = 0;
-    const uint8_t *sec = bc_secret(&slen);
-    char msg[320];
-    int n = snprintf(msg, sizeof(msg), "lhc2|%s|%s|%d|%ld", ip_class_str, host ? host : "",
-                     difficulty, exp);
-    if (n <= 0)
-        n = 0;
-    else if ((size_t)n >= sizeof(msg))
-        n = (int)sizeof(msg) - 1;
-    bc_hmac_sha256(sec, slen, (const uint8_t *)msg, (size_t)n, out);
-}
-
 int bc_mint_cookie_scoped(const char *client_ip, const char *host, int difficulty, long ttl,
                           char *cookie_out, size_t out_size)
 {
+    if (!cookie_out || out_size == 0)
+        return -1;
     long exp = (long)time(NULL) + ttl;
-    char cls[64];
-    ip_class(client_ip, cls, sizeof(cls));
-    uint8_t mac[32];
-    mac_for_scoped(cls, host, difficulty, exp, mac);
-    char hex[65];
-    for (int i = 0; i < 32; i++)
-        sprintf(hex + i * 2, "%02x", mac[i]);
-    return snprintf(cookie_out, out_size, "%ld|%s", exp, hex);
-}
-
-static int hex_nibble(char c)
-{
-    if (c >= '0' && c <= '9')
-        return c - '0';
-    if (c >= 'a' && c <= 'f')
-        return 10 + (c - 'a');
-    if (c >= 'A' && c <= 'F')
-        return 10 + (c - 'A');
-    return -1;
+    size_t slen = 0;
+    const uint8_t *sec = bc_secret(&slen);
+    const char *ip_s = client_ip ? client_ip : "";
+    const char *host_s = host ? host : "";
+    size_t out_len = 0;
+    int rc = lht_bc_mint_cookie(sec, slen, (const uint8_t *)ip_s, strlen(ip_s),
+                                (const uint8_t *)host_s, strlen(host_s), (int32_t)difficulty,
+                                (int64_t)exp, (uint8_t *)cookie_out, out_size, &out_len);
+    return (rc == LHT_RS_OK) ? (int)out_len : -1;
 }
 
 int bc_check_cookie_scoped(const char *client_ip, const char *host, int difficulty,
@@ -525,40 +428,15 @@ int bc_check_cookie_scoped(const char *client_ip, const char *host, int difficul
 {
     if (!cookie_value)
         return -1;
-    const char *bar = strchr(cookie_value, '|');
-    if (!bar || bar == cookie_value)
-        return -1;
-
-    char *ep = NULL;
-    errno = 0;
-    long exp = strtol(cookie_value, &ep, 10);
-    if (errno != 0 || ep != bar)
-        return -1;
-    if (exp < (long)time(NULL))
-        return -1; /* expired */
-
-    const char *hex = bar + 1;
-    if (strlen(hex) != 64)
-        return -1; /* exact 64 hex chars, no trailing garbage */
-
-    uint8_t want[32];
-    for (int i = 0; i < 32; i++) {
-        int hi = hex_nibble(hex[i * 2]);
-        int lo = hex_nibble(hex[i * 2 + 1]);
-        if (hi < 0 || lo < 0)
-            return -1;
-        want[i] = (uint8_t)((hi << 4) | lo);
-    }
-
-    char cls[64];
-    ip_class(client_ip, cls, sizeof(cls));
-    uint8_t mac[32];
-    mac_for_scoped(cls, host, difficulty, exp, mac);
-
-    /* constant-time compare over the FULL 32 bytes */
-    if (!bc_cteq(mac, want, 32))
-        return -1;
-    return 0;
+    size_t slen = 0;
+    const uint8_t *sec = bc_secret(&slen);
+    const char *ip_s = client_ip ? client_ip : "";
+    const char *host_s = host ? host : "";
+    int rc =
+        lht_bc_check_cookie(sec, slen, (const uint8_t *)ip_s, strlen(ip_s), (const uint8_t *)host_s,
+                            strlen(host_s), (int32_t)difficulty, (int64_t)time(NULL),
+                            (const uint8_t *)cookie_value, strlen(cookie_value));
+    return (rc == LHT_RS_OK) ? 0 : -1;
 }
 
 int bc_mint_cookie(const char *client_ip, long ttl, char *cookie_out, size_t out_size)
@@ -573,40 +451,15 @@ int bc_check_cookie(const char *client_ip, const char *cookie_value)
 
 /* ── effective client IP (trusted-proxy aware, IPv4 + IPv6) ──────── */
 
-static int bc_looks_like_ip(const char *s)
-{
-    if (!s || !*s)
-        return 0;
-    struct in_addr v4;
-    if (inet_pton(AF_INET, s, &v4) == 1)
-        return 1;
-    struct in6_addr v6;
-    if (inet_pton(AF_INET6, s, &v6) == 1)
-        return 1;
-    return 0;
-}
-
 /* rightmost XFF token from an arbitrary-length slice (never truncates at 512B). */
-static char *bc_xff_rightmost_slice(const char *xff, size_t xff_len)
+static int bc_xff_rightmost_into(const char *xff, size_t xff_len, char *out, size_t out_sz)
 {
-    if (!xff || xff_len == 0)
-        return NULL;
-    const char *end = xff + xff_len;
-    while (end > xff && (end[-1] == ' ' || end[-1] == '\t'))
-        end--;
-    const char *start = end;
-    while (start > xff && start[-1] != ',')
-        start--;
-    while (start < end && (*start == ' ' || *start == '\t'))
-        start++;
-    if (start >= end || (size_t)(end - start) > 45)
-        return NULL;
-    char *ip = strndup(start, (size_t)(end - start));
-    if (ip && !bc_looks_like_ip(ip)) {
-        free(ip);
-        return NULL;
-    }
-    return ip;
+    if (!xff || xff_len == 0 || !out || out_sz == 0)
+        return -1;
+    return (lht_bc_xff_rightmost((const uint8_t *)xff, xff_len, (uint8_t *)out, out_sz, NULL) ==
+            LHT_RS_OK)
+               ? 0
+               : -1;
 }
 
 /* space/comma separated IPv4 & IPv6 CIDR list membership (with ::ffff: unwrap) */
@@ -621,11 +474,8 @@ static int bc_ip_in_cidrs(const char *ip, const char *list)
     int have_v6 = 0;
     if (!have_v4 && ip_parse_v6(ip, v6_ip) == 0) {
         have_v6 = 1;
-        if (bc_is_v4_mapped(v6_ip)) {
-            v4_ip = ((uint32_t)v6_ip[12] << 24) | ((uint32_t)v6_ip[13] << 16) |
-                    ((uint32_t)v6_ip[14] << 8) | (uint32_t)v6_ip[15];
+        if (cidr_unwrap_v4_mapped(v6_ip, &v4_ip))
             have_v4 = 1;
-        }
     }
     if (!have_v4 && !have_v6)
         return 0;
@@ -664,10 +514,9 @@ static int bc_pick_effective_ip_slice(const char *peer_ip, const char *xff, size
         bc_ip_in_cidrs(peer_ip, trusted_cidrs)) {
         trusted = 1;
         if (xff && xff_len > 0) {
-            char *xff_ip = bc_xff_rightmost_slice(xff, xff_len);
-            if (xff_ip) {
+            char xff_ip[64];
+            if (bc_xff_rightmost_into(xff, xff_len, xff_ip, sizeof(xff_ip)) == 0) {
                 snprintf(out, out_sz, "%s", xff_ip);
-                free(xff_ip);
                 if (peer_is_trusted_out)
                     *peer_is_trusted_out = 1;
                 return 0;
@@ -695,28 +544,9 @@ int bc_js_escape(const char *in, char *out, size_t out_sz)
 {
     if (!in || !out || out_sz == 0)
         return -1;
-    static const char hex[] = "0123456789ABCDEF";
-    size_t o = 0;
-    for (const unsigned char *p = (const unsigned char *)in; *p; p++) {
-        unsigned char c = *p;
-        int safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                   c == '/' || c == '_' || c == '?' || c == '.' || c == '=' || c == '&' ||
-                   c == '%' || c == '-' || c == '~';
-        if (safe) {
-            if (o + 1 >= out_sz)
-                return -1;
-            out[o++] = (char)c;
-        } else {
-            if (o + 4 >= out_sz)
-                return -1;
-            out[o++] = '\\';
-            out[o++] = 'x';
-            out[o++] = hex[c >> 4];
-            out[o++] = hex[c & 0xF];
-        }
-    }
-    out[o] = '\0';
-    return (int)o;
+    size_t out_len = 0;
+    int rc = lht_bc_js_escape((const uint8_t *)in, strlen(in), (uint8_t *)out, out_sz, &out_len);
+    return (rc == LHT_RS_OK) ? (int)out_len : -1;
 }
 
 int bc_build_challenge_page(char *buf, size_t buf_size, const char *uri, const char *salt,
@@ -724,28 +554,11 @@ int bc_build_challenge_page(char *buf, size_t buf_size, const char *uri, const c
 {
     if (!buf || buf_size == 0 || !uri || !salt)
         return -1;
-    char euri[8192]; /* worst case: uribuf cap 2047 * \xHH(4) + NUL */
-    if (bc_js_escape(uri, euri, sizeof(euri)) < 0)
-        return -1;
-    /* Math.imul is REQUIRED in JavaScript: plain 64-bit float multiplication
-     * (h * 16777619) exceeds IEEE-754's 53-bit significand and loses low bits
-     * on the very first byte, diverging from C's 32-bit FNV-1a and trapping
-     * real browsers in an infinite challenge loop. */
-    int n = snprintf(buf, buf_size,
-                     "<!DOCTYPE html><html><head><meta charset='utf-8'>"
-                     "<title>Verifying…</title></head><body>"
-                     "<noscript>JavaScript is required.</noscript>"
-                     "<script>\n"
-                     "function fnv(s){var h=2166136261;for(var i=0;i<s.length;i++)"
-                     "{h^=s.charCodeAt(i);h=Math.imul(h,16777619)>>>0;}return h;}\n"
-                     "var SALT='%s',DIFF=%d,URI='%s';\n"
-                     "for(var n=0;;n++){var h=fnv(SALT+':'+n);var z=0;"
-                     "for(var b=31;b>=0;b--){if((h>>>b)&1)break;z++;}"
-                     "if(z>=DIFF){location.replace(URI+(URI.indexOf('?')<0?'?':'&')"
-                     "+'__lhc='+n);break;}}\n"
-                     "</script></body></html>",
-                     salt, difficulty, euri);
-    return (n > 0 && (size_t)n < buf_size) ? n : -1;
+    size_t out_len = 0;
+    int rc = lht_bc_build_challenge_page((const uint8_t *)uri, strlen(uri), (const uint8_t *)salt,
+                                         strlen(salt), (int32_t)difficulty, (uint8_t *)buf,
+                                         buf_size, &out_len);
+    return (rc == LHT_RS_OK) ? (int)out_len : -1;
 }
 
 int bc_render_template(char *buf, size_t buf_size, const char *tpl, const char *uri,
@@ -753,45 +566,11 @@ int bc_render_template(char *buf, size_t buf_size, const char *tpl, const char *
 {
     if (!buf || buf_size == 0 || !tpl || !uri || !salt)
         return -1;
-    char euri[8192];
-    if (bc_js_escape(uri, euri, sizeof(euri)) < 0)
-        return -1;
-    char diffs[16];
-    snprintf(diffs, sizeof(diffs), "%d", difficulty);
-    size_t o = 0;
-    for (const char *p = tpl; *p; p++) {
-        if (p[0] == '%' && p[1] == '{') {
-            const char *end = strchr(p + 2, '}');
-            if (end) {
-                size_t len = (size_t)(end - (p + 2));
-                const char *rep = NULL;
-                size_t rlen = 0;
-                if (len == 4 && strncmp(p + 2, "SALT", 4) == 0) {
-                    rep = salt;
-                    rlen = strlen(salt);
-                } else if (len == 4 && strncmp(p + 2, "DIFF", 4) == 0) {
-                    rep = diffs;
-                    rlen = strlen(diffs);
-                } else if (len == 3 && strncmp(p + 2, "URI", 3) == 0) {
-                    rep = euri;
-                    rlen = strlen(euri);
-                }
-                if (rep) {
-                    if (o + rlen >= buf_size)
-                        return -1;
-                    memcpy(buf + o, rep, rlen);
-                    o += rlen;
-                    p = end;
-                    continue;
-                }
-            }
-        }
-        if (o + 1 >= buf_size)
-            return -1;
-        buf[o++] = *p;
-    }
-    buf[o] = '\0';
-    return (int)o;
+    size_t out_len = 0;
+    int rc = lht_bc_render_template((const uint8_t *)tpl, strlen(tpl), (const uint8_t *)uri,
+                                    strlen(uri), (const uint8_t *)salt, strlen(salt),
+                                    (int32_t)difficulty, (uint8_t *)buf, buf_size, &out_len);
+    return (rc == LHT_RS_OK) ? (int)out_len : -1;
 }
 
 /* Simple per-thread template cache keyed by resolved path + (mtime, size, ino)
@@ -830,56 +609,76 @@ static int bc_path_within_root(const char *path, const char *root)
  * base_dir first. Uses O_NOFOLLOW | O_NONBLOCK + fstat(S_ISREG) +
  * /proc/self/fd verification to eliminate FIFO hangs and TOCTOU escapes.
  */
+typedef struct {
+    char full[PATH_MAX];
+    char resolved[PATH_MAX];
+    char root_r[PATH_MAX];
+    char fdpath[PATH_MAX];
+} bc_tpl_path_scratch_t;
+
 static char *bc_load_template(const char *page_val, const char *base_dir, const char *doc_root)
 {
     const char *confine = (doc_root && doc_root[0]) ? doc_root : base_dir;
     if (!page_val || !page_val[0] || !confine || !confine[0])
         return NULL;
 
-    char full[PATH_MAX];
-    int fn;
-    if (page_val[0] == '/') {
-        fn = snprintf(full, sizeof(full), "%s", page_val);
-    } else if (base_dir && base_dir[0]) {
-        fn = snprintf(full, sizeof(full), "%s/%s", base_dir, page_val);
-    } else {
-        fn = snprintf(full, sizeof(full), "%s/%s", confine, page_val);
-    }
-    if (fn <= 0 || (size_t)fn >= sizeof(full))
+    bc_tpl_path_scratch_t *sc = (bc_tpl_path_scratch_t *)malloc(sizeof(*sc));
+    if (!sc)
         return NULL;
 
-    char resolved[PATH_MAX], root_r[PATH_MAX];
-    if (!realpath(full, resolved) || !realpath(confine, root_r))
+    int fn;
+    if (page_val[0] == '/') {
+        fn = snprintf(sc->full, sizeof(sc->full), "%s", page_val);
+    } else if (base_dir && base_dir[0]) {
+        fn = snprintf(sc->full, sizeof(sc->full), "%s/%s", base_dir, page_val);
+    } else {
+        fn = snprintf(sc->full, sizeof(sc->full), "%s/%s", confine, page_val);
+    }
+    if (fn <= 0 || (size_t)fn >= sizeof(sc->full)) {
+        free(sc);
         return NULL;
-    if (!bc_path_within_root(resolved, root_r))
+    }
+
+    if (!realpath(sc->full, sc->resolved) || !realpath(confine, sc->root_r)) {
+        free(sc);
         return NULL;
+    }
+    if (!bc_path_within_root(sc->resolved, sc->root_r)) {
+        free(sc);
+        return NULL;
+    }
 
     /* Fast path: stat check against cached template. */
     struct stat st;
-    if (g_tpl_cache.body && strcmp(g_tpl_cache.path, resolved) == 0 && lstat(resolved, &st) == 0 &&
-        S_ISREG(st.st_mode) && st.st_mtime == g_tpl_cache.mtime && st.st_size == g_tpl_cache.size &&
-        st.st_ino == g_tpl_cache.ino) {
+    if (g_tpl_cache.body && strcmp(g_tpl_cache.path, sc->resolved) == 0 &&
+        lstat(sc->resolved, &st) == 0 && S_ISREG(st.st_mode) && st.st_mtime == g_tpl_cache.mtime &&
+        st.st_size == g_tpl_cache.size && st.st_ino == g_tpl_cache.ino) {
+        free(sc);
         return strdup(g_tpl_cache.body);
     }
 
-    int fd = open(resolved, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0)
+    int fd = open(sc->resolved, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        free(sc);
         return NULL;
+    }
 
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 16 * 1024) {
         close(fd);
+        free(sc);
         return NULL;
     }
 
 #ifdef __linux__
     /* Re-verify opened fd's canonical path stays within confine root (TOCTOU). */
-    char fdlink[64], fdpath[PATH_MAX];
+    char fdlink[64];
     snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", fd);
-    ssize_t rl = readlink(fdlink, fdpath, sizeof(fdpath) - 1);
+    ssize_t rl = readlink(fdlink, sc->fdpath, sizeof(sc->fdpath) - 1);
     if (rl > 0) {
-        fdpath[rl] = '\0';
-        if (!bc_path_within_root(fdpath, root_r)) {
+        sc->fdpath[rl] = '\0';
+        if (!bc_path_within_root(sc->fdpath, sc->root_r)) {
             close(fd);
+            free(sc);
             return NULL;
         }
     }
@@ -888,6 +687,7 @@ static char *bc_load_template(const char *page_val, const char *base_dir, const 
     char *body = (char *)malloc((size_t)st.st_size + 1);
     if (!body) {
         close(fd);
+        free(sc);
         return NULL;
     }
     size_t got = 0;
@@ -901,6 +701,7 @@ static char *bc_load_template(const char *page_val, const char *base_dir, const 
             continue;
         free(body);
         close(fd);
+        free(sc);
         return NULL;
     }
     close(fd);
@@ -911,11 +712,12 @@ static char *bc_load_template(const char *page_val, const char *base_dir, const 
     if (cached_copy) {
         free(g_tpl_cache.body);
         g_tpl_cache.body = cached_copy;
-        snprintf(g_tpl_cache.path, sizeof(g_tpl_cache.path), "%s", resolved);
+        snprintf(g_tpl_cache.path, sizeof(g_tpl_cache.path), "%s", sc->resolved);
         g_tpl_cache.mtime = st.st_mtime;
         g_tpl_cache.size = st.st_size;
         g_tpl_cache.ino = st.st_ino;
     }
+    free(sc);
     return body;
 }
 
@@ -925,182 +727,33 @@ static char *bc_load_template(const char *page_val, const char *base_dir, const 
 static int bc_strip_lhc_from_qs(const char *qs, int qs_len, char *out, size_t out_sz,
                                 int *had_key_out)
 {
-    int qn = 0;
-    int i = 0;
-    int had = 0;
-    const size_t key_eq_len = sizeof(BC_QUERY_KEY "=") - 1;
-
-    if (out_sz > 0)
+    if (out && out_sz > 0)
         out[0] = '\0';
-    if (!qs || qs_len <= 0) {
-        if (had_key_out)
-            *had_key_out = 0;
+    if (had_key_out)
+        *had_key_out = 0;
+    if (!qs || qs_len <= 0 || !out || out_sz == 0)
         return 0;
-    }
-
-    while (i < qs_len) {
-        int seg_end = i;
-        while (seg_end < qs_len && qs[seg_end] != '&')
-            seg_end++;
-        int seg_len = seg_end - i;
-        int is_ans =
-            (seg_len >= (int)key_eq_len && memcmp(qs + i, BC_QUERY_KEY "=", key_eq_len) == 0);
-        if (is_ans) {
-            had = 1;
-        } else if (seg_len > 0) {
-            if (qn > 0 && (size_t)qn + 1 < out_sz)
-                out[qn++] = '&';
-            if ((size_t)(qn + seg_len) < out_sz) {
-                memcpy(out + qn, qs + i, (size_t)seg_len);
-                qn += seg_len;
-            }
-        }
-        i = seg_end + 1;
-    }
-    if (out_sz > 0)
-        out[qn] = '\0';
+    size_t out_len = 0;
+    int had = 0;
+    if (lht_bc_strip_lhc_from_qs((const uint8_t *)qs, (size_t)qs_len, (uint8_t *)out, out_sz,
+                                 &out_len, &had) != LHT_RS_OK)
+        return 0;
     if (had_key_out)
         *had_key_out = had;
-    return qn;
+    return (int)out_len;
 }
 
-/* Validate RFC 3629 UTF-8 sequence length at s[0..rem). Returns 1..4 or 0 if invalid. */
-static size_t bc_utf8_seq_len(const unsigned char *s, size_t rem)
-{
-    if (rem == 0)
-        return 0;
-    unsigned char c = s[0];
-    if (c < 0x80)
-        return 1;
-    if ((c & 0xE0) == 0xC0) {
-        if (rem >= 2 && c >= 0xC2 && (s[1] & 0xC0) == 0x80)
-            return 2;
-        return 0;
-    }
-    if ((c & 0xF0) == 0xE0) {
-        if (rem >= 3 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80 &&
-            !(c == 0xE0 && s[1] < 0xA0) && !(c == 0xED && s[1] >= 0xA0))
-            return 3;
-        return 0;
-    }
-    if ((c & 0xF8) == 0xF0) {
-        if (rem >= 4 && c <= 0xF4 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80 &&
-            (s[3] & 0xC0) == 0x80 && !(c == 0xF0 && s[1] < 0x90) && !(c == 0xF4 && s[1] >= 0x90))
-            return 4;
-        return 0;
-    }
-    return 0;
-}
-
-/* Build a safe relative-path target URI (collapsing leading "//" to "/" so
- * location.replace() can never perform a protocol-relative open redirect),
- * stripping C0/DEL control chars, backslashes, and malformed UTF-8 in BOTH
- * path and query string, while preserving non-__lhc query parameters. */
+/* Build a safe relative-path target URI via pure-std Rust litehttpd-core. */
 static void bc_build_safe_target_uri(const char *uri, int uri_len, const char *qs, int qs_len,
                                      char *out, size_t out_sz)
 {
     if (!out || out_sz == 0)
         return;
-
-    size_t o = 0;
-    if (!uri || uri_len <= 0) {
-        snprintf(out, out_sz, "/");
-        o = 1;
-    } else {
-        int start = 0;
-        /* Collapse leading slashes, backslashes, and control chars so "/\t/evil"
-         * or "/\\evil" can never collapse into protocol-relative "//evil". */
-        while (start < uri_len) {
-            unsigned char c = (unsigned char)uri[start];
-            if (c == '/' || c == '\\' || c < 0x20 || c == 0x7f) {
-                start++;
-                continue;
-            }
-            break;
-        }
-        out[o++] = '/';
-        for (int i = start; i < uri_len && o + 1 < out_sz;) {
-            unsigned char c = (unsigned char)uri[i];
-            /* Stop before any raw '?' embedded in uri (query handled below) */
-            if (c == '?')
-                break;
-            /* Strip C0 control chars and DEL */
-            if (c < 0x20 || c == 0x7f) {
-                i++;
-                continue;
-            }
-            if (c >= 0x80) {
-                size_t slen =
-                    bc_utf8_seq_len((const unsigned char *)(uri + i), (size_t)(uri_len - i));
-                if (slen == 0) {
-                    i++;
-                    continue;
-                }
-                if (o + slen >= out_sz)
-                    break;
-                memcpy(out + o, uri + i, slen);
-                o += slen;
-                i += (int)slen;
-                continue;
-            }
-            /* Normalize backslash to '/' without introducing leading "//" */
-            if (c == '\\')
-                c = '/';
-            if (c == '/' && o == 1) {
-                i++;
-                continue;
-            }
-            out[o++] = (char)c;
-            i++;
-        }
-        out[o] = '\0';
-    }
-
-    if (qs && qs_len > 0 && o + 2 < out_sz) {
-        char clean_qs[2048];
-        int had = 0;
-        int qn = bc_strip_lhc_from_qs(qs, qs_len, clean_qs, sizeof(clean_qs), &had);
-        (void)had;
-        if (qn > 0) {
-            size_t qmark_pos = o;
-            out[o++] = '?';
-            for (int i = 0; i < qn && o + 1 < out_sz;) {
-                unsigned char c = (unsigned char)clean_qs[i];
-                if (c < 0x20 || c == 0x7f) {
-                    i++;
-                    continue;
-                }
-                if (c == '\\') {
-                    if (o + 3 < out_sz) {
-                        out[o++] = '%';
-                        out[o++] = '5';
-                        out[o++] = 'C';
-                    }
-                    i++;
-                    continue;
-                }
-                if (c >= 0x80) {
-                    size_t slen =
-                        bc_utf8_seq_len((const unsigned char *)(clean_qs + i), (size_t)(qn - i));
-                    if (slen == 0) {
-                        i++;
-                        continue;
-                    }
-                    if (o + slen >= out_sz)
-                        break;
-                    memcpy(out + o, clean_qs + i, slen);
-                    o += slen;
-                    i += (int)slen;
-                    continue;
-                }
-                out[o++] = (char)c;
-                i++;
-            }
-            if (o == qmark_pos + 1)
-                o = qmark_pos; /* all query bytes stripped */
-            out[o] = '\0';
-        }
-    }
+    out[0] = '\0';
+    (void)lht_bc_build_safe_target_uri(
+        (const uint8_t *)(uri && uri_len > 0 ? uri : ""), uri && uri_len > 0 ? (size_t)uri_len : 0,
+        (const uint8_t *)(qs && qs_len > 0 ? qs : ""), qs && qs_len > 0 ? (size_t)qs_len : 0,
+        (uint8_t *)out, out_sz, NULL);
 }
 
 static int bc_request_is_https(lsi_session_t *session, int peer_is_trusted)
@@ -1127,51 +780,17 @@ static long find_pow_answer(const char *qs, int qs_len)
 {
     if (!qs || qs_len <= 0)
         return -1;
-    const char *needle = BC_QUERY_KEY "=";
-    size_t nl = strlen(needle);
-    for (int i = 0; i + (int)nl <= qs_len; i++) {
-        if ((i == 0 || qs[i - 1] == '&') && memcmp(qs + i, needle, nl) == 0) {
-            long v = 0;
-            int used = 0;
-            const char *p = qs + i + (int)nl;
-            const char *end = qs + qs_len;
-            for (; p < end && *p >= '0' && *p <= '9'; p++) {
-                if (v > 999999999L)
-                    return -1;
-                v = v * 10 + (*p - '0');
-                used = 1;
-            }
-            /* Reject trailing non-digit garbage inside __lhc value */
-            if (p < end && *p != '&')
-                return -1;
-            return used ? v : -1;
-        }
-    }
-    return -1;
+    return (long)lht_bc_find_pow_answer((const uint8_t *)qs, (size_t)qs_len);
 }
 
 /* extract cookie value from a Cookie header (name=value; ...) */
 static int find_cookie(const char *hdr, int hdr_len, const char *name, char *out, size_t out_size)
 {
-    if (!hdr || hdr_len <= 0)
+    if (!hdr || hdr_len <= 0 || !name || !out || out_size == 0)
         return -1;
-    size_t nl = strlen(name);
-    for (int i = 0; i + (int)nl < hdr_len; i++) {
-        if ((i == 0 || hdr[i - 1] == ';' || hdr[i - 1] == ' ') && hdr[i + (int)nl] == '=' &&
-            strncasecmp(hdr + i, name, nl) == 0) {
-            const char *v = hdr + i + (int)nl + 1;
-            const char *end = v;
-            while (end < hdr + hdr_len && *end != ';' && *end != ' ')
-                end++;
-            size_t n = (size_t)(end - v);
-            if (n >= out_size)
-                n = out_size - 1;
-            memcpy(out, v, n);
-            out[n] = '\0';
-            return 0;
-        }
-    }
-    return -1;
+    int rc = lht_bc_find_cookie((const uint8_t *)hdr, (size_t)hdr_len, (const uint8_t *)name,
+                                strlen(name), (uint8_t *)out, out_size, NULL);
+    return (rc == LHT_RS_OK) ? 0 : -1;
 }
 
 /* ── v2.6.0 five-dimension trigger helpers ─────────────────────────── */
@@ -1757,15 +1376,24 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
             int uri_len = 0;
             const char *uri = lsi_session_get_uri(session, &uri_len);
             if (uri && uri_len > 0) {
-                char clean_uri[2048];
-                bc_build_safe_target_uri(uri, uri_len, NULL, 0, clean_uri, sizeof(clean_uri));
-                char newq[2048];
-                int had_answer = 0;
-                int qn = bc_strip_lhc_from_qs(qs, qs_len, newq, sizeof(newq), &had_answer);
-                if (had_answer) {
-                    lsi_session_redirect_uri_qs(session, clean_uri, (int)strlen(clean_uri), newq,
-                                                qn, qn == 0);
-                    return BC_REDIRECT;
+                struct {
+                    char clean_uri[2048];
+                    char newq[2048];
+                } *redir_sc = malloc(sizeof(*redir_sc));
+                if (redir_sc) {
+                    bc_build_safe_target_uri(uri, uri_len, NULL, 0, redir_sc->clean_uri,
+                                             sizeof(redir_sc->clean_uri));
+                    int had_answer = 0;
+                    int qn = bc_strip_lhc_from_qs(qs, qs_len, redir_sc->newq,
+                                                  sizeof(redir_sc->newq), &had_answer);
+                    if (had_answer) {
+                        lsi_session_redirect_uri_qs(session, redir_sc->clean_uri,
+                                                    (int)strlen(redir_sc->clean_uri),
+                                                    redir_sc->newq, qn, qn == 0);
+                        free(redir_sc);
+                        return BC_REDIRECT;
+                    }
+                    free(redir_sc);
                 }
             }
             return BC_PASS;
@@ -1953,10 +1581,7 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
         }
     }
 
-    /* 8b. Serve the builtin JS-PoW challenge page. */
-    char uribuf[2048];
-    bc_build_safe_target_uri(uri, uri_len, qs, qs_len, uribuf, sizeof(uribuf));
-
+    /* 8b. Serve the builtin JS-PoW challenge page (heap scratch obeys <=8KB stack rule). */
     char salt[32];
     if (bc_make_salt(ip, host, cfg.difficulty, now_bucket, salt, sizeof(salt)) < 0) {
         LHT_METRICS_INC(bc_fail_closed_total);
@@ -1968,23 +1593,42 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
         return BC_DENY;
     }
 
-    char dr_buf[PATH_MAX];
-    const char *confine_root = NULL;
-    if (doc_root && dr_len > 0 && (size_t)dr_len < sizeof(dr_buf)) {
-        memcpy(dr_buf, doc_root, (size_t)dr_len);
-        dr_buf[dr_len] = '\0';
-        confine_root = dr_buf;
+    struct {
+        char uribuf[2048];
+        char dr_buf[PATH_MAX];
+        char page[20 * 1024];
+    } *page_sc = malloc(sizeof(*page_sc));
+    if (!page_sc) {
+        LHT_METRICS_INC(bc_fail_closed_total);
+        lsi_log(session, LSI_LOG_WARN,
+                "[htaccess] BotChallenge: OOM allocating challenge buffer — failing closed (503)");
+        lsi_session_set_status(session, 503);
+        lsi_session_add_resp_header(session, "Cache-Control", 13, "no-store", 8);
+        lsi_session_end_resp(session);
+        return BC_DENY;
     }
 
-    char page[20 * 1024];
+    bc_build_safe_target_uri(uri, uri_len, qs, qs_len, page_sc->uribuf, sizeof(page_sc->uribuf));
+
+    const char *confine_root = NULL;
+    if (doc_root && dr_len > 0 && (size_t)dr_len < sizeof(page_sc->dr_buf)) {
+        memcpy(page_sc->dr_buf, doc_root, (size_t)dr_len);
+        page_sc->dr_buf[dr_len] = '\0';
+        confine_root = page_sc->dr_buf;
+    }
+
     int page_len = -1;
     char *tpl = bc_load_template(cfg.page_path, base_dir, confine_root);
     if (tpl) {
-        page_len = bc_render_template(page, sizeof(page), tpl, uribuf, salt, cfg.difficulty);
+        page_len = bc_render_template(page_sc->page, sizeof(page_sc->page), tpl, page_sc->uribuf,
+                                      salt, cfg.difficulty);
         free(tpl);
     }
     if (page_len < 0) {
-        if (bc_build_challenge_page(page, sizeof(page), uribuf, salt, cfg.difficulty) < 0) {
+        page_len = bc_build_challenge_page(page_sc->page, sizeof(page_sc->page), page_sc->uribuf,
+                                           salt, cfg.difficulty);
+        if (page_len < 0) {
+            free(page_sc);
             LHT_METRICS_INC(bc_fail_closed_total);
             lsi_log(
                 session, LSI_LOG_WARN,
@@ -2002,7 +1646,8 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
     bc_set_debug_reason(session, rctx, cfg.debug_header, reason, 1);
     const char *ct = "text/html; charset=utf-8";
     lsi_session_add_resp_header(session, "Content-Type", 12, ct, (int)strlen(ct));
-    lsi_session_set_resp_body(session, page, (int)strlen(page));
+    lsi_session_set_resp_body(session, page_sc->page, page_len);
+    free(page_sc);
     lsi_session_end_resp(session);
     return BC_CHALLENGE;
 }

@@ -5,9 +5,12 @@
  * from the widely known Brad Conte reference); HMAC follows RFC 2104.
  */
 #include "htaccess_botcrypto.h"
+#include "litehttpd_rs.h"
 
 #include <string.h>
 #include <stdio.h>
+
+_Static_assert(LHT_RS_ABI_VERSION == 3u, "litehttpd_rs ABI version mismatch");
 
 /* ── SHA-256 ─────────────────────────────────────────────────────── */
 
@@ -133,53 +136,21 @@ void bc_sha256_final(bc_sha256_ctx *ctx, uint8_t out[32])
 
 void bc_sha256(const uint8_t *data, size_t len, uint8_t out[32])
 {
-    bc_sha256_ctx ctx;
-    bc_sha256_init(&ctx);
-    bc_sha256_update(&ctx, data, len);
-    bc_sha256_final(&ctx, out);
+    if (!out)
+        return;
+    if (lht_sha256(data, len, out) != LHT_RS_OK)
+        memset(out, 0, 32);
 }
 
-/* ── HMAC-SHA256 (RFC 2104) ─────────────────────────────────────── */
-
-static void bc_memzero(void *ptr, size_t len)
-{
-    volatile uint8_t *p = (volatile uint8_t *)ptr;
-    while (len--)
-        *p++ = 0;
-}
+/* ── HMAC-SHA256 (RFC 2104) — delegated to pure-std Rust litehttpd-core ── */
 
 void bc_hmac_sha256(const uint8_t *key, size_t keylen, const uint8_t *msg, size_t msglen,
                     uint8_t out[32])
 {
-    uint8_t k[64], ipad[64], opad[64], inner[32];
-    bc_sha256_ctx ctx;
-
-    memset(k, 0, sizeof(k));
-    if (keylen > 64)
-        bc_sha256(key, keylen, k); /* long keys are hashed first */
-    else if (key && keylen > 0)
-        memcpy(k, key, keylen);
-
-    for (int i = 0; i < 64; i++) {
-        ipad[i] = k[i] ^ 0x36;
-        opad[i] = k[i] ^ 0x5c;
-    }
-
-    bc_sha256_init(&ctx);
-    bc_sha256_update(&ctx, ipad, 64);
-    bc_sha256_update(&ctx, msg, msglen);
-    bc_sha256_final(&ctx, inner);
-
-    bc_sha256_init(&ctx);
-    bc_sha256_update(&ctx, opad, 64);
-    bc_sha256_update(&ctx, inner, 32);
-    bc_sha256_final(&ctx, out);
-
-    bc_memzero(k, sizeof(k));
-    bc_memzero(ipad, sizeof(ipad));
-    bc_memzero(opad, sizeof(opad));
-    bc_memzero(inner, sizeof(inner));
-    bc_memzero(&ctx, sizeof(ctx));
+    if (!out)
+        return;
+    if (lht_hmac_sha256(key, keylen, msg, msglen, out) != LHT_RS_OK)
+        memset(out, 0, 32);
 }
 
 /* ── FNV-1a 32-bit PoW ──────────────────────────────────────────── */
@@ -187,6 +158,8 @@ void bc_hmac_sha256(const uint8_t *key, size_t keylen, const uint8_t *msg, size_
 uint32_t bc_fnv1a(const char *s)
 {
     uint32_t h = 2166136261u;
+    if (!s)
+        return h;
     for (; *s; s++) {
         h ^= (uint8_t)*s;
         h *= 16777619u;
@@ -196,34 +169,13 @@ uint32_t bc_fnv1a(const char *s)
 
 int bc_pow_ok(const char *salt, uint32_t nonce, int difficulty)
 {
-    if (difficulty <= 0)
-        return 1;
-    if (difficulty > 24)
-        difficulty = 24; /* cap: keep JS solve time bounded */
-
-    char buf[256];
-    int n = snprintf(buf, sizeof(buf), "%s:%u", salt ? salt : "", nonce);
-    if (n <= 0 || n >= (int)sizeof(buf))
-        return 0;
-
-    uint32_t h = bc_fnv1a(buf);
-
-    /* leading zero bits of h (big-endian bit order) */
-    int zeros = 0;
-    for (int bit = 31; bit >= 0 && zeros < difficulty; bit--) {
-        if ((h >> bit) & 1u)
-            break;
-        zeros++;
-    }
-    return zeros >= difficulty;
+    const char *s = salt ? salt : "";
+    int rc = lht_fnv1a_pow_ok((const uint8_t *)s, strlen(s), nonce, difficulty);
+    return (rc == 1) ? 1 : 0;
 }
 
 int bc_cteq(const uint8_t *a, const uint8_t *b, size_t len)
 {
-    volatile const uint8_t *va = a;
-    volatile const uint8_t *vb = b;
-    uint8_t d = 0;
-    for (size_t i = 0; i < len; i++)
-        d |= (uint8_t)(va[i] ^ vb[i]);
-    return d == 0;
+    int rc = lht_ct_eq(a, b, len);
+    return (rc == 1) ? 1 : 0;
 }

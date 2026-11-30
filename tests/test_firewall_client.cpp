@@ -23,6 +23,7 @@
 
 extern "C" {
 #include "htaccess_firewall_client.h"
+#include "htaccess_metrics.h"
 }
 
 namespace {
@@ -179,7 +180,9 @@ TEST_F(FirewallClientTest, DaemonErrorReplyIsFailure)
     StubDaemon daemon("err,invalid-ip\n");
     ASSERT_TRUE(daemon.start(sock_path_));
 
+    uint64_t before = LHT_METRICS_LOAD(firewalld_notify_errors_total);
     EXPECT_EQ(fw_client_block("203.0.113.9", 60), -1);
+    EXPECT_EQ(LHT_METRICS_LOAD(firewalld_notify_errors_total), before + 1u);
 }
 
 TEST_F(FirewallClientTest, GarbageInputRejectedLocally)

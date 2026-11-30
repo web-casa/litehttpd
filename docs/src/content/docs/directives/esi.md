@@ -106,6 +106,13 @@ Semantics and safeguards:
   static ESI inside fragments still works.
 - **Handler files are never inlined as source**: `.php` and friends skip
   the static fast path unconditionally.
+- **Chunked dynamic responses (v2.8.0+)**: Loopback dynamic fragments may stream
+  `Transfer-Encoding: chunked` (PHP `ob_flush()`/`flush()`, Node.js, Python).
+  The pure-`std` Rust incremental HTTP/1.1 + RFC 9112 parser
+  (`rust/litehttpd-core/src/esi_http.rs`) decodes chunk extensions and trailers
+  while strictly enforcing the 64 KB decoded body cap, 8 KB header cap, 128 KB
+  wire cap, 4096 max chunks, and rejecting CL+TE smuggling, duplicate headers,
+  non-identity `Content-Encoding`, and truncated responses.
 - **Workers**: the joiner blocks briefly while a *different* OLS worker
   serves the fragment (with retries against connection-routing races).
   Run OLS with **Children ≥ 2**; on a single-worker instance every

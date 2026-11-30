@@ -15,6 +15,7 @@
  *    fires once per blocked attacker, not per request.
  */
 #include "htaccess_firewall_client.h"
+#include "htaccess_metrics.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -204,7 +205,10 @@ int fw_client_block(const char *ip, int ttl_seconds)
     if (n <= 0 || n >= (int)sizeof(cmd))
         return -1;
 
-    return fw_send(cmd, (size_t)n);
+    int rc = fw_send(cmd, (size_t)n);
+    if (rc != 0)
+        LHT_METRICS_INC(firewalld_notify_errors_total);
+    return rc;
 }
 
 int fw_client_block_with_source(const char *ip, int ttl_seconds, const char *source)
@@ -222,7 +226,7 @@ int fw_client_block_with_source(const char *ip, int ttl_seconds, const char *sou
         if (n > 0 && n < (int)sizeof(cmd) && fw_send(cmd, (size_t)n) == 0)
             return 0;
     }
-    /* Graceful fallback to 3-arg protocol for older daemons */
+    /* Graceful fallback to 3-arg protocol for older daemons (single error count on final fail) */
     return fw_client_block(ip, ttl_seconds);
 }
 
@@ -236,7 +240,10 @@ int fw_client_unblock(const char *ip)
     if (n <= 0 || n >= (int)sizeof(cmd))
         return -1;
 
-    return fw_send(cmd, (size_t)n);
+    int rc = fw_send(cmd, (size_t)n);
+    if (rc != 0)
+        LHT_METRICS_INC(firewalld_notify_errors_total);
+    return rc;
 }
 
 void fw_client_shutdown(void)

@@ -23,6 +23,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -668,30 +669,37 @@ int lsi_session_set_php_ini(lsi_session_t *session, const char *name, const char
     const char *env_key = is_admin ? env_admin : env_user;
     int env_key_len = is_admin ? (int)(sizeof(env_admin) - 1) : (int)(sizeof(env_user) - 1);
 
-    /* Read existing value to append to it.
-     * LSPHP reads PHP_VALUE as newline-separated "name=value" entries. */
-    char existing_buf[4096] = {0};
-    int existing_len =
-        g_api->get_req_env((const lsi_session_t *)session, env_key, (unsigned int)env_key_len,
-                           existing_buf, (int)sizeof(existing_buf) - 1);
-    if (existing_len < 0)
-        existing_len = 0;
-    if (existing_len >= (int)sizeof(existing_buf))
-        existing_len = (int)sizeof(existing_buf) - 1;
-    existing_buf[existing_len] = '\0';
-
-    /* Build "existing\nname=value" or just "name=value" if first */
-    char php_val[4096];
-    int pv_len;
-    if (existing_len > 0)
-        pv_len = snprintf(php_val, sizeof(php_val), "%.*s\n%s=%s", existing_len, existing_buf, name,
-                          val ? val : "");
-    else
-        pv_len = snprintf(php_val, sizeof(php_val), "%s=%s", name, val ? val : "");
-    if (pv_len < 0 || pv_len >= (int)sizeof(php_val))
+    /* Read existing value to append to it (heap scratch <=8KB stack rule). */
+    struct {
+        char existing_buf[4096];
+        char php_val[4096];
+    } *sc = calloc(1, sizeof(*sc));
+    if (!sc)
         return -1;
 
-    g_api->set_req_env((const lsi_session_t *)session, env_key, env_key_len, php_val, pv_len);
+    int existing_len =
+        g_api->get_req_env((const lsi_session_t *)session, env_key, (unsigned int)env_key_len,
+                           sc->existing_buf, (int)sizeof(sc->existing_buf) - 1);
+    if (existing_len < 0)
+        existing_len = 0;
+    if (existing_len >= (int)sizeof(sc->existing_buf))
+        existing_len = (int)sizeof(sc->existing_buf) - 1;
+    sc->existing_buf[existing_len] = '\0';
+
+    /* Build "existing\nname=value" or just "name=value" if first */
+    int pv_len;
+    if (existing_len > 0)
+        pv_len = snprintf(sc->php_val, sizeof(sc->php_val), "%.*s\n%s=%s", existing_len,
+                          sc->existing_buf, name, val ? val : "");
+    else
+        pv_len = snprintf(sc->php_val, sizeof(sc->php_val), "%s=%s", name, val ? val : "");
+    if (pv_len < 0 || pv_len >= (int)sizeof(sc->php_val)) {
+        free(sc);
+        return -1;
+    }
+
+    g_api->set_req_env((const lsi_session_t *)session, env_key, env_key_len, sc->php_val, pv_len);
+    free(sc);
     return 0;
 }
 

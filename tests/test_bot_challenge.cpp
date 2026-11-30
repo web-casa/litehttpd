@@ -23,6 +23,7 @@ extern "C" {
 #include "htaccess_exec_botchallenge.h"
 #include "htaccess_exec_brute_force.h"
 #include "htaccess_exec_ratelimit.h"
+#include "htaccess_metrics.h"
 #include "htaccess_parser.h"
 #include "htaccess_printer.h"
 #include "htaccess_req_ctx.h"
@@ -1027,7 +1028,9 @@ TEST(ShmV4ReplayTest, IsolatedFromIpFloodAndFailClosedWhenBucketFull)
     ASSERT_EQ(shm_atomic_replay_insert("a:0001:hash4", now, now + 600), 0);
 
     /* 5th unexpired entry in saturated 4-way bucket -> fail-closed (-1), never evicts! */
+    uint64_t sat_before = LHT_METRICS_LOAD(altcha_table_saturated_total);
     EXPECT_EQ(shm_atomic_replay_insert("a:0001:hash5", now + 30, now + 600), -1);
+    EXPECT_EQ(LHT_METRICS_LOAD(altcha_table_saturated_total), sat_before + 1u);
     EXPECT_EQ(shm_atomic_replay_insert("a:0001:hash1", now + 30, now + 600), 1);
 
     /* Once expired (now + 601 > expires), slot can be safely reused */
@@ -1137,4 +1140,34 @@ TEST_F(BotChallengeTest, ActionDenyEscalatesFirewallOncePerBlockTTL)
     EXPECT_EQ(fw_calls.load(), 1);
     htaccess_directives_free(dirs);
     shm_destroy();
+}
+
+TEST_F(BotChallengeTest, IfBlockExprExtractionParityWithAudit)
+{
+    /* Valid <If> with inner single quotes & unquoted <ElseIf> parse into non-null condition */
+    const char *ok_cfg = "<If \"%{REQUEST_URI} == '/admin'\">\n"
+                         "  Header set X-A 1\n"
+                         "</If>\n"
+                         "<ElseIf %{REQUEST_METHOD} == \"POST\">\n"
+                         "  Header set X-B 1\n"
+                         "</ElseIf>\n";
+    htaccess_directive_t *ok_dirs = htaccess_parse(ok_cfg, strlen(ok_cfg), "if_ok.htaccess");
+    ASSERT_NE(ok_dirs, nullptr);
+    ASSERT_EQ(ok_dirs->type, DIR_IF);
+    EXPECT_NE(ok_dirs->data.if_block.condition, nullptr);
+    ASSERT_NE(ok_dirs->next, nullptr);
+    ASSERT_EQ(ok_dirs->next->type, DIR_ELSEIF);
+    EXPECT_NE(ok_dirs->next->data.if_block.condition, nullptr);
+    htaccess_directives_free(ok_dirs);
+
+    /* <If "%{REQUEST_URI}" == "/admin"> fails C is_if_open outer-quote stripping -> null condition,
+     * matching litehttpd-audit's LHT-EXPR-001 finding 1:1. */
+    const char *bad_cfg = "<If \"%{REQUEST_URI}\" == \"/admin\">\n"
+                          "  Header set X-Bad 1\n"
+                          "</If>\n";
+    htaccess_directive_t *bad_dirs = htaccess_parse(bad_cfg, strlen(bad_cfg), "if_bad.htaccess");
+    ASSERT_NE(bad_dirs, nullptr);
+    ASSERT_EQ(bad_dirs->type, DIR_IF);
+    EXPECT_EQ(bad_dirs->data.if_block.condition, nullptr);
+    htaccess_directives_free(bad_dirs);
 }

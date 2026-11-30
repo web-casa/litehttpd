@@ -1220,26 +1220,36 @@ htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *do
     if (target_len > root_len && target_dir[root_len] != '/')
         return NULL;
 
-    /* Small stack array for typical path depth; heap fallback for deep trees */
-#define STACK_DIR_DEPTH 6
-    char stack_paths[STACK_DIR_DEPTH][MAX_PATH_LEN];
-    char(*paths)[MAX_PATH_LEN] = stack_paths;
-    int paths_cap = STACK_DIR_DEPTH;
-    int heap_paths = 0;
+    /* Heap scratch obeys AGENTS.md §4.3 (<=8 KB stack frames in OLS workers). */
+#define INITIAL_DIR_DEPTH 8
+    struct dirwalk_scratch {
+        char current_path[MAX_PATH_LEN];
+        char htaccess_path[MAX_PATH_LEN];
+    };
+    struct dirwalk_scratch *sc = (struct dirwalk_scratch *)malloc(sizeof(*sc));
+    if (!sc)
+        return NULL;
 
+    char(*paths)[MAX_PATH_LEN] = malloc((size_t)INITIAL_DIR_DEPTH * MAX_PATH_LEN);
+    if (!paths) {
+        free(sc);
+        return NULL;
+    }
+    int paths_cap = INITIAL_DIR_DEPTH;
     int num_paths = 0;
 
     /* Build all directory paths from root to target */
-    char current_path[MAX_PATH_LEN];
     if (root_len >= MAX_PATH_LEN) {
+        free(paths);
+        free(sc);
         return NULL;
     }
 
-    memcpy(current_path, walk_root, root_len);
-    current_path[root_len] = '\0';
+    memcpy(sc->current_path, walk_root, root_len);
+    sc->current_path[root_len] = '\0';
 
     /* Add walk_root */
-    memcpy(paths[num_paths], current_path, root_len + 1);
+    memcpy(paths[num_paths], sc->current_path, root_len + 1);
     num_paths++;
 
     /* Walk remaining components */
@@ -1254,30 +1264,34 @@ htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *do
 
         /* Reject ".." path components — defense-in-depth against traversal */
         if (comp_len == 2 && rest[0] == '.' && rest[1] == '.') {
-            if (heap_paths)
-                free(paths);
+            free(paths);
+            free(sc);
             return NULL;
         }
 
-        size_t cur_len = strlen(current_path);
+        size_t cur_len = strlen(sc->current_path);
         if (cur_len + 1 + comp_len >= MAX_PATH_LEN)
             break;
 
-        current_path[cur_len] = '/';
-        memcpy(current_path + cur_len + 1, rest, comp_len);
-        current_path[cur_len + 1 + comp_len] = '\0';
+        sc->current_path[cur_len] = '/';
+        memcpy(sc->current_path + cur_len + 1, rest, comp_len);
+        sc->current_path[cur_len + 1 + comp_len] = '\0';
 
-        /* Grow to heap if stack array is full */
-        if (num_paths >= paths_cap && !heap_paths) {
-            paths = malloc((size_t)MAX_DIR_DEPTH * MAX_PATH_LEN);
-            if (!paths)
+        /* Grow heap array for deep trees */
+        if (num_paths >= paths_cap) {
+            char(*grown)[MAX_PATH_LEN] = malloc((size_t)MAX_DIR_DEPTH * MAX_PATH_LEN);
+            if (!grown) {
+                free(paths);
+                free(sc);
                 return NULL;
-            memcpy(paths, stack_paths, (size_t)STACK_DIR_DEPTH * MAX_PATH_LEN);
+            }
+            memcpy(grown, paths, (size_t)num_paths * MAX_PATH_LEN);
+            free(paths);
+            paths = grown;
             paths_cap = MAX_DIR_DEPTH;
-            heap_paths = 1;
         }
 
-        memcpy(paths[num_paths], current_path, cur_len + 1 + comp_len + 1);
+        memcpy(paths[num_paths], sc->current_path, cur_len + 1 + comp_len + 1);
         num_paths++;
 
         rest = slash ? slash + 1 : rest + comp_len;
@@ -1288,8 +1302,7 @@ htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *do
 
     for (int i = 0; i < num_paths; i++) {
         /* Construct .htaccess path for this directory */
-        char htaccess_path[MAX_PATH_LEN];
-        int written = snprintf(htaccess_path, MAX_PATH_LEN, "%s/%s", paths[i], access_filename);
+        int written = snprintf(sc->htaccess_path, MAX_PATH_LEN, "%s/%s", paths[i], access_filename);
         if (written < 0 || written >= MAX_PATH_LEN)
             continue;
 
@@ -1300,27 +1313,27 @@ htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *do
 
         /* Always lstat the access file (catches symlinks — including dangling
          * symlinks — and unsafe mode transitions before cache lookup). */
-        int lstat_rc = lstat(htaccess_path, &st);
+        int lstat_rc = lstat(sc->htaccess_path, &st);
         if (lstat_rc == 0) {
-            if (htaccess_check_file_mode(htaccess_path, st.st_mode) != 0) {
+            if (htaccess_check_file_mode(sc->htaccess_path, st.st_mode) != 0) {
                 if (err_out)
                     *err_out = 1;
                 htaccess_directives_free(merged);
-                if (heap_paths)
-                    free(paths);
+                free(paths);
+                free(sc);
                 return NULL;
             }
             have_stat = 1;
         } else {
             if (errno != ENOENT && errno != ENOTDIR) {
                 lsi_log(NULL, LSI_LOG_WARN,
-                        "[htaccess] %s: lstat failed (errno=%d), failing closed", htaccess_path,
+                        "[htaccess] %s: lstat failed (errno=%d), failing closed", sc->htaccess_path,
                         errno);
                 if (err_out)
                     *err_out = 1;
                 htaccess_directives_free(merged);
-                if (heap_paths)
-                    free(paths);
+                free(paths);
+                free(sc);
                 return NULL;
             }
             have_stat = 0;
@@ -1336,19 +1349,19 @@ htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *do
             inode ^= (ino_t)st.st_blocks;
 
         /* Try cache first */
-        int cache_hit = htaccess_cache_get(htaccess_path, mtime, fsize, inode, &level_dirs);
+        int cache_hit = htaccess_cache_get(sc->htaccess_path, mtime, fsize, inode, &level_dirs);
         int level_owned = 0;
         int fatal_err = 0;
 
         if (cache_hit != 0 && have_stat) {
             /* Cache miss but file exists — read and parse */
-            level_dirs = read_and_cache(htaccess_path, &level_owned, &fatal_err);
+            level_dirs = read_and_cache(sc->htaccess_path, &level_owned, &fatal_err);
             if (fatal_err) {
                 if (err_out)
                     *err_out = 1;
                 htaccess_directives_free(merged);
-                if (heap_paths)
-                    free(paths);
+                free(paths);
+                free(sc);
                 return NULL;
             }
         }
@@ -1368,8 +1381,8 @@ htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *do
         /* If no directives at this level, skip (doesn't affect inheritance) */
     }
 
-    if (heap_paths)
-        free(paths);
+    free(paths);
+    free(sc);
 
     /* Apply AllowOverride filter to the merged result.
      * merged is a freshly allocated deep copy — safe to modify in place. */

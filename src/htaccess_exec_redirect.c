@@ -196,8 +196,6 @@ int exec_redirect_match(lsi_session_t *session, const htaccess_directive_t *dir)
     const char *pattern;
     htre_match_t matches[MAX_CAPTURES];
     int status;
-    char uri_nul[MAX_URL_LEN];
-    char url_buf[MAX_URL_LEN];
     int url_len;
     int rc;
 
@@ -223,24 +221,33 @@ int exec_redirect_match(lsi_session_t *session, const htaccess_directive_t *dir)
     if (strlen(pattern) > MAX_REGEX_LEN)
         return -1;
 
-    /* Get request URI and copy to NUL-terminated buffer (uri is length-bounded) */
+    /* Get request URI and copy to NUL-terminated buffer (heap scratch <=8KB stack rule) */
     uri = lsi_session_get_uri(session, &uri_len);
-    if (!uri || uri_len <= 0)
+    if (!uri || uri_len <= 0 || (size_t)uri_len >= MAX_URL_LEN)
         return 0;
-    if ((size_t)uri_len >= sizeof(uri_nul))
-        return 0;
-    memcpy(uri_nul, uri, (size_t)uri_len);
-    uri_nul[uri_len] = '\0';
+
+    struct {
+        char uri_nul[MAX_URL_LEN];
+        char url_buf[MAX_URL_LEN];
+    } *sc = malloc(sizeof(*sc));
+    if (!sc)
+        return -1;
+
+    memcpy(sc->uri_nul, uri, (size_t)uri_len);
+    sc->uri_nul[uri_len] = '\0';
 
     /* Compile regex (cached, resource-limited PCRE2) */
     htre_regex_t *rep = htre_get_cached(REDIR_REGEX_TAG, pattern, 0, NULL, 0);
-    if (!rep)
+    if (!rep) {
+        free(sc);
         return -1; /* Invalid regex */
+    }
 
     /* Match against NUL-terminated URI copy; HIT_LIMIT/ERROR must not look like match. */
     memset(matches, -1, sizeof(matches));
-    rc = htre_exec(rep, uri_nul, MAX_CAPTURES, matches);
+    rc = htre_exec(rep, sc->uri_nul, MAX_CAPTURES, matches);
     if (rc == HTRE_HIT_LIMIT || rc == HTRE_ERROR) {
+        free(sc);
         lsi_log(session, LSI_LOG_WARN,
                 "[htaccess] RedirectMatch: regex resource limit hit for %s, "
                 "rule skipped",
@@ -248,32 +255,38 @@ int exec_redirect_match(lsi_session_t *session, const htaccess_directive_t *dir)
         return 0;
     }
     if (rc != HTRE_MATCH) {
+        free(sc);
         return 0; /* No match */
     }
 
     /* Non-3xx status (403, 404, 410, etc.) — set status and end response */
     if (status < 300 || status >= 400) {
+        free(sc);
         lsi_session_set_status(session, status);
         lsi_session_end_resp(session);
         return 1;
     }
 
     /* Substitute $N backreferences in the target URL template */
-    if (substitute_backrefs(dir->value, uri_nul, matches, MAX_CAPTURES, url_buf, sizeof(url_buf)) !=
-        0) {
+    if (substitute_backrefs(dir->value, sc->uri_nul, matches, MAX_CAPTURES, sc->url_buf,
+                            sizeof(sc->url_buf)) != 0) {
+        free(sc);
         return -1; /* URL too long */
     }
 
-    url_len = (int)strlen(url_buf);
+    url_len = (int)strlen(sc->url_buf);
 
     /* Reject URLs containing CR/LF (header injection defense) */
-    if (memchr(url_buf, '\r', (size_t)url_len) || memchr(url_buf, '\n', (size_t)url_len))
+    if (memchr(sc->url_buf, '\r', (size_t)url_len) || memchr(sc->url_buf, '\n', (size_t)url_len)) {
+        free(sc);
         return -1;
+    }
 
     /* Collapse protocol-relative "//evil.com" on relative redirects */
-    normalize_relative_redirect(url_buf, &url_len);
+    normalize_relative_redirect(sc->url_buf, &url_len);
 
-    lsi_session_redirect(session, status, url_buf, url_len);
+    lsi_session_redirect(session, status, sc->url_buf, url_len);
+    free(sc);
 
     return 1; /* Short-circuit */
 }

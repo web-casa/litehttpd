@@ -42,6 +42,7 @@
 #include "htaccess_exec_encoding.h"
 #include "htaccess_expr.h"
 #include "htaccess_metrics.h"
+#include "litehttpd_rs.h"
 #include "htaccess_regex.h"
 #include "htaccess_req_ctx.h"
 
@@ -790,8 +791,18 @@ static char *build_target_dir(const char *doc_root, int doc_root_len, const char
         return NULL;
     }
 
-    /* Path traversal protection: resolve and verify within doc_root */
-    char resolved_target[PATH_MAX];
+    /* Path traversal protection: resolve and verify within doc_root.
+     * Heap scratch obeys AGENTS.md §4.3 (avoids 4*PATH_MAX = 16 KB stack frame). */
+    struct {
+        char resolved_target[PATH_MAX];
+        char dr_nul[PATH_MAX];
+        char parent[PATH_MAX];
+        char resolved_parent[PATH_MAX];
+    } *psc = malloc(sizeof(*psc));
+    if (!psc) {
+        free(result);
+        return NULL;
+    }
 
     /* Cache resolved doc_root — it rarely changes between requests */
     static __thread char cached_doc_root[PATH_MAX];
@@ -799,22 +810,22 @@ static char *build_target_dir(const char *doc_root, int doc_root_len, const char
     static __thread int cached_root_valid = 0;
     static __thread size_t cached_root_rlen = 0;
 
-    char dr_nul[PATH_MAX];
-    if (doc_root_len >= (int)sizeof(dr_nul)) {
+    if (doc_root_len >= (int)sizeof(psc->dr_nul)) {
+        free(psc);
         free(result);
         return NULL;
     }
-    memcpy(dr_nul, doc_root, (size_t)doc_root_len);
-    dr_nul[doc_root_len] = '\0';
+    memcpy(psc->dr_nul, doc_root, (size_t)doc_root_len);
+    psc->dr_nul[doc_root_len] = '\0';
 
     /* Invalidate cache if doc_root changed */
-    if (!cached_root_valid || strcmp(cached_doc_root, dr_nul) != 0) {
-        if (!realpath(dr_nul, cached_resolved_root)) {
+    if (!cached_root_valid || strcmp(cached_doc_root, psc->dr_nul) != 0) {
+        if (!realpath(psc->dr_nul, cached_resolved_root)) {
             cached_root_valid = 0;
-            snprintf(cached_resolved_root, sizeof(cached_resolved_root), "%s", dr_nul);
+            snprintf(cached_resolved_root, sizeof(cached_resolved_root), "%s", psc->dr_nul);
             cached_root_rlen = strlen(cached_resolved_root);
         } else {
-            snprintf(cached_doc_root, sizeof(cached_doc_root), "%s", dr_nul);
+            snprintf(cached_doc_root, sizeof(cached_doc_root), "%s", psc->dr_nul);
             cached_root_rlen = strlen(cached_resolved_root);
             cached_root_valid = 1;
         }
@@ -822,45 +833,50 @@ static char *build_target_dir(const char *doc_root, int doc_root_len, const char
             cached_resolved_root[--cached_root_rlen] = '\0';
     }
 
-    if (!realpath(result, resolved_target)) {
+    if (!realpath(result, psc->resolved_target)) {
         /* Target doesn't fully resolve — find the longest existing parent,
          * resolve it, and validate it stays within doc_root. */
-        char parent[PATH_MAX];
-        snprintf(parent, sizeof(parent), "%s", result);
+        snprintf(psc->parent, sizeof(psc->parent), "%s", result);
 
-        char *slash = parent + strlen(parent);
-        while (slash > parent) {
+        char *slash = psc->parent + strlen(psc->parent);
+        while (slash > psc->parent) {
             *slash = '\0';
             slash--;
-            while (slash > parent && *slash != '/')
+            while (slash > psc->parent && *slash != '/')
                 slash--;
-            if (slash > parent) {
-                char resolved_parent[PATH_MAX];
-                if (realpath(parent, resolved_parent)) {
-                    if (strncmp(resolved_parent, cached_resolved_root, cached_root_rlen) != 0 ||
-                        (cached_root_rlen > 1 && resolved_parent[cached_root_rlen] != '/' &&
-                         resolved_parent[cached_root_rlen] != '\0')) {
+            if (slash > psc->parent) {
+                if (realpath(psc->parent, psc->resolved_parent)) {
+                    if (strncmp(psc->resolved_parent, cached_resolved_root, cached_root_rlen) !=
+                            0 ||
+                        (cached_root_rlen > 1 && psc->resolved_parent[cached_root_rlen] != '/' &&
+                         psc->resolved_parent[cached_root_rlen] != '\0')) {
+                        free(psc);
                         free(result);
                         return NULL;
                     }
+                    free(psc);
                     return result; /* Parent verified OK and no ".." in suffix */
                 }
             }
         }
         /* No existing parent resolved (virtual/mock docroot); ".." already rejected */
+        free(psc);
         return result;
     }
 
-    if (strncmp(resolved_target, cached_resolved_root, cached_root_rlen) != 0 ||
-        (cached_root_rlen > 1 && resolved_target[cached_root_rlen] != '/' &&
-         resolved_target[cached_root_rlen] != '\0')) {
+    if (strncmp(psc->resolved_target, cached_resolved_root, cached_root_rlen) != 0 ||
+        (cached_root_rlen > 1 && psc->resolved_target[cached_root_rlen] != '/' &&
+         psc->resolved_target[cached_root_rlen] != '\0')) {
+        free(psc);
         free(result);
         return NULL;
     }
 
     /* Return canonicalized path so DirWalker traverses real directories */
+    char *canon = strdup(psc->resolved_target);
+    free(psc);
     free(result);
-    return strdup(resolved_target);
+    return canon;
 }
 
 static int directory_has_common_index(lsi_session_t *session, const char *target_dir)
@@ -1319,6 +1335,15 @@ static const char *directive_type_str(directive_type_t type)
 static int mod_htaccess_init(lsi_module_t *module)
 {
     (void)module;
+
+    /* Fail closed if statically linked Rust core ABI diverges from header. */
+    uint32_t rs_abi = lht_rs_abi_version();
+    if (rs_abi != LHT_RS_ABI_VERSION) {
+        lsi_log(NULL, LSI_LOG_ERROR,
+                "mod_htaccess: litehttpd-core ABI mismatch (got %u, expected %u)", rs_abi,
+                LHT_RS_ABI_VERSION);
+        return LSI_ERROR;
+    }
 
     /* Initialize cache */
     if (htaccess_cache_init(MOD_HTACCESS_CACHE_BUCKETS) != 0) {
@@ -1988,48 +2013,65 @@ static ssize_t read_confined_static_errordoc(const char *doc_root, int doc_root_
     if (strstr(val, "..") || strchr(val, '\r') || strchr(val, '\n'))
         return -1;
 
-    char dr_nul[PATH_MAX];
-    if (doc_root_len >= (int)sizeof(dr_nul))
-        return -1;
-    memcpy(dr_nul, doc_root, (size_t)doc_root_len);
-    dr_nul[doc_root_len] = '\0';
-
-    char real_root[PATH_MAX];
-    if (!realpath(dr_nul, real_root))
-        return -1;
-    size_t rr_len = strlen(real_root);
-    while (rr_len > 1 && real_root[rr_len - 1] == '/')
-        real_root[--rr_len] = '\0';
-
-    char cand[PATH_MAX];
-    int n = snprintf(cand, sizeof(cand), "%s%s", real_root, val);
-    if (n <= 0 || (size_t)n >= sizeof(cand))
+    struct {
+        char dr_nul[PATH_MAX];
+        char real_root[PATH_MAX];
+        char cand[PATH_MAX];
+        char opened[PATH_MAX];
+    } *esc = malloc(sizeof(*esc));
+    if (!esc)
         return -1;
 
-    int fd = open(cand, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0)
+    if (doc_root_len >= (int)sizeof(esc->dr_nul)) {
+        free(esc);
         return -1;
+    }
+    memcpy(esc->dr_nul, doc_root, (size_t)doc_root_len);
+    esc->dr_nul[doc_root_len] = '\0';
+
+    if (!realpath(esc->dr_nul, esc->real_root)) {
+        free(esc);
+        return -1;
+    }
+    size_t rr_len = strlen(esc->real_root);
+    while (rr_len > 1 && esc->real_root[rr_len - 1] == '/')
+        esc->real_root[--rr_len] = '\0';
+
+    int n = snprintf(esc->cand, sizeof(esc->cand), "%s%s", esc->real_root, val);
+    if (n <= 0 || (size_t)n >= sizeof(esc->cand)) {
+        free(esc);
+        return -1;
+    }
+
+    int fd = open(esc->cand, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        free(esc);
+        return -1;
+    }
 
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         close(fd);
+        free(esc);
         return -1;
     }
 
     char fdlink[64];
-    char opened[PATH_MAX];
     snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", fd);
-    ssize_t rl = readlink(fdlink, opened, sizeof(opened) - 1);
+    ssize_t rl = readlink(fdlink, esc->opened, sizeof(esc->opened) - 1);
     if (rl < 0) {
         close(fd);
+        free(esc);
         return -1;
     }
-    opened[rl] = '\0';
-    if (strncmp(opened, real_root, rr_len) != 0 ||
-        (rr_len > 1 && opened[rr_len] != '/' && opened[rr_len] != '\0')) {
+    esc->opened[rl] = '\0';
+    if (strncmp(esc->opened, esc->real_root, rr_len) != 0 ||
+        (rr_len > 1 && esc->opened[rr_len] != '/' && esc->opened[rr_len] != '\0')) {
         close(fd);
+        free(esc);
         return -1;
     }
+    free(esc);
 
     ssize_t total = 0;
     while ((size_t)total < cap) {
@@ -2143,15 +2185,18 @@ static int on_uri_map(lsi_session_t *session)
     char decoded[4096];
     int di = 0;
     {
-        char org_uri[4096];
+        char *org_uri = NULL;
         int org_len = 0;
         if (g_api && g_api->get_req_org_uri) {
-            org_len = g_api->get_req_org_uri(session, org_uri, sizeof(org_uri) - 1);
-            if (org_len > 0)
-                org_uri[org_len] = '\0';
+            org_uri = (char *)malloc(4096);
+            if (org_uri) {
+                org_len = g_api->get_req_org_uri(session, org_uri, 4095);
+                if (org_len > 0)
+                    org_uri[org_len] = '\0';
+            }
         }
-        const char *check_uri = (org_len > 0) ? org_uri : uri;
-        int check_len = (org_len > 0) ? org_len : uri_len;
+        const char *check_uri = (org_uri && org_len > 0) ? org_uri : uri;
+        int check_len = (org_uri && org_len > 0) ? org_len : uri_len;
 
         for (int i = 0; i < check_len && di < (int)sizeof(decoded) - 1; i++) {
             if (check_uri[i] == '%' && i + 2 < check_len) {
@@ -2175,6 +2220,7 @@ static int on_uri_map(lsi_session_t *session)
             decoded[di++] = (check_uri[i] == '\\') ? '/' : check_uri[i];
         }
         decoded[di] = '\0';
+        free(org_uri);
 
         /* Block access to any .ht* segment (catches /.htaccess/, /.htaccess/foo,
          * /%2ehtaccess, /dir/.htpasswd/bar). */
@@ -2710,19 +2756,22 @@ static int on_uri_map(lsi_session_t *session)
                 }
             }
 
-            char phys_path[4096];
-            int n = snprintf(phys_path, sizeof(phys_path), "%.*s%.*s", doc_root_len, doc_root,
-                             plain_len, uri);
-            if (n > 0 && n < (int)sizeof(phys_path) &&
-                !lsi_session_file_exists(session, phys_path)) {
-                int vlen = (int)strlen(fallback->value);
-                if (lsi_session_set_uri_internal(session, fallback->value, vlen) == LSI_OK) {
-                    lsi_log(session, LSI_LOG_DEBUG,
-                            "mod_htaccess: FallbackResource internal redirect to %s",
-                            fallback->value);
-                    free(target_dir);
-                    req_cache_store(session, directives);
-                    return LSI_OK;
+            char *phys_path = (char *)malloc(4096);
+            if (phys_path) {
+                int n =
+                    snprintf(phys_path, 4096, "%.*s%.*s", doc_root_len, doc_root, plain_len, uri);
+                int exists = (n > 0 && n < 4096) ? lsi_session_file_exists(session, phys_path) : 1;
+                free(phys_path);
+                if (!exists) {
+                    int vlen = (int)strlen(fallback->value);
+                    if (lsi_session_set_uri_internal(session, fallback->value, vlen) == LSI_OK) {
+                        lsi_log(session, LSI_LOG_DEBUG,
+                                "mod_htaccess: FallbackResource internal redirect to %s",
+                                fallback->value);
+                        free(target_dir);
+                        req_cache_store(session, directives);
+                        return LSI_OK;
+                    }
                 }
             }
         }
@@ -2764,13 +2813,16 @@ static int on_uri_map(lsi_session_t *session)
             int dr_clean = doc_root_len;
             while (dr_clean > 0 && doc_root[dr_clean - 1] == '/')
                 dr_clean--;
-            char dphys[PATH_MAX];
-            int dn = snprintf(dphys, sizeof(dphys), "%.*s%s%.*s", dr_clean, doc_root,
-                              (uri[0] == '/') ? "" : "/", dplain_len, uri);
-            if (dn > 0 && dn < (int)sizeof(dphys) && !path_has_dotdot_segment(dphys)) {
-                struct stat dst;
-                if (stat(dphys, &dst) == 0 && S_ISDIR(dst.st_mode))
-                    is_dir_request = 1;
+            char *dphys = (char *)malloc(PATH_MAX);
+            if (dphys) {
+                int dn = snprintf(dphys, PATH_MAX, "%.*s%s%.*s", dr_clean, doc_root,
+                                  (uri[0] == '/') ? "" : "/", dplain_len, uri);
+                if (dn > 0 && dn < PATH_MAX && !path_has_dotdot_segment(dphys)) {
+                    struct stat dst;
+                    if (stat(dphys, &dst) == 0 && S_ISDIR(dst.st_mode))
+                        is_dir_request = 1;
+                }
+                free(dphys);
             }
         }
     }
@@ -2809,12 +2861,17 @@ static int on_uri_map(lsi_session_t *session)
 
         /* Skip directory requests */
         if (plain_len > 0 && uri[plain_len - 1] != '/') {
-            char phys_path[4096];
-            int pn = snprintf(phys_path, sizeof(phys_path), "%.*s%.*s", doc_root_len, doc_root,
-                              plain_len, uri);
+            int file_missing = 0;
+            char *phys_path = (char *)malloc(4096);
+            if (phys_path) {
+                int pn =
+                    snprintf(phys_path, 4096, "%.*s%.*s", doc_root_len, doc_root, plain_len, uri);
+                if (pn > 0 && pn < 4096 && !lsi_session_file_exists(session, phys_path))
+                    file_missing = 1;
+                free(phys_path);
+            }
 
-            if (pn > 0 && pn < (int)sizeof(phys_path) &&
-                !lsi_session_file_exists(session, phys_path)) {
+            if (file_missing) {
                 const htaccess_directive_t *d;
                 for (d = directives; d; d = d->next) {
                     if (d->type != DIR_ERROR_DOCUMENT)
@@ -2854,17 +2911,21 @@ static int on_uri_map(lsi_session_t *session)
                             }
                             break;
                         }
-                        char fbuf[65536];
-                        ssize_t n = read_confined_static_errordoc(doc_root, doc_root_len, val, fbuf,
-                                                                  sizeof(fbuf));
-                        if (n > 0) {
-                            lsi_session_set_status(session, 404);
-                            lsi_session_set_resp_content_type(session, "text/html", 9);
-                            lsi_session_set_resp_body(session, fbuf, (int)n);
-                            free(target_dir);
-                            htaccess_directives_free(directives);
-                            lsi_session_end_resp(session);
-                            return LSI_DENY;
+                        char *fbuf = (char *)malloc(65536);
+                        if (fbuf) {
+                            ssize_t n = read_confined_static_errordoc(doc_root, doc_root_len, val,
+                                                                      fbuf, 65536);
+                            if (n > 0) {
+                                lsi_session_set_status(session, 404);
+                                lsi_session_set_resp_content_type(session, "text/html", 9);
+                                lsi_session_set_resp_body(session, fbuf, (int)n);
+                                free(fbuf);
+                                free(target_dir);
+                                htaccess_directives_free(directives);
+                                lsi_session_end_resp(session);
+                                return LSI_DENY;
+                            }
+                            free(fbuf);
                         }
                     }
 

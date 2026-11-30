@@ -30,6 +30,10 @@ extern "C" {
 #define LHT_METRICS_VERSION 1u
 #define LHT_METRICS_STRUCT_SIZE 4096u
 #define LHT_METRICS_DEFAULT_PATH "/run/litehttpd/metrics.shm"
+/* Header feature_flags bitmask (offset 24..28 in Cacheline 0).
+ * v2.7.0 pages have feature_flags == 0; v2.8.0+ advertises LHT_METRICS_FEAT_CL6
+ * after zero-initializing Cacheline 6 (bytes 384..448). */
+#define LHT_METRICS_FEAT_CL6 (1u << 0)
 
 typedef struct {
     /* Cacheline 0 (0..64): Header (written only in master init_module before fork) */
@@ -38,7 +42,8 @@ typedef struct {
     uint32_t struct_size;
     uint32_t generation;
     uint64_t started_at;
-    uint8_t _pad0[40];
+    uint32_t feature_flags;
+    uint8_t _pad0[36];
 
     /* Cacheline 1 (64..128): Hot request & .htaccess cache counters */
     LHT_METRICS_ALIGNAS(64) uint64_t requests_total;
@@ -85,8 +90,17 @@ typedef struct {
     uint64_t esi_includes_failed_total;
     uint64_t _pad5[2];
 
-    /* Reserved tail (384..4096) for backward-compatible v1 extensions */
-    uint8_t _reserved[LHT_METRICS_STRUCT_SIZE - 384u];
+    /* Cacheline 6 (384..448): v2.8.0 extended operational & saturation counters
+     * (valid when feature_flags & LHT_METRICS_FEAT_CL6 is set). */
+    LHT_METRICS_ALIGNAS(64) uint64_t auth_cache_hits_total;
+    uint64_t auth_cache_misses_total;
+    uint64_t firewalld_notify_errors_total;
+    uint64_t altcha_table_saturated_total;
+    uint64_t esi_includes_chunked_total;
+    uint64_t _pad6[3];
+
+    /* Reserved tail (448..4096) for backward-compatible v1 extensions */
+    uint8_t _reserved[LHT_METRICS_STRUCT_SIZE - 448u];
 } lht_metrics_shm_t;
 
 /* Always non-NULL (defaults to process-local atomic page until master init_module()

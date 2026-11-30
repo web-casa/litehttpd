@@ -29,6 +29,10 @@
 #include "mock_lsiapi.h"
 
 extern "C" {
+#include "htaccess_metrics.h"
+}
+
+extern "C" {
 #include "htaccess_directive.h"
 #include "htaccess_stream.h"
 #include "htaccess_esi.h"
@@ -559,4 +563,116 @@ TEST(EsiDynFetchRealTest, SlowFirstAttemptPreservedWhileHedgesBlackhole)
     EXPECT_LT(elapsed_ms, 1500);
     EXPECT_GE(accepted.load(), 2);
     free(body);
+}
+
+/* Helper to serve a fixed raw HTTP response over a real loopback socket. */
+static char *run_single_loopback_response(const std::string &raw, bool split_small = false)
+{
+    uint16_t port = 0;
+    int lfd = bind_ephemeral_loopback(&port);
+    if (lfd < 0)
+        return nullptr;
+    ScopedLoopbackEnv env(port);
+
+    std::atomic<bool> stop{false};
+    std::thread srv([&]() {
+        while (!stop.load()) {
+            struct pollfd pfd = {lfd, POLLIN, 0};
+            if (poll(&pfd, 1, 50) <= 0)
+                continue;
+            int cfd = accept(lfd, nullptr, nullptr);
+            if (cfd < 0)
+                continue;
+            char req[1024];
+            (void)recv(cfd, req, sizeof(req), 0);
+            if (split_small) {
+                for (size_t off = 0; off < raw.size(); off += 13) {
+                    size_t n = std::min<size_t>(13, raw.size() - off);
+                    (void)send(cfd, raw.data() + off, n, MSG_NOSIGNAL);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            } else {
+                size_t sent = 0;
+                while (sent < raw.size()) {
+                    ssize_t w = send(cfd, raw.data() + sent, raw.size() - sent, MSG_NOSIGNAL);
+                    if (w <= 0)
+                        break;
+                    sent += (size_t)w;
+                }
+            }
+            close(cfd);
+        }
+    });
+
+    char *body = esi_dyn_fetch_default("/chunked.php", "localhost", nullptr, 3000);
+    stop.store(true);
+    srv.join();
+    close(lfd);
+    return body;
+}
+
+TEST(EsiDynFetchRealTest, ChunkedResponseWithExtensionsAndTrailersDecoded)
+{
+    uint64_t before_chunked = LHT_METRICS_LOAD(esi_includes_chunked_total);
+    std::string raw = "HTTP/1.1 200 OK\r\n"
+                      "Transfer-Encoding: chunked\r\n"
+                      "Content-Type: text/html\r\n"
+                      "\r\n"
+                      "6;ext=1\r\n<span>\r\n"
+                      "7\r\nDYNAMIC\r\n"
+                      "7\r\n</span>\r\n"
+                      "0;done=1\r\n"
+                      "X-Trailer: ok\r\n"
+                      "\r\n";
+    char *body = run_single_loopback_response(raw, true);
+    ASSERT_NE(body, nullptr);
+    EXPECT_STREQ(body, "<span>DYNAMIC</span>");
+    EXPECT_EQ(LHT_METRICS_LOAD(esi_includes_chunked_total), before_chunked + 1u);
+    free(body);
+}
+
+TEST(EsiDynFetchRealTest, ChunkedExact64KiBBodySucceeds)
+{
+    std::string raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    std::string block(1024, 'Z');
+    for (int i = 0; i < 64; i++) {
+        raw += "400\r\n";
+        raw += block;
+        raw += "\r\n";
+    }
+    raw += "0\r\n\r\n";
+
+    char *body = run_single_loopback_response(raw, false);
+    ASSERT_NE(body, nullptr);
+    EXPECT_EQ(strlen(body), (size_t)ESI_DYN_BODY_MAX);
+    free(body);
+}
+
+TEST(EsiDynFetchRealTest, ChunkedSmugglingTruncationAndOverflowRejected)
+{
+    /* CL + TE smuggling conflict must be rejected */
+    std::string cl_te = "HTTP/1.1 200 OK\r\n"
+                        "Content-Length: 5\r\n"
+                        "Transfer-Encoding: chunked\r\n\r\n"
+                        "5\r\nhello\r\n0\r\n\r\n";
+    EXPECT_EQ(run_single_loopback_response(cl_te), nullptr);
+
+    /* Truncated chunked response (no 0\r\n\r\n terminator) must be rejected */
+    std::string trunc = "HTTP/1.1 200 OK\r\n"
+                        "Transfer-Encoding: chunked\r\n\r\n"
+                        "5\r\nhello\r\n";
+    EXPECT_EQ(run_single_loopback_response(trunc), nullptr);
+
+    /* Chunked body exceeding 64 KiB must be rejected */
+    std::string over = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000\r\n";
+    over.append(65536, 'A');
+    over += "\r\n1\r\nB\r\n0\r\n\r\n";
+    EXPECT_EQ(run_single_loopback_response(over), nullptr);
+
+    /* Non-identity Content-Encoding must remain rejected */
+    std::string gz = "HTTP/1.1 200 OK\r\n"
+                     "Content-Encoding: gzip\r\n"
+                     "Transfer-Encoding: chunked\r\n\r\n"
+                     "2\r\nhi\r\n0\r\n\r\n";
+    EXPECT_EQ(run_single_loopback_response(gz), nullptr);
 }

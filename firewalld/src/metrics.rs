@@ -25,6 +25,8 @@ pub const DEFAULT_METRICS_SHM_PATH: &str = "/run/litehttpd/metrics.shm";
 pub const LHT_METRICS_MAGIC: u32 = 0x4C48_544D; // "LHTM"
 pub const LHT_METRICS_VERSION: u32 = 1;
 pub const LHT_METRICS_STRUCT_SIZE: usize = 4096;
+pub const LHT_METRICS_FEAT_CL6: u32 = 1 << 0;
+const SHM_COUNTER_COUNT: usize = 37;
 
 pub const MAX_METRICS_HTTP_CONNS: usize = 8;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_millis(500);
@@ -102,6 +104,7 @@ const O_NONBLOCK: i32 = 0x0004;
 pub struct ShmMetrics {
     pub generation: u32,
     pub started_at: u64,
+    pub feature_flags: u32,
 
     // Cacheline 1 (64..96)
     pub requests_total: u64,
@@ -144,10 +147,21 @@ pub struct ShmMetrics {
     pub esi_includes_static_total: u64,
     pub esi_includes_dynamic_total: u64,
     pub esi_includes_failed_total: u64,
+
+    // Cacheline 6 (384..424, valid iff feature_flags & LHT_METRICS_FEAT_CL6 != 0)
+    pub auth_cache_hits_total: u64,
+    pub auth_cache_misses_total: u64,
+    pub firewalld_notify_errors_total: u64,
+    pub altcha_table_saturated_total: u64,
+    pub esi_includes_chunked_total: u64,
 }
 
 impl ShmMetrics {
-    fn as_counter_array(&self) -> [u64; 32] {
+    pub fn has_cl6(&self) -> bool {
+        (self.feature_flags & LHT_METRICS_FEAT_CL6) != 0
+    }
+
+    fn as_counter_array(&self) -> [u64; SHM_COUNTER_COUNT] {
         [
             self.requests_total,
             self.htaccess_evals_total,
@@ -181,12 +195,17 @@ impl ShmMetrics {
             self.esi_includes_static_total,
             self.esi_includes_dynamic_total,
             self.esi_includes_failed_total,
+            self.auth_cache_hits_total,
+            self.auth_cache_misses_total,
+            self.firewalld_notify_errors_total,
+            self.altcha_table_saturated_total,
+            self.esi_includes_chunked_total,
         ]
     }
 
-    fn apply_monotonic_clamp(&mut self, floor: &[u64; 32]) {
+    fn apply_monotonic_clamp(&mut self, floor: &[u64; SHM_COUNTER_COUNT]) {
         let mut c = self.as_counter_array();
-        for i in 0..32 {
+        for i in 0..SHM_COUNTER_COUNT {
             if c[i] < floor[i] {
                 c[i] = floor[i];
             }
@@ -223,6 +242,11 @@ impl ShmMetrics {
         self.esi_includes_static_total = c[29];
         self.esi_includes_dynamic_total = c[30];
         self.esi_includes_failed_total = c[31];
+        self.auth_cache_hits_total = c[32];
+        self.auth_cache_misses_total = c[33];
+        self.firewalld_notify_errors_total = c[34];
+        self.altcha_table_saturated_total = c[35];
+        self.esi_includes_chunked_total = c[36];
     }
 }
 
@@ -270,9 +294,13 @@ pub fn parse_shm_bytes(buf: &[u8; LHT_METRICS_STRUCT_SIZE]) -> Option<ShmMetrics
         return None;
     }
 
+    let feature_flags = read_u32_ne(buf, 24);
+    let has_cl6 = (feature_flags & LHT_METRICS_FEAT_CL6) != 0;
+
     Some(ShmMetrics {
         generation,
         started_at: read_u64_ne(buf, 16),
+        feature_flags,
 
         requests_total: read_u64_ne(buf, 64),
         htaccess_evals_total: read_u64_ne(buf, 72),
@@ -310,18 +338,27 @@ pub fn parse_shm_bytes(buf: &[u8; LHT_METRICS_STRUCT_SIZE]) -> Option<ShmMetrics
         esi_includes_static_total: read_u64_ne(buf, 344),
         esi_includes_dynamic_total: read_u64_ne(buf, 352),
         esi_includes_failed_total: read_u64_ne(buf, 360),
+
+        auth_cache_hits_total: if has_cl6 { read_u64_ne(buf, 384) } else { 0 },
+        auth_cache_misses_total: if has_cl6 { read_u64_ne(buf, 392) } else { 0 },
+        firewalld_notify_errors_total: if has_cl6 { read_u64_ne(buf, 400) } else { 0 },
+        altcha_table_saturated_total: if has_cl6 { read_u64_ne(buf, 408) } else { 0 },
+        esi_includes_chunked_total: if has_cl6 { read_u64_ne(buf, 416) } else { 0 },
     })
 }
 
 /// Check whether two consecutive reads (`s1`, `s2`) represent a consistent,
-/// non-torn snapshot of the same SHM generation.
+/// non-torn observational snapshot of the same SHM generation & feature set.
 fn is_consistent_pair(s1: &ShmMetrics, s2: &ShmMetrics) -> bool {
-    if s1.generation != s2.generation || s1.started_at != s2.started_at {
+    if s1.generation != s2.generation
+        || s1.started_at != s2.started_at
+        || s1.feature_flags != s2.feature_flags
+    {
         return false;
     }
     let a = s1.as_counter_array();
     let b = s2.as_counter_array();
-    for i in 0..32 {
+    for i in 0..SHM_COUNTER_COUNT {
         if b[i] < a[i] || (b[i] - a[i]) >= TORN_READ_MAX_DELTA {
             return false;
         }
@@ -329,12 +366,12 @@ fn is_consistent_pair(s1: &ShmMetrics, s2: &ShmMetrics) -> bool {
     true
 }
 
-/// Safe double-read SHM reader tracking `(st_dev, st_ino, generation)` for
-/// monotonic clamping across scrapes.
+/// Safe double-read SHM reader tracking `(st_dev, st_ino, generation, feature_flags)`
+/// for monotonic clamping across scrapes.
 pub struct ShmReader {
     path: PathBuf,
-    last_identity: Option<(u64, u64, u32)>,
-    last_counters: [u64; 32],
+    last_identity: Option<(u64, u64, u32, u32)>,
+    last_counters: [u64; SHM_COUNTER_COUNT],
 }
 
 impl ShmReader {
@@ -342,7 +379,7 @@ impl ShmReader {
         Self {
             path,
             last_identity: None,
-            last_counters: [0u64; 32],
+            last_counters: [0u64; SHM_COUNTER_COUNT],
         }
     }
 
@@ -403,7 +440,7 @@ impl ShmReader {
         }
 
         let mut snap = chosen?;
-        let identity = (dev_ino.0, dev_ino.1, snap.generation);
+        let identity = (dev_ino.0, dev_ino.1, snap.generation, snap.feature_flags);
         if self.last_identity == Some(identity) {
             snap.apply_monotonic_clamp(&self.last_counters);
         } else {
@@ -708,6 +745,36 @@ pub fn render_prometheus(shm: Option<&ShmMetrics>, fw: &FirewalldAggregateSnapsh
             "litehttpd_esi_includes_total{{kind=\"failed\"}} {}\n",
             s.esi_includes_failed_total
         ));
+        if s.has_cl6() {
+            out.push_str(&format!(
+                "litehttpd_esi_includes_total{{kind=\"chunked\"}} {}\n",
+                s.esi_includes_chunked_total
+            ));
+            push_metric_counter(
+                &mut out,
+                "litehttpd_auth_cache_hits_total",
+                "Total AuthType Basic positive verification cache hits.",
+                s.auth_cache_hits_total,
+            );
+            push_metric_counter(
+                &mut out,
+                "litehttpd_auth_cache_misses_total",
+                "Total AuthType Basic positive verification cache misses.",
+                s.auth_cache_misses_total,
+            );
+            push_metric_counter(
+                &mut out,
+                "litehttpd_firewalld_notify_errors_total",
+                "Total OLS-to-firewalld UDS escalation notification failures.",
+                s.firewalld_notify_errors_total,
+            );
+            push_metric_counter(
+                &mut out,
+                "litehttpd_altcha_table_saturated_total",
+                "Total ALTCHA 4-way replay table saturations triggering fail-closed denial.",
+                s.altcha_table_saturated_total,
+            );
+        }
     }
 
     push_metric_gauge(
@@ -772,17 +839,19 @@ fn json_escape_str(s: &str) -> String {
 pub fn render_json(shm: Option<&ShmMetrics>, fw: &FirewalldAggregateSnapshot) -> String {
     let shm_json = match shm {
         Some(s) => format!(
-            "{{\"available\":true,\"generation\":{},\"started_at\":{},\
+            "{{\"available\":true,\"generation\":{},\"started_at\":{},\"feature_flags\":{},\
              \"requests\":{{\"total\":{},\"htaccess_evals\":{},\"cache_hits\":{},\"cache_misses\":{}}},\
              \"botchallenge\":{{\"triggered\":{},\"dimensions\":{{\"rate_limit\":{},\"brute_force\":{},\"conn_limit\":{},\"error_rate\":{},\"preset\":{}}},\"denied\":{},\"fw_escalations\":{},\"fail_closed\":{}}},\
              \"pow\":{{\"issued\":{},\"passed\":{},\"failed\":{}}},\
-             \"altcha\":{{\"issued\":{},\"passed\":{},\"failed\":{},\"replay\":{}}},\
+             \"altcha\":{{\"issued\":{},\"passed\":{},\"failed\":{},\"replay\":{},\"table_saturated\":{}}},\
              \"ratelimit\":{{\"allowed\":{},\"blocked\":{},\"fw_escalations\":{}}},\
              \"bruteforce\":{{\"failures\":{},\"blocked\":{},\"fw_escalations\":{}}},\
-             \"auth\":{{\"passed\":{},\"denied\":{}}},\
-             \"esi\":{{\"responses\":{},\"includes_static\":{},\"includes_dynamic\":{},\"includes_failed\":{}}}}}",
+             \"auth\":{{\"passed\":{},\"denied\":{},\"cache_hits\":{},\"cache_misses\":{}}},\
+             \"esi\":{{\"responses\":{},\"includes_static\":{},\"includes_dynamic\":{},\"includes_failed\":{},\"includes_chunked\":{}}},\
+             \"firewalld_notify_errors\":{}}}",
             s.generation,
             s.started_at,
+            s.feature_flags,
             s.requests_total,
             s.htaccess_evals_total,
             s.htaccess_cache_hits_total,
@@ -803,6 +872,7 @@ pub fn render_json(shm: Option<&ShmMetrics>, fw: &FirewalldAggregateSnapshot) ->
             s.altcha_passed_total,
             s.altcha_failed_total,
             s.altcha_replay_total,
+            s.altcha_table_saturated_total,
             s.ratelimit_allowed_total,
             s.ratelimit_blocked_total,
             s.ratelimit_fw_escalations_total,
@@ -811,12 +881,16 @@ pub fn render_json(shm: Option<&ShmMetrics>, fw: &FirewalldAggregateSnapshot) ->
             s.bruteforce_fw_escalations_total,
             s.auth_passed_total,
             s.auth_denied_total,
+            s.auth_cache_hits_total,
+            s.auth_cache_misses_total,
             s.esi_responses_total,
             s.esi_includes_static_total,
             s.esi_includes_dynamic_total,
-            s.esi_includes_failed_total
+            s.esi_includes_failed_total,
+            s.esi_includes_chunked_total,
+            s.firewalld_notify_errors_total
         ),
-        None => "{\"available\":false,\"generation\":0,\"started_at\":0}".to_string(),
+        None => "{\"available\":false,\"generation\":0,\"started_at\":0,\"feature_flags\":0}".to_string(),
     };
 
     let fw_json = format!(
@@ -1421,5 +1495,53 @@ mod tests {
         let mut out = String::new();
         let _ = s.read_to_string(&mut out);
         out
+    }
+
+    #[test]
+    fn rolling_upgrade_feature_flags_gates_cacheline_6() {
+        // Legacy v2.7.0 SHM page: feature_flags == 0 with non-zero stale bytes in 384..424
+        let mut legacy = [0u8; LHT_METRICS_STRUCT_SIZE];
+        legacy[0..4].copy_from_slice(&LHT_METRICS_MAGIC.to_ne_bytes());
+        legacy[4..8].copy_from_slice(&LHT_METRICS_VERSION.to_ne_bytes());
+        legacy[8..12].copy_from_slice(&(LHT_METRICS_STRUCT_SIZE as u32).to_ne_bytes());
+        legacy[12..16].copy_from_slice(&2u32.to_ne_bytes());
+        legacy[16..24].copy_from_slice(&1700000000u64.to_ne_bytes());
+        legacy[64..72].copy_from_slice(&55u64.to_ne_bytes());
+        legacy[384..392].copy_from_slice(&0xDEADBEEFu64.to_ne_bytes());
+
+        let m_old = parse_shm_bytes(&legacy).unwrap();
+        assert!(!m_old.has_cl6());
+        assert_eq!(m_old.requests_total, 55);
+        assert_eq!(m_old.auth_cache_hits_total, 0);
+        let prom_old = render_prometheus(Some(&m_old), &FirewalldAggregateSnapshot::default());
+        assert!(prom_old.contains("litehttpd_requests_total 55"));
+        assert!(!prom_old.contains("litehttpd_auth_cache_hits_total"));
+
+        // v2.8.0 SHM page: LHT_METRICS_FEAT_CL6 set
+        let mut v28 = legacy;
+        v28[24..28].copy_from_slice(&LHT_METRICS_FEAT_CL6.to_ne_bytes());
+        v28[384..392].copy_from_slice(&12u64.to_ne_bytes());
+        v28[392..400].copy_from_slice(&3u64.to_ne_bytes());
+        v28[400..408].copy_from_slice(&1u64.to_ne_bytes());
+        v28[408..416].copy_from_slice(&2u64.to_ne_bytes());
+        v28[416..424].copy_from_slice(&7u64.to_ne_bytes());
+
+        let m_new = parse_shm_bytes(&v28).unwrap();
+        assert!(m_new.has_cl6());
+        assert_eq!(m_new.auth_cache_hits_total, 12);
+        assert_eq!(m_new.auth_cache_misses_total, 3);
+        assert_eq!(m_new.firewalld_notify_errors_total, 1);
+        assert_eq!(m_new.altcha_table_saturated_total, 2);
+        assert_eq!(m_new.esi_includes_chunked_total, 7);
+
+        let prom_new = render_prometheus(Some(&m_new), &FirewalldAggregateSnapshot::default());
+        assert!(prom_new.contains("litehttpd_auth_cache_hits_total 12"));
+        assert!(prom_new.contains("litehttpd_esi_includes_total{kind=\"chunked\"} 7"));
+        assert!(prom_new.contains("litehttpd_altcha_table_saturated_total 2"));
+
+        // Double-read detects torn jump on Cacheline 6 counters too
+        let mut torn = m_new.clone();
+        torn.esi_includes_chunked_total += TORN_READ_MAX_DELTA;
+        assert!(!is_consistent_pair(&m_new, &torn));
     }
 }

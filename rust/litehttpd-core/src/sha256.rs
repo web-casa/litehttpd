@@ -138,6 +138,19 @@ impl Sha256 {
     }
 }
 
+use core::sync::atomic::{compiler_fence, Ordering};
+
+/// Securely zero a mutable byte slice without dead-store elimination.
+pub fn zeroize_slice(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned mutable reference to a single byte.
+        unsafe {
+            core::ptr::write_volatile(b, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(data);
@@ -147,8 +160,9 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut k_pad = [0u8; 64];
     if key.len() > 64 {
-        let kh = sha256(key);
+        let mut kh = sha256(key);
         k_pad[..32].copy_from_slice(&kh);
+        zeroize_slice(&mut kh);
     } else {
         k_pad[..key.len()].copy_from_slice(key);
     }
@@ -163,12 +177,69 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut inner = Sha256::new();
     inner.update(&ipad);
     inner.update(data);
-    let inner_digest = inner.finalize();
+    let mut inner_digest = inner.finalize();
 
     let mut outer = Sha256::new();
     outer.update(&opad);
     outer.update(&inner_digest);
-    outer.finalize()
+    let out = outer.finalize();
+
+    zeroize_slice(&mut k_pad);
+    zeroize_slice(&mut ipad);
+    zeroize_slice(&mut opad);
+    zeroize_slice(&mut inner_digest);
+    out
+}
+
+/// 32-bit FNV-1a hash matching JS `Math.imul(h, 16777619) >>> 0`.
+pub fn fnv1a_32(data: &[u8]) -> u32 {
+    let mut h: u32 = 2166136261u32;
+    for &b in data {
+        h ^= b as u32;
+        h = h.wrapping_mul(16777619u32);
+    }
+    h
+}
+
+/// Verify Builtin BotChallenge FNV-1a PoW (`<salt>:<nonce>` has >= `difficulty`
+/// leading zero bits, with difficulty clamped to <= 24).
+pub fn fnv1a_pow_ok(salt: &[u8], nonce: u32, difficulty: i32) -> bool {
+    if difficulty <= 0 {
+        return true;
+    }
+    let diff = if difficulty > 24 {
+        24u32
+    } else {
+        difficulty as u32
+    };
+    // Match C `snprintf(buf, 256, "%s:%u", salt, nonce)`: reject if formatted
+    // length >= 256 bytes.
+    let mut num_buf = [0u8; 10];
+    let num_bytes = format_u32_decimal(nonce, &mut num_buf);
+    let total_len = salt.len().saturating_add(1).saturating_add(num_bytes.len());
+    if total_len >= 256 {
+        return false;
+    }
+    let mut msg = [0u8; 256];
+    msg[..salt.len()].copy_from_slice(salt);
+    msg[salt.len()] = b':';
+    msg[salt.len() + 1..total_len].copy_from_slice(num_bytes);
+    let h = fnv1a_32(&msg[..total_len]);
+    h.leading_zeros() >= diff
+}
+
+fn format_u32_decimal(mut n: u32, buf: &mut [u8; 10]) -> &[u8] {
+    if n == 0 {
+        buf[9] = b'0';
+        return &buf[9..];
+    }
+    let mut i = 10usize;
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    &buf[i..]
 }
 
 pub fn to_hex(bytes: &[u8]) -> String {

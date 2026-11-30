@@ -18,6 +18,8 @@ const MAX_LINE_BYTES: usize = 512;
 const MAX_STATUS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 64;
 const CONN_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const CLI_MUTATION_TIMEOUT: Duration = Duration::from_secs(10);
+const CLI_FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
 const KNOWN_SOURCES: [&str; 4] = ["bot-challenge", "brute-force", "manual", "rate-limit"];
 
 #[cfg(unix)]
@@ -147,6 +149,7 @@ struct DaemonCtx {
     allowed_gid: Option<u32>,
     allowed_uid: Option<u32>,
     protected_ips: Arc<Vec<IpAddr>>,
+    db_path: Option<PathBuf>,
     started_at: SystemTime,
 }
 
@@ -298,12 +301,12 @@ fn load_protected_ips() -> Vec<IpAddr> {
 }
 
 /// Parse optional TTL field. Returns:
-/// - Ok(None) if omitted (`b,<ip>` -> permanent block)
+/// - Ok(None) if omitted (`b,<ip>` -> permanent block) or explicit `"perm"` (`b,<ip>,perm,<src>`)
 /// - Ok(Some(secs)) if in 1..=MAX_TTL_SECS
 /// - Err(...) if empty (`b,<ip>,`), malformed, 0, or > MAX_TTL_SECS
 fn parse_ttl(field: Option<&str>) -> Result<Option<u64>, &'static str> {
     match field {
-        None => Ok(None),
+        None | Some("perm") => Ok(None),
         Some("") => Err("empty ttl"),
         Some(s) => {
             let v = s.parse::<u64>().map_err(|_| "invalid ttl")?;
@@ -313,6 +316,10 @@ fn parse_ttl(field: Option<&str>) -> Result<Option<u64>, &'static str> {
             Ok(Some(v))
         }
     }
+}
+
+fn is_known_source(s: &str) -> bool {
+    KNOWN_SOURCES.contains(&s)
 }
 
 /// Resolve the gid the socket should be group-owned by. Numeric
@@ -534,7 +541,52 @@ fn peer_in_supplementary_group(pid: i32, expected_uid: u32, want_gid: u32) -> bo
     uid_matches && in_group
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PeerAuth {
+    allowed: bool,
+    is_admin: bool,
+}
+
 #[cfg(unix)]
+fn classify_peer_cred<F>(
+    cred: sys::PeerCred,
+    euid: u32,
+    allowed_uid: Option<u32>,
+    allowed_gid: Option<u32>,
+    supp_check: F,
+) -> PeerAuth
+where
+    F: FnOnce(i32, u32, u32) -> bool,
+{
+    if cred.uid == 0 || cred.uid == euid {
+        return PeerAuth {
+            allowed: true,
+            is_admin: true,
+        };
+    }
+    if let Some(uid) = allowed_uid {
+        if cred.uid == uid {
+            return PeerAuth {
+                allowed: true,
+                is_admin: false,
+            };
+        }
+    }
+    if let Some(gid) = allowed_gid {
+        if cred.gid == gid || supp_check(cred.pid, cred.uid, gid) {
+            return PeerAuth {
+                allowed: true,
+                is_admin: false,
+            };
+        }
+    }
+    PeerAuth {
+        allowed: false,
+        is_admin: false,
+    }
+}
+
+#[cfg(all(unix, test))]
 fn is_peer_cred_authorized<F>(
     cred: sys::PeerCred,
     euid: u32,
@@ -545,51 +597,44 @@ fn is_peer_cred_authorized<F>(
 where
     F: FnOnce(i32, u32, u32) -> bool,
 {
-    if cred.uid == 0 || cred.uid == euid {
-        return true;
-    }
-    if let Some(uid) = allowed_uid {
-        if cred.uid == uid {
-            return true;
-        }
-    }
-    if let Some(gid) = allowed_gid {
-        if cred.gid == gid || supp_check(cred.pid, cred.uid, gid) {
-            return true;
-        }
-    }
-    false
+    classify_peer_cred(cred, euid, allowed_uid, allowed_gid, supp_check).allowed
 }
 
 #[cfg(target_os = "linux")]
-fn peer_is_authorized(stream: &UnixStream, ctx: &DaemonCtx) -> bool {
+fn peer_auth(stream: &UnixStream, ctx: &DaemonCtx) -> PeerAuth {
     let cred = match sys::peer_cred(stream) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("warn: SO_PEERCRED failed: {}", e);
-            return false;
+            return PeerAuth {
+                allowed: false,
+                is_admin: false,
+            };
         }
     };
     let euid = sys::current_euid();
-    if is_peer_cred_authorized(
+    let auth = classify_peer_cred(
         cred,
         euid,
         ctx.allowed_uid,
         ctx.allowed_gid,
         peer_in_supplementary_group,
-    ) {
-        return true;
-    }
-    eprintln!(
-        "warn: rejected unauthorized UDS peer pid={} uid={} gid={}",
-        cred.pid, cred.uid, cred.gid
     );
-    false
+    if !auth.allowed {
+        eprintln!(
+            "warn: rejected unauthorized UDS peer pid={} uid={} gid={}",
+            cred.pid, cred.uid, cred.gid
+        );
+    }
+    auth
 }
 
 #[cfg(not(target_os = "linux"))]
-fn peer_is_authorized(_stream: &UnixStream, _ctx: &DaemonCtx) -> bool {
-    true
+fn peer_auth(_stream: &UnixStream, _ctx: &DaemonCtx) -> PeerAuth {
+    PeerAuth {
+        allowed: true,
+        is_admin: true,
+    }
 }
 
 pub type PersistEntry = persist::PersistRecord;
@@ -903,10 +948,14 @@ fn render_status_table(json_line: &str) -> Result<String, String> {
     Ok(out)
 }
 
-fn query_uds_line(sock_path: &Path, cmd: &[u8]) -> Result<String, String> {
+fn query_uds_line_timeout(
+    sock_path: &Path,
+    cmd: &[u8],
+    read_timeout: Duration,
+) -> Result<String, String> {
     let mut stream = UnixStream::connect(sock_path)
         .map_err(|e| format!("cannot connect to {}: {}", sock_path.display(), e))?;
-    let _ = stream.set_read_timeout(Some(CONN_IO_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(read_timeout));
     let _ = stream.set_write_timeout(Some(CONN_IO_TIMEOUT));
     stream
         .write_all(cmd)
@@ -923,6 +972,10 @@ fn query_uds_line(sock_path: &Path, cmd: &[u8]) -> Result<String, String> {
         Ok(None) => Err("daemon closed connection without response".to_string()),
         Err(e) => Err(format!("read error on {}: {}", sock_path.display(), e)),
     }
+}
+
+fn query_uds_line(sock_path: &Path, cmd: &[u8]) -> Result<String, String> {
+    query_uds_line_timeout(sock_path, cmd, CONN_IO_TIMEOUT)
 }
 
 fn query_status_json(sock_path: &Path) -> Result<String, String> {
@@ -990,9 +1043,455 @@ fn query_aggregate_snapshot(sock_path: &Path) -> metrics::FirewalldAggregateSnap
 
 fn print_usage() {
     eprintln!(
-        "litehttpd-firewalld {}\n\nUsage:\n  litehttpd-firewalld                       Run firewall daemon\n  litehttpd-firewalld status [OPTIONS]      Query active bans and source totals\n  litehttpd-firewalld metrics [OPTIONS]     Read OLS SHM & firewalld aggregate metrics\n\nStatus options:\n  --json                  Emit raw JSON status from daemon (UDS 'sj' command)\n  --sock <PATH>           Override Unix domain socket path (default: $LITEHTTPD_FW_SOCK or {})\n\nMetrics options:\n  --prometheus            Emit Prometheus text format (default)\n  --json                  Emit JSON metrics (no IP lists)\n  --metrics-shm <PATH>    Override OLS SHM metrics path (default: $LITEHTTPD_METRICS_PATH or {})\n  --sock <PATH>           Override Unix domain socket path\n\nGeneral options:\n  -V, --version           Print version\n  -h, --help              Show this help message",
-        VERSION, DEFAULT_SOCK_PATH, metrics::DEFAULT_METRICS_SHM_PATH
+        "litehttpd-firewalld {}\n\nUsage:\n  litehttpd-firewalld                                         Run firewall daemon\n  litehttpd-firewalld status [OPTIONS]                        Query active bans and source totals\n  litehttpd-firewalld metrics [OPTIONS]                       Read OLS SHM & firewalld aggregate metrics\n  litehttpd-firewalld ban <IP> [TTL] [OPTIONS]                Block a single IPv4/IPv6 address\n  litehttpd-firewalld unban <IP> [OPTIONS]                    Unblock a single IPv4/IPv6 address (admin only)\n  litehttpd-firewalld flush (--source <SRC> | --all --yes)    Flush bans by source or all (admin only)\n\nStatus options:\n  --json                  Emit raw JSON status from daemon (UDS 'sj' command)\n  --sock <PATH>           Override Unix domain socket path (default: $LITEHTTPD_FW_SOCK or {})\n\nMetrics options:\n  --prometheus            Emit Prometheus text format (default)\n  --json                  Emit JSON metrics (no IP lists)\n  --metrics-shm <PATH>    Override OLS SHM metrics path (default: $LITEHTTPD_METRICS_PATH or {})\n  --sock <PATH>           Override Unix domain socket path\n\nBan / Unban / Flush options:\n  --source <SRC>          Source tag: bot-challenge, brute-force, manual, rate-limit\n  --ttl <SECS>            Optional ban duration in seconds (1..={}, omit for permanent)\n  --all                   Flush all active bans (requires --yes)\n  --yes                   Confirm destructive 'flush --all'\n  --sock <PATH>           Override Unix domain socket path\n\nGeneral options:\n  -V, --version           Print version\n  -h, --help              Show this help message",
+        VERSION, DEFAULT_SOCK_PATH, metrics::DEFAULT_METRICS_SHM_PATH, MAX_TTL_SECS
     );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliParseError {
+    Help,
+    Error(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BanCliArgs {
+    ip: String,
+    ttl: Option<u64>,
+    source: String,
+    sock_override: Option<String>,
+}
+
+fn parse_ban_args(args: &[String]) -> Result<BanCliArgs, CliParseError> {
+    let mut ip: Option<String> = None;
+    let mut ttl: Option<u64> = None;
+    let mut source = "manual".to_string();
+    let mut sock_override: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--source" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(CliParseError::Error(
+                        "--source requires a source name".to_string(),
+                    ));
+                }
+                let s = args[i].trim();
+                if !is_known_source(s) {
+                    return Err(CliParseError::Error(format!(
+                        "unknown source '{}' (valid: {})",
+                        s,
+                        KNOWN_SOURCES.join(", ")
+                    )));
+                }
+                source = s.to_string();
+            }
+            s if s.starts_with("--source=") => {
+                let v = s["--source=".len()..].trim();
+                if !is_known_source(v) {
+                    return Err(CliParseError::Error(format!(
+                        "unknown source '{}' (valid: {})",
+                        v,
+                        KNOWN_SOURCES.join(", ")
+                    )));
+                }
+                source = v.to_string();
+            }
+            "--ttl" => {
+                if ttl.is_some() {
+                    return Err(CliParseError::Error("duplicate TTL argument".to_string()));
+                }
+                i += 1;
+                if i >= args.len() {
+                    return Err(CliParseError::Error(
+                        "--ttl requires a duration in seconds".to_string(),
+                    ));
+                }
+                let v = args[i]
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| CliParseError::Error(format!("invalid ttl '{}'", args[i])))?;
+                if v == 0 || v > MAX_TTL_SECS {
+                    return Err(CliParseError::Error(format!(
+                        "ttl {} out of range (1..={})",
+                        v, MAX_TTL_SECS
+                    )));
+                }
+                ttl = Some(v);
+            }
+            s if s.starts_with("--ttl=") => {
+                if ttl.is_some() {
+                    return Err(CliParseError::Error("duplicate TTL argument".to_string()));
+                }
+                let raw = s["--ttl=".len()..].trim();
+                let v = raw
+                    .parse::<u64>()
+                    .map_err(|_| CliParseError::Error(format!("invalid ttl '{}'", raw)))?;
+                if v == 0 || v > MAX_TTL_SECS {
+                    return Err(CliParseError::Error(format!(
+                        "ttl {} out of range (1..={})",
+                        v, MAX_TTL_SECS
+                    )));
+                }
+                ttl = Some(v);
+            }
+            "--sock" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(CliParseError::Error(
+                        "--sock requires a path argument".to_string(),
+                    ));
+                }
+                sock_override = Some(args[i].clone());
+            }
+            s if s.starts_with("--sock=") => {
+                sock_override = Some(s["--sock=".len()..].to_string());
+            }
+            "-h" | "--help" => return Err(CliParseError::Help),
+            other if other.starts_with('-') => {
+                return Err(CliParseError::Error(format!(
+                    "unknown ban option '{}'",
+                    other
+                )));
+            }
+            pos => {
+                if ip.is_none() {
+                    ip = Some(pos.trim().to_string());
+                } else if ttl.is_none() {
+                    let v = pos
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| CliParseError::Error(format!("invalid ttl '{}'", pos)))?;
+                    if v == 0 || v > MAX_TTL_SECS {
+                        return Err(CliParseError::Error(format!(
+                            "ttl {} out of range (1..={})",
+                            v, MAX_TTL_SECS
+                        )));
+                    }
+                    ttl = Some(v);
+                } else {
+                    return Err(CliParseError::Error(format!(
+                        "unexpected extra argument '{}'",
+                        pos
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let raw_ip =
+        ip.ok_or_else(|| CliParseError::Error("ban requires an IP address".to_string()))?;
+    let parsed_ip = parse_valid_ip(&raw_ip)
+        .ok_or_else(|| CliParseError::Error(format!("invalid IP address '{}'", raw_ip)))?;
+    Ok(BanCliArgs {
+        ip: canonical_ip(parsed_ip).to_string(),
+        ttl,
+        source,
+        sock_override,
+    })
+}
+
+fn format_ban_wire_cmd(args: &BanCliArgs) -> String {
+    match args.ttl {
+        Some(secs) => format!("b,{},{},{}\n", args.ip, secs, args.source),
+        None if args.source == "manual" => format!("b,{}\n", args.ip),
+        None => format!("b,{},perm,{}\n", args.ip, args.source),
+    }
+}
+
+fn run_ban_cli(args: &[String]) -> i32 {
+    let parsed = match parse_ban_args(args) {
+        Ok(v) => v,
+        Err(CliParseError::Help) => {
+            print_usage();
+            return 0;
+        }
+        Err(CliParseError::Error(msg)) => {
+            eprintln!("error: {}", msg);
+            return 1;
+        }
+    };
+    let sock_path_str = parsed.sock_override.clone().unwrap_or_else(|| {
+        std::env::var("LITEHTTPD_FW_SOCK").unwrap_or_else(|_| DEFAULT_SOCK_PATH.to_string())
+    });
+    let wire = format_ban_wire_cmd(&parsed);
+    match query_uds_line_timeout(
+        Path::new(&sock_path_str),
+        wire.as_bytes(),
+        CLI_MUTATION_TIMEOUT,
+    ) {
+        Ok(resp) if resp.starts_with("ok b ") => {
+            print!("{}", resp);
+            0
+        }
+        Ok(resp) => {
+            eprintln!("error: unexpected ban response '{}'", resp.trim());
+            1
+        }
+        Err(e) => {
+            eprintln!("error: {}", e);
+            1
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct UnbanCliArgs {
+    ip: String,
+    sock_override: Option<String>,
+}
+
+fn parse_unban_args(args: &[String]) -> Result<UnbanCliArgs, CliParseError> {
+    let mut ip: Option<String> = None;
+    let mut sock_override: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sock" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(CliParseError::Error(
+                        "--sock requires a path argument".to_string(),
+                    ));
+                }
+                sock_override = Some(args[i].clone());
+            }
+            s if s.starts_with("--sock=") => {
+                sock_override = Some(s["--sock=".len()..].to_string());
+            }
+            "-h" | "--help" => return Err(CliParseError::Help),
+            other if other.starts_with('-') => {
+                return Err(CliParseError::Error(format!(
+                    "unknown unban option '{}'",
+                    other
+                )));
+            }
+            pos => {
+                if ip.is_none() {
+                    ip = Some(pos.trim().to_string());
+                } else {
+                    return Err(CliParseError::Error(format!(
+                        "unexpected extra argument '{}'",
+                        pos
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let raw_ip =
+        ip.ok_or_else(|| CliParseError::Error("unban requires an IP address".to_string()))?;
+    let parsed_ip = parse_valid_ip(&raw_ip)
+        .ok_or_else(|| CliParseError::Error(format!("invalid IP address '{}'", raw_ip)))?;
+    Ok(UnbanCliArgs {
+        ip: canonical_ip(parsed_ip).to_string(),
+        sock_override,
+    })
+}
+
+fn run_unban_cli(args: &[String]) -> i32 {
+    let parsed = match parse_unban_args(args) {
+        Ok(v) => v,
+        Err(CliParseError::Help) => {
+            print_usage();
+            return 0;
+        }
+        Err(CliParseError::Error(msg)) => {
+            eprintln!("error: {}", msg);
+            return 1;
+        }
+    };
+    let sock_path_str = parsed.sock_override.clone().unwrap_or_else(|| {
+        std::env::var("LITEHTTPD_FW_SOCK").unwrap_or_else(|_| DEFAULT_SOCK_PATH.to_string())
+    });
+    let wire = format!("u,{}\n", parsed.ip);
+    match query_uds_line_timeout(
+        Path::new(&sock_path_str),
+        wire.as_bytes(),
+        CLI_MUTATION_TIMEOUT,
+    ) {
+        Ok(resp) if resp.starts_with("ok u ") => {
+            print!("{}", resp);
+            0
+        }
+        Ok(resp) => {
+            eprintln!("error: unexpected unban response '{}'", resp.trim());
+            1
+        }
+        Err(e) => {
+            eprintln!("error: {}", e);
+            1
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FlushCliTarget {
+    All,
+    Source(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FlushCliArgs {
+    target: FlushCliTarget,
+    sock_override: Option<String>,
+}
+
+fn parse_flush_args(args: &[String]) -> Result<FlushCliArgs, CliParseError> {
+    let mut want_all = false;
+    let mut confirmed_yes = false;
+    let mut source: Option<String> = None;
+    let mut sock_override: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--all" => want_all = true,
+            "--yes" => confirmed_yes = true,
+            "--source" => {
+                if source.is_some() {
+                    return Err(CliParseError::Error(
+                        "duplicate --source option".to_string(),
+                    ));
+                }
+                i += 1;
+                if i >= args.len() {
+                    return Err(CliParseError::Error(
+                        "--source requires a source name".to_string(),
+                    ));
+                }
+                let s = args[i].trim();
+                if !is_known_source(s) {
+                    return Err(CliParseError::Error(format!(
+                        "unknown source '{}' (valid: {})",
+                        s,
+                        KNOWN_SOURCES.join(", ")
+                    )));
+                }
+                source = Some(s.to_string());
+            }
+            s if s.starts_with("--source=") => {
+                if source.is_some() {
+                    return Err(CliParseError::Error(
+                        "duplicate --source option".to_string(),
+                    ));
+                }
+                let v = s["--source=".len()..].trim();
+                if !is_known_source(v) {
+                    return Err(CliParseError::Error(format!(
+                        "unknown source '{}' (valid: {})",
+                        v,
+                        KNOWN_SOURCES.join(", ")
+                    )));
+                }
+                source = Some(v.to_string());
+            }
+            "--sock" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(CliParseError::Error(
+                        "--sock requires a path argument".to_string(),
+                    ));
+                }
+                sock_override = Some(args[i].clone());
+            }
+            s if s.starts_with("--sock=") => {
+                sock_override = Some(s["--sock=".len()..].to_string());
+            }
+            "-h" | "--help" => return Err(CliParseError::Help),
+            other => {
+                return Err(CliParseError::Error(format!(
+                    "unknown flush option '{}'",
+                    other
+                )));
+            }
+        }
+        i += 1;
+    }
+
+    if want_all && source.is_some() {
+        return Err(CliParseError::Error(
+            "--all and --source cannot be used together".to_string(),
+        ));
+    }
+    let target = if want_all {
+        if !confirmed_yes {
+            return Err(CliParseError::Error(
+                "'flush --all' requires --yes confirmation to clear all bans".to_string(),
+            ));
+        }
+        FlushCliTarget::All
+    } else if let Some(src) = source {
+        FlushCliTarget::Source(src)
+    } else {
+        return Err(CliParseError::Error(
+            "flush requires either --source <SRC> or --all --yes".to_string(),
+        ));
+    };
+
+    Ok(FlushCliArgs {
+        target,
+        sock_override,
+    })
+}
+
+fn flush_response_failed_count(resp: &str) -> Option<usize> {
+    for tok in resp.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix("failed=") {
+            return rest.parse::<usize>().ok();
+        }
+    }
+    None
+}
+
+fn run_flush_cli(args: &[String]) -> i32 {
+    let parsed = match parse_flush_args(args) {
+        Ok(v) => v,
+        Err(CliParseError::Help) => {
+            print_usage();
+            return 0;
+        }
+        Err(CliParseError::Error(msg)) => {
+            eprintln!("error: {}", msg);
+            return 1;
+        }
+    };
+    let sock_path_str = parsed.sock_override.clone().unwrap_or_else(|| {
+        std::env::var("LITEHTTPD_FW_SOCK").unwrap_or_else(|_| DEFAULT_SOCK_PATH.to_string())
+    });
+    let wire = match &parsed.target {
+        FlushCliTarget::All => "f,all\n".to_string(),
+        FlushCliTarget::Source(src) => format!("f,source:{}\n", src),
+    };
+    match query_uds_line_timeout(
+        Path::new(&sock_path_str),
+        wire.as_bytes(),
+        CLI_FLUSH_TIMEOUT,
+    ) {
+        Ok(resp) => {
+            print!("{}", resp);
+            match flush_response_failed_count(&resp) {
+                Some(0) => 0,
+                Some(n) => {
+                    eprintln!(
+                        "error: flush completed with {} failed unblock(s); remaining entries retained",
+                        n
+                    );
+                    1
+                }
+                None => {
+                    eprintln!("error: unexpected flush response '{}'", resp.trim());
+                    1
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {}", e);
+            1
+        }
+    }
 }
 
 fn run_metrics_cli(args: &[String]) -> i32 {
@@ -1119,6 +1618,9 @@ fn main() {
         match first {
             "status" => std::process::exit(run_status_cli(&args[1..])),
             "metrics" => std::process::exit(run_metrics_cli(&args[1..])),
+            "ban" => std::process::exit(run_ban_cli(&args[1..])),
+            "unban" => std::process::exit(run_unban_cli(&args[1..])),
+            "flush" => std::process::exit(run_flush_cli(&args[1..])),
             "-V" | "--version" => {
                 println!("litehttpd-firewalld {}", VERSION);
                 return;
@@ -1195,6 +1697,7 @@ fn main() {
         allowed_gid: sock_gid,
         allowed_uid,
         protected_ips,
+        db_path: Some(persist::db_path()),
         started_at: now,
     };
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -1352,7 +1855,8 @@ fn handle_conn(stream: UnixStream, ctx: &DaemonCtx) {
     let _ = stream.set_read_timeout(Some(CONN_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CONN_IO_TIMEOUT));
 
-    if !peer_is_authorized(&stream, ctx) {
+    let auth = peer_auth(&stream, ctx);
+    if !auth.allowed {
         let mut w = stream;
         let _ = w.write_all(b"err unauthorized\n");
         return;
@@ -1372,7 +1876,7 @@ fn handle_conn(stream: UnixStream, ctx: &DaemonCtx) {
                 if line.is_empty() {
                     continue;
                 }
-                let response = process_command(line, ctx);
+                let response = process_command_with_auth(line, ctx, auth.is_admin);
                 if writer.write_all(response.as_bytes()).is_err() {
                     break;
                 }
@@ -1389,7 +1893,17 @@ fn handle_conn(stream: UnixStream, ctx: &DaemonCtx) {
     }
 }
 
+#[cfg(test)]
 fn process_command(cmd: &str, ctx: &DaemonCtx) -> String {
+    process_command_with_auth(cmd, ctx, true)
+}
+
+enum FlushTarget<'a> {
+    All,
+    Source(&'a str),
+}
+
+fn process_command_with_auth(cmd: &str, ctx: &DaemonCtx, is_admin: bool) -> String {
     let parts: Vec<&str> = cmd.split(',').collect();
     match parts[0] {
         "b" if parts.len() >= 2 => {
@@ -1421,7 +1935,7 @@ fn process_command(cmd: &str, ctx: &DaemonCtx) -> String {
 
             let canonical = canonical_ip(parsed_ip).to_string();
 
-            // Serialize kernel mutation + state update against concurrent b/u/sweep.
+            // Serialize kernel mutation + state update against concurrent b/u/f/sweep.
             let _op_guard = lock_op(&ctx.op_lock);
             let result = ctx.backend.block(&canonical, ttl);
             if let Err(e) = result {
@@ -1453,6 +1967,7 @@ fn process_command(cmd: &str, ctx: &DaemonCtx) -> String {
             publish_aggregate_snapshot(&ctx.agg_snapshot, snap);
             format!("ok b {}\n", canonical)
         }
+        "u" if !is_admin => "err forbidden: admin privileges required\n".to_string(),
         "u" if parts.len() == 2 => {
             let ip_str = parts[1].trim();
             let parsed_ip = match parse_valid_ip(ip_str) {
@@ -1482,6 +1997,101 @@ fn process_command(cmd: &str, ctx: &DaemonCtx) -> String {
                     format!("ok u {}\n", canonical)
                 }
                 Err(e) => format!("err u {}: {}\n", canonical, e),
+            }
+        }
+        "f" if !is_admin => "err forbidden: admin privileges required\n".to_string(),
+        "f" if parts.len() == 2 => {
+            let raw_target = parts[1].trim();
+            let target = if raw_target == "all" {
+                FlushTarget::All
+            } else if let Some(src) = raw_target.strip_prefix("source:") {
+                if !is_known_source(src) {
+                    return format!("err f: unknown source '{}'\n", src);
+                }
+                FlushTarget::Source(src)
+            } else {
+                return format!("err f: invalid flush target '{}'\n", raw_target);
+            };
+
+            let _op_guard = lock_op(&ctx.op_lock);
+            let mut candidates: Vec<String> = {
+                let st = lock_state(&ctx.state);
+                st.blocked
+                    .iter()
+                    .filter(|(_, entry)| match target {
+                        FlushTarget::All => true,
+                        FlushTarget::Source(src) => entry.source == src,
+                    })
+                    .map(|(ip, _)| ip.clone())
+                    .collect()
+            };
+            candidates.sort();
+
+            let mut unblocked = Vec::new();
+            let mut failed: usize = 0;
+            for ip in candidates {
+                match ctx.backend.unblock(&ip) {
+                    Ok(()) => unblocked.push(ip),
+                    Err(e) => {
+                        eprintln!("warn: flush unblock {} failed (retained): {}", ip, e);
+                        failed += 1;
+                    }
+                }
+            }
+
+            let (removed, snap, to_save) = {
+                let mut st = lock_state(&ctx.state);
+                let mut removed_count: usize = 0;
+                for ip in &unblocked {
+                    if st.blocked.remove(ip).is_some() {
+                        removed_count += 1;
+                    }
+                }
+                if removed_count > 0 || failed > 0 {
+                    st.dirty = true;
+                }
+                let snap = build_aggregate_snapshot(
+                    &st,
+                    ctx.backend.name(),
+                    ctx.started_at,
+                    SystemTime::now(),
+                );
+                let snapshot = if removed_count > 0 && ctx.db_path.is_some() {
+                    Some(snapshot_entries(&st))
+                } else {
+                    None
+                };
+                (removed_count, snap, snapshot)
+            };
+            publish_aggregate_snapshot(&ctx.agg_snapshot, snap);
+
+            let mut persist_deferred = false;
+            if let (Some(ref path), Some(ref entries)) = (&ctx.db_path, &to_save) {
+                match persist::save_to_path(path, entries) {
+                    Ok(()) => {
+                        if failed == 0 {
+                            lock_state(&ctx.state).dirty = false;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "warn: failed to persist {} after flush: {}",
+                            path.display(),
+                            e
+                        );
+                        lock_state(&ctx.state).dirty = true;
+                        persist_deferred = true;
+                    }
+                }
+            }
+
+            if persist_deferred {
+                format!(
+                    "ok f removed={} failed={} persist=deferred\n",
+                    removed, failed
+                )
+            } else {
+                format!("ok f removed={} failed={}\n", removed, failed)
             }
         }
         "s" if parts.len() == 1 => {
@@ -1549,6 +2159,7 @@ mod tests {
             allowed_gid: None,
             allowed_uid: None,
             protected_ips: Arc::new(vec!["198.51.100.1".parse().unwrap()]),
+            db_path: None,
             started_at: SystemTime::now(),
         }
     }
@@ -1865,6 +2476,7 @@ mod tests {
             allowed_gid: None,
             allowed_uid: None,
             protected_ips: Arc::new(Vec::new()),
+            db_path: None,
             started_at: SystemTime::now(),
         };
 
@@ -2335,5 +2947,370 @@ mod tests {
         assert!(dirty);
         assert!(restored.contains_key("203.0.113.10"));
         assert_eq!(be2.calls.lock().unwrap()[0].0, "b:203.0.113.10");
+    }
+
+    struct SelectiveUnblockFailBackend {
+        fail_ip: String,
+    }
+
+    impl backend::FirewallBackend for SelectiveUnblockFailBackend {
+        fn block(&self, _ip: &str, _ttl_secs: Option<u64>) -> Result<(), String> {
+            Ok(())
+        }
+        fn unblock(&self, ip: &str) -> Result<(), String> {
+            if ip == self.fail_ip {
+                Err("simulated kernel busy".to_string())
+            } else {
+                Ok(())
+            }
+        }
+        fn name(&self) -> &str {
+            "selective"
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peer_privilege_tiering_restricts_unban_and_flush_to_admin() {
+        let root_auth = classify_peer_cred(
+            sys::PeerCred {
+                pid: 1,
+                uid: 0,
+                gid: 0,
+            },
+            1000,
+            Some(65534),
+            Some(65534),
+            |_, _, _| false,
+        );
+        assert_eq!(
+            root_auth,
+            PeerAuth {
+                allowed: true,
+                is_admin: true
+            }
+        );
+
+        let euid_auth = classify_peer_cred(
+            sys::PeerCred {
+                pid: 2,
+                uid: 1000,
+                gid: 1000,
+            },
+            1000,
+            Some(65534),
+            Some(65534),
+            |_, _, _| false,
+        );
+        assert_eq!(
+            euid_auth,
+            PeerAuth {
+                allowed: true,
+                is_admin: true
+            }
+        );
+
+        let worker_uid_auth = classify_peer_cred(
+            sys::PeerCred {
+                pid: 3,
+                uid: 65534,
+                gid: 99,
+            },
+            0,
+            Some(65534),
+            None,
+            |_, _, _| false,
+        );
+        assert_eq!(
+            worker_uid_auth,
+            PeerAuth {
+                allowed: true,
+                is_admin: false
+            }
+        );
+
+        let worker_gid_auth = classify_peer_cred(
+            sys::PeerCred {
+                pid: 4,
+                uid: 65534,
+                gid: 65534,
+            },
+            0,
+            None,
+            Some(65534),
+            |_, _, _| false,
+        );
+        assert_eq!(
+            worker_gid_auth,
+            PeerAuth {
+                allowed: true,
+                is_admin: false
+            }
+        );
+
+        let be = MockBackend::new();
+        let ctx = make_test_ctx(be);
+
+        // Non-admin worker may ban & query status/aggregate/quit, but NOT unban or flush.
+        assert_eq!(
+            process_command_with_auth("b,203.0.113.70,300,rate-limit", &ctx, false),
+            "ok b 203.0.113.70\n"
+        );
+        assert!(process_command_with_auth("s", &ctx, false).starts_with("ok s 1 entries"));
+        assert!(process_command_with_auth("sj", &ctx, false).contains("203.0.113.70"));
+        assert!(process_command_with_auth("sa", &ctx, false).contains("\"active_count\":1"));
+        assert_eq!(process_command_with_auth("q", &ctx, false), "ok q\n");
+
+        assert_eq!(
+            process_command_with_auth("u,203.0.113.70", &ctx, false),
+            "err forbidden: admin privileges required\n"
+        );
+        assert_eq!(
+            process_command_with_auth("f,all", &ctx, false),
+            "err forbidden: admin privileges required\n"
+        );
+        assert_eq!(
+            process_command_with_auth("f,source:rate-limit", &ctx, false),
+            "err forbidden: admin privileges required\n"
+        );
+        // Entry must remain intact after rejected non-admin u/f attempts.
+        assert!(ctx
+            .state
+            .lock()
+            .unwrap()
+            .blocked
+            .contains_key("203.0.113.70"));
+
+        // Admin peer can unban & flush.
+        assert_eq!(
+            process_command_with_auth("u,203.0.113.70", &ctx, true),
+            "ok u 203.0.113.70\n"
+        );
+        assert!(ctx.state.lock().unwrap().blocked.is_empty());
+    }
+
+    #[test]
+    fn flush_validates_sources_retains_failures_and_handles_persist_errors() {
+        let base = std::env::temp_dir().join(format!("litehttpd-fw-flush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_file = base.join("firewall.db");
+
+        let mut ctx = DaemonCtx {
+            op_lock: Arc::new(Mutex::new(())),
+            state: Arc::new(Mutex::new(State {
+                blocked: HashMap::new(),
+                totals: new_totals(),
+                dirty: false,
+            })),
+            agg_snapshot: Arc::new(RwLock::new(metrics::FirewalldAggregateSnapshot::default())),
+            backend: Arc::new(SelectiveUnblockFailBackend {
+                fail_ip: "203.0.113.82".to_string(),
+            }),
+            allowed_gid: None,
+            allowed_uid: None,
+            protected_ips: Arc::new(Vec::new()),
+            db_path: Some(db_file.clone()),
+            started_at: SystemTime::now(),
+        };
+
+        assert_eq!(
+            process_command("b,203.0.113.80,300,rate-limit", &ctx),
+            "ok b 203.0.113.80\n"
+        );
+        assert_eq!(
+            process_command("b,203.0.113.81,300,manual", &ctx),
+            "ok b 203.0.113.81\n"
+        );
+        assert_eq!(
+            process_command("b,203.0.113.82,300,brute-force", &ctx),
+            "ok b 203.0.113.82\n"
+        );
+        // Permanent ban with explicit non-manual source works via "perm".
+        assert_eq!(
+            process_command("b,203.0.113.83,perm,rate-limit", &ctx),
+            "ok b 203.0.113.83\n"
+        );
+        assert_eq!(ctx.state.lock().unwrap().blocked["203.0.113.83"].ttl, None);
+
+        // Unknown source & invalid target MUST be rejected (never default to manual).
+        assert!(process_command("f,source:typo", &ctx).contains("unknown source"));
+        assert!(process_command("f,source:", &ctx).contains("unknown source"));
+        assert!(process_command("f,everything", &ctx).contains("invalid flush target"));
+        assert_eq!(ctx.state.lock().unwrap().blocked.len(), 4);
+
+        // Flush only rate-limit entries -> removes .80 and .83, persists remaining 2, clears dirty.
+        assert_eq!(
+            process_command("f,source:rate-limit", &ctx),
+            "ok f removed=2 failed=0\n"
+        );
+        {
+            let st = ctx.state.lock().unwrap();
+            assert_eq!(st.blocked.len(), 2);
+            assert!(!st.blocked.contains_key("203.0.113.80"));
+            assert!(!st.blocked.contains_key("203.0.113.83"));
+            assert!(st.blocked.contains_key("203.0.113.81"));
+            assert!(st.blocked.contains_key("203.0.113.82"));
+            assert!(!st.dirty);
+        }
+        assert_eq!(ctx.agg_snapshot.read().unwrap().active_bans, 2);
+        let saved = persist::load_from_path(&db_file);
+        assert_eq!(saved.len(), 2);
+
+        // Flush all with selective backend failure on .82 -> .81 removed, .82 retained, dirty=true.
+        assert_eq!(process_command("f,all", &ctx), "ok f removed=1 failed=1\n");
+        {
+            let st = ctx.state.lock().unwrap();
+            assert_eq!(st.blocked.len(), 1);
+            assert!(st.blocked.contains_key("203.0.113.82"));
+            assert!(st.dirty);
+        }
+        assert_eq!(ctx.agg_snapshot.read().unwrap().active_bans, 1);
+        let saved_after_partial = persist::load_from_path(&db_file);
+        assert_eq!(saved_after_partial.len(), 1);
+        assert_eq!(saved_after_partial[0].0, "203.0.113.82");
+
+        // Unwritable DB path (directory at db_path) -> reports persist=deferred & keeps dirty=true.
+        let bad_db_dir = base.join("unwritable_dir");
+        std::fs::create_dir(&bad_db_dir).unwrap();
+        ctx.db_path = Some(bad_db_dir);
+        assert_eq!(
+            process_command("b,203.0.113.84,60,bot-challenge", &ctx),
+            "ok b 203.0.113.84\n"
+        );
+        assert_eq!(
+            process_command("f,source:bot-challenge", &ctx),
+            "ok f removed=1 failed=0 persist=deferred\n"
+        );
+        assert!(ctx.state.lock().unwrap().dirty);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cli_ops_arg_parsers_and_uds_roundtrip() {
+        let s = |vals: &[&str]| -> Vec<String> { vals.iter().map(|x| (*x).to_string()).collect() };
+
+        // ban parsing
+        let b1 = parse_ban_args(&s(&["203.0.113.5", "600", "--source", "brute-force"])).unwrap();
+        assert_eq!(b1.ip, "203.0.113.5");
+        assert_eq!(b1.ttl, Some(600));
+        assert_eq!(b1.source, "brute-force");
+        assert_eq!(format_ban_wire_cmd(&b1), "b,203.0.113.5,600,brute-force\n");
+
+        let b2 = parse_ban_args(&s(&["::ffff:203.0.113.6"])).unwrap();
+        assert_eq!(b2.ip, "203.0.113.6");
+        assert_eq!(b2.ttl, None);
+        assert_eq!(b2.source, "manual");
+        assert_eq!(format_ban_wire_cmd(&b2), "b,203.0.113.6\n");
+
+        let b3 = parse_ban_args(&s(&["203.0.113.7", "--source=rate-limit"])).unwrap();
+        assert_eq!(format_ban_wire_cmd(&b3), "b,203.0.113.7,perm,rate-limit\n");
+
+        // Reject CIDR, bad source, zero TTL
+        assert!(matches!(
+            parse_ban_args(&s(&["203.0.113.0/24"])),
+            Err(CliParseError::Error(_))
+        ));
+        assert!(matches!(
+            parse_ban_args(&s(&["203.0.113.5", "--source", "bogus"])),
+            Err(CliParseError::Error(_))
+        ));
+        assert!(matches!(
+            parse_ban_args(&s(&["203.0.113.5", "0"])),
+            Err(CliParseError::Error(_))
+        ));
+
+        // unban parsing
+        let u1 = parse_unban_args(&s(&["2001:0db8::0001", "--sock=/tmp/fw.sock"])).unwrap();
+        assert_eq!(u1.ip, "2001:db8::1");
+        assert_eq!(u1.sock_override.as_deref(), Some("/tmp/fw.sock"));
+        assert!(matches!(
+            parse_unban_args(&s(&[])),
+            Err(CliParseError::Error(_))
+        ));
+
+        // flush parsing: --all without --yes MUST be rejected; --all + --source MUST be rejected
+        assert!(matches!(
+            parse_flush_args(&s(&["--all"])),
+            Err(CliParseError::Error(_))
+        ));
+        assert!(matches!(
+            parse_flush_args(&s(&["--all", "--yes", "--source", "manual"])),
+            Err(CliParseError::Error(_))
+        ));
+        assert!(matches!(
+            parse_flush_args(&s(&["--source", "invalid-src"])),
+            Err(CliParseError::Error(_))
+        ));
+        assert!(matches!(
+            parse_flush_args(&s(&[])),
+            Err(CliParseError::Error(_))
+        ));
+        let f_all = parse_flush_args(&s(&["--all", "--yes"])).unwrap();
+        assert_eq!(f_all.target, FlushCliTarget::All);
+        let f_src = parse_flush_args(&s(&["--source=bot-challenge"])).unwrap();
+        assert_eq!(
+            f_src.target,
+            FlushCliTarget::Source("bot-challenge".to_string())
+        );
+
+        assert_eq!(
+            flush_response_failed_count("ok f removed=3 failed=0\n"),
+            Some(0)
+        );
+        assert_eq!(
+            flush_response_failed_count("ok f removed=2 failed=1 persist=deferred\n"),
+            Some(1)
+        );
+
+        // Live UDS roundtrip for run_ban_cli / run_unban_cli / run_flush_cli
+        let base = std::env::temp_dir().join(format!("litehttpd-fw-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = base.join("firewall.sock");
+        let sock_str = sock.to_string_lossy().to_string();
+
+        let listener = bind_secure_socket(&sock, None).expect("bind should succeed");
+        let be = MockBackend::new();
+        let ctx = make_test_ctx(be);
+        let srv_ctx = ctx.clone();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                handle_conn(stream.unwrap(), &srv_ctx);
+            }
+        });
+
+        assert_eq!(
+            run_ban_cli(&s(&[
+                "203.0.113.90",
+                "300",
+                "--source",
+                "rate-limit",
+                "--sock",
+                &sock_str
+            ])),
+            0
+        );
+        assert_eq!(
+            run_ban_cli(&s(&[
+                "203.0.113.91",
+                "--source",
+                "manual",
+                "--sock",
+                &sock_str
+            ])),
+            0
+        );
+        assert_eq!(run_unban_cli(&s(&["203.0.113.91", "--sock", &sock_str])), 0);
+        assert_eq!(
+            run_flush_cli(&s(&["--all", "--yes", "--sock", &sock_str])),
+            0
+        );
+        server.join().unwrap();
+        assert!(ctx.state.lock().unwrap().blocked.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

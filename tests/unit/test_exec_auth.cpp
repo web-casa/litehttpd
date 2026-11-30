@@ -18,9 +18,12 @@
 
 extern "C" {
 #include "htaccess_exec_auth.h"
+#include "htaccess_botcrypto.h"
 #include "htaccess_directive.h"
+#include "htaccess_metrics.h"
 #include "htaccess_parser.h"
 #include "htaccess_printer.h"
+#include "litehttpd_rs.h"
 }
 
 static htaccess_directive_t *parse(const char *input)
@@ -609,4 +612,102 @@ TEST_F(AuthBasicTest, ShaCryptExcessiveRoundsRejected)
     ASSERT_NE(ok_sha512, nullptr);
     EXPECT_EQ(htpasswd_check(ok_sha512, "pw"), 1);
     EXPECT_EQ(htpasswd_check(ok_sha512, "wrong"), 0);
+}
+
+/* v2.8.0 Wave 3A: Apache $apr1$ MD5, {SHA} SHA-1, malformed Basic headers & Rust crypto parity */
+TEST_F(AuthBasicTest, Wave3ARustApr1Sha1AndBasicEdgeCases)
+{
+    EXPECT_EQ(lht_rs_abi_version(), LHT_RS_ABI_VERSION);
+
+    /* Authoritative Apache $apr1$ (openssl passwd -apr1) & {SHA} vectors */
+    const char *apr1 = "$apr1$12345678$4GdAkRFE4EJOZKwlclo3v1";
+    const char *sha1 = "{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=";
+    EXPECT_EQ(htpasswd_check(apr1, "myPassword"), 1);
+    EXPECT_EQ(htpasswd_check(apr1, "wrongPassword"), 0);
+    EXPECT_EQ(htpasswd_check("$apr1$bad$short", "myPassword"), 0);
+    EXPECT_EQ(htpasswd_check(sha1, "password"), 1);
+    EXPECT_EQ(htpasswd_check(sha1, "Password"), 0);
+
+    /* Write $apr1$, {SHA}, and colon-in-password entries to htpasswd */
+    FILE *f = fopen(tmpfile_.c_str(), "w");
+    ASSERT_NE(f, nullptr);
+    fprintf(f, "apruser:%s\n", apr1);
+    fprintf(f, "shauser:%s\n", sha1);
+    const char *colon_h = crypt("p:a:s:s", "ab");
+    ASSERT_NE(colon_h, nullptr);
+    fprintf(f, "colonuser:%s\n", colon_h);
+    fclose(f);
+
+    std::string input = "AuthType Basic\n"
+                        "AuthName \"Restricted\"\n"
+                        "AuthUserFile " +
+                        tmpfile_ +
+                        "\n"
+                        "Require valid-user\n";
+    auto *dirs = parse(input.c_str());
+    ASSERT_NE(dirs, nullptr);
+
+    /* $apr1$ passes — first lookup misses auth cache, second lookup hits auth cache */
+    uint64_t misses_before = LHT_METRICS_LOAD(auth_cache_misses_total);
+    uint64_t hits_before = LHT_METRICS_LOAD(auth_cache_hits_total);
+    session_.set_auth_header("Basic " + base64_encode("apruser:myPassword"));
+    EXPECT_EQ(exec_auth_basic(session_.handle(), dirs), LSI_OK);
+    EXPECT_EQ(LHT_METRICS_LOAD(auth_cache_misses_total), misses_before + 1u);
+    EXPECT_EQ(LHT_METRICS_LOAD(auth_cache_hits_total), hits_before);
+
+    session_.reset();
+    session_.set_doc_root(docroot_);
+    session_.set_auth_header("Basic " + base64_encode("apruser:myPassword"));
+    EXPECT_EQ(exec_auth_basic(session_.handle(), dirs), LSI_OK);
+    EXPECT_EQ(LHT_METRICS_LOAD(auth_cache_misses_total), misses_before + 1u);
+    EXPECT_EQ(LHT_METRICS_LOAD(auth_cache_hits_total), hits_before + 1u);
+
+    /* {SHA} passes (case-insensitive scheme prefix "basic ") */
+    session_.reset();
+    session_.set_doc_root(docroot_);
+    session_.set_auth_header("basic " + base64_encode("shauser:password"));
+    EXPECT_EQ(exec_auth_basic(session_.handle(), dirs), LSI_OK);
+
+    /* First colon splits user:pass, preserving colons in password */
+    session_.reset();
+    session_.set_doc_root(docroot_);
+    session_.set_auth_header("Basic " + base64_encode("colonuser:p:a:s:s"));
+    EXPECT_EQ(exec_auth_basic(session_.handle(), dirs), LSI_OK);
+
+    /* Embedded NUL byte inside decoded credentials ("apruser\0x:myPassword") MUST be rejected */
+    std::string nul_cred("apruser");
+    nul_cred.push_back('\0');
+    nul_cred += "x:myPassword";
+    session_.reset();
+    session_.set_doc_root(docroot_);
+    session_.set_auth_header("Basic " + base64_encode(nul_cred));
+    EXPECT_EQ(exec_auth_basic(session_.handle(), dirs), LSI_ERROR);
+    EXPECT_EQ(session_.get_status_code(), 401);
+
+    /* Non-canonical Base64 padding bits ("YR==") and bad padding rejected */
+    session_.reset();
+    session_.set_doc_root(docroot_);
+    session_.set_auth_header("Basic YR==");
+    EXPECT_EQ(exec_auth_basic(session_.handle(), dirs), LSI_ERROR);
+    EXPECT_EQ(session_.get_status_code(), 401);
+
+    /* Non-existent user goes through dummy-work path cleanly and returns 401 */
+    session_.reset();
+    session_.set_doc_root(docroot_);
+    session_.set_auth_header("Basic " + base64_encode("ghostuser:myPassword"));
+    EXPECT_EQ(exec_auth_basic(session_.handle(), dirs), LSI_ERROR);
+    EXPECT_EQ(session_.get_status_code(), 401);
+
+    /* Cross-language parity: C streaming bc_sha256_init/update/final == Rust bc_sha256 */
+    const uint8_t msg[] = "litehttpd-wave3a-parity-check";
+    uint8_t d_stream[32], d_rust[32];
+    bc_sha256_ctx ctx;
+    bc_sha256_init(&ctx);
+    bc_sha256_update(&ctx, msg, 10);
+    bc_sha256_update(&ctx, msg + 10, sizeof(msg) - 1 - 10);
+    bc_sha256_final(&ctx, d_stream);
+    bc_sha256(msg, sizeof(msg) - 1, d_rust);
+    EXPECT_EQ(bc_cteq(d_stream, d_rust, 32), 1);
+
+    htaccess_directives_free(dirs);
 }

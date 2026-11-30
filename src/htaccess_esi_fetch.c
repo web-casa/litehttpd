@@ -26,6 +26,8 @@
  *     retries once a real worker responds.
  */
 #include "htaccess_esi.h"
+#include "htaccess_metrics.h"
+#include "litehttpd_rs.h"
 #include "ls.h"
 
 #include <arpa/inet.h>
@@ -33,6 +35,7 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +44,21 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+_Static_assert(LHT_ESI_HTTP_MAX_BODY_BYTES == ESI_DYN_BODY_MAX,
+               "ESI HTTP body cap must match ESI_DYN_BODY_MAX (64 KiB)");
+_Static_assert(sizeof(lht_esi_http_state_t) == 56u, "lht_esi_http_state_t size mismatch");
+_Static_assert(offsetof(lht_esi_http_state_t, phase) == 0u, "phase offset mismatch");
+_Static_assert(offsetof(lht_esi_http_state_t, flags) == 4u, "flags offset mismatch");
+_Static_assert(offsetof(lht_esi_http_state_t, status_code) == 8u, "status_code offset mismatch");
+_Static_assert(offsetof(lht_esi_http_state_t, chunk_count) == 12u, "chunk_count offset mismatch");
+_Static_assert(offsetof(lht_esi_http_state_t, expected_cl) == 16u, "expected_cl offset mismatch");
+_Static_assert(offsetof(lht_esi_http_state_t, body_received) == 24u,
+               "body_received offset mismatch");
+_Static_assert(offsetof(lht_esi_http_state_t, wire_received) == 32u,
+               "wire_received offset mismatch");
+_Static_assert(offsetof(lht_esi_http_state_t, chunk_rem) == 40u, "chunk_rem offset mismatch");
+_Static_assert(offsetof(lht_esi_http_state_t, line_len) == 48u, "line_len offset mismatch");
 
 esi_dyn_fetch_fn_t esi_dyn_fetch_fn = NULL; /* test seam; real impl below */
 
@@ -236,23 +254,40 @@ static fetch_status_t hedge_open_slot(hedge_slot_t *s, const struct sockaddr_sto
 static char *esi_read_and_parse_winner(int fd, const char *first_buf, size_t first_len,
                                        uint64_t total_deadline)
 {
-    size_t cap = ESI_DYN_BODY_MAX + 8192;
-    char *resp = (char *)malloc(cap + 1);
-    if (!resp) {
+    char *body = (char *)malloc(ESI_DYN_BODY_MAX + 1);
+    struct {
+        uint8_t scratch[LHT_ESI_HTTP_MAX_HEADER_BYTES];
+        uint8_t io_buf[4096];
+    } *psc = malloc(sizeof(*psc));
+    if (!body || !psc) {
+        free(body);
+        free(psc);
         close_fd_rst(fd);
         snprintf(esi_fail_why, sizeof(esi_fail_why), "oom");
         return NULL;
     }
 
-    size_t len = (first_len <= cap) ? first_len : cap;
-    memcpy(resp, first_buf, len);
-    int saw_eof = 0;
-    int hit_cap = (len >= cap) ? 1 : 0;
+    lht_esi_http_state_t st;
+    if (lht_esi_http_init(&st) != LHT_RS_OK) {
+        free(psc);
+        free(body);
+        close_fd_rst(fd);
+        snprintf(esi_fail_why, sizeof(esi_fail_why), "parser init failed");
+        return NULL;
+    }
 
-    while (!hit_cap) {
+    /* Incremental bounded feed: stops immediately upon COMPLETE (exact CL or
+     * terminating chunk 0\r\n...trailer...\r\n), never truncating valid 64 KiB
+     * chunked payloads behind a fixed wire-margin buffer. */
+    int rc = lht_esi_http_feed(&st, psc->scratch, sizeof(psc->scratch), (const uint8_t *)first_buf,
+                               first_len, (uint8_t *)body, ESI_DYN_BODY_MAX, esi_fail_why,
+                               sizeof(esi_fail_why));
+    int saw_eof = 0;
+
+    while (rc == LHT_ESI_HTTP_NEED_MORE) {
         if (!wait_fd(fd, POLLIN, total_deadline))
             break;
-        ssize_t r = recv(fd, resp + len, cap - len, 0);
+        ssize_t r = recv(fd, psc->io_buf, sizeof(psc->io_buf), 0);
         if (r == 0) {
             saw_eof = 1;
             break;
@@ -260,115 +295,37 @@ static char *esi_read_and_parse_winner(int fd, const char *first_buf, size_t fir
         if (r < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
                 continue;
+            snprintf(esi_fail_why, sizeof(esi_fail_why), "recv errno=%d", errno);
+            rc = LHT_RS_ERR_VERIFY;
             break;
         }
-        len += (size_t)r;
-        if (len >= cap) {
-            hit_cap = 1;
-            break;
-        }
+        rc = lht_esi_http_feed(&st, psc->scratch, sizeof(psc->scratch), psc->io_buf, (size_t)r,
+                               (uint8_t *)body, ESI_DYN_BODY_MAX, esi_fail_why,
+                               sizeof(esi_fail_why));
     }
-    if (saw_eof)
+
+    if (rc == LHT_ESI_HTTP_COMPLETE || saw_eof)
         close(fd);
     else
         close_fd_rst(fd);
-    resp[len] = '\0';
 
-    /* Once bytes arrived, this attempt hit a real worker — never amplify via retries. */
-    if (len < 12 || memcmp(resp, "HTTP/1.", 7) != 0) {
-        snprintf(esi_fail_why, sizeof(esi_fail_why), "short/non-http response len=%zu", len);
-        free(resp);
-        return NULL;
-    }
-    int status = atoi(resp + 9);
-    if (status != 200) {
-        snprintf(esi_fail_why, sizeof(esi_fail_why), "status=%d len=%zu", status, len);
-        free(resp);
+    free(psc);
+
+    if (rc < 0) {
+        free(body);
         return NULL;
     }
 
-    char *body = strstr(resp, "\r\n\r\n");
-    if (!body) {
-        snprintf(esi_fail_why, sizeof(esi_fail_why), "no header terminator len=%zu", len);
-        free(resp);
-        return NULL;
-    }
-    const char *hdr_end = body;
-    body += 4;
-    size_t body_len = len - (size_t)(body - resp);
-    if (body_len > ESI_DYN_BODY_MAX) {
-        snprintf(esi_fail_why, sizeof(esi_fail_why), "body exceeds limit (%zu > %d)", body_len,
-                 ESI_DYN_BODY_MAX);
-        free(resp);
+    if (lht_esi_http_finish(&st, saw_eof, esi_fail_why, sizeof(esi_fail_why)) != LHT_RS_OK) {
+        free(body);
         return NULL;
     }
 
-    long long expected_cl = -1;
-    for (const char *h = resp; h && h < hdr_end;) {
-        const char *eol = strstr(h, "\r\n");
-        if (!eol || eol > hdr_end)
-            eol = hdr_end;
-        if (strncasecmp(h, "Transfer-Encoding:", 18) == 0) {
-            snprintf(esi_fail_why, sizeof(esi_fail_why), "chunked response rejected");
-            free(resp);
-            return NULL;
-        }
-        if (strncasecmp(h, "Content-Encoding:", 17) == 0) {
-            const char *v = h + 17;
-            while (v < eol && (*v == ' ' || *v == '\t'))
-                v++;
-            size_t vlen = (size_t)(eol - v);
-            while (vlen > 0 && (v[vlen - 1] == ' ' || v[vlen - 1] == '\t'))
-                vlen--;
-            if (vlen > 0 && !(vlen == 8 && strncasecmp(v, "identity", 8) == 0)) {
-                snprintf(esi_fail_why, sizeof(esi_fail_why), "compressed fragment rejected");
-                free(resp);
-                return NULL;
-            }
-        }
-        if (strncasecmp(h, "Content-Length:", 15) == 0) {
-            if (expected_cl >= 0) {
-                snprintf(esi_fail_why, sizeof(esi_fail_why), "duplicate content-length");
-                free(resp);
-                return NULL;
-            }
-            const char *v = h + 15;
-            while (v < eol && (*v == ' ' || *v == '\t'))
-                v++;
-            const char *vend = eol;
-            while (vend > v && (vend[-1] == ' ' || vend[-1] == '\t'))
-                vend--;
-            char *ep = NULL;
-            long long cl = strtoll(v, &ep, 10);
-            if (ep == v || ep != vend || cl < 0 || cl > ESI_DYN_BODY_MAX) {
-                snprintf(esi_fail_why, sizeof(esi_fail_why), "invalid content-length");
-                free(resp);
-                return NULL;
-            }
-            expected_cl = cl;
-        }
-        if (eol == hdr_end)
-            break;
-        h = eol + 2;
-    }
+    if ((st.flags & LHT_ESI_HTTP_FLAG_CHUNKED) != 0u)
+        LHT_METRICS_INC(esi_includes_chunked_total);
 
-    if (expected_cl >= 0) {
-        if ((size_t)expected_cl > body_len) {
-            snprintf(esi_fail_why, sizeof(esi_fail_why), "truncated body (%zu < %lld)", body_len,
-                     expected_cl);
-            free(resp);
-            return NULL;
-        }
-        body_len = (size_t)expected_cl;
-    } else if (!saw_eof && !hit_cap) {
-        snprintf(esi_fail_why, sizeof(esi_fail_why), "timeout before eof");
-        free(resp);
-        return NULL;
-    }
-
-    memmove(resp, body, body_len);
-    resp[body_len] = '\0';
-    return resp;
+    body[st.body_received] = '\0';
+    return body;
 }
 
 char *esi_dyn_fetch_default(const char *uri, const char *host_hdr, const char *cookie_hdr,
@@ -398,8 +355,16 @@ char *esi_dyn_fetch_default(const char *uri, const char *host_hdr, const char *c
         goto fail_log;
     }
 
-    char req[4096];
-    int req_n = snprintf(req, sizeof(req),
+    struct {
+        char req[4096];
+        char first_buf[4096];
+    } *fsc = malloc(sizeof(*fsc));
+    if (!fsc) {
+        snprintf(esi_fail_why, sizeof(esi_fail_why), "oom");
+        goto fail_log;
+    }
+
+    int req_n = snprintf(fsc->req, sizeof(fsc->req),
                          "GET %s HTTP/1.1\r\n"
                          "Host: %s\r\n"
                          "Accept-Encoding: identity\r\n"
@@ -411,7 +376,8 @@ char *esi_dyn_fetch_default(const char *uri, const char *host_hdr, const char *c
                          (cookie_hdr && cookie_hdr[0]) ? "Cookie: " : "",
                          (cookie_hdr && cookie_hdr[0]) ? cookie_hdr : "",
                          (cookie_hdr && cookie_hdr[0]) ? "\r\n" : "");
-    if (req_n <= 0 || req_n >= (int)sizeof(req)) {
+    if (req_n <= 0 || req_n >= (int)sizeof(fsc->req)) {
+        free(fsc);
         snprintf(esi_fail_why, sizeof(esi_fail_why), "request build overflow");
         goto fail_log;
     }
@@ -431,7 +397,6 @@ char *esi_dyn_fetch_default(const char *uri, const char *host_hdr, const char *c
     int active = 0;
     int fatal = 0;
     int winner_fd = -1;
-    char first_buf[4096];
     size_t first_len = 0;
 
     while (winner_fd < 0 && !fatal) {
@@ -440,7 +405,8 @@ char *esi_dyn_fetch_default(const char *uri, const char *host_hdr, const char *c
             break;
 
         if (attempts < ESI_FETCH_MAX_ATTEMPTS && now >= next_hedge_at) {
-            fetch_status_t st = hedge_open_slot(&slots[attempts], &addr, addr_len, req, req_len);
+            fetch_status_t st =
+                hedge_open_slot(&slots[attempts], &addr, addr_len, fsc->req, req_len);
             attempts++;
             next_hedge_at = now_ms() + ESI_FETCH_HEDGE_INTERVAL_MS;
             if (st == FETCH_FATAL) {
@@ -506,7 +472,7 @@ char *esi_dyn_fetch_default(const char *uri, const char *host_hdr, const char *c
                 /* Fall through to send immediately while socket is writable */
             }
             if (s->state == SLOT_SENDING) {
-                fetch_status_t st = hedge_try_send(s, req, req_len);
+                fetch_status_t st = hedge_try_send(s, fsc->req, req_len);
                 if (st == FETCH_FATAL) {
                     active--;
                     fatal = 1;
@@ -519,7 +485,7 @@ char *esi_dyn_fetch_default(const char *uri, const char *host_hdr, const char *c
                 continue;
             }
             if (s->state == SLOT_WAITING) {
-                ssize_t r = recv(s->fd, first_buf, sizeof(first_buf), 0);
+                ssize_t r = recv(s->fd, fsc->first_buf, sizeof(fsc->first_buf), 0);
                 if (r > 0) {
                     winner_fd = s->fd;
                     first_len = (size_t)r;
@@ -552,11 +518,15 @@ char *esi_dyn_fetch_default(const char *uri, const char *host_hdr, const char *c
     }
 
     if (winner_fd >= 0) {
-        char *body = esi_read_and_parse_winner(winner_fd, first_buf, first_len, total_deadline);
+        char *body =
+            esi_read_and_parse_winner(winner_fd, fsc->first_buf, first_len, total_deadline);
+        free(fsc);
         if (body)
             return body;
-    } else if (!esi_fail_why[0]) {
-        snprintf(esi_fail_why, sizeof(esi_fail_why), "empty/timeout response");
+    } else {
+        free(fsc);
+        if (!esi_fail_why[0])
+            snprintf(esi_fail_why, sizeof(esi_fail_why), "empty/timeout response");
     }
 
 fail_log:

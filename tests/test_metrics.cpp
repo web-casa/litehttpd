@@ -98,12 +98,14 @@ TEST_F(MetricsTest, AbiLayoutAndCachelineAlignment)
     static_assert(sizeof(lht_metrics_shm_t) == 4096, "metrics SHM page must be 4096 bytes");
     static_assert(alignof(lht_metrics_shm_t) == 64, "metrics SHM page must be 64-byte aligned");
     static_assert(offsetof(lht_metrics_shm_t, magic) % 64 == 0, "cl0");
+    static_assert(offsetof(lht_metrics_shm_t, feature_flags) == 24, "feature_flags");
     static_assert(offsetof(lht_metrics_shm_t, requests_total) % 64 == 0, "cl1");
     static_assert(offsetof(lht_metrics_shm_t, bc_triggered_total) % 64 == 0, "cl2");
     static_assert(offsetof(lht_metrics_shm_t, pow_issued_total) % 64 == 0, "cl3");
     static_assert(offsetof(lht_metrics_shm_t, ratelimit_allowed_total) % 64 == 0, "cl4");
     static_assert(offsetof(lht_metrics_shm_t, auth_passed_total) % 64 == 0, "cl5");
-    static_assert(offsetof(lht_metrics_shm_t, _reserved) % 64 == 0, "tail");
+    static_assert(offsetof(lht_metrics_shm_t, auth_cache_hits_total) == 384, "cl6");
+    static_assert(offsetof(lht_metrics_shm_t, _reserved) == 448, "tail");
     EXPECT_EQ(sizeof(lht_metrics_shm_t), 4096u);
 }
 
@@ -245,6 +247,47 @@ TEST_F(MetricsTest, ReplacesCorruptRegularFileAtomically)
     EXPECT_EQ(lht_metrics_is_shared(), 1);
     EXPECT_EQ(lht_metrics_get()->magic, LHT_METRICS_MAGIC);
     EXPECT_EQ(lht_metrics_get()->generation, 1u);
+    EXPECT_EQ(lht_metrics_get()->feature_flags, LHT_METRICS_FEAT_CL6);
+}
+
+TEST_F(MetricsTest, RollingUpgradeFromV270ZeroesCacheline6AndPreservesInode)
+{
+    std::string path = dir_ + "/metrics.shm";
+    lht_metrics_shm_t legacy = {};
+    legacy.magic = LHT_METRICS_MAGIC;
+    legacy.version = LHT_METRICS_VERSION;
+    legacy.struct_size = LHT_METRICS_STRUCT_SIZE;
+    legacy.generation = 3u;
+    legacy.started_at = 1700000000u;
+    legacy.feature_flags = 0u; /* pre-v2.8.0 page */
+    legacy.requests_total = 777u;
+    /* Deliberate non-zero stale bytes in Cacheline 6 to prove explicit zeroing */
+    legacy.auth_cache_hits_total = 0xDEADBEEFULL;
+    legacy.esi_includes_chunked_total = 0xCAFEBABEULL;
+
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(write(fd, &legacy, sizeof(legacy)), (ssize_t)sizeof(legacy));
+    close(fd);
+
+    struct stat before = {};
+    ASSERT_EQ(stat(path.c_str(), &before), 0);
+
+    ASSERT_EQ(setenv("LITEHTTPD_METRICS_PATH", path.c_str(), 1), 0);
+    ASSERT_EQ(lht_metrics_init_master(), 0);
+    ASSERT_EQ(lht_metrics_is_shared(), 1);
+
+    struct stat after = {};
+    ASSERT_EQ(stat(path.c_str(), &after), 0);
+    EXPECT_EQ(before.st_ino, after.st_ino) << "Must reuse existing inode without O_TRUNC";
+    EXPECT_EQ(lht_metrics_get()->generation, 4u);
+    EXPECT_EQ(lht_metrics_get()->feature_flags, LHT_METRICS_FEAT_CL6);
+    EXPECT_EQ(LHT_METRICS_LOAD(requests_total), 777u);
+    EXPECT_EQ(LHT_METRICS_LOAD(auth_cache_hits_total), 0u);
+    EXPECT_EQ(LHT_METRICS_LOAD(auth_cache_misses_total), 0u);
+    EXPECT_EQ(LHT_METRICS_LOAD(firewalld_notify_errors_total), 0u);
+    EXPECT_EQ(LHT_METRICS_LOAD(altcha_table_saturated_total), 0u);
+    EXPECT_EQ(LHT_METRICS_LOAD(esi_includes_chunked_total), 0u);
 }
 
 } // namespace

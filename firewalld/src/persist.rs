@@ -21,7 +21,7 @@ pub fn normalize_source(raw: Option<&str>) -> &'static str {
     }
 }
 
-fn db_path() -> PathBuf {
+pub fn db_path() -> PathBuf {
     std::env::var("LITEHTTPD_FW_DB")
         .unwrap_or_else(|_| "/var/lib/litehttpd/firewall.db".to_string())
         .into()

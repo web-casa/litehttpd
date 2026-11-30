@@ -59,7 +59,11 @@ Every crate under `rust/` and `firewalld/` MUST satisfy **all** of the following
 rules without exception:
 
 1. **Pure `std` only (zero external crates)**:
-   - `[dependencies]` MUST remain empty across all workspace crates.
+   - External crates (crates.io / git registries) are strictly forbidden across
+     all crates in `rust/` and `firewalld/`.
+   - Intra-workspace `path` dependencies (e.g., `litehttpd-audit` depending on
+     `litehttpd-core = { path = "../litehttpd-core" }`) are permitted provided
+     the entire dependency graph remains 100% pure `std`.
    - RPM and container builds execute `cargo build --release --offline` with no
      network access and no vendored crates.io cache.
 2. **MSRV: Rust 1.75.0 (`edition = "2021"`)**:

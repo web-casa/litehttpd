@@ -2,6 +2,88 @@
 
 All notable changes to litehttpd will be documented in this file.
 
+## [2.8.0] - 2026-11-30
+
+Dual-track Rust Wave 3 (unified crypto + Basic Auth/`$apr1$`/`{SHA}` +
+BotChallenge parsers/renderers + bounded incremental HTTP/1.1 & RFC 9112
+`Transfer-Encoding: chunked` dynamic ESI parser), full-repository C stack-frame
+remediation (`<= 8 KB`), privilege-tiered `litehttpd-firewalld` single-IP ops
+CLI, SHM Metrics v1 Cacheline 6 (`feature_flags` rolling-upgrade safe),
+`litehttpd-audit` real `ap_expr` + SARIF 2.1.0 + 116-directive completeness
+verification, and a pure-`std` Rust deterministic mutation fuzz suite.
+
+### Added — Operational Hardening, Observability & Static Analysis
+- **Privilege-tiered `litehttpd-firewalld` single-IP Ops CLI (`firewalld/src/main.rs`,
+  `firewalld/src/backend.rs`, `firewalld/src/persist.rs`)**:
+  - New CLI subcommands: `ban <ip> [ttl] [--source <src>] [--sock PATH]`,
+    `unban <ip> [--sock PATH]`, and `flush (--source <src> | --all --yes) [--sock PATH]`.
+  - Strict `SO_PEERCRED` privilege tiering: OLS worker peers (`allowed_uid` /
+    `allowed_gid`) may only issue `b`, `s`, `sj`, `sa`, `q`; destructive verbs
+    `u` (unban) and `f` (flush) strictly require `cred.uid == 0 || cred.uid == daemon_euid`.
+  - Honest item-by-item `flush`: strictly validates `KNOWN_SOURCES` (never
+    falls back to `manual`), removes only backend-confirmed entries, retains
+    failed entries with `dirty = true` for retry, performs immediate best-effort
+    atomic persistence (`persist=deferred` on failure), and returns
+    `ok f removed=N failed=M`.
+  - Bounded 5-second subprocess timeouts (with bounded 256 KiB pipe drains and
+    child kill) for all `nft` / `iptables` / `ip6tables` invocations to prevent
+    `op_lock` stalls.
+- **SHM Metrics v1 `feature_flags` + Cacheline 6 (`include/htaccess_metrics.h`,
+  `src/htaccess_metrics.c`, `firewalld/src/metrics.rs`)**:
+  - Preserves `version = 1` and `4096 B` size while repurposing the first 4 bytes
+    of Cacheline 0 `_pad0` as `uint32_t feature_flags` (`LHT_METRICS_FEAT_CL6 = 1u << 0`).
+  - Rolling upgrades reusing pre-v2.8.0 (`feature_flags == 0`) inodes atomically
+    zero Cacheline 6 before `RELEASE`-setting `LHT_METRICS_FEAT_CL6` and bumping
+    `generation++`; Rust readers gate Cacheline 6 on `FEAT_CL6` and include all
+    37 counters in double-read consistency and monotonicity checks.
+  - Five single-site Cacheline 6 counters: `auth_cache_hits_total`,
+    `auth_cache_misses_total`, `firewalld_notify_errors_total`,
+    `altcha_table_saturated_total`, and `esi_includes_chunked_total`.
+- **`litehttpd-audit` semantic & CI upgrades (`rust/litehttpd-audit/src/main.rs`)**:
+  - Clarified `AGENTS.md` §3.1 (zero external crates.io/git dependencies;
+    intra-workspace `path` dependencies permitted while keeping 100% pure-`std`,
+    `--offline`, and `Cargo.lock version = 3`).
+  - Wired `litehttpd-audit` to `litehttpd_core::validate_expr()` mirroring C
+    `htaccess_parser.c` extraction rules (`rest_of_line_expr` + `is_if_open` /
+    `is_elseif_open`) for `<If>`, `<ElseIf>`, `BotChallengeIf`, and `AltchaIf`
+    with C↔Rust parity tests.
+  - Added `--format text|json|sarif` (OASIS SARIF 2.1.0 for GitHub Code Scanning;
+    preserves legacy `--json`) and an automated 116-directive enum completeness
+    test parsing `include/htaccess_directive.h`.
+- **Pure-`std` Rust deterministic mutation fuzz suite (`rust/litehttpd-core/src/fuzz_tests.rs`)**:
+  - Covers all 6 untrusted parsing surfaces (`altcha`, `esi`, `expr`, `auth`,
+    `botchallenge`, `esi_http`) with security property assertions (IR bounds,
+    zeroization on auth error, anti-open-redirect/CRLF, 64 KiB body cap,
+    fail-closed persistence), default 2000 iterations/module (`LHT_FUZZ_ITERS` configurable).
+
+### Changed — Rust Wave 3 Migration (`litehttpd-core` ABI v3) & Full Stack Remediation
+- **Wave 3A — Unified Crypto & Basic Auth / htpasswd (`rust/litehttpd-core/src/auth.rs`,
+  `sha256.rs`, `src/htaccess_botcrypto.c`, `src/htaccess_exec_auth.c`)**:
+  - Upgraded `LHT_RS_ABI_VERSION` to `3u` with fail-closed startup verification.
+  - Exported `lht_sha256`, `lht_hmac_sha256`, `lht_ct_eq`, `lht_fnv1a_pow_ok`,
+    `lht_auth_parse_basic` (rejects embedded NULs, zeroizes outputs on failure),
+    `lht_htpasswd_verify_apr1`, `lht_htpasswd_verify_sha1`, and
+    `lht_htpasswd_parse_cost`.
+  - Retained OLS-native `crypt_r()`, cost limits, 256-slot HMAC-keyed Auth LRU
+    cache, and non-existent-user dummy-work timing protection in C.
+- **Wave 3B — BotChallenge Rust Core & All 13 `>8 KB` C Stack Frames Remediated
+  (`rust/litehttpd-core/src/botchallenge.rs`, `src/*.c`, `CMakeLists.txt`)**:
+  - Migrated Host normalization, IP class, salt/cookie mint & verify (explicit
+    `now_unix`), JS escaping, challenge page & template rendering, query/cookie/XFF
+    parsing, and safe target URI generation into `litehttpd-core`.
+  - Remediated all 13 empirically measured `>8 KB` C stack frames across `src/*.c`
+    (down from 90.5 KB in `mod_htaccess.c:on_uri_map` and 44.3 KB in
+    `exec_bot_challenge_gate` to `<= 8192 B` at both `-O2` and `-O0`).
+  - Added portable `-Werror=frame-larger-than=8192` guard for non-sanitizer C
+    targets and optional `-DLITEHTTPD_STACK_USAGE=ON` (`-fstack-usage`) reporting.
+- **Wave 3C — Dynamic ESI Bounded Incremental HTTP/1.1 + Chunked Parser
+  (`rust/litehttpd-core/src/esi_http.rs`, `src/htaccess_esi_fetch.c`)**:
+  - Added zero-allocation incremental HTTP/1.1 + RFC 9112 `Transfer-Encoding: chunked`
+    parser strictly preserving `ESI_DYN_BODY_MAX = 64 KiB` (8 KiB header cap,
+    128 KiB wire cap, 4096 max chunks, chunk extensions & trailers, immediate
+    stop on terminal chunk, strict rejection of CL+TE smuggling, duplicate CL/TE,
+    bare LF, obs-fold, non-identity `Content-Encoding`, and truncated responses).
+
 ## [2.7.0] - 2026-11-30
 
 Dual-track Rust Wave 2 (migrating the ESI streaming state machine and `ap_expr`

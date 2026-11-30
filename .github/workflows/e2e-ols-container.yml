@@ -505,6 +505,84 @@ jobs:
           [ "$AFTER_REQS" -ge "$BEFORE_REQS" ]
           echo "E2E-10 passed: Master-mmap 0640 SHM metrics, reload generation=${AFTER_GEN}, CLI & loopback exporter OK"
 
+      # ── Check 11: v2.8.0 dynamic chunked ESI, firewalld ops CLI & Cacheline 6 metrics ──
+      - name: E2E-11 v2.8.0 dynamic chunked ESI, firewalld ops CLI, SARIF audit & Cacheline 6
+        run: |
+          set -e
+          # 1. Dynamic ESI with Transfer-Encoding: chunked PHP sub-request
+          docker exec "$CT" sh -eu -c '
+            D=/var/www/vhosts/localhost/html/dyn
+            mkdir -p "$D"
+            printf "%s\n" \
+              "<?php" \
+              "header(\"Content-Type: text/html\");" \
+              "while (ob_get_level() > 0) { ob_end_flush(); }" \
+              "echo \"CHUNK-A-\"; flush();" \
+              "usleep(10000);" \
+              "echo \"CHUNK-B\"; flush();" \
+              "?>" > "$D/chunked-frag.php"
+            printf "%s\n" \
+              "<?php echo \"START[<esi:include src=\\\"/dyn/chunked-frag.php\\\"/>]END\"; ?>" \
+              > "$D/chunked-page.php"
+            chmod 644 "$D/chunked-frag.php" "$D/chunked-page.php"'
+          # Confirm the fragment actually streams chunked over HTTP/1.1
+          curl -s -D- -m 8 -H "Accept-Encoding: identity" http://127.0.0.1:8080/dyn/chunked-frag.php \
+            | tr -d '\r' | grep -qi '^transfer-encoding:.*chunked'
+          CHUNK_BODY=$(curl -s -m 10 http://127.0.0.1:8080/dyn/chunked-page.php)
+          echo "chunked ESI body: $CHUNK_BODY"
+          echo "$CHUNK_BODY" | grep -q '^START\[CHUNK-A-CHUNK-B\]END$'
+
+          # 2. Verify Cacheline 6 metrics (esi_includes_chunked_total >= 1 + all 5 CL6 keys present)
+          PROM_V28=$(docker exec "$CT" /usr/local/bin/litehttpd-firewalld metrics --prometheus)
+          echo "$PROM_V28" | grep -Eq '^litehttpd_esi_includes_total\{kind="chunked"\} [1-9][0-9]*$'
+          echo "$PROM_V28" | grep -q '^litehttpd_auth_cache_hits_total '
+          echo "$PROM_V28" | grep -q '^litehttpd_auth_cache_misses_total '
+          echo "$PROM_V28" | grep -q '^litehttpd_firewalld_notify_errors_total '
+          echo "$PROM_V28" | grep -q '^litehttpd_altcha_table_saturated_total '
+          docker exec "$CT" /usr/local/bin/litehttpd-firewalld metrics --json | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          assert d["shm"]["esi"]["includes_chunked"] >= 1
+          assert "cache_hits" in d["shm"]["auth"]
+          assert "cache_misses" in d["shm"]["auth"]
+          assert "table_saturated" in d["shm"]["altcha"]
+          assert "firewalld_notify_errors" in d["shm"]
+          '
+
+          # 3. Privilege-tiered firewalld ops CLI: ban / status / unban / flush --source / flush --all --yes
+          docker exec "$CT" /usr/local/bin/litehttpd-firewalld ban 203.0.113.201 120 --source manual | grep -q '^ok b 203\.0\.113\.201$'
+          docker exec "$CT" /usr/local/bin/litehttpd-firewalld ban 203.0.113.202 120 --source rate-limit | grep -q '^ok b 203\.0\.113\.202$'
+          docker exec "$CT" /usr/local/bin/litehttpd-firewalld status --json | grep -q '203\.0\.113\.201'
+          # Non-admin worker (nobody) MUST be forbidden from unban & flush via SO_PEERCRED
+          docker exec "$CT" su -s /bin/sh nobody -c \
+            '/usr/local/bin/litehttpd-firewalld unban 203.0.113.201 2>&1 || true' \
+            | grep -qi 'forbidden'
+          # flush --all without --yes MUST fail
+          if docker exec "$CT" /usr/local/bin/litehttpd-firewalld flush --all 2>/dev/null; then
+            echo "FAIL: flush --all succeeded without --yes" >&2
+            exit 1
+          fi
+          docker exec "$CT" /usr/local/bin/litehttpd-firewalld flush --source rate-limit | grep -q '^ok f removed=1 failed=0'
+          docker exec "$CT" /usr/local/bin/litehttpd-firewalld unban 203.0.113.201 | grep -q '^ok u 203\.0\.113\.201$'
+          docker exec "$CT" /usr/local/bin/litehttpd-firewalld flush --all --yes | grep -q '^ok f removed=0 failed=0'
+
+          # 4. litehttpd-audit SARIF 2.1.0 + real ap_expr validation (--strict exits 2 on bad expr)
+          docker exec "$CT" sh -eu -c '
+            printf "%s\n" "<If \"%{REQUEST_URI}\" == \"/admin\">" "</If>" > /tmp/bad_expr.htaccess
+            set +e
+            /usr/local/bin/litehttpd-audit --format sarif --strict /tmp/bad_expr.htaccess > /tmp/audit.sarif
+            rc=$?
+            set -e
+            [ "$rc" -eq 2 ]
+            rm -f /tmp/bad_expr.htaccess'
+          docker exec "$CT" cat /tmp/audit.sarif | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          assert d["version"] == "2.1.0"
+          assert any(r["ruleId"] == "LHT-EXPR-001" for r in d["runs"][0]["results"])
+          '
+          echo "E2E-11 passed: chunked dynamic ESI, Cacheline 6 metrics, privilege-tiered firewalld CLI & SARIF audit OK"
+
       - name: Collect evidence on failure
         if: failure()
         run: |

@@ -15,6 +15,8 @@
 extern "C" {
 #endif
 
+#define LHT_RS_ABI_VERSION 3u
+
 #define LHT_RS_OK 0
 #define LHT_RS_ERR_ARG (-1)
 #define LHT_RS_ERR_BUF (-2)
@@ -139,6 +141,108 @@ typedef struct {
 } lht_expr_ir_t;
 
 int lht_expr_parse(const uint8_t *input, size_t input_len, lht_expr_ir_t *out);
+
+/* ── Wave 3A: Unified pure-std Rust crypto & Basic Auth / htpasswd core ── */
+#define LHT_AUTH_MAX_B64_LEN 1024u
+
+/* Single-shot SHA-256 / HMAC-SHA256 / constant-time equality / FNV-1a PoW.
+ * NULL input pointer is accepted ONLY when the paired length is 0.
+ * Returns LHT_RS_OK (0) on success, or negative LHT_RS_ERR_*. */
+int lht_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
+int lht_hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *msg, size_t msg_len,
+                    uint8_t out[32]);
+/* Returns 1 if equal, 0 if unequal, negative LHT_RS_ERR_* on invalid pointers/panic. */
+int lht_ct_eq(const uint8_t *a, const uint8_t *b, size_t len);
+/* Returns 1 if FNV-1a("<salt>:<nonce>") has >= difficulty leading zero bits, 0 otherwise,
+ * or negative LHT_RS_ERR_* on invalid pointers/panic. */
+int lht_fnv1a_pow_ok(const uint8_t *salt, size_t salt_len, uint32_t nonce, int32_t difficulty);
+
+/* Parse "Authorization: Basic <base64>" into caller-owned NUL-terminated buffers.
+ * Zeroes *user_len / *pass_len on entry; on ANY error or panic, both user_out and
+ * pass_out are zeroized so partial plaintext is never exposed.
+ * CALLER RESPONSIBILITY: caller MUST securely wipe pass_out after use. */
+int lht_auth_parse_basic(const uint8_t *hdr, size_t hdr_len, uint8_t *user_out, size_t user_cap,
+                         size_t *user_len, uint8_t *pass_out, size_t pass_cap, size_t *pass_len);
+
+/* Verify Apache $apr1$ MD5 or {SHA} SHA-1 htpasswd hash.
+ * Returns 1 on match, 0 on mismatch/malformed hash of that scheme,
+ * LHT_RS_ERR_ARG (-1) if hash does not start with the scheme prefix (caller falls through),
+ * or LHT_RS_ERR_PANIC (-99) on panic. */
+int lht_htpasswd_verify_apr1(const uint8_t *hash, size_t hash_len, const uint8_t *pass,
+                             size_t pass_len);
+int lht_htpasswd_verify_sha1(const uint8_t *hash, size_t hash_len, const uint8_t *pass,
+                             size_t pass_len);
+
+/* Parse bcrypt cost ($2a/2b/2x/2y$NN$) and SHA-crypt rounds ($5$/$6$rounds=N$).
+ * Outputs -1 when the hash does not match that format. Returns LHT_RS_OK or negative error. */
+int lht_htpasswd_parse_cost(const uint8_t *hash, size_t hash_len, int32_t *out_bcrypt_cost,
+                            int64_t *out_shacrypt_rounds);
+
+/* ── Wave 3B: Pure-std Rust BotChallenge parser, signer & safe renderer ── */
+/* All string outputs are NUL-terminated when out_cap > 0; out_len (if non-NULL)
+ * is zeroed on entry and receives byte length excluding NUL on LHT_RS_OK. */
+int lht_bc_normalize_host(const uint8_t *raw, size_t raw_len, uint8_t *out, size_t out_cap,
+                          size_t *out_len);
+int lht_bc_make_salt(const uint8_t *secret, size_t secret_len, const uint8_t *ip, size_t ip_len,
+                     const uint8_t *host, size_t host_len, int32_t difficulty, int64_t bucket,
+                     uint8_t *out, size_t out_cap, size_t *out_len);
+int lht_bc_mint_cookie(const uint8_t *secret, size_t secret_len, const uint8_t *ip, size_t ip_len,
+                       const uint8_t *host, size_t host_len, int32_t difficulty, int64_t exp_unix,
+                       uint8_t *out, size_t out_cap, size_t *out_len);
+int lht_bc_check_cookie(const uint8_t *secret, size_t secret_len, const uint8_t *ip, size_t ip_len,
+                        const uint8_t *host, size_t host_len, int32_t difficulty, int64_t now_unix,
+                        const uint8_t *cookie, size_t cookie_len);
+int lht_bc_js_escape(const uint8_t *input, size_t input_len, uint8_t *out, size_t out_cap,
+                     size_t *out_len);
+int lht_bc_build_challenge_page(const uint8_t *uri, size_t uri_len, const uint8_t *salt,
+                                size_t salt_len, int32_t difficulty, uint8_t *out, size_t out_cap,
+                                size_t *out_len);
+int lht_bc_render_template(const uint8_t *tpl, size_t tpl_len, const uint8_t *uri, size_t uri_len,
+                           const uint8_t *salt, size_t salt_len, int32_t difficulty, uint8_t *out,
+                           size_t out_cap, size_t *out_len);
+int lht_bc_strip_lhc_from_qs(const uint8_t *qs, size_t qs_len, uint8_t *out, size_t out_cap,
+                             size_t *out_len, int *had_key_out);
+int lht_bc_build_safe_target_uri(const uint8_t *uri, size_t uri_len, const uint8_t *qs,
+                                 size_t qs_len, uint8_t *out, size_t out_cap, size_t *out_len);
+int64_t lht_bc_find_pow_answer(const uint8_t *qs, size_t qs_len);
+int lht_bc_find_cookie(const uint8_t *hdr, size_t hdr_len, const uint8_t *name, size_t name_len,
+                       uint8_t *out, size_t out_cap, size_t *out_len);
+int lht_bc_xff_rightmost(const uint8_t *xff, size_t xff_len, uint8_t *out, size_t out_cap,
+                         size_t *out_len);
+
+/* ── Wave 3C: Bounded incremental HTTP/1.1 + Chunked parser for dynamic ESI ── */
+#define LHT_ESI_HTTP_MAX_HEADER_BYTES 8192u
+#define LHT_ESI_HTTP_MAX_BODY_BYTES 65536u
+#define LHT_ESI_HTTP_MAX_WIRE_BYTES 131072u
+#define LHT_ESI_HTTP_MAX_CHUNKS 4096u
+
+#define LHT_ESI_HTTP_NEED_MORE 0
+#define LHT_ESI_HTTP_COMPLETE 1
+
+#define LHT_ESI_HTTP_FLAG_CHUNKED (1u << 0)
+#define LHT_ESI_HTTP_FLAG_HAS_CL (1u << 1)
+
+typedef struct {
+    uint32_t phase;
+    uint32_t flags;
+    uint32_t status_code;
+    uint32_t chunk_count;
+    uint64_t expected_cl;
+    uint64_t body_received;
+    uint64_t wire_received;
+    uint64_t chunk_rem;
+    uint32_t line_len;
+    uint32_t _pad;
+} lht_esi_http_state_t;
+
+int lht_esi_http_init(lht_esi_http_state_t *st);
+/* Feed one wire chunk; returns LHT_ESI_HTTP_NEED_MORE (0), LHT_ESI_HTTP_COMPLETE (1),
+ * or negative LHT_RS_ERR_*. scratch must be >= LHT_ESI_HTTP_MAX_HEADER_BYTES. */
+int lht_esi_http_feed(lht_esi_http_state_t *st, uint8_t *scratch, size_t scratch_cap,
+                      const uint8_t *input, size_t input_len, uint8_t *body_out, size_t body_cap,
+                      char *err_buf, size_t err_cap);
+/* Finalize at EOF (saw_eof != 0) or timeout (saw_eof == 0). Returns LHT_RS_OK or negative error. */
+int lht_esi_http_finish(lht_esi_http_state_t *st, int saw_eof, char *err_buf, size_t err_cap);
 
 #ifdef __cplusplus
 }

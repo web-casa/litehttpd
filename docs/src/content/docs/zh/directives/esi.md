@@ -92,6 +92,11 @@ EsiEnable On
   `$_SERVER` 中看到）；带标记的请求拒绝进一步的**动态** include——
   片段内的静态 ESI 照常工作。
 - **处理器文件绝不作为源码内联**：`.php` 等后缀无条件跳过静态快径。
+- **动态分块响应支持（v2.8.0+）**：回环动态片段支持 `Transfer-Encoding: chunked`
+  （如 PHP `ob_flush()`/`flush()`、Node.js、Python 流式输出）。纯 `std` Rust 增量
+  HTTP/1.1 + RFC 9112 解析器（`rust/litehttpd-core/src/esi_http.rs`）支持 chunk
+  扩展与 trailer，严格守住 64 KB 解码正文、8 KB 响应头、128 KB 总线上字节与 4096
+  最大分块上限，并拒绝 CL+TE 走私冲突、重复头、非 `identity` 压缩与截断响应。
 - **Worker 数**：join 期间由**另一个** OLS worker 服务片段（采用错峰对冲连接与
   `SO_LINGER(1, 0)` RST 清理以彻底消除 2-worker `SO_REUSEPORT` 自落盘竞态）。
   自 v2.7.0 起，ESI 标签状态机、引号感知 `src` 属性解析、变量展开与占位符拼接均

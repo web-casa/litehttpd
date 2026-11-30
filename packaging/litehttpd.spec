@@ -5,7 +5,7 @@
 %global _lto_cflags %{nil}
 
 Name:           litehttpd
-Version:        2.7.0
+Version:        2.8.0
 Release:        1%{?dist}
 Summary:        Apache .htaccess compatibility module for OpenLiteSpeed
 
@@ -171,6 +171,21 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Mon Nov 30 2026 LiteHTTPD <noreply@litehttpd.com> - 2.8.0-1
+- Release LiteHTTPD 2.8.0 (Rust Wave 3, Stack Hardening, Ops CLI & Audit/Metrics Upgrades):
+  - Migrated unified crypto (SHA-256/HMAC/cteq/FNV-1a), Basic Auth / $apr1$ / {SHA}
+    parsing, BotChallenge cookie/URI/HTML-JS rendering, and bounded incremental
+    HTTP/1.1 + RFC 9112 Transfer-Encoding: chunked dynamic ESI parser (64 KiB cap)
+    into pure-std Rust litehttpd-core (ABI v3)
+  - Remediated all 13 >8 KB C stack frames across src/*.c and enabled portable
+    -Werror=frame-larger-than=8192 stack guard
+  - Added privilege-tiered litehttpd-firewalld ban/unban/flush single-IP Ops CLI
+    (SO_PEERCRED admin-only u/f, 5s backend timeouts, honest partial-failure flush)
+  - Extended SHM Metrics v1 with Header feature_flags (LHT_METRICS_FEAT_CL6) and
+    Cacheline 6 (5 counters) with rolling-upgrade compatibility
+  - Upgraded litehttpd-audit with real litehttpd-core ap_expr validation, OASIS
+    SARIF 2.1.0 output (--format sarif), and 116-directive enum completeness checks
+
 * Mon Nov 30 2026 LiteHTTPD <noreply@litehttpd.com> - 2.7.0-1
 - Release LiteHTTPD 2.7.0 (Rust Wave 2 + Zero-Intrusion Security Observability):
   - Migrated ESI streaming state machine (quote-aware src parser, full-slice

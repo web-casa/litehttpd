@@ -15,9 +15,14 @@
 //! even if this daemon dies (defense in depth alongside the daemon's own
 //! expiry sweep).
 
+use std::io::Read;
 use std::net::IpAddr;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const BACKEND_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CMD_OUTPUT_BYTES: usize = 256 * 1024;
 
 pub trait FirewallBackend: Send + Sync {
     fn block(&self, ip: &str, ttl_secs: Option<u64>) -> Result<(), String>;
@@ -29,12 +34,78 @@ pub struct NftablesBackend;
 pub struct IptablesBackend;
 pub struct NoopBackend;
 
+/// Run a child firewall binary with a strict wall-clock timeout and bounded
+/// pipe draining so a wedged `nft`/`iptables` call can never stall `op_lock`.
+pub(crate) fn run_cmd_bounded(
+    bin: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Output, String> {
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stdout_pipe {
+            let _ = p.take(MAX_CMD_OUTPUT_BYTES as u64).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stderr_pipe {
+            let _ = p.take(MAX_CMD_OUTPUT_BYTES as u64).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!(
+                        "command '{}' timed out after {}ms",
+                        bin,
+                        timeout.as_millis()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(e.to_string());
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Run `nft` and treat "already exists" as success (idempotent setup).
 fn nft_ok(args: &[&str]) -> Result<(), String> {
-    let out = Command::new("nft")
-        .args(args)
-        .output()
-        .map_err(|e| e.to_string())?;
+    let out = run_cmd_bounded("nft", args, BACKEND_CMD_TIMEOUT)?;
     if out.status.success() {
         return Ok(());
     }
@@ -49,10 +120,11 @@ fn nft_ok(args: &[&str]) -> Result<(), String> {
 /// Ensure a drop rule for `@set` exists once in `chain` (prevents unbounded
 /// rule duplication across daemon restarts).
 fn nft_ensure_drop_rule(chain: &str, family: &str, set: &str) -> Result<(), String> {
-    let existing = Command::new("nft")
-        .args(["list", "chain", "inet", "litehttpd", chain])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let existing = run_cmd_bounded(
+        "nft",
+        &["list", "chain", "inet", "litehttpd", chain],
+        BACKEND_CMD_TIMEOUT,
+    )?;
     let expected = format!("{} saddr @{} drop", family, set);
     if existing.status.success() {
         let stdout = String::from_utf8_lossy(&existing.stdout);
@@ -195,9 +267,11 @@ impl FirewallBackend for NftablesBackend {
         // keeps the previous timeout on an already-present entry, so delete
         // first (best-effort) and then add with the requested timeout.
         let del_el = format!("{{ {} }}", ip);
-        let _ = Command::new("nft")
-            .args(["delete", "element", "inet", "litehttpd", set, &del_el])
-            .output();
+        let _ = run_cmd_bounded(
+            "nft",
+            &["delete", "element", "inet", "litehttpd", set, &del_el],
+            BACKEND_CMD_TIMEOUT,
+        );
 
         // "timeout <n>s" element clause; a block without TTL is permanent
         // until explicitly unblocked. TTL 0 = no timeout requested.
@@ -213,10 +287,11 @@ impl FirewallBackend for NftablesBackend {
         let _guard = lock_backend_op();
         let set = set_for(ip)?;
         let element = format!("{{ {} }}", ip);
-        let out = Command::new("nft")
-            .args(["delete", "element", "inet", "litehttpd", set, &element])
-            .output()
-            .map_err(|e| e.to_string())?;
+        let out = run_cmd_bounded(
+            "nft",
+            &["delete", "element", "inet", "litehttpd", set, &element],
+            BACKEND_CMD_TIMEOUT,
+        )?;
         if out.status.success() {
             return Ok(());
         }
@@ -236,18 +311,21 @@ impl FirewallBackend for NftablesBackend {
 const IPTABLES_CHAINS: [&str; 2] = ["INPUT", "FORWARD"];
 
 fn iptables_block_chain(bin: &str, chain: &str, ip: &str) -> Result<(), String> {
-    if Command::new(bin)
-        .args(["-C", chain, "-s", ip, "-j", "DROP"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    if run_cmd_bounded(
+        bin,
+        &["-C", chain, "-s", ip, "-j", "DROP"],
+        BACKEND_CMD_TIMEOUT,
+    )
+    .map(|o| o.status.success())
+    .unwrap_or(false)
     {
         return Ok(());
     }
-    let out = Command::new(bin)
-        .args(["-I", chain, "-s", ip, "-j", "DROP"])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let out = run_cmd_bounded(
+        bin,
+        &["-I", chain, "-s", ip, "-j", "DROP"],
+        BACKEND_CMD_TIMEOUT,
+    )?;
     if out.status.success() {
         Ok(())
     } else {
@@ -257,10 +335,11 @@ fn iptables_block_chain(bin: &str, chain: &str, ip: &str) -> Result<(), String> 
 
 fn iptables_unblock_chain(bin: &str, chain: &str, ip: &str) -> Result<(), String> {
     for _ in 0..32 {
-        let out = Command::new(bin)
-            .args(["-D", chain, "-s", ip, "-j", "DROP"])
-            .output()
-            .map_err(|e| e.to_string())?;
+        let out = run_cmd_bounded(
+            bin,
+            &["-D", chain, "-s", ip, "-j", "DROP"],
+            BACKEND_CMD_TIMEOUT,
+        )?;
         if out.status.success() {
             continue;
         }
@@ -328,16 +407,12 @@ impl FirewallBackend for NoopBackend {
 }
 
 pub fn detect() -> Box<dyn FirewallBackend + Send + Sync> {
-    if Command::new("nft")
-        .args(["list", "tables"])
-        .output()
+    if run_cmd_bounded("nft", &["list", "tables"], BACKEND_CMD_TIMEOUT)
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
         Box::new(NftablesBackend)
-    } else if Command::new("iptables")
-        .arg("-L")
-        .output()
+    } else if run_cmd_bounded("iptables", &["-L"], BACKEND_CMD_TIMEOUT)
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
@@ -387,5 +462,16 @@ mod tests {
         assert!(noop.block("203.0.113.1", Some(60)).is_ok());
         assert!(noop.block("2001:db8::1", None).is_ok());
         assert!(noop.unblock("203.0.113.1").is_ok());
+    }
+
+    #[test]
+    fn bounded_subprocess_enforces_timeout() {
+        let ok = run_cmd_bounded("/bin/sh", &["-c", "echo hi"], Duration::from_secs(2)).unwrap();
+        assert!(ok.status.success());
+        assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), "hi");
+
+        let err =
+            run_cmd_bounded("/bin/sh", &["-c", "sleep 5"], Duration::from_millis(120)).unwrap_err();
+        assert!(err.contains("timed out"), "unexpected err: {}", err);
     }
 }

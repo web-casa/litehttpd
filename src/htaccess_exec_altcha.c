@@ -461,7 +461,9 @@ int on_altcha_rcvd_req_body_hook(lsi_param_t *param)
     if (total > ALTCHA_MAX_POST_BYTES)
         return altcha_verify_and_respond(session, rctx, "x", (size_t)total);
 
-    char raw[ALTCHA_MAX_POST_BYTES + 1];
+    char *raw = (char *)malloc(ALTCHA_MAX_POST_BYTES + 1);
+    if (!raw)
+        return altcha_verify_and_respond(session, rctx, "", 0);
     size_t copied = 0;
     int64_t off = 0;
     while (off < total && copied < ALTCHA_MAX_POST_BYTES) {
@@ -480,7 +482,9 @@ int on_altcha_rcvd_req_body_hook(lsi_param_t *param)
             g_api->release_body_buf_block(buf, block_off);
     }
     raw[copied] = '\0';
-    return altcha_verify_and_respond(session, rctx, raw, copied);
+    int rc = altcha_verify_and_respond(session, rctx, raw, copied);
+    free(raw);
+    return rc;
 }
 
 static int altcha_read_and_verify_handler(const lsi_session_t *pSession)
@@ -503,7 +507,11 @@ static int altcha_read_and_verify_handler(const lsi_session_t *pSession)
     if (g_api && g_api->is_req_body_finished && !g_api->is_req_body_finished(pSession))
         return 0; /* Wait for on_read_req_body once full body arrives */
 
-    char raw[ALTCHA_MAX_POST_BYTES + 2];
+    char *raw = (char *)malloc(ALTCHA_MAX_POST_BYTES + 2);
+    if (!raw) {
+        (void)altcha_verify_and_respond(session, rctx, "", 0);
+        return 0;
+    }
     size_t copied = 0;
 
     if (g_api && g_api->get_req_body_buf && g_api->get_body_buf_size &&
@@ -512,6 +520,7 @@ static int altcha_read_and_verify_handler(const lsi_session_t *pSession)
         if (buf) {
             int64_t total = g_api->get_body_buf_size(buf);
             if (total > (int64_t)ALTCHA_MAX_POST_BYTES) {
+                free(raw);
                 (void)altcha_verify_and_respond(session, rctx, "x", (size_t)total);
                 return 0;
             }
@@ -546,6 +555,7 @@ static int altcha_read_and_verify_handler(const lsi_session_t *pSession)
 
     raw[copied] = '\0';
     (void)altcha_verify_and_respond(session, rctx, raw, copied);
+    free(raw);
     return 0;
 }
 

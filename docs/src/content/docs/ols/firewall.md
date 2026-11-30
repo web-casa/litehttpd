@@ -78,6 +78,35 @@ nft:         elements = { <ip> timeout 20s expires ... }
 after TTL:   traffic served again (kernel timeout + daemon sweep)
 ```
 
+## Ops CLI & Privilege Tiering (v2.8.0+)
+
+Administrators (`root` or the daemon's `euid`) can manage single-IP kernel bans
+directly via the same Unix domain socket:
+
+```bash
+# Query active bans (table or JSON)
+litehttpd-firewalld status
+litehttpd-firewalld status --json
+
+# Block a single IPv4/IPv6 address (optional TTL in seconds; omit for permanent)
+litehttpd-firewalld ban 203.0.113.50 3600 --source manual
+
+# Unblock a single IP (admin only)
+litehttpd-firewalld unban 203.0.113.50
+
+# Flush bans by source or clear all (admin only; --all requires --yes)
+litehttpd-firewalld flush --source rate-limit
+litehttpd-firewalld flush --all --yes
+```
+
+- **Privilege tiering (`SO_PEERCRED`)**: OLS worker peers (`allowed_uid` /
+  `allowed_gid`) may only issue `b`, `s`, `sj`, `sa`, and `q`. Destructive verbs
+  `u` (unban) and `f` (flush) strictly require `cred.uid == 0 || cred.uid == daemon_euid`.
+- **Honest `flush` semantics & timeouts**: Every `nft`/`iptables` command has a
+  5-second bounded timeout. `flush` unblocks matching IPs item by item, removes
+  only kernel-confirmed entries, retains failed entries with `dirty = true` for
+  retry, and reports `ok f removed=N failed=M` (exiting non-zero if `failed > 0`).
+
 ## Environment
 
 | Variable | Default | Purpose |

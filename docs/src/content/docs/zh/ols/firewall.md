@@ -74,6 +74,33 @@ nft:       elements = { <ip> timeout 20s expires ... }
 TTL 后:    流量恢复（内核超时 + 守护进程清理）
 ```
 
+## 运维管理 CLI 与权限分级（v2.8.0+）
+
+管理员（`root` 或与守护进程相同的 `euid`）可直接通过受保护的 UDS 运维单 IP 封禁：
+
+```bash
+# 查询活跃封禁（表格或 JSON）
+litehttpd-firewalld status
+litehttpd-firewalld status --json
+
+# 封禁单个 IPv4/IPv6（TTL 单位秒，省略为永久封禁）
+litehttpd-firewalld ban 203.0.113.50 3600 --source manual
+
+# 解封单个 IP（仅管理员）
+litehttpd-firewalld unban 203.0.113.50
+
+# 按来源清空或全部清空（仅管理员；--all 必须显式加 --yes）
+litehttpd-firewalld flush --source rate-limit
+litehttpd-firewalld flush --all --yes
+```
+
+- **`SO_PEERCRED` 权限分级**：OLS worker（`allowed_uid`/`allowed_gid`）仅允许调用
+  `b`/`s`/`sj`/`sa`/`q`；解封 `u` 与清空 `f` 强制要求 `cred.uid == 0 || cred.uid == daemon_euid`，
+  防止被攻陷的 `nobody` worker 清空防火墙规则。
+- **诚实 `flush` 与 5 秒子进程超时**：所有 `nft`/`iptables` 调用均受 5 秒有界超时保护；
+  `flush` 逐项执行 `unblock()`，仅移除内核确认解除的条目，失败条目保留并置 `dirty=true`
+  等待周期重试，返回 `ok f removed=N failed=M`（`failed > 0` 时 CLI 返回非零退出码）。
+
 ## 环境变量
 
 | 变量 | 默认值 | 用途 |

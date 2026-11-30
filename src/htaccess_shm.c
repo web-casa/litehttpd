@@ -13,6 +13,7 @@
  *    isolation and 4-way fail-closed replay semantics.
  */
 #include "htaccess_shm.h"
+#include "htaccess_metrics.h"
 #include "ols_native_api.h"
 
 #include <limits.h>
@@ -568,6 +569,7 @@ static int native_shm_atomic_replay_insert(const char *key, time_t now, time_t e
         rc = 0;
     } else {
         /* All 4 ways hold unexpired replay records -> fail closed */
+        LHT_METRICS_INC(altcha_table_saturated_total);
         rc = -1;
     }
     api->shmhash_unlock(ht);
@@ -1096,8 +1098,10 @@ static int builtin_shm_atomic_replay_insert(const char *key, time_t now, time_t 
         if (rec->blocked_until <= now && !reusable)
             reusable = rec;
     }
-    if (!reusable)
+    if (!reusable) {
+        LHT_METRICS_INC(altcha_table_saturated_total);
         return -1; /* fail-closed: all 4 ways unexpired */
+    }
     memset(reusable, 0, sizeof(*reusable));
     reusable->magic = BF_RECORD_MAGIC;
     snprintf(reusable->ip, sizeof(reusable->ip), "%s", key);

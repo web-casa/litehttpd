@@ -72,12 +72,23 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Configure
-        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+        run: |
+          EXTRA_FLAGS=""
+          if [ "${{ matrix.build_type }}" = "Release" ]; then
+            EXTRA_FLAGS="-DLITEHTTPD_STACK_USAGE=ON"
+          fi
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} $EXTRA_FLAGS
 
       - name: Build
         run: |
           jobs="$(nproc)"
           cmake --build build --parallel "$jobs"
+
+      - name: Report C stack usage (Release)
+        if: matrix.build_type == 'Release'
+        run: |
+          find build/CMakeFiles/litehttpd_htaccess.dir/src -name '*.su' -exec cat {} + \
+            | sort -k2 -rn | head -n 15
 
       - name: Verify .so artifact
         run: |
@@ -309,8 +320,9 @@ jobs:
 
       - name: Run unit & UDS integration tests
         run: |
-          cargo test --manifest-path firewalld/Cargo.toml
-          cargo test --manifest-path rust/Cargo.toml --workspace
+          grep -Fx 'version = 3' rust/Cargo.lock firewalld/Cargo.lock
+          cargo test --offline --manifest-path firewalld/Cargo.toml
+          cargo test --offline --manifest-path rust/Cargo.toml --workspace
 
   # ── Job 5: Consistency Check ───────────────────────────────────────
   consistency:

@@ -83,7 +83,14 @@ Environment=LITEHTTPD_METRICS_LISTEN=127.0.0.1:9199
 | `litehttpd_ratelimit_{allowed,blocked,firewall_escalations}_total` | counter | RateLimit 放行 / 拦截 / 防火墙升级封禁计数 |
 | `litehttpd_bruteforce_{failures,blocked,firewall_escalations}_total` | counter | BruteForce 失败计数 / 拦截 / 防火墙升级封禁计数 |
 | `litehttpd_auth_{passed,denied}_total` | counter | Auth/ACL/Require 放行与拒绝计数 |
+| `litehttpd_auth_cache_{hits,misses}_total` | counter | Basic Auth 256 槽 HMAC 正向缓存命中 / 未命中计数（v2.8.0 Cacheline 6） |
 | `litehttpd_esi_responses_total` | counter | 经由 Rust ESI 引擎处理的 HTML 响应数 |
-| `litehttpd_esi_includes_total{kind=...}` | counter | ESI include 结果（`static` / `dynamic` / `failed`） |
+| `litehttpd_esi_includes_total{kind=...}` | counter | ESI include 结果（`static` / `dynamic` / `failed` / `chunked`） |
+| `litehttpd_altcha_table_saturated_total` | counter | ALTCHA 4-way 重放桶未过期满表触发 fail-closed 拒绝次数（v2.8.0 Cacheline 6） |
+| `litehttpd_firewalld_notify_errors_total` | counter | OLS Worker 通知 `firewalld` 失败次数（v2.8.0 Cacheline 6） |
 | `litehttpd_firewalld_available` / `_active_bans` / `_uptime_seconds` | gauge | `litehttpd-firewalld` 健康状态与当前活跃封禁数 |
 | `litehttpd_firewalld_bans_total{source=...}` | counter | 各来源累计内核封禁数（`bot-challenge` / `brute-force` / `rate-limit` / `manual`） |
+
+## 滚动升级兼容（`feature_flags`）
+
+自 v2.8.0 起，SHM Header Cacheline 0 在保持 `version = 1` 与 `4096 B` 页大小不变的前提下引入了 `feature_flags`（`LHT_METRICS_FEAT_CL6 = 1 << 0`）。当 v2.8.0+ OLS Master 原地复用 v2.7.0 旧 inode（`feature_flags == 0`）时，会在 `fork()` 前显式清零 Cacheline 6 后再以 `RELEASE` 语义置位 `FEAT_CL6` 并递增 `generation`；若 `litehttpd-firewalld` 读到 `FEAT_CL6 == 0` 的旧页则自动忽略 Cacheline 6 并安全回退为 `0`。

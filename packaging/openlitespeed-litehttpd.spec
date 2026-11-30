@@ -1,5 +1,5 @@
 %global ols_version  1.9.5
-%global litehttpd_version 2.7.0
+%global litehttpd_version 2.8.0
 %global install_dir  /usr/local/lsws
 %global third_party_commit 2f45015407c5c4baa5bbe30d7a37c2f82ec050a3
 %global php_version 7.4.33
@@ -35,7 +35,7 @@
 
 Name:           openlitespeed-litehttpd
 Version:        %{ols_version}
-Release:        4.litehttpd%{?dist}
+Release:        5.litehttpd%{?dist}
 Summary:        OpenLiteSpeed with LiteHTTPD patches (fully static, like official)
 AutoReqProv:    no
 
@@ -1414,6 +1414,17 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Mon Nov 30 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.5-5.litehttpd
+- LiteHTTPD 2.8.0 on OpenLiteSpeed 1.9.5 (Rust Wave 3, Stack Hardening & Ops/Audit):
+  - Migrated unified crypto, Basic Auth/$apr1$/{SHA}, BotChallenge parsers/renderers,
+    and incremental HTTP/1.1 + RFC 9112 chunked dynamic ESI parser (64 KiB cap) into
+    statically linked pure-std Rust litehttpd-core (ABI v3)
+  - Remediated all 13 >8 KB C stack frames with portable -Werror=frame-larger-than=8192
+  - Added privilege-tiered litehttpd-firewalld ban/unban/flush single-IP Ops CLI
+    (admin-only u/f via SO_PEERCRED, 5s backend timeouts) and SHM Metrics Cacheline 6
+    (Header feature_flags rolling-upgrade safe)
+  - Upgraded litehttpd-audit with real ap_expr validation, SARIF 2.1.0, and 116-directive checks
+
 * Mon Nov 30 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.5-4.litehttpd
 - LiteHTTPD 2.7.0 on OpenLiteSpeed 1.9.5 (Rust Wave 2 + B2 Observability):
   - Migrated ESI streaming state machine and ap_expr lexer/AST parser into
