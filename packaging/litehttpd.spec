@@ -5,7 +5,7 @@
 %global _lto_cflags %{nil}
 
 Name:           litehttpd
-Version:        2.9.0
+Version:        2.10.0
 Release:        1%{?dist}
 Summary:        Apache .htaccess compatibility module for OpenLiteSpeed
 
@@ -27,17 +27,19 @@ Requires:       (openlitespeed >= 1.7.0 or openlitespeed-litehttpd >= 1.7.0)
 
 %description
 Apache .htaccess compatibility module for OpenLiteSpeed.
-Supports 116 directive types including Header, Redirect, SetEnv, Expires,
-php_value/php_flag, RewriteRule/RewriteCond/RewriteBase/RewriteOptions
-(RewriteMap is intentionally disabled in .htaccess for security; use native OLS
-vhost configuration for RewriteMap),
-If/ElseIf/Else with ap_expr, AddDefaultCharset, DefaultType, Satisfy,
-Options, Require (ip/env/all/valid-user/user), hardened AuthType Basic
-(bcrypt cost cap + HMAC-keyed positive cache), DirectoryIndex, FilesMatch,
-RemoveType, RemoveHandler, Action, AllowOverride filtering, ESI, native 5D
-BotChallenge with pure-std Rust ALTCHA v1, RateLimit (action=challenge|ban),
-and brute-force protection.
-Includes litehttpd-confconv, litehttpd-firewalld (with systemd unit, disabled
+Supports 120 directive types including Header, Redirect, RedirectPermanent,
+RedirectTemp, SetEnv, Expires, php_value/php_flag,
+RewriteRule/RewriteCond/RewriteBase/RewriteOptions (RewriteMap is intentionally
+disabled in .htaccess for security; use native OLS vhost configuration for
+RewriteMap), If/ElseIf/Else with ap_expr, AddDefaultCharset, DefaultType,
+Satisfy, Options, Require (ip/env/all/valid-user/user/group/expr/not expr) and
+<RequireNone>/<RequireAll>/<RequireAny>, AuthGroupFile + hardened AuthType Basic
+(bcrypt cost cap + HMAC-keyed positive cache + confined auth file loading),
+DirectoryIndex, FilesMatch, RemoveType, RemoveHandler, Action, AllowOverride
+union AllowOverrideList filtering, ESI, native 5D BotChallenge with pure-std
+Rust ALTCHA v1, RateLimit (action=challenge|ban), and brute-force protection.
+Includes litehttpd-confconv, litehttpd-explain (offline .htaccess policy
+simulator & CI assertion CLI), litehttpd-firewalld (with systemd unit, disabled
 by default), and litehttpd-audit (.htaccess compatibility auditor CLI).
 
 Works with stock OpenLiteSpeed. For php_value/php_flag and native OLS RewriteRule
@@ -59,13 +61,15 @@ cmake --build build %{?_smp_mflags}
 cargo build --release --offline --manifest-path rust/Cargo.toml -p litehttpd-audit
 cargo build --release --offline --manifest-path firewalld/Cargo.toml
 
-# Verify litehttpd_htaccess.so carries zero unexpected DT_NEEDED libraries
-NEEDED_OUT="$(readelf -d build/%{module_name}.so | grep -F '(NEEDED)' || true)"
-printf '%s\n' "$NEEDED_OUT"
-if printf '%s\n' "$NEEDED_OUT" | grep -Ev 'lib(pcre2-8|crypt|gcc_s|c|pthread|dl|m|rt)\.so|ld-linux'; then
-    echo "FATAL: unexpected DT_NEEDED library in %{module_name}.so" >&2
-    exit 1
-fi
+# Verify litehttpd_htaccess.so and litehttpd-explain carry zero unexpected DT_NEEDED libraries
+for art in build/%{module_name}.so build/litehttpd-explain; do
+    NEEDED_OUT="$(readelf -d "$art" | grep -F '(NEEDED)' || true)"
+    printf '=== DT_NEEDED %s ===\n%s\n' "$art" "$NEEDED_OUT"
+    if printf '%s\n' "$NEEDED_OUT" | grep -Ev 'lib(pcre2-8|crypt|gcc_s|c|pthread|dl|m|rt)\.so|ld-linux'; then
+        echo "FATAL: unexpected DT_NEEDED library in $art" >&2
+        exit 1
+    fi
+done
 
 %check
 echo "RPM build skips FetchContent-based tests; CI runs ctest separately."
@@ -75,6 +79,8 @@ install -D -m 755 build/%{module_name}.so \
     %{buildroot}%{install_dir}/modules/%{module_name}.so
 install -D -m 755 build/litehttpd-confconv \
     %{buildroot}%{install_dir}/bin/litehttpd-confconv
+install -D -m 755 build/litehttpd-explain \
+    %{buildroot}%{install_dir}/bin/litehttpd-explain
 install -D -m 755 firewalld/target/release/litehttpd-firewalld \
     %{buildroot}%{install_dir}/bin/litehttpd-firewalld
 install -D -m 755 rust/target/release/litehttpd-audit \
@@ -82,6 +88,7 @@ install -D -m 755 rust/target/release/litehttpd-audit \
 
 install -d -m 755 %{buildroot}%{_bindir}
 ln -sf %{install_dir}/bin/litehttpd-confconv %{buildroot}%{_bindir}/litehttpd-confconv
+ln -sf %{install_dir}/bin/litehttpd-explain %{buildroot}%{_bindir}/litehttpd-explain
 ln -sf %{install_dir}/bin/litehttpd-firewalld %{buildroot}%{_bindir}/litehttpd-firewalld
 ln -sf %{install_dir}/bin/litehttpd-audit %{buildroot}%{_bindir}/litehttpd-audit
 
@@ -161,9 +168,11 @@ fi
 %license LICENSE
 %{install_dir}/modules/%{module_name}.so
 %{install_dir}/bin/litehttpd-confconv
+%{install_dir}/bin/litehttpd-explain
 %{install_dir}/bin/litehttpd-firewalld
 %{install_dir}/bin/litehttpd-audit
 %{_bindir}/litehttpd-confconv
+%{_bindir}/litehttpd-explain
 %{_bindir}/litehttpd-firewalld
 %{_bindir}/litehttpd-audit
 %{_unitdir}/litehttpd-firewalld.service
@@ -171,6 +180,25 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Mon Nov 30 2026 LiteHTTPD <noreply@litehttpd.com> - 2.10.0-1
+- Release LiteHTTPD 2.10.0 (Apache 2.4 Conformance, Differential Scoreboard & litehttpd-explain):
+  - Closed 5 Apache 2.4 conformance gaps (116 -> 120 DIR_* types, 0 consistency gaps):
+    Require expr / Require not expr (pure-std Rust ap_expr + 3-state authz),
+    <RequireNone> container, AuthGroupFile + Require group (generalized auth-file
+    confinement with HTACCESS_VHROOT / LITEHTTPD_AUTH_ALLOWED_DIRS),
+    RedirectPermanent / RedirectTemp with query-string preservation, and
+    AllowOverride union AllowOverrideList (fail-closed + anti-fail-open container guard)
+  - Shipped standalone C11 offline policy simulator & CI assertion CLI litehttpd-explain
+    sharing the exact CMake litehttpd_core_objs object library with litehttpd_htaccess.so
+    (10-stage trace, JSON/text output, root refusal, credential redaction, audit explain passthrough)
+  - Added blocking real Apache 2.4 vs real OpenLiteSpeed differential conformance engine
+    (tests/e2e/compare/conformance.py, 51 cases across 9 Apache families + 4 OLS extensions)
+    and deterministic COMPATIBILITY_SCOREBOARD.md
+  - Fixed OLS custom response-header replacement in lsi_session_set_resp_header()
+    (caught by live Apache 2.4 differential suite on Header edit / Header edit*)
+  - Upgraded litehttpd-audit with 120-enum completeness checks, Require expr validation,
+    <RequireNone>/AuthGroupFile support, and explain subcommand passthrough
+
 * Mon Nov 30 2026 LiteHTTPD <noreply@litehttpd.com> - 2.9.0-1
 - Release LiteHTTPD 2.9.0 (CIDR Firewalld, Cross-Language Fuzzing, QSD & Audit Deepening):
   - Added admin-only IPv4/IPv6 CIDR banning in litehttpd-firewalld (strict canonical

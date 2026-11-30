@@ -4,7 +4,7 @@
 
 > **RPM 仓库**: [rpms.litehttpd.com](https://rpms.litehttpd.com/) · **文档**: [docs.litehttpd.com](https://docs.litehttpd.com/) · **源代码**: [GitHub](https://github.com/web-casa/litehttpd)
 
-为 OpenLiteSpeed 提供完整的 Apache .htaccess 兼容支持。**116 种指令类型**，原生 5 维人机防御 + 纯 `std` Rust ALTCHA v1 引擎，100% WordPress 兼容，静态文件性能比 Apache 快 2.5 倍。
+为 OpenLiteSpeed 提供完整的 Apache .htaccess 兼容支持。**120 种指令类型**（经真实 Apache 2.4 差分记分板 [COMPATIBILITY_SCOREBOARD.md](COMPATIBILITY_SCOREBOARD.md) 持续验证），内置离线策略模拟器 `litehttpd-explain`、原生 5 维人机防御 + 纯 `std` Rust ALTCHA v1 引擎，100% WordPress 兼容，静态文件性能比 Apache 快 2.5 倍。
 
 ## 快速安装
 
@@ -14,19 +14,20 @@ curl -s https://rpms.litehttpd.com/setup.sh | bash
 dnf install openlitespeed-litehttpd
 ```
 
-RPM 包含：基于 OLS 1.9.5 的打补丁二进制（含静态链接 `zstd 1.5.7` 与 `libmodsecurity 3.0.17`）+ 静态链接 Rust `litehttpd-core` 的 `litehttpd_htaccess.so` + `litehttpd-confconv` + `litehttpd-firewalld` + `litehttpd-audit` + 自动配置。浏览安装包请访问 [rpms.litehttpd.com](https://rpms.litehttpd.com/)。
+RPM 包含：基于 OLS 1.9.5 的打补丁二进制（含静态链接 `zstd 1.5.7` 与 `libmodsecurity 3.0.17`）+ 静态链接 Rust `litehttpd-core` 的 `litehttpd_htaccess.so` + `litehttpd-explain` + `litehttpd-confconv` + `litehttpd-firewalld` + `litehttpd-audit` + 自动配置。浏览安装包请访问 [rpms.litehttpd.com](https://rpms.litehttpd.com/)。
 
 ## 功能特性
 
-- **116 种 .htaccess 指令类型** — Header、Redirect、RewriteRule/RewriteCond（含 `[QSD]`、`[QSA]`、`[E=verifycaptcha]`）、SetEnv、Expires、php_value/php_flag、Options（含 `-Indexes` / `-FollowSymLinks`）、Require、加固版 AuthType Basic（bcrypt cost 上限 + 正向 HMAC 缓存）、DirectoryIndex、FilesMatch、ESI、5 维 BotChallenge + ALTCHA v1、RateLimit（`action=challenge|ban`）、LSCache、ModSecurity 桥接等
+- **120 种 .htaccess 指令类型（真 Apache 2.4 差分认证）** — Header（`set`/`always`/`append`/`merge`/`add`/`unset`/`edit`/`edit*`）、Redirect（`Redirect`/`RedirectPermanent`/`RedirectTemp`/`RedirectMatch`，含查询串保留）、RewriteRule/RewriteCond（含 `[QSD]`、`[QSA]`、`[E=verifycaptcha]`）、SetEnv、Expires、php_value/php_flag、Options（含 `-Indexes` / `-FollowSymLinks`）、`Require expr`/`not expr`、`<RequireNone>`/`<RequireAll>`/`<RequireAny>`、`AuthGroupFile` + `Require group`、加固版 AuthType Basic（bcrypt cost 上限 + 正向 HMAC 缓存 + `HTACCESS_VHROOT`/`LITEHTTPD_AUTH_ALLOWED_DIRS` 路径边界）、DirectoryIndex、FilesMatch、ESI、5 维 BotChallenge + ALTCHA v1、RateLimit（`action=challenge|ban`）、LSCache、ModSecurity 桥接等；完整实测见 [COMPATIBILITY_SCOREBOARD.md](COMPATIBILITY_SCOREBOARD.md)
+- **离线策略模拟器与 CI 断言门禁（`litehttpd-explain`）** — 与 `litehttpd_htaccess.so` 共享同一 `litehttpd_core_objs` 对象库（零 OLS 进程、零 SHM/网络），输出 10 阶段逐条执行追踪（`--format text|json`），支持 `AllowOverride`/`AllowOverrideList` 模拟、`--auth-env`/`--auth-file` 凭据脱敏、默认拒绝 root 运行、`--expect-status`/`--expect-header`/`--expect-location`/`--expect-uri` CI 断言与 `litehttpd-audit explain` 透传
 - **纯 `std` Rust 安全核心（`litehttpd-core` ABI v3）** — 零外部 crate、静态链接进 `litehttpd_htaccess.so`（`catch_unwind` FFI 隔离），驱动统一密码学与 Basic Auth/`$apr1$`/`{SHA}`、BotChallenge 解析与安全渲染、ALTCHA v1、引号感知 ESI 流式状态机、动态 ESI 有界增量 HTTP/1.1 + RFC 9112 Chunked 解析器与单趟 `ap_expr` 词法/AST 解析器
 - **零侵入安全可观测性** — Master-`mmap` `0640` 无锁原子 SHM 指标页（`/run/litehttpd/metrics.shm`，`fork()` 前立即 `close(fd)`，支持 `feature_flags` 滚动升级与 Cacheline 6 扩展）、`litehttpd-firewalld metrics [--prometheus|--json]` CLI（含 `litehttpd_firewalld_active_cidr_bans`）与默认关闭的纯数字回环 HTTP `/metrics` Exporter（绝不暴露 IP 列表）
 - **原生 5 维人机防御与纯 `std` Rust ALTCHA v1** — `BotChallengeMode on-demand`、`RateLimit action=challenge|ban`、可选 `BotChallengeFailLimit`、`BotChallengeConnLimit`、`BruteForceAction challenge|challenge-drop`、`BotChallengePreset`、`BotChallengeEscalate firewall`、`BotChallengeDebugHeader`，以及零 CDN 的 SHA-256 `BotChallengeProvider altcha`
-- **Rust 运维与迁移工具链** — `litehttpd-firewalld`（管理员分级 IPv4/IPv6 CIDR 与单 IP `ban`/`unban`/`flush`、防重叠与保护网段护栏、`status [--source <src>] [--json]`、`metrics [--prometheus|--json]`）与 `litehttpd-audit [--format text|json|sarif] [--strict]`（只读 `.htaccess` 容器结构栈、真实 `ap_expr`、配置边界与安全提示审计器）
-- **If/ElseIf/Else** 条件块 + 完整 **ap_expr** 表达式引擎
+- **Rust 运维与迁移工具链** — `litehttpd-firewalld`（管理员分级 IPv4/IPv6 CIDR 与单 IP `ban`/`unban`/`flush`、防重叠与保护网段护栏、`status [--source <src>] [--json]`、`metrics [--prometheus|--json]`）与 `litehttpd-audit [--format text|json|sarif] [--strict]`（只读 120 指令 `.htaccess` 容器结构栈、真实 `ap_expr`、配置边界、安全提示审计与 `explain` 子命令）
+- **If/ElseIf/Else** 条件块与 **`Require [not] expr`** + 完整 **ap_expr** 表达式引擎
 - **RewriteOptions** inherit/IgnoreInherit（`RewriteMap` 出于安全防御在 `.htaccess` 模块引擎中禁用，请改用 OLS 原生 vhost 配置）
-- **IPv4/IPv6 CIDR** 访问控制，支持 `::ffff:` 映射解包与 `Require ip`/`Require not ip` 前缀匹配
-- **AllowOverride** 分类过滤（AuthConfig、FileInfo、Indexes、Limit、Options）
+- **IPv4/IPv6 CIDR** 访问控制，支持 `::ffff:` 映射解包、`Require ip`/`Require not ip`、`Require group` 与 `<RequireNone>`
+- **AllowOverride ∪ AllowOverrideList** 分类与逐指令治理过滤（AuthConfig、FileInfo、Indexes、Limit、Options + 最多 64 项精确指令白名单及防 fail-open 容器保护）
 - **readApacheConf**：OLS 二进制内嵌 Apache 配置解析器（类似 CyberPanel/LSWS）
 - **litehttpd-confconv**：Apache httpd.conf 到 OLS 配置转换器（65+ 指令）
 - **热重载**：.htaccess 修改即时生效，无需重启
@@ -37,7 +38,7 @@ RPM 包含：基于 OLS 1.9.5 的打补丁二进制（含静态链接 `zstd 1.5.
 | | LiteHTTPD-Full | LiteHTTPD-Thin |
 |-|----------------|---------------|
 | **安装方式** | `dnf install openlitespeed-litehttpd`（OLS 1.9.5） | 将 `.so` 复制到原版 OLS |
-| **指令数** | 116 个指令类型（含 OLS 原生 RewriteEngine、逐请求 `php_value`、`readApacheConf`） | 116 个指令类型（内置 PCRE2 引擎执行 `RewriteRule`，模块直接执行 `Options -Indexes`；`php_value` 降级） |
+| **指令数** | 120 个指令类型（含 OLS 原生 RewriteEngine、逐请求 `php_value`、`readApacheConf`） | 120 个指令类型（内置 PCRE2 引擎执行 `RewriteRule`，模块直接执行 `Options -Indexes`；`php_value` 降级） |
 | **适用场景** | 生产环境、完整 Apache 迁移 | 快速评估、Docker |
 
 ## 性能
@@ -55,7 +56,7 @@ WordPress 插件兼容性：**9/9 与 Apache 结果一致**（Wordfence、Yoast 
 
 ## 与 CyberPanel .htaccess 模块对比
 
-LiteHTTPD 支持 **116 种指令类型**，CyberPanel 约 29 种。CyberPanel 的所有功能均已覆盖，并提供更多能力，包括 RewriteRule 执行、If/ElseIf/Else 条件块、ap_expr 引擎、Require 指令、AuthType Basic、Options、AllowOverride、ESI、BotChallenge、RateLimit、ModSecurity 桥接和 readApacheConf。
+LiteHTTPD 支持 **120 种指令类型**，CyberPanel 约 29 种。CyberPanel 的所有功能均已覆盖，并提供更多能力，包括 RewriteRule 执行、If/ElseIf/Else 条件块、ap_expr 引擎、Require expr / `<RequireNone>` / `AuthGroupFile` / `AllowOverrideList`、AuthType Basic、Options、ESI、BotChallenge、RateLimit、ModSecurity 桥接、`readApacheConf` 与离线模拟器 `litehttpd-explain`。
 
 ## OLS 补丁
 
@@ -72,12 +73,12 @@ LiteHTTPD 支持 **116 种指令类型**，CyberPanel 约 29 种。CyberPanel �
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc)
-# 输出：build/litehttpd_htaccess.so + build/litehttpd-confconv
+# 输出：build/litehttpd_htaccess.so + build/litehttpd-confconv + build/litehttpd-explain
 ```
 
 ## 测试
 
-包含 1,296+ C/C++ 测试（CTest）、104+ 纯 `std` Rust 单元/变异模糊/UDS 集成测试与 6 路跨语言 Clang libFuzzer 套件（`-DBUILD_FUZZING=ON`）：
+包含 1,313+ C/C++ 测试（CTest）、105+ 纯 `std` Rust 单元/变异模糊/UDS 集成测试、6 路跨语言 Clang libFuzzer 套件（`-DBUILD_FUZZING=ON`）以及真实 Apache 2.4 vs OLS 差分一致性套件（`tests/e2e/compare/conformance.py`，51 用例，详见 [COMPATIBILITY_SCOREBOARD.md](COMPATIBILITY_SCOREBOARD.md)）：
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Debug

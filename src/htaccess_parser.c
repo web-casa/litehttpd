@@ -179,6 +179,7 @@ static htaccess_directive_t *alloc_directive(directive_type_t type, int line)
     if (d) {
         d->type = type;
         d->line_number = line;
+        d->directive_name = directive_default_name(type);
     }
     return d;
 }
@@ -716,6 +717,37 @@ static htaccess_directive_t *parse_redirect(const char *args, int line)
         free(url);
         return NULL;
     }
+    d->name = path;
+    d->value = url;
+    d->data.redirect.status_code = status_code;
+    d->data.redirect.pattern = NULL;
+    return d;
+}
+
+/**
+ * Parse: RedirectPermanent <path> <url> (301) | RedirectTemp <path> <url> (302)
+ * Preserves the exact Apache directive spelling in d->directive_name so
+ * AllowOverrideList distinguishes RedirectPermanent/RedirectTemp from Redirect.
+ */
+static htaccess_directive_t *parse_redirect_fixed(const char *args, int line, int status_code,
+                                                  const char *spelling)
+{
+    const char *p = skip_ws(args);
+    char *path = next_token(&p);
+    if (!path)
+        return NULL;
+    char *url = rest_of_line(&p);
+    if (!url) {
+        free(path);
+        return NULL;
+    }
+    htaccess_directive_t *d = alloc_directive(DIR_REDIRECT, line);
+    if (!d) {
+        free(path);
+        free(url);
+        return NULL;
+    }
+    d->directive_name = spelling;
     d->name = path;
     d->value = url;
     d->data.redirect.status_code = status_code;
@@ -1668,9 +1700,49 @@ static htaccess_directive_t *parse_brute_force_throttle(const char *args, int li
     return d;
 }
 
+static htaccess_directive_t *make_require_invalid(const char *raw, int line, const char *reason)
+{
+    lsi_log(NULL, LSI_LOG_WARN,
+            "[htaccess] line %d: %s 'Require %s' — access will be denied (fail-closed)", line,
+            reason ? reason : "unsupported", raw ? raw : "");
+    htaccess_directive_t *d = alloc_directive(DIR_REQUIRE_INVALID, line);
+    if (!d)
+        return NULL;
+    d->value = raw ? strdup(raw) : NULL;
+    return d;
+}
+
+static htaccess_directive_t *parse_require_expr_node(const char *after_expr, int line, int negated)
+{
+    const char *raw_p = skip_ws(after_expr);
+    char *expr_src = rest_of_line_expr(&raw_p);
+    if (!expr_src || !expr_src[0]) {
+        free(expr_src);
+        return make_require_invalid(negated ? "not expr" : "expr", line, "empty");
+    }
+    expr_node_t *ast = expr_parse(expr_src);
+    if (!ast) {
+        htaccess_directive_t *bad = make_require_invalid(expr_src, line, "invalid expr in");
+        free(expr_src);
+        return bad;
+    }
+    htaccess_directive_t *d = alloc_directive(DIR_REQUIRE_EXPR, line);
+    if (!d) {
+        expr_free(ast);
+        free(expr_src);
+        return NULL;
+    }
+    d->value = expr_src; /* kept for printer / explain / diagnostics */
+    d->data.require_expr.condition = ast;
+    d->data.require_expr.negated = negated ? 1 : 0;
+    return d;
+}
+
 /**
  * Parse: Require all granted | Require all denied | Require ip <cidr>
- *        Require not ip <cidr> | Require valid-user
+ *        Require not ip <cidr> | Require [not] expr <ap_expr> |
+ *        Require valid-user | Require user <u...> | Require group <g...> |
+ *        Require env <VAR>
  */
 static htaccess_directive_t *parse_require(const char *args, int line)
 {
@@ -1692,7 +1764,7 @@ static htaccess_directive_t *parse_require(const char *args, int line)
         return NULL;
     }
 
-    /* Require not ip <cidr-list> */
+    /* Require not ip <cidr-list> | Require not expr <ap_expr> */
     after = match_kw(p, "not");
     if (after) {
         const char *sub = skip_ws(after);
@@ -1709,10 +1781,19 @@ static htaccess_directive_t *parse_require(const char *args, int line)
             d->value = val;
             return d;
         }
+        after2 = match_kw(sub, "expr");
+        if (after2)
+            return parse_require_expr_node(after2, line, 1);
+
         /* Any other "Require not ..." (not host, not env, not user, not group,
-         * ...) is unsupported — fall through to emit a fail-closed marker
-         * rather than dropping the directive silently. */
+         * ...) is unsupported — fall through to emit DIR_REQUIRE_INVALID
+         * (fail-closed) rather than dropping the directive silently. */
     }
+
+    /* Require expr <ap_expr> */
+    after = match_kw(p, "expr");
+    if (after)
+        return parse_require_expr_node(after, line, 0);
 
     /* Require ip <cidr-list> */
     after = match_kw(p, "ip");
@@ -1749,6 +1830,23 @@ static htaccess_directive_t *parse_require(const char *args, int line)
         return d;
     }
 
+    /* Require group g1 g2 ... — store space-separated allowed group names */
+    after = match_kw(p, "group");
+    if (after) {
+        char *val = rest_of_line(&after);
+        if (!val || !val[0]) {
+            free(val);
+            return make_require_invalid("group", line, "missing group names in");
+        }
+        htaccess_directive_t *d = alloc_directive(DIR_REQUIRE_GROUP, line);
+        if (!d) {
+            free(val);
+            return NULL;
+        }
+        d->value = val;
+        return d;
+    }
+
     /* Require env VARNAME */
     after = match_kw(p, "env");
     if (after) {
@@ -1771,23 +1869,13 @@ static htaccess_directive_t *parse_require(const char *args, int line)
         return d;
     }
 
-    /* Any other Require form (group, ldap-group, expr, ...) is NOT supported.
-     * Previously these fell through to "return NULL" and the directive was
-     * silently dropped, leaving a directory the admin intended to protect
-     * served with NO access control (fail-open). Emit a DIR_REQUIRE_GROUP
-     * marker that never grants, so unrecognized requirements fail CLOSED. */
+    /* Any other unrecognized Require form (ldap-group, host, not env, ...)
+     * emits DIR_REQUIRE_INVALID that never grants, so unrecognized requirements
+     * always fail CLOSED rather than silently dropping access control. */
     {
         char *val = rest_of_line(&p);
-        lsi_log(NULL, LSI_LOG_WARN,
-                "[htaccess] line %d: unsupported 'Require %s' — access will be "
-                "denied (fail-closed)",
-                line, val ? val : "");
-        htaccess_directive_t *d = alloc_directive(DIR_REQUIRE_GROUP, line);
-        if (!d) {
-            free(val);
-            return NULL;
-        }
-        d->value = val; /* may be NULL; kept only for round-trip printing */
+        htaccess_directive_t *d = make_require_invalid(val ? val : "", line, "unsupported");
+        free(val);
         return d;
     }
 }
@@ -2053,10 +2141,18 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     if (after)
         return parse_deny_from(after, line_num);
 
-    /* RedirectMatch (must check before Redirect) */
+    /* RedirectMatch / RedirectPermanent / RedirectTemp (check before Redirect) */
     after = match_kw(p, "RedirectMatch");
     if (after)
         return parse_redirect_match(after, line_num);
+
+    after = match_kw(p, "RedirectPermanent");
+    if (after)
+        return parse_redirect_fixed(after, line_num, 301, "RedirectPermanent");
+
+    after = match_kw(p, "RedirectTemp");
+    if (after)
+        return parse_redirect_fixed(after, line_num, 302, "RedirectTemp");
 
     /* Redirect */
     after = match_kw(p, "Redirect");
@@ -2377,6 +2473,21 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
         if (!val)
             return NULL;
         htaccess_directive_t *d = alloc_directive(DIR_AUTH_USER_FILE, line_num);
+        if (!d) {
+            free(val);
+            return NULL;
+        }
+        d->value = val;
+        return d;
+    }
+
+    /* AuthGroupFile */
+    after = match_kw(p, "AuthGroupFile");
+    if (after) {
+        char *val = rest_of_line(&after);
+        if (!val)
+            return NULL;
+        htaccess_directive_t *d = alloc_directive(DIR_AUTH_GROUP_FILE, line_num);
         if (!d) {
             free(val);
             return NULL;
@@ -3147,6 +3258,35 @@ static int is_require_all_close(const char *line)
     return (*p == '>');
 }
 
+static int is_require_none_open(const char *line)
+{
+    const char *p = skip_ws(line);
+    if (*p != '<')
+        return 0;
+    p = skip_ws(p + 1);
+    if (strncasecmp(p, "RequireNone", 11) != 0)
+        return 0;
+    p += 11;
+    p = skip_ws(p);
+    return (*p == '>');
+}
+
+static int is_require_none_close(const char *line)
+{
+    const char *p = skip_ws(line);
+    if (*p != '<')
+        return 0;
+    p++;
+    if (*p != '/')
+        return 0;
+    p++;
+    if (strncasecmp(p, "RequireNone", 11) != 0)
+        return 0;
+    p += 11;
+    p = skip_ws(p);
+    return (*p == '>');
+}
+
 /* ------------------------------------------------------------------ */
 /*  Limit / LimitExcept block detection helpers                        */
 /* ------------------------------------------------------------------ */
@@ -3256,6 +3396,7 @@ typedef enum {
     CONT_FILES,
     CONT_REQUIRE_ANY,
     CONT_REQUIRE_ALL,
+    CONT_REQUIRE_NONE,
     CONT_LIMIT,
     CONT_LIMIT_EXCEPT,
     CONT_IF,
@@ -3289,6 +3430,8 @@ static const char *container_log_name(container_kind_t kind)
         return "RequireAny";
     case CONT_REQUIRE_ALL:
         return "RequireAll";
+    case CONT_REQUIRE_NONE:
+        return "RequireNone";
     case CONT_LIMIT:
         return "Limit";
     case CONT_LIMIT_EXCEPT:
@@ -3313,8 +3456,9 @@ static int is_require_container_child(directive_type_t type)
     return type == DIR_REQUIRE_ALL_GRANTED || type == DIR_REQUIRE_ALL_DENIED ||
            type == DIR_REQUIRE_IP || type == DIR_REQUIRE_NOT_IP || type == DIR_REQUIRE_ENV ||
            type == DIR_REQUIRE_VALID_USER || type == DIR_REQUIRE_USER ||
-           type == DIR_REQUIRE_GROUP || type == DIR_REQUIRE_ANY_OPEN ||
-           type == DIR_REQUIRE_ALL_OPEN || type == DIR_IFMODULE;
+           type == DIR_REQUIRE_GROUP || type == DIR_REQUIRE_EXPR || type == DIR_REQUIRE_INVALID ||
+           type == DIR_REQUIRE_ANY_OPEN || type == DIR_REQUIRE_ALL_OPEN ||
+           type == DIR_REQUIRE_NONE_OPEN || type == DIR_IFMODULE;
 }
 
 /**
@@ -3420,6 +3564,13 @@ static htaccess_directive_t *finalize_container_frame(container_frame_t *f, cons
             f->children_head = NULL;
         }
         break;
+    case CONT_REQUIRE_NONE:
+        node = alloc_directive(DIR_REQUIRE_NONE_OPEN, f->start_line);
+        if (node) {
+            node->data.require_container.children = f->children_head;
+            f->children_head = NULL;
+        }
+        break;
     case CONT_LIMIT:
         node = alloc_directive(DIR_LIMIT, f->start_line);
         if (node) {
@@ -3472,7 +3623,8 @@ static void append_to_current_scope(container_frame_t *stack, int sp, htaccess_d
         return;
     }
     container_frame_t *top = &stack[sp - 1];
-    if (top->kind == CONT_REQUIRE_ANY || top->kind == CONT_REQUIRE_ALL) {
+    if (top->kind == CONT_REQUIRE_ANY || top->kind == CONT_REQUIRE_ALL ||
+        top->kind == CONT_REQUIRE_NONE) {
         if (!is_require_container_child(dir->type)) {
             lsi_log(NULL, LSI_LOG_WARN,
                     "[htaccess] %s:%d: non-Require directive inside <%s>, ignoring", fp, line_num,
@@ -3504,6 +3656,10 @@ static int detect_close_tag(const char *p, container_kind_t *out_kind)
     }
     if (is_require_all_close(p)) {
         *out_kind = CONT_REQUIRE_ALL;
+        return 1;
+    }
+    if (is_require_none_close(p)) {
+        *out_kind = CONT_REQUIRE_NONE;
         return 1;
     }
     if (is_limit_except_close(p)) {
@@ -3730,6 +3886,10 @@ htaccess_directive_t *htaccess_parse(const char *content, size_t len, const char
                 matched_open = 1;
                 open_kind = CONT_REQUIRE_ALL;
                 open_tag_name = "RequireAll";
+            } else if (is_require_none_open(p)) {
+                matched_open = 1;
+                open_kind = CONT_REQUIRE_NONE;
+                open_tag_name = "RequireNone";
             } else if (is_limit_except_open(p, &open_arg)) {
                 matched_open = 1;
                 open_kind = CONT_LIMIT_EXCEPT;
@@ -3766,27 +3926,9 @@ htaccess_directive_t *htaccess_parse(const char *content, size_t len, const char
             char tag[64];
             if (parse_xml_tag(p, &is_close, tag, sizeof(tag))) {
                 if (!is_close) {
-                    if (strcasecmp(tag, "RequireNone") == 0) {
-                        /* <RequireNone> is unsupported: emit a fail-closed marker
-                         * in the current scope so enclosing <RequireAll> or
-                         * top-level ACL fails closed instead of silently
-                         * dropping deny rules, then skip its body. */
-                        lsi_log(NULL, LSI_LOG_WARN,
-                                "[htaccess] %s:%d: unsupported <RequireNone> block — "
-                                "emitting fail-closed marker and skipping body",
-                                fp, line_num);
-                        htaccess_directive_t *deny_marker =
-                            alloc_directive(DIR_REQUIRE_GROUP, line_num);
-                        if (deny_marker) {
-                            deny_marker->value = strdup("RequireNone");
-                            append_to_current_scope(stack, sp, &head, &tail, deny_marker, fp,
-                                                    line_num);
-                        }
-                    } else {
-                        lsi_log(NULL, LSI_LOG_WARN,
-                                "[htaccess] %s:%d: unsupported <%s> block, skipping", fp, line_num,
-                                tag);
-                    }
+                    lsi_log(NULL, LSI_LOG_WARN,
+                            "[htaccess] %s:%d: unsupported <%s> block, skipping", fp, line_num,
+                            tag);
                     snprintf(skip_tag, sizeof(skip_tag), "%s", tag);
                     skip_depth = 1;
                 } else {

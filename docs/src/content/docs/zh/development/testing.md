@@ -7,9 +7,10 @@ description: 测试基础设施及如何运行测试
 
 | 套件 | 数量 | 框架 | 覆盖范围 |
 |-------|-------|-----------|----------|
-| C/C++ 单元 / 属性 / 兼容 / 配置转换测试 | 1,296+ | GoogleTest / RapidCheck | 解析器、执行器、内置 Rewrite `[QSD]`、目录遍历器、SHM、安全门禁、confconv |
+| 真 Apache 2.4 差分一致性测试 | 51 用例（47 `shared` + 4 `litehttpd_only`） | `tests/e2e/compare/conformance.py` | 真实 Apache 2.4 与 OLS 9 大指令家族并排差分对比（`COMPATIBILITY_SCOREBOARD.md`） |
+| C/C++ 单元 / 属性 / 兼容 / Confconv / Explain 测试 | 1,313+ | GoogleTest / RapidCheck | 解析器、执行器、内置 Rewrite `[QSD]`、目录遍历器（`AllowOverrideList`）、SHM、安全门禁、confconv、`litehttpd-explain` |
 | Rust `litehttpd-core` | 44 | `cargo test --offline` | ALTCHA v1、ESI + Chunked HTTP、`ap_expr`、密码学/认证、BotChallenge、6 模块变异模糊测试 |
-| Rust `litehttpd-audit` | 11 | `cargo test --offline` | 116 指令完整映射、`ap_expr` 对齐、`LHT-STRUCT-001`/`LHT-CFG-001`/`LHT-SEC-001`、SARIF 2.1.0 |
+| Rust `litehttpd-audit` | 12 | `cargo test --offline` | 120 指令完整映射、`ap_expr` 对齐（含 `Require expr`）、`LHT-STRUCT-001`/`LHT-CFG-001`/`LHT-SEC-001`、SARIF 2.1.0、`explain` 透传 |
 | Rust `litehttpd-firewalld` | 49 | `cargo test --offline` | CIDR 规范/非重叠/保护护栏、三态后端、持久化、`SO_PEERCRED` UDS 运维、指标 |
 | 跨语言 Clang libFuzzer | 6 个目标 | libFuzzer + ASan/UBSan | `fuzz_parser`、`fuzz_cidr`、`fuzz_redirect`、`fuzz_rewrite_native`、`fuzz_header`、`fuzz_rust_ffi` |
 
@@ -32,10 +33,19 @@ cmake --build build-rel -j$(nproc)
 
 ## 一致性检查
 
-验证全部 116 种指令类型在解析器、打印器、执行器、目录遍历器、释放和生成器中均有实现：
+验证全部 120 种指令类型在解析器、打印器、执行器、目录遍历器、释放和生成器中均有实现：
 
 ```bash
 bash tests/check_consistency.sh
+```
+
+## 离线策略模拟与 CI 断言（`litehttpd-explain`）
+
+无需启动 OpenLiteSpeed 即可离线模拟 `.htaccess` 执行，并在 CI 中对状态码、响应头、重定向和重写结果做断言门禁：
+
+```bash
+litehttpd-explain --root /var/www/site --uri /api/orders --method POST \
+  --expect-status 200 --expect-header "X-Frame-Options: SAMEORIGIN" --format json
 ```
 
 ## 模糊测试（跨语言 Clang libFuzzer + Rust 变异模糊）
@@ -72,6 +82,6 @@ bash integration-tests/apps/wordpress/verify.sh
 
 ## CI 流水线
 
-- **PR 门禁** (`ci.yml`)：构建、1,296+ C/C++ 测试、Rust 测试/Clippy/fmt、ASan/LSan/UBSan、阻断式 `fuzz-smoke`（6 路 Clang libFuzzer + 6 万次 Rust 变异模糊）、Apache 对比、OLS 容器 E2E（`E2E-1`–`E2E-12`）
+- **PR 门禁** (`ci.yml`)：构建、1,313+ C/C++ 测试、Rust 测试/Clippy/fmt、ASan/LSan/UBSan、阻断式 `fuzz-smoke`（6 路 Clang libFuzzer + 6 万次 Rust 变异模糊）、阻断式真 Apache 2.4 差分一致性（`apache-comparison` + `COMPATIBILITY_SCOREBOARD.md` 同步校验）、OLS 容器 E2E（`E2E-1`–`E2E-13`）
 - **手动发布门禁**：runtime image 构建、heavy apps-matrix 和 DO VPS 验证只通过显式 workflow 运行
 - **发布** (`release.yml`)：x86_64 EL8/EL9/EL10 与 Ubuntu 22.04 构建、GLIBC 2.28 校验、RPM 打包与发布资产上传

@@ -11,9 +11,9 @@ include_directories(
 )
 
 # Collect module source files for linking into tests
-# Exclude lsiapi_shim.c — tests use mock_lsiapi.cpp instead
+# Exclude lsiapi_shim.c & htaccess_explain_session.c — tests use mock_lsiapi.cpp instead
 file(GLOB MODULE_SOURCES ${CMAKE_SOURCE_DIR}/src/*.c)
-list(FILTER MODULE_SOURCES EXCLUDE REGEX "lsiapi_shim\\.c$")
+list(FILTER MODULE_SOURCES EXCLUDE REGEX "(lsiapi_shim|htaccess_explain_session)\\.c$")
 
 # Mock LSIAPI layer (shared by all test targets)
 set(MOCK_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/mock_lsiapi.cpp)
@@ -179,3 +179,12 @@ target_compile_definitions(test_abi_handshake PRIVATE HTACCESS_UNIT_TEST)
 target_include_directories(test_abi_handshake PRIVATE ../include)
 target_link_libraries(test_abi_handshake gtest_main ${CMAKE_DL_LIBS})
 gtest_discover_tests(test_abi_handshake)
+
+add_executable(test_explain test_explain.cpp ../src/htaccess_explain_session.c)
+target_include_directories(test_explain PRIVATE ../include)
+target_compile_definitions(test_explain PRIVATE
+    LITEHTTPD_EXPLAIN_BIN="$<TARGET_FILE:litehttpd-explain>"
+)
+add_dependencies(test_explain litehttpd-explain)
+target_link_libraries(test_explain gtest_main)
+gtest_discover_tests(test_explain)

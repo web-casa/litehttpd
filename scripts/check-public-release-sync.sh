@@ -94,7 +94,7 @@ for managed_dir in $managed_dirs; do
     fi
 done
 
-for file in CMakeLists.txt CHANGELOG.md LICENSE README.md README_CN.md AGENTS.md; do
+for file in CMakeLists.txt CHANGELOG.md COMPATIBILITY.md COMPATIBILITY_SCOREBOARD.md LICENSE README.md README_CN.md AGENTS.md; do
     if [ -e "$tmpdir/private/$file" ]; then
         cp -a "$tmpdir/private/$file" "$tmpdir/after/"
     fi

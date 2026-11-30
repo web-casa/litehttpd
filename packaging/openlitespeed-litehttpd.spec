@@ -1,5 +1,5 @@
 %global ols_version  1.9.5
-%global litehttpd_version 2.9.0
+%global litehttpd_version 2.10.0
 %global install_dir  /usr/local/lsws
 %global third_party_commit 2f45015407c5c4baa5bbe30d7a37c2f82ec050a3
 %global php_version 7.4.33
@@ -35,7 +35,7 @@
 
 Name:           openlitespeed-litehttpd
 Version:        %{ols_version}
-Release:        6.litehttpd%{?dist}
+Release:        7.litehttpd%{?dist}
 Summary:        OpenLiteSpeed with LiteHTTPD patches (fully static, like official)
 AutoReqProv:    no
 
@@ -1049,11 +1049,12 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
     { echo "FATAL: Module configure failed"; tail -120 "$MODULE_CONFIG_LOG"; exit 1; }
 tail -3 "$MODULE_CONFIG_LOG"
 MODULE_BUILD_LOG=%{_builddir}/litehttpd-module-build.log
-cmake --build build --target litehttpd_htaccess litehttpd-confconv -j"${LITEHTTPD_BUILD_JOBS:-$(nproc)}" > "$MODULE_BUILD_LOG" 2>&1 || \
+cmake --build build --target litehttpd_htaccess litehttpd-confconv litehttpd-explain -j"${LITEHTTPD_BUILD_JOBS:-$(nproc)}" > "$MODULE_BUILD_LOG" 2>&1 || \
     { echo "FATAL: Module build failed"; tail -120 "$MODULE_BUILD_LOG"; exit 1; }
 tail -3 "$MODULE_BUILD_LOG"
 [ -f build/litehttpd_htaccess.so ] || { echo "FATAL: Module build failed!"; exit 1; }
 [ -x build/litehttpd-confconv ] || { echo "FATAL: litehttpd-confconv build failed!"; exit 1; }
+[ -x build/litehttpd-explain ] || { echo "FATAL: litehttpd-explain build failed!"; exit 1; }
 
 # Build pure-std Rust operational CLIs (zero external crates -> --offline safe)
 cargo build --release --offline --manifest-path rust/Cargo.toml -p litehttpd-audit
@@ -1061,24 +1062,28 @@ cargo build --release --offline --manifest-path firewalld/Cargo.toml
 [ -x rust/target/release/litehttpd-audit ] || { echo "FATAL: litehttpd-audit build failed!"; exit 1; }
 [ -x firewalld/target/release/litehttpd-firewalld ] || { echo "FATAL: litehttpd-firewalld build failed!"; exit 1; }
 
-strip build/litehttpd_htaccess.so build/litehttpd-confconv \
+strip build/litehttpd_htaccess.so build/litehttpd-confconv build/litehttpd-explain \
     rust/target/release/litehttpd-audit firewalld/target/release/litehttpd-firewalld
 cp build/litehttpd_htaccess.so $SAVE_DIR/litehttpd_htaccess.so
 cp build/litehttpd-confconv $SAVE_DIR/litehttpd-confconv
+cp build/litehttpd-explain $SAVE_DIR/litehttpd-explain
 cp rust/target/release/litehttpd-audit $SAVE_DIR/litehttpd-audit
 cp firewalld/target/release/litehttpd-firewalld $SAVE_DIR/litehttpd-firewalld
 cp firewalld/litehttpd-firewalld.service $SAVE_DIR/litehttpd-firewalld.service
 
-# Verify litehttpd_htaccess.so carries zero unexpected DT_NEEDED libraries
-MOD_NEEDED="$(readelf -d $SAVE_DIR/litehttpd_htaccess.so | grep -F '(NEEDED)' || true)"
-printf '%s\n' "$MOD_NEEDED"
-if printf '%s\n' "$MOD_NEEDED" | grep -Ev 'lib(pcre2-8|crypt|gcc_s|c|pthread|dl|m|rt)\.so|ld-linux'; then
-    echo "FATAL: unexpected DT_NEEDED library in litehttpd_htaccess.so" >&2
-    exit 1
-fi
+# Verify litehttpd_htaccess.so and litehttpd-explain carry zero unexpected DT_NEEDED libraries
+for art in $SAVE_DIR/litehttpd_htaccess.so $SAVE_DIR/litehttpd-explain; do
+    MOD_NEEDED="$(readelf -d "$art" | grep -F '(NEEDED)' || true)"
+    printf '=== DT_NEEDED %s ===\n%s\n' "$(basename "$art")" "$MOD_NEEDED"
+    if printf '%s\n' "$MOD_NEEDED" | grep -Ev 'lib(pcre2-8|crypt|gcc_s|c|pthread|dl|m|rt)\.so|ld-linux'; then
+        echo "FATAL: unexpected DT_NEEDED library in $(basename "$art")" >&2
+        exit 1
+    fi
+done
 # Verify EL8 glibc 2.28 ceiling on all compiled LiteHTTPD binaries/libs
 for bin in $SAVE_DIR/litehttpd_htaccess.so $SAVE_DIR/litehttpd-confconv \
-           $SAVE_DIR/litehttpd-audit $SAVE_DIR/litehttpd-firewalld; do
+           $SAVE_DIR/litehttpd-explain $SAVE_DIR/litehttpd-audit \
+           $SAVE_DIR/litehttpd-firewalld; do
     if readelf -V "$bin" 2>/dev/null | grep -Eq 'GLIBC_2\.(29|[3-9][0-9])'; then
         echo "FATAL: $(basename "$bin") requires GLIBC newer than EL8 provides" >&2
         readelf -V "$bin" | grep -o 'GLIBC_[0-9]\+\.[0-9]\+' | sort -uV >&2
@@ -1257,10 +1262,12 @@ chmod 755 %{buildroot}%{install_dir}/bin/openlitespeed
 cp -f $SAVE_DIR/litehttpd_htaccess.so %{buildroot}%{install_dir}/modules/litehttpd_htaccess.so
 chmod 755 %{buildroot}%{install_dir}/modules/litehttpd_htaccess.so
 install -D -m 755 $SAVE_DIR/litehttpd-confconv %{buildroot}%{install_dir}/bin/litehttpd-confconv
+install -D -m 755 $SAVE_DIR/litehttpd-explain %{buildroot}%{install_dir}/bin/litehttpd-explain
 install -D -m 755 $SAVE_DIR/litehttpd-firewalld %{buildroot}%{install_dir}/bin/litehttpd-firewalld
 install -D -m 755 $SAVE_DIR/litehttpd-audit %{buildroot}%{install_dir}/bin/litehttpd-audit
 install -d -m 755 %{buildroot}%{_bindir}
 ln -sf %{install_dir}/bin/litehttpd-confconv %{buildroot}%{_bindir}/litehttpd-confconv
+ln -sf %{install_dir}/bin/litehttpd-explain %{buildroot}%{_bindir}/litehttpd-explain
 ln -sf %{install_dir}/bin/litehttpd-firewalld %{buildroot}%{_bindir}/litehttpd-firewalld
 ln -sf %{install_dir}/bin/litehttpd-audit %{buildroot}%{_bindir}/litehttpd-audit
 # Install firewalld systemd unit (NOT auto-enabled; operator opts in via systemctl)
@@ -1405,6 +1412,7 @@ fi
 %config(noreplace) %{install_dir}/conf/vhosts/
 %{install_dir}/*
 %{_bindir}/litehttpd-confconv
+%{_bindir}/litehttpd-explain
 %{_bindir}/litehttpd-firewalld
 %{_bindir}/litehttpd-audit
 /etc/init.d/lsws
@@ -1414,6 +1422,22 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Mon Nov 30 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.5-7.litehttpd
+- LiteHTTPD 2.10.0 on OpenLiteSpeed 1.9.5 (Apache 2.4 Conformance, Differential Scoreboard & litehttpd-explain):
+  - Closed 5 Apache 2.4 conformance gaps (116 -> 120 DIR_* types, 0 consistency gaps):
+    Require expr / Require not expr (pure-std Rust ap_expr + 3-state authz),
+    <RequireNone> container, AuthGroupFile + Require group (generalized auth-file
+    confinement with HTACCESS_VHROOT / LITEHTTPD_AUTH_ALLOWED_DIRS),
+    RedirectPermanent / RedirectTemp with query-string preservation, and
+    AllowOverride union AllowOverrideList (fail-closed + anti-fail-open container guard)
+  - Bundled standalone C11 offline policy simulator & CI assertion CLI litehttpd-explain
+    (sharing CMake litehttpd_core_objs with litehttpd_htaccess.so; zero unexpected DT_NEEDED,
+    EL8 GLIBC 2.28 ceiling verified)
+  - Fixed OLS custom response-header replacement in lsi_session_set_resp_header()
+    (caught by real Apache 2.4 differential conformance suite on Header edit / edit*)
+  - Added blocking real Apache 2.4 vs OLS differential conformance suite (51 cases)
+    and deterministic COMPATIBILITY_SCOREBOARD.md
+
 * Mon Nov 30 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.5-6.litehttpd
 - LiteHTTPD 2.9.0 on OpenLiteSpeed 1.9.5 (CIDR Firewalld, Cross-Language Fuzzing, QSD & Audit):
   - Upgraded litehttpd-firewalld with admin-only IPv4/IPv6 CIDR banning (canonical

@@ -287,12 +287,28 @@ fn is_supported_container(tag_lower: &str) -> bool {
             | "filesmatch"
             | "requireany"
             | "requireall"
+            | "requirenone"
             | "limit"
             | "limitexcept"
             | "if"
             | "elseif"
             | "else"
     )
+}
+
+/// Extract the raw expression argument after `Require [not] expr`.
+fn extract_require_expr_raw(trimmed: &str, negated: bool) -> Option<&str> {
+    let mut s = trimmed.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    // Skip "Require"
+    let idx = s.find(|c: char| c.is_ascii_whitespace())?;
+    s = s[idx..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if negated {
+        let idx2 = s.find(|c: char| c.is_ascii_whitespace())?;
+        s = s[idx2..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+    }
+    // Skip "expr"
+    let idx3 = s.find(|c: char| c.is_ascii_whitespace())?;
+    extract_rest_of_line_expr(&s[idx3..])
 }
 
 fn is_supported_simple_directive(name_lower: &str) -> bool {
@@ -938,7 +954,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                         raw: trimmed.to_string(),
                         message: format!("Unknown or unsupported container <{}>", tag_name),
                         suggestion:
-                            "Check COMPATIBILITY.md for supported containers (<IfModule>, <Files>, <FilesMatch>, <RequireAny>, <RequireAll>, <Limit>, <LimitExcept>, <If>/<ElseIf>/<Else>)."
+                            "Check COMPATIBILITY.md for supported containers (<IfModule>, <Files>, <FilesMatch>, <RequireAny>, <RequireAll>, <RequireNone>, <Limit>, <LimitExcept>, <If>/<ElseIf>/<Else>)."
                                 .to_string(),
                     });
                 }
@@ -1122,7 +1138,17 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                     report.supported += 1;
                 }
             }
-            "authuserfile" => {
+            "authuserfile" | "authgroupfile" => {
+                let directive_label = if name_lower == "authgroupfile" {
+                    "AuthGroupFile"
+                } else {
+                    "AuthUserFile"
+                };
+                let example_file = if name_lower == "authgroupfile" {
+                    "/etc/litehttpd/.htgroups"
+                } else {
+                    "/etc/litehttpd/.htpasswd"
+                };
                 let path_arg = tokens
                     .get(1)
                     .map(String::as_str)
@@ -1134,12 +1160,13 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                         line: l.line_no,
                         status: FindingStatus::Unsupported,
                         rule_id: "LHT-CFG-001",
-                        directive: "AuthUserFile".to_string(),
+                        directive: directive_label.to_string(),
                         raw: trimmed.to_string(),
-                        message: "AuthUserFile is missing a file path argument.".to_string(),
-                        suggestion:
-                            "Provide an absolute path outside the web root, e.g. 'AuthUserFile /etc/litehttpd/.htpasswd'."
-                                .to_string(),
+                        message: format!("{} is missing a file path argument.", directive_label),
+                        suggestion: format!(
+                            "Provide an absolute path outside the web root (under HTACCESS_VHROOT or LITEHTTPD_AUTH_ALLOWED_DIRS), e.g. '{} {}'.",
+                            directive_label, example_file
+                        ),
                     });
                 } else if is_webroot_auth_path(path_arg) {
                     report.partial += 1;
@@ -1147,15 +1174,16 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                         line: l.line_no,
                         status: FindingStatus::Partial,
                         rule_id: "LHT-SEC-001",
-                        directive: "AuthUserFile".to_string(),
+                        directive: directive_label.to_string(),
                         raw: trimmed.to_string(),
                         message: format!(
-                            "AuthUserFile '{}' is relative or appears to reside under a web-accessible document root.",
-                            path_arg
+                            "{} '{}' is relative or appears to reside under a web-accessible document root.",
+                            directive_label, path_arg
                         ),
-                        suggestion:
-                            "Store .htpasswd outside the web root (e.g. /etc/litehttpd/.htpasswd, mode 0640) and reference it by absolute path."
-                                .to_string(),
+                        suggestion: format!(
+                            "Store auth files outside the web root under your vhost root (HTACCESS_VHROOT) or a directory allowed via LITEHTTPD_AUTH_ALLOWED_DIRS (e.g. {}, mode 0640).",
+                            example_file
+                        ),
                     });
                 } else {
                     report.supported += 1;
@@ -1242,7 +1270,10 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                     | (Some("env"), _) => {
                         report.supported += 1;
                     }
-                    (Some("group"), _) => {
+                    (Some("group"), Some(_)) => {
+                        report.supported += 1;
+                    }
+                    (Some("group"), None) => {
                         report.unsupported += 1;
                         report.findings.push(Finding {
                             line: l.line_no,
@@ -1250,13 +1281,41 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                             rule_id: "LHT-AUTH-001",
                             directive: "Require group".to_string(),
                             raw: trimmed.to_string(),
-                            message:
-                                "Require group is not supported (LiteHTTPD fails closed with 403)."
-                                    .to_string(),
+                            message: "Require group is missing group name arguments.".to_string(),
                             suggestion:
-                                "Replace with 'Require user <u1> <u2>' or 'Require valid-user'."
+                                "Specify one or more group names, e.g. 'Require group admins editors'."
                                     .to_string(),
                         });
+                    }
+                    (Some("expr"), _) => {
+                        let expr_opt = extract_require_expr_raw(trimmed, false);
+                        if let Some(finding) = validate_ap_expr_finding(
+                            l.line_no,
+                            "Require expr".to_string(),
+                            trimmed,
+                            expr_opt,
+                            false,
+                        ) {
+                            report.unsupported += 1;
+                            report.findings.push(finding);
+                        } else {
+                            report.supported += 1;
+                        }
+                    }
+                    (Some("not"), Some("expr")) => {
+                        let expr_opt = extract_require_expr_raw(trimmed, true);
+                        if let Some(finding) = validate_ap_expr_finding(
+                            l.line_no,
+                            "Require not expr".to_string(),
+                            trimmed,
+                            expr_opt,
+                            false,
+                        ) {
+                            report.unsupported += 1;
+                            report.findings.push(finding);
+                        } else {
+                            report.supported += 1;
+                        }
                     }
                     _ => {
                         report.unsupported += 1;
@@ -1271,7 +1330,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                             raw: trimmed.to_string(),
                             message: "Unsupported Require provider".to_string(),
                             suggestion:
-                                "Supported Require directives: all granted, all denied, ip, not ip, valid-user, user, env."
+                                "Supported Require directives: all granted, all denied, ip, not ip, expr, not expr, valid-user, user, group, env."
                                     .to_string(),
                         });
                     }
@@ -1471,7 +1530,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                             .to_string(),
                 });
             }
-            "authgroupfile" | "authdigestprovider" | "authdigestdomain" => {
+            "authdigestprovider" | "authdigestdomain" => {
                 report.unsupported += 1;
                 report.findings.push(Finding {
                     line: l.line_no,
@@ -1481,11 +1540,11 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                     raw: trimmed.to_string(),
                     message: format!("Directive '{}' is not supported by LiteHTTPD", name),
                     suggestion:
-                        "Use AuthType Basic with AuthUserFile and Require valid-user / Require user."
+                        "Use AuthType Basic with AuthUserFile/AuthGroupFile and Require valid-user / user / group."
                             .to_string(),
                 });
             }
-            "allowoverride" | "limitrequestbody" | "suphp_configpath" => {
+            "allowoverride" | "allowoverridelist" | "limitrequestbody" | "suphp_configpath" => {
                 report.unsupported += 1;
                 report.findings.push(Finding {
                     line: l.line_no,
@@ -1786,7 +1845,7 @@ fn format_text(reports: &[FileReport]) -> String {
 
 fn print_usage() {
     eprintln!(
-        "litehttpd-audit {}\n\nUsage:\n  litehttpd-audit [--format text|json|sarif] [--json] [--strict] <file-or-dir>...\n\nOptions:\n  --format <FMT>  Output format: text (default), json, or sarif (SARIF 2.1.0)\n  --json          Shorthand for --format json\n  --strict        Exit with status 2 if any unsupported directive or invalid ap_expr is found\n  -V, --version   Print version\n  -h, --help      Show this help message",
+        "litehttpd-audit {}\n\nUsage:\n  litehttpd-audit [--format text|json|sarif] [--json] [--strict] <file-or-dir>...\n  litehttpd-audit explain [litehttpd-explain options...]\n\nOptions:\n  --format <FMT>  Output format: text (default), json, or sarif (SARIF 2.1.0)\n  --json          Shorthand for --format json\n  --strict        Exit with status 2 if any unsupported directive or invalid ap_expr is found\n  -V, --version   Print version\n  -h, --help      Show this help message",
         VERSION
     );
 }
@@ -1798,6 +1857,7 @@ enum CliAction {
         strict: bool,
         inputs: Vec<String>,
     },
+    Explain(Vec<String>),
     Version,
     Help,
 }
@@ -1815,6 +1875,10 @@ fn parse_format_value(raw: &str) -> Result<OutputFormat, String> {
 }
 
 fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
+    if args.first().map(String::as_str) == Some("explain") {
+        return Ok(CliAction::Explain(args[1..].to_vec()));
+    }
+
     let mut format = OutputFormat::Text;
     let mut strict = false;
     let mut inputs: Vec<String> = Vec::new();
@@ -1853,6 +1917,35 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     })
 }
 
+fn resolve_explain_binary() -> PathBuf {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("litehttpd-explain");
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from("litehttpd-explain")
+}
+
+fn run_explain_passthrough(extra_args: &[String]) -> i32 {
+    let bin = resolve_explain_binary();
+    match process::Command::new(&bin).args(extra_args).status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!(
+                "error: cannot find 'litehttpd-explain' (looked next to litehttpd-audit and in PATH)"
+            );
+            1
+        }
+        Err(e) => {
+            eprintln!("error: failed to execute '{}': {}", bin.display(), e);
+            1
+        }
+    }
+}
+
 fn main() {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let (format, strict_mode, inputs) = match parse_cli_args(&raw_args) {
@@ -1863,6 +1956,10 @@ fn main() {
         Ok(CliAction::Help) => {
             print_usage();
             return;
+        }
+        Ok(CliAction::Explain(extra_args)) => {
+            let code = run_explain_passthrough(&extra_args);
+            process::exit(code);
         }
         Ok(CliAction::Run {
             format,
@@ -1975,7 +2072,7 @@ SecRuleRemoveById 942100
 BotChallengeSensitivity 50
 CacheLookup on
 AddOutputFilterByType DEFLATE text/html
-Require group admins
+Require ldap-group admins
 RewriteRule ^secret$ - [E=verifycaptcha: deny]
 RewriteRule ^api/(.*)$ http://127.0.0.1:8080/$1 [P,L]
 <Directory /var/www>
@@ -2113,7 +2210,7 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
     }
 
     #[test]
-    fn all_116_c_enum_directives_are_explicitly_classified() {
+    fn all_120_c_enum_directives_are_explicitly_classified() {
         // Parse every DIR_* enumerator directly from include/htaccess_directive.h
         // so adding any new directive to C without classifying it in litehttpd-audit
         // immediately fails this test.
@@ -2147,8 +2244,8 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
         }
         assert_eq!(
             enum_names.len(),
-            116,
-            "expected 116 DIR_* items in htaccess_directive.h; update classification table if new directives were added"
+            120,
+            "expected 120 DIR_* items in htaccess_directive.h; update classification table if new directives were added"
         );
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2299,7 +2396,7 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
                 "DIR_REMOVE_HANDLER" => ("RemoveHandler .php", Expected::Supported),
                 "DIR_ACTION" => ("Action text/html /cgi-bin/render.cgi", Expected::Supported),
                 "DIR_REQUIRE_USER" => ("Require user alice bob", Expected::Supported),
-                "DIR_REQUIRE_GROUP" => ("Require group admins", Expected::Unsupported),
+                "DIR_REQUIRE_GROUP" => ("Require group admins", Expected::Supported),
                 "DIR_BRUTE_FORCE_TRUSTED_PROXY" => {
                     ("BruteForceTrustedProxy 10.0.0.0/8", Expected::Supported)
                 }
@@ -2358,6 +2455,16 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
                 "DIR_ALTCHA_TTL" => ("AltchaTTL 300", Expected::Supported),
                 "DIR_ALTCHA_INVISIBLE" => ("AltchaInvisible On", Expected::Supported),
                 "DIR_ALTCHA_IF" => ("AltchaIf %{REQUEST_METHOD} == 'POST'", Expected::Supported),
+                "DIR_REQUIRE_EXPR" => (
+                    "Require expr %{REQUEST_METHOD} == 'GET'",
+                    Expected::Supported,
+                ),
+                "DIR_REQUIRE_NONE_OPEN" => ("<RequireNone>\n</RequireNone>", Expected::Supported),
+                "DIR_AUTH_GROUP_FILE" => (
+                    "AuthGroupFile /etc/litehttpd/.htgroups",
+                    Expected::Supported,
+                ),
+                "DIR_REQUIRE_INVALID" => ("Require ldap-group admins", Expected::Unsupported),
                 other => panic!("Unclassified C directive enum '{}'", other),
             }
         };
@@ -2647,5 +2754,71 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
             sarif.contains("Invalid or runtime-clamped LiteHTTPD configuration directive value")
         );
         assert!(sarif.contains("Security hardening advisory in .htaccess configuration"));
+    }
+
+    #[test]
+    fn supports_v3_apache_conformance_directives_and_explain_subcommand() {
+        let ht = concat!(
+            "AuthType Basic\n",
+            "AuthName \"Staff\"\n",
+            "AuthUserFile /etc/litehttpd/.htpasswd\n",
+            "AuthGroupFile /etc/litehttpd/.htgroups\n",
+            "<RequireAll>\n",
+            "  Require group admins editors\n",
+            "  Require expr %{REQUEST_METHOD} == 'GET'\n",
+            "  Require not expr %{HTTP_USER_AGENT} =~ /BadBot/i\n",
+            "  <RequireNone>\n",
+            "    Require user banned\n",
+            "  </RequireNone>\n",
+            "</RequireAll>\n",
+            "RedirectPermanent /old /new\n",
+            "RedirectTemp /tmp /target\n"
+        );
+        let rep = audit_content("v3/.htaccess", ht);
+        assert_eq!(rep.unsupported, 0, "findings: {:?}", rep.findings);
+        assert_eq!(rep.partial, 0, "findings: {:?}", rep.findings);
+        assert!(rep.supported >= 11);
+
+        // Broken Require expr and missing Require group args fail closed as Unsupported
+        let bad = audit_content(
+            "v3-bad/.htaccess",
+            "Require expr %{REQUEST_METHOD} ==\nRequire not expr\nRequire group\nAuthGroupFile\n",
+        );
+        assert_eq!(bad.unsupported, 4, "findings: {:?}", bad.findings);
+        assert_eq!(bad.findings[0].rule_id, "LHT-EXPR-001");
+        assert_eq!(bad.findings[1].rule_id, "LHT-EXPR-001");
+        assert_eq!(bad.findings[2].rule_id, "LHT-AUTH-001");
+        assert_eq!(bad.findings[3].rule_id, "LHT-CFG-001");
+
+        // AuthGroupFile under webroot triggers LHT-SEC-001 mentioning HTACCESS_VHROOT / LITEHTTPD_AUTH_ALLOWED_DIRS
+        let sec = audit_content(
+            "v3-sec/.htaccess",
+            "AuthGroupFile /var/www/site/.htgroups\n",
+        );
+        assert_eq!(sec.partial, 1);
+        assert_eq!(sec.findings[0].rule_id, "LHT-SEC-001");
+        assert!(sec.findings[0]
+            .suggestion
+            .contains("LITEHTTPD_AUTH_ALLOWED_DIRS"));
+
+        // AllowOverrideList inside .htaccess is server-scope LHT-SCOPE-001
+        let aol = audit_content("v3-aol/.htaccess", "AllowOverrideList Header\n");
+        assert_eq!(aol.unsupported, 1);
+        assert_eq!(aol.findings[0].rule_id, "LHT-SCOPE-001");
+
+        // explain subcommand passthrough preserves arbitrary arguments verbatim
+        let args: Vec<String> = vec![
+            "explain".to_string(),
+            "--root".to_string(),
+            "/var/www/site".to_string(),
+            "--uri".to_string(),
+            "/admin".to_string(),
+            "--format".to_string(),
+            "json".to_string(),
+        ];
+        assert_eq!(
+            parse_cli_args(&args).unwrap(),
+            CliAction::Explain(args[1..].to_vec())
+        );
     }
 }

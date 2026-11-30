@@ -24,9 +24,10 @@ extern "C" {
  * into <Files>, <FilesMatch>, <Limit>, <LimitExcept>, <If>).
  */
 typedef struct {
-    const char *auth_type;      /* e.g. "Basic" */
-    const char *auth_name;      /* realm for WWW-Authenticate */
-    const char *auth_user_file; /* path to htpasswd file */
+    const char *auth_type;       /* e.g. "Basic" */
+    const char *auth_name;       /* realm for WWW-Authenticate */
+    const char *auth_user_file;  /* path to htpasswd file */
+    const char *auth_group_file; /* path to AuthGroupFile */
 } auth_cfg_t;
 
 /**
@@ -40,8 +41,17 @@ typedef enum {
 } auth_status_t;
 
 /**
- * Collect AuthType/AuthName/AuthUserFile from directives, inheriting unset
- * fields from parent_cfg (may be NULL).
+ * Outcome of evaluating AuthGroupFile membership for an authenticated user.
+ */
+typedef enum {
+    AUTH_GROUP_DENIED = 0,     /* User not in any requested group */
+    AUTH_GROUP_MATCH = 1,      /* User found in at least one requested group */
+    AUTH_GROUP_CONFIG_ERR = 2, /* AuthGroupFile missing/unreadable/out-of-bounds/oversized */
+} auth_group_result_t;
+
+/**
+ * Collect AuthType/AuthName/AuthUserFile/AuthGroupFile from directives,
+ * inheriting unset fields from parent_cfg (may be NULL).
  */
 void auth_collect_config(const htaccess_directive_t *directives, const auth_cfg_t *parent_cfg,
                          auth_cfg_t *out);
@@ -52,6 +62,18 @@ void auth_collect_config(const htaccess_directive_t *directives, const auth_cfg_
  */
 auth_status_t auth_verify_credentials(lsi_session_t *session, const auth_cfg_t *cfg, char *user_buf,
                                       size_t user_buf_cap);
+
+/**
+ * Check whether an already-authenticated user belongs to at least one group
+ * listed in whitespace-separated group_list using cfg->auth_group_file.
+ */
+auth_group_result_t auth_user_in_groups(lsi_session_t *session, const auth_cfg_t *cfg,
+                                        const char *user, const char *group_list);
+
+/**
+ * Clear the per-worker AuthGroupFile cache.
+ */
+void auth_group_cache_clear(void);
 
 /**
  * Send HTTP 401 Unauthorized + WWW-Authenticate challenge header.

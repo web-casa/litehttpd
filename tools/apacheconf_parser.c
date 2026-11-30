@@ -466,6 +466,7 @@ static void ap_context_free(ap_context_t *ctx)
     safe_free(&ctx->path);
     safe_free(&ctx->options);
     safe_free(&ctx->allow_override);
+    safe_free(&ctx->allow_override_list);
     safe_free(&ctx->dir_index);
     safe_free(&ctx->handler);
     safe_free(&ctx->access_allow);
@@ -496,6 +497,7 @@ static void ap_vhost_free(ap_vhost_t *vh)
     safe_free(&vh->error_pages);
     safe_free(&vh->redirect_rules);
     safe_free(&vh->allow_override);
+    safe_free(&vh->allow_override_list);
     safe_free(&vh->dir_index);
     safe_free(&vh->options);
     safe_free(&vh->aliases);
@@ -813,6 +815,9 @@ static int ap_parse_directory_block(FILE *fp, const char *type, const char *path
         } else if (streqi(directive, "AllowOverride")) {
             safe_free(&ctx->allow_override);
             ctx->allow_override = strdup(value);
+        } else if (streqi(directive, "AllowOverrideList")) {
+            safe_free(&ctx->allow_override_list);
+            ctx->allow_override_list = strdup(value);
         } else if (streqi(directive, "DirectoryIndex")) {
             safe_free(&ctx->dir_index);
             ctx->dir_index = strdup(value);
@@ -1318,6 +1323,14 @@ static int ap_parse_line(char *line, ap_config_t *config, ap_vhost_t *current_vh
         return 0;
     }
 
+    if (streqi(directive, "AllowOverrideList")) {
+        if (current_vhost) {
+            safe_free(&current_vhost->allow_override_list);
+            current_vhost->allow_override_list = strdup(value);
+        }
+        return 0;
+    }
+
     if (streqi(directive, "SetHandler") || streqi(directive, "AddHandler") ||
         streqi(directive, "FcgidWrapper")) {
         if (current_vhost)
@@ -1341,7 +1354,8 @@ static int ap_parse_line(char *line, ap_config_t *config, ap_vhost_t *current_vh
         return 0;
     }
 
-    if (streqi(directive, "Redirect") || streqi(directive, "RedirectMatch")) {
+    if (streqi(directive, "Redirect") || streqi(directive, "RedirectMatch") ||
+        streqi(directive, "RedirectPermanent") || streqi(directive, "RedirectTemp")) {
         if (current_vhost) {
             char buf[AP_MAX_LINE];
             int n = snprintf(buf, sizeof(buf), "%s %s", directive, value);

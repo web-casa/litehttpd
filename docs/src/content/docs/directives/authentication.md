@@ -11,9 +11,10 @@ Authentication directives enable password protection for directories using HTTP 
 |-----------|--------|-------------|
 | `AuthType` | `AuthType Basic` | Set the authentication type (only `Basic` is supported) |
 | `AuthName` | `AuthName "realm"` | Set the authentication realm shown in the login prompt |
-| `AuthUserFile` | `AuthUserFile /path/to/.htpasswd` | Absolute path to the password file created with `htpasswd`. **Must be inside the site's document root** (see security note below). |
+| `AuthUserFile` | `AuthUserFile /path/to/.htpasswd` | Absolute path to the password file created with `htpasswd` (confined to `doc_root`, validated `HTACCESS_VHROOT`, or `LITEHTTPD_AUTH_ALLOWED_DIRS`). |
+| `AuthGroupFile` | `AuthGroupFile /path/to/.htgroups` | Absolute path to the Apache group file (`groupname: user1 user2`, supporting `\` line continuations; same confinement rules as `AuthUserFile`, v2.10.0+). |
 
-All three directives must be used together, along with a `Require` directive to specify who is allowed access.
+Use `AuthType`, `AuthName`, and `AuthUserFile` (plus `AuthGroupFile` for group rules) together with `Require` to control access.
 
 ### Require directives
 
@@ -21,7 +22,7 @@ All three directives must be used together, along with a `Require` directive to 
 |-----------|---------|
 | `Require valid-user` | Any user with valid credentials in the `AuthUserFile` |
 | `Require user alice bob` | Only the listed usernames (with valid credentials) |
-| `Require group ...` | **Not supported** — group files are not implemented; this **fails closed** (access denied) rather than being ignored |
+| `Require group admins editors` | Authenticated users belonging to at least one listed group in `AuthGroupFile` (v2.10.0+; returns `401` if unauthenticated, `403` if authenticated non-member) |
 
 Any unrecognised `Require` form also fails closed (denies access) instead of being silently dropped, so a typo can never leave a directory unprotected.
 
@@ -71,19 +72,22 @@ htpasswd /home/user/example.com/.htpasswd editor
 ```
 
 :::caution
-**`AuthUserFile` must be inside the site's document root.** For security, the
-path is confined to the document-root subtree (resolved with `realpath` and
-opened without following symlinks) so a `.htaccess` cannot point it at another
-tenant's password file or a system file like `/etc/shadow`. A path outside the
-document root is rejected with a `500` error.
+**Auth file confinement (`AuthUserFile` & `AuthGroupFile`)**: For security, auth
+file paths are confined to the site's document root, an explicitly validated
+`HTACCESS_VHROOT` (must be an ancestor of `doc_root` and never `/`), or an
+operator-configured `LITEHTTPD_AUTH_ALLOWED_DIRS` colon-separated allowlist
+(fail-closed if any entry is invalid). Files are opened component-by-component
+with `openat(O_NOFOLLOW)` and re-verified after open so `.htaccess` cannot
+escape into another tenant's files or `/etc/shadow`. Paths outside allowed
+roots are rejected with HTTP `500`.
 
-Because the file lives within the web root, protect it from download with a
-deny rule (the `.htpasswd`/`.htaccess` names are also blocked by default):
+If the auth file lives inside the web root, protect it from download (`.ht*`
+names are also blocked by default):
 
 ```apache
-<Files ".htpasswd">
+<FilesMatch "^\.ht(passwd|groups)$">
   Require all denied
-</Files>
+</FilesMatch>
 ```
 :::
 

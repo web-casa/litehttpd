@@ -1,7 +1,8 @@
-# OLS .htaccess 模块兼容性报告
+# LiteHTTPD (OLS .htaccess 模块) 兼容性报告
 
-> 基于 E2E 测试（OLS + LSPHP 8.1 + MariaDB 10.11）的实际验证结果。
-> 测试日期：2026-02-27
+> 基于 LiteHTTPD **v2.10.0**（OpenLiteSpeed 1.9.5 补丁版 + 原版 OLS Thin 模式）与真实 Apache 2.4 差分一致性套件的实测结果。
+> 完整实时记分板见 [**COMPATIBILITY_SCOREBOARD.md**](COMPATIBILITY_SCOREBOARD.md)（每次 CI 自动对真实 Apache 2.4 与 OLS 跑 51 项差分验证并阻断回归）。
+> 更新日期：2026-11-30
 
 ---
 
@@ -9,110 +10,97 @@
 
 | 项目 | 结果 |
 |------|------|
-| 单元 / 属性测试 | 656/656 通过 |
-| WordPress E2E 测试 | 70/70 通过 |
-| 测试覆盖的缓存插件 | LiteSpeed Cache 7.7、WP-Optimize 4.5.0、W3 Total Cache 2.9.1 |
-| 测试覆盖的安全/加固插件 | All In One WP Security 5.4.6、Sucuri Security、Wordfence |
-| 测试覆盖的 SEO 插件 | Yoast SEO、Rank Math SEO |
-| 测试覆盖的重定向插件 | Redirection、Safe Redirect Manager |
-| 测试覆盖的图片优化插件 | ShortPixel Image Optimizer、EWWW Image Optimizer |
-| 测试覆盖的防盗链/带宽保护 | 手动 .htaccess 规则、Htaccess by BestWebSoft |
+| 真 Apache 2.4 差分一致性记分板 | **9/9 指令家族全部通过**（`shared`: **44/47** 完全一致 + **3** 项已建档有意差异，**0** 失败；`litehttpd_only`: **4/4** 通过，详见 [COMPATIBILITY_SCOREBOARD.md](COMPATIBILITY_SCOREBOARD.md)） |
+| C/C++ 单元 / 属性 / 兼容 / Confconv / Explain 测试 | 1,313/1,313 通过（Debug + ASan/LSan/UBSan） |
+| Pure-`std` Rust 单元 / 变异模糊 / UDS 集成测试 | 105/105 通过（`litehttpd-core` 44 + `litehttpd-audit` 12 + `litehttpd-firewalld` 49） |
+| 跨语言 Clang libFuzzer 套件 | 6 目标全通过（`fuzz_parser`, `fuzz_cidr`, `fuzz_redirect`, `fuzz_rewrite_native`, `fuzz_header`, `fuzz_rust_ffi`），CI `fuzz-smoke` 阻断门禁 |
+| 真实 OLS 容器 E2E 套件 | `E2E-1` – `E2E-13`（含 v2.10.0 `Require expr`/`<RequireNone>`/`AuthGroupFile`/`RedirectPermanent`/`Header edit`/`litehttpd-explain`、真实 `nftables` CIDR、5D BotChallenge/HTTPS ALTCHA v1、动态 Chunked ESI、SHM Metrics、`[QSD]`、`litehttpd-audit`） |
+| WordPress 生态插件验证 | LiteSpeed Cache 7.7、WP-Optimize 4.5.0、W3 Total Cache 2.9.1、All In One WP Security 5.4.6、Sucuri Security、Wordfence、Yoast SEO、Rank Math SEO、Redirection、Safe Redirect Manager、ShortPixel、EWWW |
 | 测试覆盖的应用 | WordPress 6.9.1、Nextcloud 27、Drupal 10.x、Laravel 10.x |
 
 ---
 
-## 一、模块支持的 .htaccess 指令（共 59 种）
+## 一、模块支持的 .htaccess 指令（共 120 种 `DIR_*` 指令类型）
 
 ### 响应头控制
 | 指令 | 兼容状态 | 说明 |
 |------|---------|------|
-| `Header set/append/merge/add/unset` | ✅ 完全兼容 | 通过 LSIAPI 设置响应头 |
-| `Header always set/append/merge/add/unset` | ✅ 完全兼容 | 包括错误响应也生效 |
-| `RequestHeader set/unset` | ✅ 完全兼容 | 修改请求头 |
+| `Header set/append/merge/add/unset/edit/edit*` | ✅ 完全兼容 | 通过 LSIAPI 设置或正则替换响应头（支持 `env=` 条件；v2.10.0 修复 OLS 自定义响应头覆盖前先移除，确保 `Header set`/`edit`/`edit*` 不重复发射头行） |
+| `Header always set/append/merge/add/unset/edit/edit*` | ✅ 完全兼容 | 包括错误响应也生效；v2.10.0 补齐子目录 `Header always` 覆盖父目录同名指令的遮蔽语义 |
+| `RequestHeader set/unset` | ✅ / ⚠️ 有意差异 | `RequestHeader set` 完全兼容；原版 OLS 无 `remove_req_header` LSIAPI，`RequestHeader unset` 将 `HTTP_*` 清空为 `""` 防止泄露原值（见 `HDR-05`） |
 
-### 缓存与过期
+### URL 重写与重定向
 | 指令 | 兼容状态 | 说明 |
 |------|---------|------|
-| `ExpiresActive On/Off` | ✅ 完全兼容 | 启用/禁用 Expires 处理 |
-| `ExpiresByType` | ✅ 完全兼容 | 按 MIME 类型设置过期时间，同时生成 `Cache-Control: max-age` |
-| `ExpiresDefault` | ⚠️ 部分兼容 | 模块代码支持，但 OLS 对静态文件可能优先使用全局 `expiresByType` 配置，导致 ExpiresDefault 不生效（见下方说明） |
+| `RewriteEngine On/Off`、`RewriteBase`、`RewriteOptions` | ✅ 完全兼容 | Full 模式优先走 OLS 原生重写 fast-path，Thin 模式由模块内置 PCRE2 引擎直接执行 |
+| `RewriteCond`、`RewriteRule` | ✅ 完全兼容 | 支持 `$0`-`$9`、`%0`-`%9`、`%{VAR}`、`-f`/`-d`/`-s`、链式原子 `path`/`query` 同步、`[L]`/`[END]`/`[R]`/`[NC]`/`[QSA]`/`[QSD]`/`[F]`/`[G]`/`[E=NAME:VAL]`（含 `[E=verifycaptcha]`） |
+| `Redirect` / `RedirectMatch` / `RedirectPermanent` / `RedirectTemp` | ✅ 完全兼容 | 301/302/303/307/308/410，支持 `$1`~`$9` 反向引用、路径后缀拼接与入站查询串保留（与 Apache `mod_alias` 一致） |
+| `FallbackResource` | ✅ 完全兼容 | 前端控制器回退路由（无匹配文件时内部重写至目标路径） |
+| `RewriteMap` | ⚠️ 仅解析识别 | 出于 `.htaccess` 安全边界设计，模块不执行每目录 `RewriteMap`；请配置在 OLS 原生 vhost 配置中 |
 
-### 访问控制
+### 条件块与文件匹配容器
 | 指令 | 兼容状态 | 说明 |
 |------|---------|------|
-| `Order Allow,Deny / Deny,Allow` | ✅ 完全兼容 | Apache 2.2 风格 ACL |
-| `Allow from` / `Deny from` | ✅ 完全兼容 | 支持 IP、CIDR（A.B.C.D/N）、`all` 关键字 |
-| `Require all granted/denied` | ✅ 完全兼容 | Apache 2.4 风格 ACL |
-| `Require ip` / `Require not ip` | ✅ 完全兼容 | 支持 CIDR，当与 Order/Allow/Deny 同时存在时 Require 优先 |
-| `Require valid-user` | ✅ 完全兼容 | 配合 AuthType/AuthUserFile |
-| `<RequireAll>` / `<RequireAny>` | ✅ 完全兼容 | 容器指令，支持嵌套 |
-| `<Limit>` / `<LimitExcept>` | ✅ 完全兼容 | HTTP 方法限制，支持多方法如 `<Limit GET POST>` |
-
-### 认证
-| 指令 | 兼容状态 | 说明 |
-|------|---------|------|
-| `AuthType Basic` | ✅ 完全兼容 | HTTP Basic 认证，支持 crypt / DES / `$id$salt$hash` 格式的 htpasswd 文件 |
-| `AuthName` | ✅ 完全兼容 | 认证域名称，认证失败时返回 `WWW-Authenticate` 头 |
-| `AuthUserFile` | ✅ 完全兼容 | htpasswd 文件路径，文件不存在时返回 500 |
-
-### 重定向
-| 指令 | 兼容状态 | 说明 |
-|------|---------|------|
-| `Redirect` | ✅ 完全兼容 | 301/302/303/307/410，前缀匹配 |
-| `RedirectMatch` | ✅ 完全兼容 | 正则匹配重定向，支持 `$1`~`$9` 反向引用替换（最多 10 个捕获组） |
-
-### 文件匹配与容器
-| 指令 | 兼容状态 | 说明 |
-|------|---------|------|
-| `<Files>` | ✅ 完全兼容 | 精确文件名匹配，支持嵌套 ACL 和 Header 指令 |
-| `<FilesMatch>` | ✅ 完全兼容 | POSIX 扩展正则表达式匹配（`REG_EXTENDED`） |
+| `<If>` / `<ElseIf>` / `<Else>` | ✅ 完全兼容 | 由静态链接的纯 `std` Rust `litehttpd-core` 单趟 `ap_expr` 词法/AST 解析器驱动（支持 `&&`/`||`/`!`/`==`/`!=`/`=~`/`!~`/`-f`/`-d`/`-s`/`-l`/`-e`/`-ipmatch`/`-R`/`tolower`/`toupper` 等） |
+| `<Files>` / `<FilesMatch>` | ✅ 完全兼容 | 精确文件名与 PCRE2 正则匹配，通过 `URI_MAP` 钩子对静态文件与 PHP 同样生效 |
 | `<IfModule>` | ✅ 完全兼容 | 条件模块检测，支持 `!` 前缀否定，最多 16 层嵌套 |
+| `<RequireAll>` / `<RequireAny>` / `<RequireNone>` / `<Limit>` / `<LimitExcept>` | ✅ 完全兼容 | 完整支持 Apache 2.4 三态授权容器（`<RequireNone>` 自动折叠匿名 `DENIED_NO_USER` → `NEUTRAL`，避免误触 401）与 HTTP 方法限制 |
 
-### PHP 配置
+### 访问控制、认证与服务器治理
 | 指令 | 兼容状态 | 说明 |
 |------|---------|------|
-| `php_value` / `php_flag` | ✅ 完全兼容 | 通过 LSIAPI 传递给 LSPHP；内置 PHP_INI_SYSTEM 黑名单保护（`allow_url_include`、`disable_functions`、`open_basedir` 等 12 项），非法设置自动跳过并记录 WARN 日志 |
-| `php_admin_value` / `php_admin_flag` | ✅ 完全兼容 | 管理员级 PHP 配置，不受黑名单限制 |
+| `Order` / `Allow from` / `Deny from` / `Satisfy` | ✅ 完全兼容 | Apache 2.2 风格 ACL，支持 IPv4/IPv6 CIDR 与 `::ffff:` 解包 |
+| `Require all granted/denied`、`Require ip` / `Require not ip`、`Require env`、`Require [not] expr` | ✅ 完全兼容 | Apache 2.4 风格 ACL 与完整 `ap_expr` 授权（独立否定 `Require not` 按安全 fail-closed 返回 403，见 `AUTH-13`） |
+| `AuthType Basic` / `AuthName` / `AuthUserFile` / `AuthGroupFile` / `Require valid-user` / `Require user` / `Require group` | ✅ 完全兼容 | Rust `litehttpd-core` 解析 Basic Auth / `$apr1$` / `{SHA}` + C `crypt_r` + bcrypt cost 上限 + 256 槽 HMAC 正向缓存 + 32 槽 `AuthGroupFile` 缓存（支持 `\` 续行）；`AuthUserFile` 与 `AuthGroupFile` 统一受 `doc_root` / `HTACCESS_VHROOT` / `LITEHTTPD_AUTH_ALLOWED_DIRS` 与逐层 `openat(O_NOFOLLOW)` 保护；已认证非组成员返回 403（见 `AUTH-08`） |
+| `AllowOverride` ∪ `AllowOverrideList` | ✅ 完全兼容 | 支持最多 64 项精确指令白名单与分类权限取并集、格式错误 fail-closed，以及容器剥离防 fail-open 保护（`litehttpd-confconv` 与 `litehttpd-explain` 全链路打通） |
 
-### Handler 与类型
+### 缓存、过期与 ESI
 | 指令 | 兼容状态 | 说明 |
 |------|---------|------|
-| `AddHandler` / `SetHandler` | ✅ 完全兼容 | 处理器映射 |
-| `AddType` | ✅ 完全兼容 | MIME 类型映射 |
-| `ForceType` | ✅ 完全兼容 | 强制 Content-Type |
-| `DirectoryIndex` | ✅ 完全兼容 | 目录默认文件 |
-| `AddEncoding` / `AddCharset` | ✅ 完全兼容 | 编码/字符集 |
+| `ExpiresActive` / `ExpiresByType` / `ExpiresDefault` | ✅ 完全兼容 | 按 MIME 类型设置过期时间并生成 `Cache-Control: max-age`（注意 OLS 全局 `expiresByType` 优先级） |
+| `CacheEnable` / `CacheDisable` / `CacheMaxExpire` / `CacheDefaultExpire` | ✅ 完全兼容 | LiteHTTPD / LSCache 缓存控制桥接 |
+| `EsiEnable On/Off` | ✅ 完全兼容 | 纯 `std` Rust `litehttpd-core` 引号感知 ESI 流式引擎，支持静态与动态（含 RFC 9112 `Transfer-Encoding: chunked`，64 KiB 有界增量解析与双 Worker `SO_REUSEPORT` 错峰对冲）`<esi:include>` |
 
-### 环境变量
+### 5 维人机防御、速率限制、暴力破解与 WAF 桥接
 | 指令 | 兼容状态 | 说明 |
 |------|---------|------|
-| `SetEnv` | ✅ 完全兼容 | 设置环境变量 |
-| `SetEnvIf` | ✅ 完全兼容 | 条件设置环境变量，支持属性：`Remote_Addr`、`Request_URI`、任意请求头名称；使用 POSIX 扩展正则匹配 |
-| `BrowserMatch` | ✅ 完全兼容 | User-Agent 匹配（`SetEnvIf User-Agent` 的简写） |
+| `BotChallenge*`（17 条指令）+ `Altcha*`（4 条指令） | ✅ 完全兼容 | 原生 5 维触发（`RateLimit`、`BruteForce`、`ConnLimit`、可选 `FailLimit`、`Preset`、`[E=verifycaptcha]`、`BotChallengeIf`/`AltchaIf`），支持内置 JS PoW 与零 CDN 纯 `std` Rust ALTCHA v1（SHA-256 + 4-way 防重放表），可升级至 `litehttpd-firewalld` |
+| `RateLimit` | ✅ 完全兼容 | 基于 docroot/声明文件 64 位作用域 SHM 计数，支持 `action=deny|throttle|log|challenge|ban` 与 `burst=` |
+| `BruteForce*`（9 条指令） | ✅ 完全兼容 | 暴力破解防护（`block`/`throttle`/`challenge`/`challenge-drop`），支持受信任代理 `X-Forwarded-For`、白名单、路径保护与 `litehttpd-firewalld` 内核封禁升级 |
+| `SecRuleEngine On/Off/DetectionOnly` | ⚠️ 桥接支持 | 桥接 OLS `modsecurity-ls`（注意 OLS 1.9.5+ `modsecurity always` 下不允许 `.htaccess` 关闭；`DetectionOnly` 桥接为 `On`） |
 
-### 其他
+### PHP 配置、Handler、类型与环境变量
 | 指令 | 兼容状态 | 说明 |
 |------|---------|------|
-| `Options` | ✅ 完全兼容 | 支持 `±Indexes`、`±FollowSymLinks`、`±MultiViews`、`±ExecCGI` 四种标志，三态控制（启用/禁用/不变） |
-| `ErrorDocument` | ⚠️ 大部分兼容 | 外部 URL（302 重定向）✅、引号文本（直接输出）✅、本地路径（HTTP_BEGIN hook 内部重定向）⚠️ 部分场景与 Apache 有差异 |
-| `BruteForceProtection` 系列 | ✅ 完全兼容 | 暴力破解防护（10 个相关指令），支持 block（403）和 throttle（延迟响应）两种动作，支持 X-Forwarded-For 代理场景、CIDR 白名单、路径级保护 |
+| `php_value` / `php_flag` / `php_admin_value` / `php_admin_flag` | ✅ 完全兼容 | Full 模式经 `0001` 补丁逐请求直传 LSPHP，内置 `PHP_INI_SYSTEM` 黑名单保护；Thin 模式安全降级 |
+| `AddHandler` / `SetHandler` / `RemoveHandler` / `Action` | ✅ 完全兼容 | 处理器映射与清理 |
+| `AddType` / `RemoveType` / `ForceType` / `DefaultType` / `AddEncoding` / `AddCharset` / `AddDefaultCharset` / `DirectoryIndex` | ✅ 完全兼容 | MIME、编码、字符集与目录索引控制 |
+| `SetEnv` / `SetEnvIf` / `SetEnvIfNoCase` / `BrowserMatch` | ✅ 完全兼容 | 环境变量与大小写不敏感正则匹配 |
+| `Options`、`ErrorDocument` | ✅ 完全兼容 | `Options -Indexes` / `-FollowSymLinks` 由模块直接强制返回 403；`ErrorDocument` 支持外部 URL、引号文本与本地路径 |
+
+### 配套离线模拟、审计与运维工具
+| 工具 | 说明 |
+|------|------|
+| `litehttpd-explain` | 独立 C11 离线 `.htaccess` 策略模拟器与 CI 断言门禁工具（与 `litehttpd_htaccess.so` 共享 `litehttpd_core_objs` 对象库，零 OLS 进程/SHM/网络），输出 10 阶段追踪（`--format text|json`）、`AllowOverride`/`AllowOverrideList`、凭据脱敏、`--expect-status`/`--expect-header`/`--expect-location`/`--expect-uri` |
+| `litehttpd-firewalld` | 内核级封禁守护进程（`nftables` 独立单 IP + CIDR 三态 interval 集合，老内核 `EOPNOTSUPP` 回退 `iptables`/`ip6tables`），支持 `SO_PEERCRED` 管理员分级 `ban`/`unban`/`flush`（含 IPv4/IPv6 CIDR 规范/非重叠/保护护栏）、`status [--source] [--json]`、`metrics [--prometheus|--json]` 与可选回环 HTTP `/metrics` Exporter |
+| `litehttpd-audit` | 只读 `.htaccess` 迁移与 CI 审计工具（`--format text|json|sarif`、`--strict`、`explain` 透传子命令），内建 120 指令完整表、真实 `litehttpd-core` `ap_expr` 校验（含 `Require expr`）、C 解析器对齐容器嵌套栈（`LHT-STRUCT-001`）、执行器对齐参数边界（`LHT-CFG-001`）与安全加固提示（`LHT-SEC-001`） |
+| `litehttpd-confconv` / `readApacheConf` | Apache `httpd.conf` → OLS 配置转换器（65+ 指令、面板检测、Macro、SSL 扩展、`AllowOverrideList`、`RedirectPermanent`/`RedirectTemp`） |
 
 ---
 
-## 二、不支持的 .htaccess 指令
-
-以下指令由 OLS 原生处理，不经过本模块：
+## 二、不支持或需改用 OLS 原生配置的指令
 
 | 指令 | 原因 | 替代方案 |
 |------|------|---------|
-| `RewriteEngine` | OLS 内置 rewrite 引擎直接处理 | OLS 原生支持，无需模块介入 |
-| `RewriteRule` | 同上 | 同上 |
-| `RewriteCond` | 同上 | 同上 |
-| `RewriteBase` | 同上 | 同上 |
-| `FileETag None` | OLS 原生管理 ETag 生成，不支持通过 .htaccess 禁用 | 无替代方案，ETag 由 OLS 控制 |
-| `mod_deflate` (`AddOutputFilterByType DEFLATE`) | OLS 使用自己的压缩引擎 | 通过 OLS `httpd_config.conf` 的 `enableGzipCompress` 配置 |
-| `SetEnvIfNoCase` | 未实现（`SetEnvIf` 的大小写不敏感变体） | 使用 `SetEnvIf` 配合正则表达式 `(?i)` 标志 |
-| `AddDefaultCharset` | 未实现 | 使用 `Header set Content-Type "text/html; charset=UTF-8"` |
+| `RewriteRule [P]` / `ProxyPass` / `ProxyPassReverse` | 反向代理目标必须在服务器/vhost 层配置 | 在 OLS vhost 配置 External App + Proxy Context |
+| `RewriteMap` | 每目录 `.htaccess` 执行外部映射存在安全风险 | 在 OLS vhost 原生 `rewrite` 块配置 |
+| `<Directory>` / `<Location>` / `<VirtualHost>` | Apache 规范即禁止在 `.htaccess` 中使用 | 迁移到 OLS vhost 配置，或改用 `<Files>`/`<FilesMatch>`/`<If>` |
+| `FileETag None` | OLS 原生管理 ETag 生成 | 由 OLS 服务器层或前端 CDN 控制 |
+| `AddOutputFilterByType DEFLATE` / `BrotliCompressionQuality` | OLS 使用原生压缩引擎（含静态 Zstd 1.5.7 / Brotli / Gzip） | 在 `httpd_config.conf` 配置 `enableGzipCompress`、`enableBrCompress`、`enableZstdCompress` |
+| `SecRule` / `SecRuleRemoveById` / `SecRuleRemoveByTag` | ModSecurity 规则变更仅允许在服务器/vhost 层执行 | 使用 OLS vhost ModSecurity 规则与 `ctl:ruleRemoveTargetById`（libmodsecurity 3.0.17+） |
+| `BotChallengeSensitivity` | 刻意不提供黑盒 0-100 灵敏度旋钮 | 使用 `BotChallengeMode on-demand` 与正交显式阈值（`RateLimit` / `BotChallengeFailLimit` / `BotChallengeConnLimit` / `[E=verifycaptcha]`） |
+
+> 使用 `litehttpd-audit --format text /path/to/site` 可在迁移前自动扫描整个站点目录并输出逐行修复建议。
 
 ---
 
@@ -394,27 +382,17 @@ OLS 原生管理 ETag 生成，`FileETag None` 和 `Header unset ETag` 对 OLS �
 **影响：** Page Cache 的 `Disk: Enhanced` 模式（绕过 PHP 直接命中静态 HTML）不可用，退化为 PHP 层面缓存。
 **解决方案：** 手动注入所需的 .htaccess 规则，或使用 LiteSpeed Cache（原生支持 OLS）。
 
-### 5. Rewrite 指令由 OLS 原生处理
+### 5. Rewrite 指令执行模式（Full vs Thin）
 
-`RewriteEngine`、`RewriteRule`、`RewriteCond`、`RewriteBase` 由 OLS 内置的 rewrite 引擎直接处理，不经过本模块。这意味着 WordPress 永久链接、Drupal Clean URL 等依赖 rewrite 的功能完全正常工作。
+自 v2.x 起，`RewriteEngine`、`RewriteRule`、`RewriteCond`、`RewriteBase`、`RewriteOptions` 均由 LiteHTTPD 支持：
+- **LiteHTTPD-Full**（带 `0002-lsiapi-rewrite.patch` 的 OLS 1.9.5）：自动识别 ABI 标记并走 OLS 原生 rewrite fast-path。
+- **LiteHTTPD-Thin**（原版 OLS）：由模块内置的 PCRE2 重写引擎直接执行（v2.9.0 已支持 Apache 2.4 `[QSD]` 优先语义与链式 `path`/`query` 原子同步）。
 
-**影响：** 无负面影响。OLS 的 rewrite 引擎与 Apache 的 mod_rewrite 高度兼容。
+### 6. `<FilesMatch>` 对 PHP 与静态文件的 ACL 保护
 
-### 6. `<FilesMatch>` 对 PHP 文件的 ACL 限制不生效
+> **历史说明（v1.0 → v2.x 已修复）**：早期 v1.0 仅在 `RCVD_REQ_HEADER` 阶段挂载 hook；当前版本通过 `LSI_HKPT_URI_MAP` 阶段在映射前执行 ACL 与 `<Files>`/`<FilesMatch>` 检查，静态文件（`.sql`/`.log`/`.bak`）与 `.php` 均受模块 ACL 保护。对于更高性能的全局规则，仍可配合 OLS 原生 Context 配置使用。
 
-OLS 在模块 hook 执行之前就将 `.php` 请求路由到 LSPHP handler。因此，通过 `<FilesMatch "\.php$">` + `Deny from all` 阻止 PHP 文件执行的规则不会生效。
-
-**影响：** Sucuri 等安全插件的 "阻止 wp-includes 目录 PHP 执行" 功能无效。
-**解决方案：** 使用 OLS 的 Context（上下文）配置来限制特定目录的 PHP 执行，或在 `vhconf.conf` 中配置 `accessControl`。
-
-### 7. `<FilesMatch>` 对静态文件扩展名的 ACL 限制不生效
-
-OLS 对已知静态文件扩展名（如 `.sql`、`.log`、`.bak`）直接提供服务，不经过模块的 ACL hook。因此，通过 `<FilesMatch "\.(sql|log|bak)$">` + `Deny from all` 阻止这些文件访问的规则不会生效。
-
-**影响：** Wordfence 等安全插件的 "阻止敏感文件访问" 功能对静态扩展名无效。
-**解决方案：** 在 OLS `vhconf.conf` 中使用 Context 配置限制敏感文件访问，或确保敏感文件不放在 web 可访问目录中。
-
-### 8. PHP 层面重定向插件的 410 Gone 限制
+### 7. PHP 层面重定向插件的 410 Gone 限制
 
 Redirection 插件的 410 Gone 功能存在时序缺陷：WordPress 的 `WP::main()` 方法先调用 `handle_404()`（设置 `status_header(404)`），再调用 `send_headers()`（触发 `do_action('send_headers')`）。Redirection 在 `send_headers` action 中才注册 `set_header_410` filter，但此时 404 状态码已经发送，无法被覆盖。
 
@@ -953,223 +931,64 @@ virtualhost site-b {
 
 ---
 
-## 10. 测试覆盖与质量保证
+## 10. 测试覆盖与质量保证（v2.10.0）
 
 ### 10.1 测试概览
 
-litehttpd_htaccess 模块经过全面的测试验证，确保生产环境的稳定性和可靠性。
+LiteHTTPD v2.10.0 实行 C/C++ + Pure-`std` Rust + 跨语言 Clang libFuzzer + 真 Apache 2.4 差分一致性 + 真实容器 E2E 五层质量门禁：
 
-**测试统计：**
+| 测试套件 | 规模 | 验证方式 | 状态 |
+|---------|------|---------|------|
+| 真 Apache 2.4 差分一致性套件 | 51 用例（47 `shared` + 4 `litehttpd_only`） | `tests/e2e/compare/conformance.py` 实测 Apache 2.4 vs OLS（44/47 精确一致 + 3 项有意差异，0 失败） | ✅ 100% 通过 |
+| C/C++ 单元 / 属性 / 兼容 / Confconv / Explain 测试 | 1,313 | Debug + ASan/LSan/UBSan (`ctest`) | ✅ 100% 通过 |
+| Rust `litehttpd-core`（含 6 模块变异模糊） | 44 | `cargo test --offline --locked` + `LHT_FUZZ_ITERS=10000` (60k 迭代) | ✅ 100% 通过 |
+| Rust `litehttpd-audit` | 12 | 120 指令完整映射 + `ap_expr` 对齐（含 `Require expr`）+ `LHT-STRUCT`/`CFG`/`SEC-001` + SARIF 2.1.0 + `explain` 透传 | ✅ 100% 通过 |
+| Rust `litehttpd-firewalld` | 49 | CIDR 规范/非重叠/保护护栏 + 三态后端 + UDS `SO_PEERCRED` + Metrics | ✅ 100% 通过 |
+| 跨语言 Clang libFuzzer | 6 目标 | `-DBUILD_FUZZING=ON`（`fuzz_parser`, `fuzz_cidr`, `fuzz_redirect`, `fuzz_rewrite_native`, `fuzz_header`, `fuzz_rust_ffi`），CI `fuzz-smoke` 阻断门禁 | ✅ 100% 通过 |
+| Release 零警告与栈帧审计 | 全部 C 目标（含 `litehttpd_core_objs` 与 `litehttpd-explain`） | GCC `-O2 -Werror -Werror=frame-larger-than=8192`（全仓最大栈帧 `4,592 B`） | ✅ 0 警告 |
+| 真实容器矩阵与 E2E | `E2E-1`–`E2E-13` + `ubuntu:22.04` (MSRV 1.75) + `almalinux:8` (GLIBC 2.28) | 真实 OLS + v2.10.0 一致性指令 + `litehttpd-explain` + `nftables` CIDR + HTTPS ALTCHA v1 + Chunked ESI + `[QSD]` + Audit | ✅ 100% 通过 |
 
-| 测试类型 | 用例数 | 通过率 | 状态 |
-|---------|--------|--------|------|
-| 单元测试 | 656 | 100% | ✅ 通过 |
-| P0 E2E 测试（核心功能） | 30 | 100% | ✅ 通过 |
-| P1 E2E 测试（重要功能） | 57 | 100% | ✅ 通过 |
-| P2 E2E 测试（边缘场景） | 65 | 100% | ✅ 通过 |
-| **总计** | **808** | **100%** | ✅ 通过 |
+### 10.2 四引擎对照与功能覆盖
 
-### 10.2 四引擎对照测试
+| 指令类别 | 兼容状态 | 说明 |
+|---------|---------|------|
+| Headers / RequestHeader | ✅ 完全兼容 | 含 `edit` / `edit*` / `always` / `env=` |
+| Access Control (ACL) / `Require` / `<FilesMatch>` | ✅ 完全兼容 | `URI_MAP` 阶段对静态与 PHP 统一生效；IPv4/IPv6 CIDR + `::ffff:` |
+| Authentication (`AuthType Basic`) | ✅ 完全兼容 | `$apr1$` / `{SHA}` / `crypt_r` + bcrypt cost 上限 + HMAC 缓存 |
+| RewriteRule / RewriteCond / RewriteBase / FallbackResource | ✅ 完全兼容 | Full 模式走 OLS 补丁 fast-path，Thin 模式走内置 PCRE2 引擎（含 `[QSD]` 与原子链式 `path`/`query`） |
+| Conditionals (`<If>`/`<ElseIf>`/`<Else>` + `ap_expr`) | ✅ 完全兼容 | Rust `litehttpd-core` 单趟 AST 解析器 |
+| Redirect / RedirectMatch / ErrorDocument | ✅ 完全兼容 | `URI_MAP` 阶段可在 404 前拦截重定向 |
+| Expires / LSCache / ESI | ✅ 完全兼容 | Rust 流式 ESI + RFC 9112 Chunked 动态 ESI（64 KiB 上限） |
+| 5D BotChallenge / ALTCHA v1 / RateLimit / BruteForce | ✅ 完全兼容 | 零 CDN SHA-256 ALTCHA v1 + `litehttpd-firewalld` 单 IP 与 CIDR 内核封禁 |
+| PHP Config (`php_value`/`php_flag`) | ✅ Full 完全兼容 / Thin 降级 | Full 模式经 `0001` 补丁直传 LSPHP，含 `PHP_INI_SYSTEM` 黑名单 |
 
-为确保 Apache 兼容性，项目实施了四引擎对照测试框架：
+### 10.3 运行测试与审计
 
-**测试引擎：**
-- **Apache 2.4 httpd** — 参考标准
-- **OpenLiteSpeed Native** — 无 module 的 OLS
-- **OpenLiteSpeed + litehttpd_htaccess.so** — 本模块
-- **LiteSpeed Enterprise** — 商业版（完整 .htaccess 支持）
-
-**测试结果：** 152 个 E2E 测试用例全部通过，19 个已知差异已文档化。
-
-### 10.3 功能覆盖矩阵
-
-| 指令类别 | 测试用例数 | 覆盖率 | 兼容性 |
-|---------|-----------|--------|--------|
-| Headers | 21 | 100% | ✅ 完全兼容 |
-| Access Control (ACL) | 22 | 100% | ✅ 完全兼容 |
-| Authentication | 11 | 100% | ✅ 完全兼容 |
-| Environment Variables | 13 | 100% | ✅ 完全兼容 |
-| Expires / Cache Control | 11 | 100% | ✅ 完全兼容 |
-| ErrorDocument | 8 | 100% | ✅ 完全兼容 |
-| Options | 5 | 100% | ✅ 完全兼容 |
-| PHP Config | 4 | 80% | ⚠️ 部分兼容 |
-| Files / FilesMatch | 9 | 70% | ⚠️ 部分兼容 |
-| Redirect | 9 | 60% | ⚠️ 部分兼容 |
-| RewriteRule | 19 | 0% | ❌ 不支持 |
-
-**总体功能覆盖率：** 约 90%
-
-### 10.4 已知差异与限制
-
-#### 10.4.1 RewriteRule 不支持（19 个测试用例）
-
-**限制：** OLS Module 不从 .htaccess 读取 RewriteRule
-
-**原因：** OLS 架构设计 — rewrite 引擎在 vhconf 层面处理
-
-**影响：** 中等 — 需要在 vhconf.conf 中配置 rewrite 规则
-
-**解决方案：**
-```apacheconf
-# vhconf.conf
-rewrite {
-  enable 1
-  rules <<<END_rules
-  RewriteRule ^article/([0-9]+)/?$ /_probe/probe.php?id=$1 [L]
-  RewriteCond %{REQUEST_FILENAME} !-f
-  RewriteCond %{REQUEST_FILENAME} !-d
-  RewriteRule ^(.*)$ /index.php?route=$1 [QSA,L]
-  END_rules
-}
-```
-
-#### 10.4.2 静态文件 FilesMatch（6 个测试用例）
-
-**限制：** OLS 对静态文件（.sql、.log、.bak 等）不调用 module hook
-
-**原因：** OLS 性能优化 — 静态文件直接服务，跳过 module 处理
-
-**影响：** 低 — 可用 vhconf Context 替代
-
-**解决方案：**
-```apacheconf
-# vhconf.conf
-context /dump.sql {
-  type null
-  order deny,allow
-  deny from all
-}
-
-context ~ "\.(sql|log|bak)$" {
-  type null
-  order deny,allow
-  deny from all
-}
-```
-
-#### 10.4.3 Redirect 404 拦截（6 个测试用例）
-
-**限制：** OLS Module 无法拦截不存在路径的 Redirect
-
-**原因：** OLS 在 module hook 之前检查文件存在性，404 请求不会触发 module
-
-**影响：** 低 — 可用 vhconf Context 替代
-
-**详细分析：** 见项目根目录 `REDIRECT_404_ANALYSIS.md`
-
-**解决方案：**
-```apacheconf
-# vhconf.conf
-context /old-page {
-  type redirect
-  uri /new-page
-  statusCode 301
-}
-```
-
-#### 10.4.4 PHP 配置传播（3 个测试用例）
-
-**限制：** LSPHP LSAPI 接口限制，部分 INI 值无法运行时修改
-
-**原因：** LSPHP 架构限制，某些 INI 设置需要在进程启动时确定
-
-**影响：** 低 — 可用 phpIniOverride 替代
-
-**解决方案：**
-```apacheconf
-# vhconf.conf
-phpIniOverride {
-  php_value memory_limit 256M
-  php_flag display_errors Off
-  php_admin_value open_basedir /var/www/html
-}
-```
-
-### 10.5 质量保证指标
-
-#### 代码质量
-- ✅ 无编译警告
-- ✅ 无内存泄漏（Valgrind 验证）
-- ✅ 无安全漏洞（静态分析）
-- ✅ 代码覆盖率：90%+
-- ✅ 所有已知安全漏洞已修复
-
-#### 测试质量
-- ✅ 单元测试覆盖：100%（656 个）
-- ✅ E2E 测试覆盖：152 个场景
-- ✅ 四引擎对照：完整对比
-- ✅ 已知差异：全部文档化
-- ✅ 测试通过率：100%
-
-#### 文档质量
-- ✅ 配置指南：完整（本文档）
-- ✅ 故障排查：完整（9.11 节）
-- ✅ 已知差异：完整（10.4 节）
-- ✅ 开发日志：完整（DEVELOPMENT_LOG.md）
-- ✅ 测试报告：完整（FINAL_TEST_REPORT.md）
-
-### 10.6 运行测试
-
-#### 单元测试
 ```bash
-# 构建项目
-cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j$(nproc)
-
-# 运行所有单元测试
+# 1. C/C++ Debug & ASan/LSan/UBSan
+cmake -B build -DCMAKE_BUILD_TYPE=Debug && cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure -j$(nproc)
+
+# 2. Pure-std Rust 测试与 Lint（严格离线 + Cargo.lock v3）
+cargo test --offline --locked --manifest-path rust/Cargo.toml --workspace
+cargo test --offline --locked --manifest-path firewalld/Cargo.toml
+
+# 3. 跨语言 Clang libFuzzer（6 目标）
+cmake -B build-fuzz -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=OFF -DBUILD_FUZZING=ON
+cmake --build build-fuzz -j$(nproc)
+ctest --test-dir build-fuzz --output-on-failure -V
+
+# 4. 站点 .htaccess 迁移前静态审计与离线策略模拟
+litehttpd-audit --format text --strict /var/www/vhosts/my-site/html
+litehttpd-explain --root /var/www/vhosts/my-site/html --uri /api/orders --expect-status 200 --format json
 ```
 
-#### E2E 四引擎对照测试
-```bash
-cd tests/e2e/compare
+### 10.4 生产环境部署建议
 
-# P0 测试（核心功能）
-./run_compare.sh
-
-# P1 测试（重要功能）
-PRIORITY=p1 ./run_compare.sh
-
-# P2 测试（边缘场景）
-PRIORITY=p2 ./run_compare.sh
-
-# 运行所有测试
-for priority in p0 p1 p2; do
-  echo "=== Running $priority tests ==="
-  PRIORITY=$priority ./run_compare.sh test
-done
-```
-
-**测试报告位置：**
-- `tests/e2e/compare/out/summary.csv` — CSV 格式摘要
-- `tests/e2e/compare/out/diff.json` — JSON 格式详细差异
-
-### 10.7 生产环境建议
-
-基于全面的测试验证，litehttpd_htaccess 模块已达到生产就绪状态：
-
-**✅ 推荐使用场景：**
-- 需要 .htaccess 支持的 OLS 部署
-- 从 Apache 迁移到 OLS
-- 需要高性能 + .htaccess 兼容性
-- Headers、ACL、Auth、Expires 等指令的使用
-
-**⚠️ 注意事项：**
-- RewriteRule 需要在 vhconf.conf 中配置
-- 静态文件安全建议使用 vhconf Context
-- PHP 配置建议使用 phpIniOverride
-- Redirect 不存在路径建议使用 vhconf Context
-
-**❌ 不推荐场景：**
-- 重度依赖 .htaccess 中 RewriteRule 的应用
-- 需要动态修改 rewrite 规则的场景
-
-**部署建议：**
-1. 先在测试环境验证
-2. 检查应用是否使用 RewriteRule（如使用，需迁移到 vhconf）
-3. 验证关键功能（Auth、Headers、ACL）
-4. 监控日志，关注 WARN 级别消息
-5. 逐步灰度上线
+1. 迁移前使用 `litehttpd-audit --strict` 扫描站点 `.htaccess`，提前定位不支持的 server-scope 指令、未闭合容器、越界参数与安全隐患（如 `Options +Indexes`、Web 根目录内的 `.htpasswd`）。
+2. 优先选用 **LiteHTTPD-Full**（`openlitespeed-litehttpd` RPM）以获得 OLS 原生 `RewriteEngine`、逐请求 `php_value`、静态 `zstd 1.5.7` 与 `libmodsecurity 3.0.17`。
+3. 如需内核级抗爆破与网段封禁，启用 `litehttpd-firewalld.service` 并配置 `LITEHTTPD_FW_PROTECTED_IPS`（支持单 IP 与规范化 CIDR）以及可选的回环 `LITEHTTPD_METRICS_LISTEN=127.0.0.1:9199`。
 
 ---
 
@@ -1177,72 +996,50 @@ done
 
 ### 11.1 性能对比
 
-基于四引擎对照测试的性能观察（相对值）：
+基于 Linode 4C/8G、AlmaLinux 9、WordPress + PHP 8.3 实测：
 
-| 引擎 | 启动速度 | 请求处理 | 内存占用 | .htaccess 支持 |
-|------|---------|---------|---------|----------------|
-| Apache 2.4 | 1.0x | 1.0x | 1.0x | 100% |
-| OLS Native | 1.5x | 1.3x | 0.7x | 0% |
-| OLS Module | 1.4x | 1.1x | 0.8x | 90% |
-| LSWS Ent. | 1.6x | 1.4x | 0.6x | 100% |
+| 指标 | Apache 2.4 | LiteHTTPD-Full (OLS 1.9.5) | 原版 OLS |
+|------|-----------|---------------------------|----------|
+| 静态文件 RPS | 23,909 | **58,891** | 63,140 |
+| PHP RPS | 274 | **292** | 258 |
+| `.htaccess` 核心覆盖 | 10/10 | **10/10** | 6/10 |
+| 服务器 RSS | 618 MB | **449 MB** | 320 MB |
 
-**结论：** OLS + litehttpd_htaccess 模块在保持 90% .htaccess 兼容性的同时，性能优于 Apache 2.4。
+### 11.2 缓存与共享内存机制
 
-### 11.2 缓存机制
-
-模块实现了两级缓存：
-
-1. **内存缓存** — 解析后的 .htaccess 指令树缓存在内存中
-2. **SHM 共享内存** — 暴力破解保护的 IP 记录存储在 `/dev/shm/ols/`
-
-**缓存失效：**
-- .htaccess 文件修改时自动失效（基于 mtime 检查）
-- 进程重启时清空
-- 无需手动清理
-
-### 11.3 性能优化建议
-
-1. **减少 .htaccess 层级** — 深度嵌套会增加 DirWalker 开销
-2. **合并指令** — 将多个 Header 指令合并到根级 .htaccess
-3. **使用 vhconf 替代** — 对于不变的配置，使用 vhconf 性能更好
-4. **启用缓存** — 确保 `/dev/shm/ols/` 可写
-5. **监控日志** — 定期检查 WARN 日志，优化配置
+1. **指令树内存缓存** — 解析后的 `.htaccess` 指令树按 `mtime` 缓存，文件变更热重载。
+2. **SHM v4 安全状态与无锁指标页** — BruteForce / RateLimit / BotChallenge 状态与 Master-`mmap` `0640` 无锁原子指标页（`/run/litehttpd/metrics.shm`），热路径零系统调用、零锁。
 
 ---
 
 ## 12. 相关资源
 
-### 12.1 项目文档
-- **COMPATIBILITY.md** — 本文档
-- **DEVELOPMENT_LOG.md** — 完整开发日志
-- **FINAL_TEST_REPORT.md** — 最终测试报告
-- **REDIRECT_404_ANALYSIS.md** — Redirect 404 拦截分析
-- **expected_diff.md** — 已知差异清单
-
-### 12.2 测试资源
-- **tests/e2e/compare/** — 四引擎对照测试框架
-- **tests/e2e/compare/cases/** — P0/P1/P2 测试用例
-- **tests/e2e/compare/TEST_COVERAGE.md** — 测试覆盖文档
-- **tests/e2e/compare/P1_P2_TEST_SUMMARY.md** — P1/P2 测试总结
-
-### 12.3 外部链接
-- **OpenLiteSpeed 官方文档** — https://openlitespeed.org/kb/
-- **Apache .htaccess 文档** — https://httpd.apache.org/docs/2.4/howto/htaccess.html
-- **LiteSpeed Technologies** — https://www.litespeedtech.com/
+- **在线文档**：https://docs.litehttpd.com/
+- **RPM 仓库**：https://rpms.litehttpd.com/
+- **变更日志**：[CHANGELOG.md](CHANGELOG.md)
+- **工程宪法**：[AGENTS.md](AGENTS.md)
+- **OpenLiteSpeed 官方文档**：https://openlitespeed.org/kb/
+- **Apache `.htaccess` 文档**：https://httpd.apache.org/docs/2.4/howto/htaccess.html
 
 ---
 
 ## 13. 更新日志
 
+### v2.10.0 (2026-11-30)
+- ✅ 补齐 5 项 Apache 2.4 一致性缺口（116 → 120 种 `DIR_*` 指令，0 一致性缺口）：`Require expr`/`not expr`、`<RequireNone>`、`AuthGroupFile` + `Require group`（泛化 `HTACCESS_VHROOT`/`LITEHTTPD_AUTH_ALLOWED_DIRS` 边界保护）、`RedirectPermanent`/`RedirectTemp`（含查询串保留）、`AllowOverride` ∪ `AllowOverrideList`
+- ✅ 发布独立 C11 离线策略模拟器 `litehttpd-explain`（与 `litehttpd_htaccess.so` 共享 `litehttpd_core_objs` 对象库，10 阶段追踪、JSON/文本输出、CI 断言门禁、凭据脱敏与 `litehttpd-audit explain` 透传）
+- ✅ 建立真实 Apache 2.4 vs 真实 OLS 差分一致性套件（51 用例，44/47 精确一致 + 3 项有意差异，0 失败）与确定性 [COMPATIBILITY_SCOREBOARD.md](COMPATIBILITY_SCOREBOARD.md)，并修复差分测试捕获的 OLS 自定义响应头重复 Bug（`lsi_session_set_resp_header`）
+
+### v2.9.0 (2026-11-30)
+- ✅ 全面刷新至 LiteHTTPD v2.9.0（116 种 `DIR_*` 指令、双轨纯 `std` Rust `litehttpd-core` ABI v3）
+- ✅ 新增 `litehttpd-firewalld` 管理员分级 IPv4/IPv6 CIDR 封禁与三态 `nftables` 后端、跨语言 6 目标 Clang libFuzzer 与 CI `fuzz-smoke`、内置 Rewrite `[QSD]` 与原子链式同步、`litehttpd-audit` 结构/配置/安全深检
+- ✅ 1,296 C/C++ 测试 + 104 Rust 测试 + 6 路 libFuzzer + `E2E-1`–`E2E-12` 全部通过，GCC Release `-O2 -Werror` 0 警告
+
 ### v1.0 (2026-02-27)
-- ✅ 初始版本发布
-- ✅ 808 个测试全部通过
-- ✅ 90% .htaccess 兼容性
-- ✅ 生产就绪状态
+- ✅ 初始版本发布（59 种指令、808 个测试）
 
 ---
 
-**文档版本：** v1.0  
-**最后更新：** 2026-02-27  
-**维护者：** ivmm  
+**文档版本：** v2.10.0
+**最后更新：** 2026-11-30
 **项目状态：** ✅ 生产就绪

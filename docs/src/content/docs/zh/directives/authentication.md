@@ -11,9 +11,10 @@ description: 认证指令参考
 |------|------|------|
 | `AuthType` | `AuthType Basic` | 设置认证类型（仅支持 `Basic`） |
 | `AuthName` | `AuthName "realm"` | 设置登录提示中显示的认证领域名称 |
-| `AuthUserFile` | `AuthUserFile /path/to/.htpasswd` | 使用 `htpasswd` 创建的密码文件的绝对路径。**必须位于站点文档根目录内**（见下方安全提示） |
+| `AuthUserFile` | `AuthUserFile /path/to/.htpasswd` | 使用 `htpasswd` 创建的密码文件绝对路径（受 `doc_root`、校验过的 `HTACCESS_VHROOT` 或 `LITEHTTPD_AUTH_ALLOWED_DIRS` 边界保护） |
+| `AuthGroupFile` | `AuthGroupFile /path/to/.htgroups` | Apache 群组文件绝对路径（`groupname: user1 user2`，支持 `\` 续行，与 `AuthUserFile` 共用路径边界保护，v2.10.0+） |
 
-这三个指令必须一起使用，并配合 `Require` 指令来指定谁可以访问。
+将 `AuthType`、`AuthName`、`AuthUserFile`（以及按组授权时的 `AuthGroupFile`）与 `Require` 配合使用。
 
 ### Require 指令
 
@@ -21,7 +22,7 @@ description: 认证指令参考
 |------|------|
 | `Require valid-user` | 任何在 `AuthUserFile` 中拥有有效凭据的用户 |
 | `Require user alice bob` | 仅列出的用户名（且凭据有效） |
-| `Require group ...` | **不支持** —— 未实现用户组文件；该指令**安全失败（拒绝访问）**，而不是被忽略 |
+| `Require group admins editors` | 属于 `AuthGroupFile` 中任一指定组的已认证用户（v2.10.0+；未认证返回 `401`，已认证非组成员返回 `403`） |
 
 任何无法识别的 `Require` 形式同样会安全失败（拒绝访问），而不会被静默丢弃，因此拼写错误绝不会导致目录失去保护。
 
@@ -60,14 +61,14 @@ htpasswd /home/user/example.com/.htpasswd editor
 ```
 
 :::caution
-**`AuthUserFile` 必须位于站点文档根目录内。** 出于安全考虑，该路径被限制在文档根子树内（通过 `realpath` 解析，且打开时不跟随符号链接），以防止 `.htaccess` 将其指向其他租户的密码文件或 `/etc/shadow` 等系统文件。文档根目录之外的路径会被拒绝并返回 `500` 错误。
+**认证文件路径边界保护（`AuthUserFile` 与 `AuthGroupFile`）**：出于安全考虑，认证文件路径被严格限制在站点 `doc_root`、经校验的 `HTACCESS_VHROOT`（必须是 `doc_root` 的祖先目录且不能为 `/`）或运维显式配置的 `LITEHTTPD_AUTH_ALLOWED_DIRS`（冒号分隔目录白名单，任一项无效则 fail-closed）之内。打开时逐层执行 `openat(O_NOFOLLOW)` 并在打开后通过 `/proc/self/fd` 二次复核，防止逃逸到其他租户文件或 `/etc/shadow`。超出边界的路径会被拒绝并返回 HTTP `500`。
 
-由于文件位于 Web 根目录内，请用拒绝规则防止其被下载（`.htpasswd`/`.htaccess` 等名称默认也会被拦截）：
+如果认证文件放在 Web 根目录内，请阻止直接下载（`.ht*` 文件默认也会被拦截）：
 
 ```apache
-<Files ".htpasswd">
+<FilesMatch "^\.ht(passwd|groups)$">
   Require all denied
-</Files>
+</FilesMatch>
 ```
 :::
 

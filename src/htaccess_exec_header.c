@@ -409,7 +409,8 @@ static int exec_header_edit(lsi_session_t *session, const htaccess_directive_t *
         return LSI_ERROR;
     }
 
-    /* Set the modified header value */
+    /* Replace the modified header value cleanly */
+    lsi_session_remove_resp_header(session, dir->name, name_len);
     int rc = lsi_session_set_resp_header(session, dir->name, name_len, ed->result, (int)result_len);
     if (rc == LSI_OK)
         shadow_set(session, dir->name, name_len, ed->result, (int)result_len);

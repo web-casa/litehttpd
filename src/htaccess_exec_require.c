@@ -11,10 +11,12 @@
  */
 #include "htaccess_exec_require.h"
 #include "htaccess_cidr.h"
+#include "htaccess_expr.h"
 
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <stdio.h>
 
 /**
@@ -142,8 +144,9 @@ static int ip_in_cidr_list_v6(const uint8_t client_v6[16], const char *cidr_list
 typedef enum {
     AUTHZ_DENIED = 0,  /* Explicit deny / unmatched positive require */
     AUTHZ_GRANTED = 1, /* Explicit grant */
-    AUTHZ_NEUTRAL = 2, /* Unmatched negated require (e.g. Require not ip); never grants alone */
-    AUTHZ_DENIED_NO_USER = 3, /* Auth required (valid-user / user) and not yet authenticated */
+    AUTHZ_NEUTRAL = 2, /* Unmatched negated require (e.g. Require not ip/expr, RequireNone) */
+    AUTHZ_DENIED_NO_USER = 3, /* Auth required (valid-user / user / group) and unauthenticated */
+    AUTHZ_CONFIG_ERR = 4,     /* AuthGroupFile missing/unreadable/out-of-bounds -> HTTP 500 */
     AUTHZ_SKIP = -1,          /* Non-Require directive (ignored) */
 } authz_result_t;
 
@@ -152,6 +155,7 @@ typedef struct {
     uint8_t client_v6[16];
     int is_ipv6;
     lsi_session_t *session;
+    const auth_cfg_t *auth_cfg;
     auth_status_t auth_status;
     const char *auth_user; /* NULL when not authenticated (or legacy auth_ok mode) */
     int legacy_auth_ok;    /* 1 when called via legacy exec_require(..., auth_ok=1) */
@@ -168,14 +172,62 @@ static int is_require_node(directive_type_t t)
     case DIR_REQUIRE_NOT_IP:
     case DIR_REQUIRE_ANY_OPEN:
     case DIR_REQUIRE_ALL_OPEN:
+    case DIR_REQUIRE_NONE_OPEN:
     case DIR_REQUIRE_ENV:
     case DIR_REQUIRE_VALID_USER:
     case DIR_REQUIRE_USER:
     case DIR_REQUIRE_GROUP:
+    case DIR_REQUIRE_EXPR:
+    case DIR_REQUIRE_INVALID:
         return 1;
     default:
         return 0;
     }
+}
+
+/* Iteratively traverse EVERY node in a parsed ap_expr AST (bounded by
+ * EXPR_MAX_NODES = 512; avoids recursion depth truncation on long flat
+ * && / || chains) to detect genuine %{REMOTE_USER} NODE_VAR references
+ * (never matching plain NODE_STRING literals like 'REMOTE_USER').
+ * Returns 1 if REMOTE_USER is referenced (or conservatively on stack overflow). */
+static int expr_ast_references_remote_user(const expr_node_t *root)
+{
+    if (!root)
+        return 0;
+    const expr_node_t *stack[512];
+    size_t sp = 0;
+    stack[sp++] = root;
+
+    while (sp > 0) {
+        const expr_node_t *node = stack[--sp];
+        if (!node)
+            continue;
+        if (node->type == NODE_VAR && node->str_val) {
+            const char *v = node->str_val;
+            if (v[0] == '%' && v[1] == '{') {
+                const char *start = v + 2;
+                const char *end = strchr(start, '}');
+                if (end && end > start) {
+                    size_t len = (size_t)(end - start);
+                    if ((len == 11 && strncasecmp(start, "REMOTE_USER", 11) == 0) ||
+                        (len == 15 && strncasecmp(start, "ENV:REMOTE_USER", 15) == 0) ||
+                        (len == 16 && strncasecmp(start, "LA-U:REMOTE_USER", 16) == 0))
+                        return 1;
+                }
+            }
+        }
+        if (node->right) {
+            if (sp >= sizeof(stack) / sizeof(stack[0]))
+                return 1; /* Fail safe: assume REMOTE_USER may be referenced */
+            stack[sp++] = node->right;
+        }
+        if (node->left) {
+            if (sp >= sizeof(stack) / sizeof(stack[0]))
+                return 1;
+            stack[sp++] = node->left;
+        }
+    }
+    return 0;
 }
 
 static void scan_require_tree(const htaccess_directive_t *list, int depth, int *has_req,
@@ -188,9 +240,13 @@ static void scan_require_tree(const htaccess_directive_t *list, int depth, int *
             *has_req = 1;
         if (d->type == DIR_REQUIRE_IP || d->type == DIR_REQUIRE_NOT_IP)
             *needs_ip = 1;
-        if (d->type == DIR_REQUIRE_VALID_USER || d->type == DIR_REQUIRE_USER)
+        if (d->type == DIR_REQUIRE_VALID_USER || d->type == DIR_REQUIRE_USER ||
+            d->type == DIR_REQUIRE_GROUP ||
+            (d->type == DIR_REQUIRE_EXPR &&
+             expr_ast_references_remote_user(d->data.require_expr.condition)))
             *needs_auth = 1;
-        if (d->type == DIR_REQUIRE_ANY_OPEN || d->type == DIR_REQUIRE_ALL_OPEN) {
+        if (d->type == DIR_REQUIRE_ANY_OPEN || d->type == DIR_REQUIRE_ALL_OPEN ||
+            d->type == DIR_REQUIRE_NONE_OPEN) {
             scan_require_tree(d->data.require_container.children, depth + 1, has_req, needs_ip,
                               needs_auth);
         }
@@ -219,6 +275,23 @@ static authz_result_t eval_single_require(const htaccess_directive_t *dir, const
          * (never GRANTED!) on non-match, so Require not ip cannot grant alone. */
         return m ? AUTHZ_DENIED : AUTHZ_NEUTRAL;
     }
+    case DIR_REQUIRE_EXPR: {
+        if (!dir->data.require_expr.condition)
+            return AUTHZ_DENIED; /* Fail-closed if AST is absent */
+        int uses_user = expr_ast_references_remote_user(dir->data.require_expr.condition);
+        int has_basic_auth = (ctx->auth_cfg && ctx->auth_cfg->auth_type &&
+                              strcasecmp(ctx->auth_cfg->auth_type, "Basic") == 0);
+        if (uses_user && has_basic_auth && ctx->auth_status == AUTH_STATUS_CONFIG_ERR)
+            return AUTHZ_CONFIG_ERR;
+        int m = (expr_eval(ctx->session, dir->data.require_expr.condition) > 0);
+        if (dir->data.require_expr.negated)
+            return m ? AUTHZ_DENIED : AUTHZ_NEUTRAL;
+        if (m)
+            return AUTHZ_GRANTED;
+        if (uses_user && has_basic_auth && ctx->auth_status != AUTH_STATUS_OK)
+            return AUTHZ_DENIED_NO_USER;
+        return AUTHZ_DENIED;
+    }
     case DIR_REQUIRE_ENV:
         if (ctx->session && dir->name) {
             int len = 0;
@@ -241,8 +314,24 @@ static authz_result_t eval_single_require(const htaccess_directive_t *dir, const
             return AUTHZ_GRANTED;
         return AUTHZ_DENIED_NO_USER;
     case DIR_REQUIRE_GROUP:
-        /* Unsupported requirement (Require group / Require not <non-ip> / RequireNone) ->
-         * fail-closed */
+        /* Security: anonymous requests return AUTHZ_DENIED_NO_USER (401)
+         * BEFORE touching AuthGroupFile on disk. */
+        if (ctx->auth_status == AUTH_STATUS_OK) {
+            if (!ctx->auth_user || !ctx->auth_cfg)
+                return AUTHZ_DENIED;
+            auth_group_result_t gr =
+                auth_user_in_groups(ctx->session, ctx->auth_cfg, ctx->auth_user, dir->value);
+            if (gr == AUTH_GROUP_MATCH)
+                return AUTHZ_GRANTED;
+            if (gr == AUTH_GROUP_CONFIG_ERR)
+                return AUTHZ_CONFIG_ERR;
+            return AUTHZ_DENIED;
+        }
+        if (ctx->legacy_auth_ok)
+            return AUTHZ_DENIED; /* Legacy wrapper has no user/group context -> fail-closed */
+        return AUTHZ_DENIED_NO_USER;
+    case DIR_REQUIRE_INVALID:
+        /* Unsupported/malformed Require (e.g. ldap-group, broken expr) -> fail-closed */
         return AUTHZ_DENIED;
     default:
         return AUTHZ_SKIP;
@@ -254,9 +343,12 @@ static authz_result_t eval_require_any_list(const htaccess_directive_t *list,
                                             const authz_ctx_t *ctx, int depth);
 static authz_result_t eval_require_all_list(const htaccess_directive_t *list,
                                             const authz_ctx_t *ctx, int depth);
+static authz_result_t eval_require_none_list(const htaccess_directive_t *list,
+                                             const authz_ctx_t *ctx, int depth);
 
 /**
  * Evaluate OR container (<RequireAny> or top-level implicit RequireAny).
+ * - If any child returns CONFIG_ERR -> immediately CONFIG_ERR (500).
  * - If any child returns GRANTED -> GRANTED.
  * - Else if any child returns DENIED_NO_USER -> DENIED_NO_USER (401).
  * - Else if any child returns DENIED -> DENIED (403).
@@ -277,12 +369,16 @@ static authz_result_t eval_require_any_list(const htaccess_directive_t *list,
             r = eval_require_any_list(child->data.require_container.children, ctx, depth + 1);
         } else if (child->type == DIR_REQUIRE_ALL_OPEN) {
             r = eval_require_all_list(child->data.require_container.children, ctx, depth + 1);
+        } else if (child->type == DIR_REQUIRE_NONE_OPEN) {
+            r = eval_require_none_list(child->data.require_container.children, ctx, depth + 1);
         } else {
             r = eval_single_require(child, ctx);
         }
 
         if (r == AUTHZ_SKIP)
             continue;
+        if (r == AUTHZ_CONFIG_ERR)
+            return AUTHZ_CONFIG_ERR;
         if (r == AUTHZ_GRANTED)
             return AUTHZ_GRANTED;
         if (r == AUTHZ_DENIED_NO_USER)
@@ -300,8 +396,9 @@ static authz_result_t eval_require_any_list(const htaccess_directive_t *list,
 
 /**
  * Evaluate AND container (<RequireAll>).
+ * - If ANY child returns CONFIG_ERR -> immediately CONFIG_ERR (500).
  * - If ANY child returns DENIED -> immediately DENIED (403).
- * - If any child returns DENIED_NO_USER -> record (still check rest for hard DENIED).
+ * - If any child returns DENIED_NO_USER -> record (still check rest for hard DENIED/CONFIG_ERR).
  * - If any child returns GRANTED -> record saw_granted.
  * - NEUTRAL neither denies nor grants (requires at least one GRANTED child).
  * - After loop: if saw_no_user -> DENIED_NO_USER (401); else if saw_granted -> GRANTED; else
@@ -322,12 +419,16 @@ static authz_result_t eval_require_all_list(const htaccess_directive_t *list,
             r = eval_require_any_list(child->data.require_container.children, ctx, depth + 1);
         } else if (child->type == DIR_REQUIRE_ALL_OPEN) {
             r = eval_require_all_list(child->data.require_container.children, ctx, depth + 1);
+        } else if (child->type == DIR_REQUIRE_NONE_OPEN) {
+            r = eval_require_none_list(child->data.require_container.children, ctx, depth + 1);
         } else {
             r = eval_single_require(child, ctx);
         }
 
         if (r == AUTHZ_SKIP)
             continue;
+        if (r == AUTHZ_CONFIG_ERR)
+            return AUTHZ_CONFIG_ERR;
         if (r == AUTHZ_DENIED)
             return AUTHZ_DENIED;
         if (r == AUTHZ_DENIED_NO_USER)
@@ -340,6 +441,43 @@ static authz_result_t eval_require_all_list(const htaccess_directive_t *list,
     if (saw_no_user)
         return AUTHZ_DENIED_NO_USER;
     return saw_granted ? AUTHZ_GRANTED : AUTHZ_DENIED;
+}
+
+/**
+ * Evaluate NONE container (<RequireNone>).
+ * Mirrors Apache 2.4 mod_authz_core.c (verified against live Apache 2.4):
+ * - If ANY child returns CONFIG_ERR -> immediately CONFIG_ERR (500).
+ * - If ANY child returns GRANTED -> immediately DENIED (403).
+ * - DENIED_NO_USER is folded into NEUTRAL (does not trigger 401 on anonymous).
+ * - Never grants access on its own: returns NEUTRAL if no child grants.
+ */
+static authz_result_t eval_require_none_list(const htaccess_directive_t *list,
+                                             const authz_ctx_t *ctx, int depth)
+{
+    if (depth > REQUIRE_MAX_EVAL_DEPTH)
+        return AUTHZ_DENIED;
+
+    for (const htaccess_directive_t *child = list; child; child = child->next) {
+        authz_result_t r;
+        if (child->type == DIR_REQUIRE_ANY_OPEN) {
+            r = eval_require_any_list(child->data.require_container.children, ctx, depth + 1);
+        } else if (child->type == DIR_REQUIRE_ALL_OPEN) {
+            r = eval_require_all_list(child->data.require_container.children, ctx, depth + 1);
+        } else if (child->type == DIR_REQUIRE_NONE_OPEN) {
+            r = eval_require_none_list(child->data.require_container.children, ctx, depth + 1);
+        } else {
+            r = eval_single_require(child, ctx);
+        }
+
+        if (r == AUTHZ_SKIP)
+            continue;
+        if (r == AUTHZ_CONFIG_ERR)
+            return AUTHZ_CONFIG_ERR;
+        if (r == AUTHZ_GRANTED)
+            return AUTHZ_DENIED;
+    }
+
+    return AUTHZ_NEUTRAL;
 }
 
 static int parse_client_ip_for_require(const char *client_ip, authz_ctx_t *ctx)
@@ -396,12 +534,15 @@ int exec_require_with_auth(lsi_session_t *session, const htaccess_directive_t *d
 
     auth_cfg_t cfg;
     auth_collect_config(directives, parent_auth_cfg, &cfg);
+    ctx.auth_cfg = &cfg;
 
     char user_buf[256] = {0};
     if (needs_auth && cfg.auth_type && strcasecmp(cfg.auth_type, "Basic") == 0) {
         ctx.auth_status = auth_verify_credentials(session, &cfg, user_buf, sizeof(user_buf));
-        if (ctx.auth_status == AUTH_STATUS_OK)
+        if (ctx.auth_status == AUTH_STATUS_OK) {
             ctx.auth_user = user_buf;
+            lsi_session_set_env(session, "REMOTE_USER", 11, user_buf, (int)strlen(user_buf));
+        }
     } else {
         ctx.auth_status = AUTH_STATUS_NONE;
     }
@@ -411,11 +552,17 @@ int exec_require_with_auth(lsi_session_t *session, const htaccess_directive_t *d
     if (res == AUTHZ_GRANTED)
         return LSI_OK;
 
+    if (res == AUTHZ_CONFIG_ERR) {
+        lsi_session_set_status(session, 500);
+        return LSI_ERROR;
+    }
+
     if (res == AUTHZ_DENIED_NO_USER) {
         if (!cfg.auth_type || strcasecmp(cfg.auth_type, "Basic") != 0) {
-            /* Require valid-user/user without AuthType Basic — fail closed */
+            /* Require valid-user/user/group without AuthType Basic — fail closed */
             lsi_log(session, LSI_LOG_WARN,
-                    "[htaccess] Require user/valid-user without AuthType Basic — denying (403)");
+                    "[htaccess] Require user/group/valid-user without AuthType Basic — denying "
+                    "(403)");
             lsi_session_set_status(session, 403);
             return LSI_ERROR;
         }
@@ -469,6 +616,10 @@ int exec_require(lsi_session_t *session, const htaccess_directive_t *directives,
     authz_result_t res = eval_require_any_list(directives, &ctx, 0);
     if (res == AUTHZ_GRANTED || res == AUTHZ_DENIED_NO_USER)
         return LSI_OK;
+    if (res == AUTHZ_CONFIG_ERR) {
+        lsi_session_set_status(session, 500);
+        return LSI_ERROR;
+    }
 
     lsi_session_set_status(session, 403);
     return LSI_ERROR;

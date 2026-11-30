@@ -194,6 +194,197 @@ static void eval_apache_options(const char *opts, int *out_indexes, int *out_sym
     }
 }
 
+/* Format sanitized comma-separated AllowOverrideList value suitable for OLS
+ * RewriteRule [E=HTACCESS_ALLOW_OVERRIDE_LIST:...]. Rejects unsafe chars,
+ * >64 tokens, or empty result. Returns 1 if non-empty and valid, 0 otherwise. */
+static int format_safe_allow_override_list(const char *raw, char *out, size_t out_cap)
+{
+    if (!raw || !raw[0] || !out || out_cap < 2)
+        return 0;
+    if (!ols_is_safe_value(raw))
+        return 0;
+    char tmp[AP_MAX_LINE];
+    size_t rlen = strlen(raw);
+    if (rlen >= sizeof(tmp))
+        return 0;
+    memcpy(tmp, raw, rlen + 1);
+
+    size_t pos = 0;
+    int tok_count = 0;
+    char *sp = NULL;
+    for (char *tok = strtok_r(tmp, " \t,", &sp); tok; tok = strtok_r(NULL, " \t,", &sp)) {
+        if (tok_count >= 64)
+            return 0;
+        size_t tlen = strlen(tok);
+        if (tlen == 0 || tlen > 64)
+            return 0;
+        for (size_t i = 0; i < tlen; i++) {
+            unsigned char c = (unsigned char)tok[i];
+            if (!(isalnum(c) || c == '_' || c == '-' || c == '<' || c == '>'))
+                return 0;
+        }
+        if (pos + (tok_count > 0 ? 1 : 0) + tlen + 1 > out_cap)
+            return 0;
+        if (tok_count > 0)
+            out[pos++] = ',';
+        memcpy(out + pos, tok, tlen);
+        pos += tlen;
+        tok_count++;
+    }
+    out[pos] = '\0';
+    return tok_count > 0;
+}
+
+/* Format canonical comma-separated AllowOverride keywords for
+ * RewriteRule [E=HTACCESS_ALLOW_OVERRIDE:...]. Fails closed to "None" on
+ * NULL/empty/unrecognized tokens (matching Apache 2.4 default AllowOverride).
+ * Returns 1 if restricted (not "All"), 0 if "All". */
+static int format_safe_allow_override(const char *raw, char *out, size_t out_cap)
+{
+    if (!out || out_cap < 5)
+        return 1;
+    if (!raw || !raw[0] || !ols_is_safe_value(raw)) {
+        snprintf(out, out_cap, "None");
+        return 1;
+    }
+    char *tmp = strdup(raw);
+    if (!tmp) {
+        snprintf(out, out_cap, "None");
+        return 1;
+    }
+
+    int has_all = 0, has_none = 0;
+    int m_auth = 0, m_fi = 0, m_idx = 0, m_lim = 0, m_opt = 0;
+    int any_valid = 0;
+    char *sp = NULL;
+    for (char *tok = strtok_r(tmp, " \t,", &sp); tok; tok = strtok_r(NULL, " \t,", &sp)) {
+        if (strcasecmp(tok, "None") == 0) {
+            has_none = 1;
+            any_valid = 1;
+        } else if (strcasecmp(tok, "All") == 0) {
+            has_all = 1;
+            any_valid = 1;
+        } else if (strcasecmp(tok, "AuthConfig") == 0) {
+            m_auth = 1;
+            any_valid = 1;
+        } else if (strcasecmp(tok, "FileInfo") == 0) {
+            m_fi = 1;
+            any_valid = 1;
+        } else if (strcasecmp(tok, "Indexes") == 0) {
+            m_idx = 1;
+            any_valid = 1;
+        } else if (strcasecmp(tok, "Limit") == 0) {
+            m_lim = 1;
+            any_valid = 1;
+        } else if (strcasecmp(tok, "Options") == 0) {
+            m_opt = 1;
+            any_valid = 1;
+        } else {
+            if (strncasecmp(tok, "Options=", 8) == 0) {
+                fprintf(stderr,
+                        "litehttpd-confconv: warning: AllowOverride Options=... per-flag subset "
+                        "cannot be represented safely; failing closed to None\n");
+            }
+            free(tmp);
+            snprintf(out, out_cap, "None");
+            return 1;
+        }
+    }
+    free(tmp);
+    if (!any_valid || has_none) {
+        snprintf(out, out_cap, "None");
+        return 1;
+    }
+    if (has_all) {
+        snprintf(out, out_cap, "All");
+        return 0;
+    }
+    const char *parts[5];
+    int nparts = 0;
+    if (m_auth)
+        parts[nparts++] = "AuthConfig";
+    if (m_fi)
+        parts[nparts++] = "FileInfo";
+    if (m_idx)
+        parts[nparts++] = "Indexes";
+    if (m_lim)
+        parts[nparts++] = "Limit";
+    if (m_opt)
+        parts[nparts++] = "Options";
+    size_t pos = 0;
+    for (int i = 0; i < nparts; i++) {
+        int n = snprintf(out + pos, out_cap - pos, "%s%s", i > 0 ? "," : "", parts[i]);
+        if (n < 0 || (size_t)n >= out_cap - pos) {
+            snprintf(out, out_cap, "None");
+            return 1;
+        }
+        pos += (size_t)n;
+    }
+    return 1;
+}
+
+/* Emit an Apache mod_alias prefix-matching RewriteRule for Redirect,
+ * RedirectPermanent, and RedirectTemp while preserving path-segment boundaries,
+ * escaping literal '$'/'%' in the destination, and inserting the captured tail
+ * before any '?query' or '#fragment' component. */
+static void write_prefix_redirect_rule(FILE *fp, const char *src, const char *dst, int status)
+{
+    if (!fp || !src || !src[0] || !dst || !dst[0])
+        return;
+    size_t slen = strlen(src);
+    size_t dlen = strlen(dst);
+    char *esc_src = (char *)malloc(slen * 2 + 1);
+    char *esc_dst_path = (char *)malloc(dlen * 2 + 1);
+    char *esc_dst_qf = (char *)malloc(dlen * 2 + 1);
+    if (!esc_src || !esc_dst_path || !esc_dst_qf) {
+        free(esc_src);
+        free(esc_dst_path);
+        free(esc_dst_qf);
+        return;
+    }
+
+    size_t spos = 0;
+    for (size_t i = 0; i < slen; i++) {
+        char c = src[i];
+        if (strchr("^$.|*+?()[]{}\\", c))
+            esc_src[spos++] = '\\';
+        esc_src[spos++] = c;
+    }
+    esc_src[spos] = '\0';
+
+    const char *qf = strpbrk(dst, "?#");
+    size_t path_len = qf ? (size_t)(qf - dst) : dlen;
+    size_t ppos = 0;
+    for (size_t i = 0; i < path_len; i++) {
+        char c = dst[i];
+        if (c == '$' || c == '%' || c == '\\')
+            esc_dst_path[ppos++] = '\\';
+        esc_dst_path[ppos++] = c;
+    }
+    esc_dst_path[ppos] = '\0';
+
+    size_t qpos = 0;
+    if (qf) {
+        for (const char *p = qf; *p; p++) {
+            if (*p == '$' || *p == '%' || *p == '\\')
+                esc_dst_qf[qpos++] = '\\';
+            esc_dst_qf[qpos++] = *p;
+        }
+    }
+    esc_dst_qf[qpos] = '\0';
+
+    if (src[slen - 1] == '/') {
+        fprintf(fp, "RewriteRule ^%s(.*)$ %s$1%s [R=%d,L]\n", esc_src, esc_dst_path, esc_dst_qf,
+                status);
+    } else {
+        fprintf(fp, "RewriteRule ^%s(/.*)?$ %s$1%s [R=%d,L]\n", esc_src, esc_dst_path, esc_dst_qf,
+                status);
+    }
+    free(esc_src);
+    free(esc_dst_path);
+    free(esc_dst_qf);
+}
+
 /* Map Apache AllowOverride string to OLS numeric value. */
 static int map_allow_override(const char *value)
 {
@@ -203,6 +394,10 @@ static int map_allow_override(const char *value)
         return 0;
     if (strcasecmp(value, "All") == 0)
         return 255;
+    /* Per-flag Options=... subsets cannot be represented safely as an OLS
+     * coarse bitmask without widening privileges — fail closed to 0. */
+    if (strcasestr(value, "Options="))
+        return 0;
     int result = 0;
     if (strcasestr(value, "AuthConfig"))
         result |= 1;
@@ -420,6 +615,40 @@ static int ctx_effective_deny(const ap_context_t *ctx, const ap_vhost_t *vhost)
     return 0;
 }
 
+/* Walk Directory ancestor chain for effective AllowOverride, falling back to vhost. */
+static const char *ctx_effective_allow_override(const ap_context_t *ctx, const ap_vhost_t *vhost,
+                                                const char *vhost_allow_override)
+{
+    if (ctx && ctx->allow_override)
+        return ctx->allow_override;
+    if (ctx && vhost) {
+        int depth = 0;
+        for (const ap_context_t *anc = ctx_find_parent(ctx, vhost); anc && depth < AP_MAX_CONTEXTS;
+             anc = ctx_find_parent(anc, vhost), depth++) {
+            if (anc->allow_override)
+                return anc->allow_override;
+        }
+    }
+    return vhost_allow_override;
+}
+
+/* Walk Directory ancestor chain for effective AllowOverrideList, falling back to vhost. */
+static const char *ctx_effective_allow_override_list(const ap_context_t *ctx,
+                                                     const ap_vhost_t *vhost)
+{
+    if (ctx && ctx->allow_override_list)
+        return ctx->allow_override_list;
+    if (ctx && vhost) {
+        int depth = 0;
+        for (const ap_context_t *anc = ctx_find_parent(ctx, vhost); anc && depth < AP_MAX_CONTEXTS;
+             anc = ctx_find_parent(anc, vhost), depth++) {
+            if (anc->allow_override_list)
+                return anc->allow_override_list;
+        }
+    }
+    return vhost ? vhost->allow_override_list : NULL;
+}
+
 static void ols_write_context(FILE *fp, const ap_context_t *ctx, const char *doc_root,
                               const char *vhost_allow_override, const ap_vhost_t *vhost)
 {
@@ -485,10 +714,28 @@ static void ols_write_context(FILE *fp, const ap_context_t *ctx, const char *doc
 
     if (ctx->dir_index && ols_is_safe_value(ctx->dir_index))
         fprintf(fp, "  indexFiles              %s\n", ctx->dir_index);
-    if (ctx->allow_override)
-        fprintf(fp, "  allowOverride           %d\n", map_allow_override(ctx->allow_override));
-    else if (vhost_allow_override)
-        fprintf(fp, "  allowOverride           %d\n", map_allow_override(vhost_allow_override));
+    const char *eff_ao = ctx_effective_allow_override(ctx, vhost, vhost_allow_override);
+    if (eff_ao)
+        fprintf(fp, "  allowOverride           %d\n", map_allow_override(eff_ao));
+
+    const char *eff_aol = ctx_effective_allow_override_list(ctx, vhost);
+    char aol_safe[1024];
+    int has_aol = (eff_aol && format_safe_allow_override_list(eff_aol, aol_safe, sizeof(aol_safe)));
+    char ao_safe[128];
+    int ao_restricted = (eff_ao != NULL || has_aol)
+                            ? format_safe_allow_override(eff_ao, ao_safe, sizeof(ao_safe))
+                            : 0;
+    if (ao_restricted || has_aol) {
+        fprintf(fp, "  rewrite {\n");
+        fprintf(fp, "    enable                1\n");
+        fprintf(fp, "    rules                 <<<END_RULES\n");
+        if (ao_restricted)
+            fprintf(fp, "RewriteRule ^ - [E=HTACCESS_ALLOW_OVERRIDE:%s]\n", ao_safe);
+        if (has_aol)
+            fprintf(fp, "RewriteRule ^ - [E=HTACCESS_ALLOW_OVERRIDE_LIST:%s]\n", aol_safe);
+        fprintf(fp, "END_RULES\n");
+        fprintf(fp, "  }\n");
+    }
 
     /* Access control — walk full ancestor chain if require_all is unset (-1) */
     int effective_deny = ctx_effective_deny(ctx, vhost);
@@ -526,10 +773,14 @@ static int write_redirect_rules(FILE *fp, const char *redirect_rules)
             if (nargs >= 3 && strcasecmp(directive, "Redirect") == 0) {
                 int status = atoi(arg1);
                 if (status >= 300 && status < 400 && nargs >= 4) {
-                    fprintf(fp, "RewriteRule ^%s$ %s [R=%d,L]\n", arg2, arg3, status);
+                    write_prefix_redirect_rule(fp, arg2, arg3, status);
                 } else {
-                    fprintf(fp, "RewriteRule ^%s$ %s [R=302,L]\n", arg1, arg2);
+                    write_prefix_redirect_rule(fp, arg1, arg2, 302);
                 }
+            } else if (nargs >= 3 && strcasecmp(directive, "RedirectPermanent") == 0) {
+                write_prefix_redirect_rule(fp, arg1, arg2, 301);
+            } else if (nargs >= 3 && strcasecmp(directive, "RedirectTemp") == 0) {
+                write_prefix_redirect_rule(fp, arg1, arg2, 302);
             } else if (nargs >= 3 && strcasecmp(directive, "RedirectMatch") == 0) {
                 int status = atoi(arg1);
                 if (status >= 300 && status < 400 && nargs >= 4) {
@@ -570,6 +821,8 @@ int ols_write_vhost(const ap_vhost_t *vhost, const char *filepath)
     fprintf(fp, "enableRewrite             %d\n", vhost->rewrite_enabled ? 1 : 0);
     if (vhost->allow_override) {
         fprintf(fp, "allowOverride             %d\n", ao);
+        fprintf(fp, "autoLoadHtaccess          1\n");
+    } else if (vhost->allow_override_list) {
         fprintf(fp, "autoLoadHtaccess          1\n");
     }
 
@@ -844,14 +1097,32 @@ int ols_write_vhost(const ap_vhost_t *vhost, const char *filepath)
     fprintf(fp, "  location                %s\n", doc_root);
     if (docroot_ctx && docroot_ctx->dir_index && ols_is_safe_value(docroot_ctx->dir_index))
         fprintf(fp, "  indexFiles              %s\n", docroot_ctx->dir_index);
-    if (docroot_ctx && docroot_ctx->allow_override)
-        fprintf(fp, "  allowOverride           %d\n",
-                map_allow_override(docroot_ctx->allow_override));
-    else if (vhost->allow_override)
-        fprintf(fp, "  allowOverride           %d\n", ao);
-    if (vhost->rewrite_enabled) {
+    const char *root_ao =
+        docroot_ctx ? ctx_effective_allow_override(docroot_ctx, vhost, vhost->allow_override)
+                    : vhost->allow_override;
+    if (root_ao)
+        fprintf(fp, "  allowOverride           %d\n", map_allow_override(root_ao));
+    const char *root_aol = docroot_ctx ? ctx_effective_allow_override_list(docroot_ctx, vhost)
+                                       : vhost->allow_override_list;
+    char root_aol_safe[1024];
+    int has_root_aol = (root_aol && format_safe_allow_override_list(root_aol, root_aol_safe,
+                                                                    sizeof(root_aol_safe)));
+    char root_ao_safe[128];
+    int root_ao_restricted =
+        (root_ao != NULL || has_root_aol)
+            ? format_safe_allow_override(root_ao, root_ao_safe, sizeof(root_ao_safe))
+            : 0;
+    if (vhost->rewrite_enabled || root_ao_restricted || has_root_aol) {
         fprintf(fp, "  rewrite {\n");
         fprintf(fp, "    enable                1\n");
+        if (root_ao_restricted || has_root_aol) {
+            fprintf(fp, "    rules                 <<<END_RULES\n");
+            if (root_ao_restricted)
+                fprintf(fp, "RewriteRule ^ - [E=HTACCESS_ALLOW_OVERRIDE:%s]\n", root_ao_safe);
+            if (has_root_aol)
+                fprintf(fp, "RewriteRule ^ - [E=HTACCESS_ALLOW_OVERRIDE_LIST:%s]\n", root_aol_safe);
+            fprintf(fp, "END_RULES\n");
+        }
         fprintf(fp, "  }\n");
     }
     if (docroot_ctx) {
@@ -1041,6 +1312,7 @@ static void mv_merge_from(merged_vhost_t *mv, const ap_vhost_t *src)
     mv_append_str(&dst->error_pages, src->error_pages, '\n');
     mv_append_str(&dst->redirect_rules, src->redirect_rules, '\n');
     mv_set_if_null(&dst->allow_override, src->allow_override);
+    mv_set_if_null(&dst->allow_override_list, src->allow_override_list);
     mv_set_if_null(&dst->dir_index, src->dir_index);
     mv_set_if_null(&dst->options, src->options);
     mv_append_str(&dst->aliases, src->aliases, '\n');
@@ -1094,6 +1366,7 @@ static void mv_merge_from(merged_vhost_t *mv, const ap_vhost_t *src)
         dc->path = sc->path ? strdup(sc->path) : NULL;
         dc->options = sc->options ? strdup(sc->options) : NULL;
         dc->allow_override = sc->allow_override ? strdup(sc->allow_override) : NULL;
+        dc->allow_override_list = sc->allow_override_list ? strdup(sc->allow_override_list) : NULL;
         dc->dir_index = sc->dir_index ? strdup(sc->dir_index) : NULL;
         dc->handler = sc->handler ? strdup(sc->handler) : NULL;
         dc->allow_browse = sc->allow_browse;
@@ -1123,6 +1396,7 @@ static void mv_free(merged_vhost_t *mv)
     free(vh->error_pages);
     free(vh->redirect_rules);
     free(vh->allow_override);
+    free(vh->allow_override_list);
     free(vh->dir_index);
     free(vh->options);
     free(vh->aliases);
@@ -1147,6 +1421,7 @@ static void mv_free(merged_vhost_t *mv)
         free(vh->contexts[i].path);
         free(vh->contexts[i].options);
         free(vh->contexts[i].allow_override);
+        free(vh->contexts[i].allow_override_list);
         free(vh->contexts[i].dir_index);
         free(vh->contexts[i].handler);
         free(vh->contexts[i].access_allow);

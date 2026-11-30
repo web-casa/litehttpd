@@ -4,11 +4,11 @@ version = 3
 
 [[package]]
 name = "litehttpd-audit"
-version = "2.9.0"
+version = "2.10.0"
 dependencies = [
  "litehttpd-core",
 ]
 
 [[package]]
 name = "litehttpd-core"
-version = "2.9.0"
+version = "2.10.0"

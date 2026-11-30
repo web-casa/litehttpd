@@ -87,133 +87,137 @@ jobs:
       - name: Report C stack usage (Release)
         if: matrix.build_type == 'Release'
         run: |
-          find build/CMakeFiles/litehttpd_htaccess.dir/src -name '*.su' -exec cat {} + \
-            | sort -k2 -rn | head -n 15
+          find build/CMakeFiles/litehttpd_core_objs.dir \
+               build/CMakeFiles/litehttpd_htaccess.dir \
+               build/CMakeFiles/litehttpd-explain.dir \
+               -name '*.su' -exec cat {} + \
+            | sort -k2 -rn | head -n 20
 
-      - name: Verify .so artifact
+      - name: Verify .so and CLI artifacts
         run: |
           test -f build/litehttpd_htaccess.so
           file build/litehttpd_htaccess.so | grep "shared object"
+          test -x build/litehttpd-explain
+          build/litehttpd-explain --version
 
       - name: Run full CTest suite
         run: |
           jobs="$(nproc)"
           ctest --test-dir build --output-on-failure --parallel "$jobs"
 
-  # ── Job 2: Apache httpd Behaviour Comparison ────────────────────────
+  # ── Job 2: Real Apache 2.4 vs OLS+LiteHTTPD Differential Conformance Gate ──
   apache-comparison:
     runs-on: ubuntu-latest
     needs: build-and-test
+    timeout-minutes: 25
 
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install Apache
+      - name: Install Apache 2.4, PHP, and build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y apache2 curl
-          sudo a2enmod headers expires rewrite env setenvif
+          sudo apt-get install -y apache2 libapache2-mod-php cmake g++ libpcre2-dev ninja-build pkg-config curl python3
+          sudo a2enmod headers expires rewrite env setenvif authz_groupfile
 
-      - name: Prepare document root
-        run: |
-          sudo mkdir -p /var/www/test/subdir
-          echo "<h1>OK</h1>" | sudo tee /var/www/test/index.html
-          echo "<?php phpinfo();" | sudo tee /var/www/test/index.php
-          echo "img" | sudo tee /var/www/test/photo.jpg
-          sudo chown -R www-data:www-data /var/www/test
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Configure Apache vhost
+      - name: Build litehttpd_htaccess.so and litehttpd-explain (Release)
         run: |
-          sudo tee /etc/apache2/sites-available/test.conf << 'EOF'
-          <VirtualHost *:80>
-              ServerName localhost
-              DocumentRoot /var/www/test
-              <Directory /var/www/test>
-                  AllowOverride All
-                  Require all granted
-              </Directory>
-              LogLevel debug
-              ErrorLog ${APACHE_LOG_DIR}/test-error.log
-          </VirtualHost>
-          EOF
-          sudo a2dissite 000-default
-          sudo a2ensite test
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          jobs="$(nproc)"
+          cmake --build build --parallel "$jobs" --target litehttpd_htaccess litehttpd-explain
+          test -f build/litehttpd_htaccess.so
+          test -x build/litehttpd-explain
+
+      - name: Deploy isolated conformance fixtures for Apache 2.4 and OLS
+        run: |
+          mkdir -p /tmp/lht-conf/apache-docroot /tmp/lht-conf/ols-docroot
+          python3 tests/e2e/compare/conformance.py \
+            --suite tests/e2e/compare/suites/v3_conformance.json \
+            --deploy-only \
+            --deploy-apache-root /tmp/lht-conf/apache-docroot \
+            --apache-internal-docroot /var/www/html \
+            --apache-extra-conf /tmp/lht-conf/apache-extra.conf \
+            --deploy-ols-root /tmp/lht-conf/ols-docroot \
+            --ols-internal-docroot /var/www/vhosts/localhost/html \
+            --ols-extra-conf /tmp/lht-conf/ols-extra.conf
+
+      - name: Configure and restart host Apache 2.4
+        run: |
+          sudo rm -rf /var/www/html/_conformance
+          sudo cp -a /tmp/lht-conf/apache-docroot/_conformance /var/www/html/_conformance
+          sudo chown -R www-data:www-data /var/www/html/_conformance
+          sudo cp /tmp/lht-conf/apache-extra.conf /etc/apache2/conf-available/conformance-extra.conf
+          printf "%s\n" \
+            "<Directory /var/www/html/_conformance>" \
+            "    Options Indexes FollowSymLinks" \
+            "    AllowOverride All" \
+            "    Require all granted" \
+            "</Directory>" \
+            "Include /etc/apache2/conf-available/conformance-extra.conf" \
+            | sudo tee /etc/apache2/conf-available/conformance.conf >/dev/null
+          sudo a2enconf conformance
+          sudo apache2ctl configtest
           sudo systemctl restart apache2
 
-      - name: Test Header directives
+      - name: Start OpenLiteSpeed container with litehttpd_htaccess.so
         run: |
-          sudo tee /var/www/test/.htaccess << 'HTACCESS'
-          Header set X-Frame-Options "SAMEORIGIN"
-          Header set X-Content-Type-Options "nosniff"
-          Header append Cache-Control "public"
-          HTACCESS
-          sleep 1
-          RESP=$(curl -sI http://localhost/)
-          echo "$RESP"
-          echo "$RESP" | grep -qi "X-Frame-Options: SAMEORIGIN"
-          echo "$RESP" | grep -qi "X-Content-Type-Options: nosniff"
-          echo "$RESP" | grep -qi "Cache-Control.*public"
+          docker run -d --name lht-conf-ols -p 127.0.0.1:18081:80 litespeedtech/openlitespeed:latest
+          for i in $(seq 1 30); do
+            docker exec lht-conf-ols /usr/local/lsws/bin/lswsctrl status 2>/dev/null | grep -q running && break
+            sleep 1
+          done
+          docker exec lht-conf-ols /usr/local/lsws/bin/lswsctrl status | grep running
+          docker cp build/litehttpd_htaccess.so lht-conf-ols:/usr/local/lsws/modules/litehttpd_htaccess.so
+          docker cp /tmp/lht-conf/ols-docroot/_conformance lht-conf-ols:/var/www/vhosts/localhost/html/_conformance
+          docker cp lht-conf-ols:/usr/local/lsws/conf/templates/docker.conf /tmp/lht-conf/docker.conf
+          python3 -c '
+          p = "/tmp/lht-conf/docker.conf"
+          txt = open(p).read()
+          extra = open("/tmp/lht-conf/ols-extra.conf").read()
+          idx = txt.rfind("}")
+          assert idx != -1
+          open(p, "w").write(txt[:idx] + "\n" + extra + "\n}\n")
+          '
+          docker cp /tmp/lht-conf/docker.conf lht-conf-ols:/usr/local/lsws/conf/templates/docker.conf
+          docker exec lht-conf-ols sh -eu -c '
+            chmod 755 /usr/local/lsws/modules/litehttpd_htaccess.so
+            chown -R nobody:nogroup /var/www/vhosts/localhost/html/_conformance
+            chown lsadm:lsadm /usr/local/lsws/conf/templates/docker.conf
+            install -d -m 0750 -o root -g nogroup /run/litehttpd
+            printf "\nmodule litehttpd_htaccess {\n  ls_enabled 1\n}\n" >> /usr/local/lsws/conf/httpd_config.conf
+            /usr/local/lsws/bin/lswsctrl restart'
+          sleep 3
+          docker exec lht-conf-ols sh -c '! grep -q "Failed to load module \[litehttpd_htaccess\]" /usr/local/lsws/logs/error.log'
 
-      - name: Test Redirect directives
+      - name: Run blocking differential conformance suite and verify scoreboard sync
         run: |
-          sudo tee /var/www/test/.htaccess << 'HTACCESS'
-          Redirect 301 /old-page /new-page
-          Redirect /temp-page /other-page
-          HTACCESS
-          sleep 1
-          RESP=$(curl -sI http://localhost/old-page)
-          echo "$RESP" | grep -q "301"
-          echo "$RESP" | grep -qi "Location:.*/new-page"
-          RESP=$(curl -sI http://localhost/temp-page)
-          echo "$RESP" | grep -q "302"
+          mkdir -p conformance-artifacts
+          python3 tests/e2e/compare/conformance.py \
+            --suite tests/e2e/compare/suites/v3_conformance.json \
+            --repo-root . \
+            --apache-url http://127.0.0.1:80 \
+            --ols-url http://127.0.0.1:18081 \
+            --json-out conformance-artifacts/scoreboard.json \
+            --md-out conformance-artifacts/COMPATIBILITY_SCOREBOARD.md
+          diff -u COMPATIBILITY_SCOREBOARD.md conformance-artifacts/COMPATIBILITY_SCOREBOARD.md
 
-      - name: Test Expires directives
-        run: |
-          sudo tee /var/www/test/.htaccess << 'HTACCESS'
-          ExpiresActive On
-          ExpiresByType text/html "access plus 1 hour"
-          HTACCESS
-          sleep 1
-          RESP=$(curl -sI http://localhost/index.html)
-          echo "$RESP" | grep -qi "Cache-Control.*max-age=3600"
+      - name: Upload conformance scoreboard artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: apache-conformance-scoreboard
+          path: conformance-artifacts
+          if-no-files-found: ignore
+          retention-days: 14
 
-      - name: Test Access Control directives
-        run: |
-          sudo tee /var/www/test/.htaccess << 'HTACCESS'
-          Order Allow,Deny
-          Deny from all
-          HTACCESS
-          sleep 1
-          RESP=$(curl -s -o /dev/null -w "%{http_code}" http://localhost/)
-          test "$RESP" = "403"
-
-      - name: Test FilesMatch directives
-        run: |
-          sudo tee /var/www/test/.htaccess << 'HTACCESS'
-          <FilesMatch "\.(jpg|jpeg|png|gif)$">
-          Header set X-Image-Cache "HIT"
-          </FilesMatch>
-          HTACCESS
-          sleep 1
-          RESP=$(curl -sI http://localhost/photo.jpg)
-          echo "$RESP" | grep -qi "X-Image-Cache: HIT"
-
-      - name: Test combined WordPress-style .htaccess
-        run: |
-          sudo tee /var/www/test/.htaccess << 'HTACCESS'
-          Header set X-Frame-Options "SAMEORIGIN"
-          ExpiresActive On
-          ExpiresByType text/html "access plus 1 hour"
-          ErrorDocument 404 /index.html
-          HTACCESS
-          sleep 1
-          RESP=$(curl -sI http://localhost/)
-          echo "$RESP" | grep -qi "X-Frame-Options: SAMEORIGIN"
-          echo "$RESP" | grep -qi "Cache-Control.*max-age=3600"
-
-      - name: Collect Apache logs on failure
+      - name: Collect Apache and OLS logs on failure
         if: failure()
-        run: sudo cat /var/log/apache2/test-error.log || true
+        run: |
+          sudo tail -n 80 /var/log/apache2/error.log || true
+          docker exec lht-conf-ols tail -n 80 /usr/local/lsws/logs/error.log || true
 
   # ── Job 3: OLS E2E Directive Tests ──────────────────────────────────
   ols-e2e:

@@ -386,12 +386,13 @@ static int username_in_list(const char *user, const char *list)
  * `*seen` is set if any DIR_REQUIRE_USER constraint exists in this subtree.
  * Recurses through the two levels of nesting the parser permits.
  */
-static int eval_user_tree(const htaccess_directive_t *list, int mode, const char *user, int depth,
-                          int *seen)
+static int eval_user_tree(lsi_session_t *session, const auth_cfg_t *cfg,
+                          const htaccess_directive_t *list, int mode, const char *user, int depth,
+                          int *seen, int *config_err)
 {
     const htaccess_directive_t *dir;
-    int or_match = 0; /* OR mode: did some user branch match? */
-    int and_ok = 1;   /* AND mode: have all user constraints matched? */
+    int or_match = 0; /* OR mode: did some user/group branch match? */
+    int and_ok = 1;   /* AND mode: have all user/group constraints matched? */
 
     for (dir = list; dir; dir = dir->next) {
         if (dir->type == DIR_REQUIRE_USER) {
@@ -404,12 +405,30 @@ static int eval_user_tree(const htaccess_directive_t *list, int mode, const char
                 if (m)
                     or_match = 1;
             }
+        } else if (dir->type == DIR_REQUIRE_GROUP) {
+            *seen = 1;
+            auth_group_result_t gr = auth_user_in_groups(session, cfg, user, dir->value);
+            if (gr == AUTH_GROUP_CONFIG_ERR) {
+                if (config_err)
+                    *config_err = 1;
+                return 0;
+            }
+            int m = (gr == AUTH_GROUP_MATCH);
+            if (mode == 1) {
+                if (!m)
+                    and_ok = 0;
+            } else {
+                if (m)
+                    or_match = 1;
+            }
         } else if ((dir->type == DIR_REQUIRE_ANY_OPEN || dir->type == DIR_REQUIRE_ALL_OPEN) &&
                    depth < 2) {
             int sub_mode = (dir->type == DIR_REQUIRE_ALL_OPEN) ? 1 : 0;
             int sub_seen = 0;
-            int r = eval_user_tree(dir->data.require_container.children, sub_mode, user, depth + 1,
-                                   &sub_seen);
+            int r = eval_user_tree(session, cfg, dir->data.require_container.children, sub_mode,
+                                   user, depth + 1, &sub_seen, config_err);
+            if (config_err && *config_err)
+                return 0;
             if (sub_seen) {
                 *seen = 1;
                 if (mode == 1) {
@@ -420,7 +439,7 @@ static int eval_user_tree(const htaccess_directive_t *list, int mode, const char
                         or_match = 1;
                 }
             }
-            /* A nested container with no user constraint does not affect the
+            /* A nested container with no user/group constraint does not affect the
              * username decision at this level. */
         }
     }
@@ -428,47 +447,276 @@ static int eval_user_tree(const htaccess_directive_t *list, int mode, const char
 }
 
 /**
- * After successful authentication, enforce any "Require user" username lists.
- * Returns 1 if access is permitted. A bare top-level "Require valid-user"
- * widens acceptance to any valid user (require_any_valid_user); otherwise the
- * username must satisfy the Require tree's user constraints (see eval_user_tree).
+ * After successful authentication, enforce any "Require user" / "Require group"
+ * constraints. Returns 1 if access is permitted. A bare top-level
+ * "Require valid-user" widens acceptance to any valid user; otherwise the
+ * username must satisfy the Require tree's user/group constraints.
  */
-static int user_satisfies_require(const char *user, const htaccess_directive_t *directives,
-                                  int require_any_valid_user)
+static int user_satisfies_require(lsi_session_t *session, const auth_cfg_t *cfg, const char *user,
+                                  const htaccess_directive_t *directives,
+                                  int require_any_valid_user, int *config_err)
 {
+    if (config_err)
+        *config_err = 0;
     if (require_any_valid_user)
         return 1;
 
     int has_user_constraint = 0;
     /* Top-level Require list is an implicit OR (mode 0). */
-    int ok = eval_user_tree(directives, 0, user, 0, &has_user_constraint);
+    int ok = eval_user_tree(session, cfg, directives, 0, user, 0, &has_user_constraint, config_err);
+    if (config_err && *config_err)
+        return 0;
 
-    /* No "Require user" constraint at all → any valid user is fine. */
+    /* No "Require user/group" constraint at all → any valid user is fine. */
     if (!has_user_constraint)
         return 1;
     return ok;
 }
 
 /**
- * Open an AuthUserFile safely. Performs ALL security checks in one place:
- *   - reject relative paths and ".." traversal,
- *   - confine the resolved path to the document-root subtree (prevents using
- *     the Basic-Auth endpoint as an oracle against /etc/shadow or other
- *     tenants' files); fail closed if the docroot can't be determined,
- *   - open the canonical path with O_NOFOLLOW + fstat() to close the
- *     realpath()->open() TOCTOU window (a final-component symlink swap) and
- *     ensure a regular file.
- * Returns an open FILE* (caller fclose) or NULL on any rejection/error.
+ * Confined auth file opener shared by AuthUserFile and AuthGroupFile.
+ *
+ * Allowed canonical roots (strictly process-level getenv(), NEVER session env):
+ *   1. Session document root (`doc_root`)
+ *   2. Optional `HTACCESS_VHROOT` if canonical depth >= 2, not in sensitive
+ *      shared-parent denylist, and strict ancestor of `doc_root` within depth
+ *      diff <= 2 (supports standard `<vhroot>/conf/.htpasswd` outside
+ *      `<vhroot>/public_html` without widening to `/var/www` or `/home`).
+ *   3. Optional `LITEHTTPD_AUTH_ALLOWED_DIRS` (colon-separated absolute dirs,
+ *      up to 16 entries, no `..`, each must exist as a non-root directory; any
+ *      invalid entry rejects the ENTIRE allowlist fail-closed).
+ *
+ * Confinement enforcement (EL8 Linux 4.18 compatible, no openat2):
+ *   - Reject relative paths or any `..` segment.
+ *   - Resolve canonical path via `realpath()` and match a canonical root at
+ *     a strict `'/'` directory boundary.
+ *   - Descend component-by-component from the matched root using
+ *     `openat(dirfd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
+ *     and open the final leaf with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`.
+ *   - Verify `fstat(fd)` is `S_ISREG`, clear `O_NONBLOCK`, and re-verify via
+ *     `/proc/self/fd/<fd>` that the opened path stays beneath the matched root.
  */
+#define AUTH_MAX_ALLOWED_EXTRA_DIRS 16
+#define AUTH_MAX_ALLOWED_ROOTS (2 + AUTH_MAX_ALLOWED_EXTRA_DIRS)
+
 typedef struct {
+    char allowed_roots[AUTH_MAX_ALLOWED_ROOTS][PATH_MAX];
     char real_auth[PATH_MAX];
-    char real_root[PATH_MAX];
+    char tmp_path[PATH_MAX];
     char opened[PATH_MAX];
+    char env_copy[4096];
+    char comp[NAME_MAX + 1];
 } auth_path_scratch_t;
 
-static FILE *open_confined_htpasswd(lsi_session_t *session, const char *path, struct stat *out_st)
+static size_t strip_trailing_slashes(char *p)
 {
-    if (!path || !path[0] || path[0] != '/' || strstr(path, ".."))
+    size_t len = strlen(p);
+    while (len > 1 && p[len - 1] == '/')
+        p[--len] = '\0';
+    return len;
+}
+
+static int count_path_depth(const char *canon)
+{
+    if (!canon || canon[0] != '/')
+        return 0;
+    int depth = 0;
+    const char *p = canon;
+    while (*p) {
+        while (*p == '/')
+            p++;
+        if (!*p)
+            break;
+        depth++;
+        while (*p && *p != '/')
+            p++;
+    }
+    return depth;
+}
+
+static int is_strict_path_under(const char *child, const char *root, size_t root_len)
+{
+    if (!child || !root || root_len == 0)
+        return 0;
+    if (root_len == 1 && root[0] == '/')
+        return 0; /* Never allow filesystem root '/' as confinement root */
+    return strncmp(child, root, root_len) == 0 && child[root_len] == '/';
+}
+
+static int is_disallowed_vhroot(const char *canon)
+{
+    static const char *const deny[] = {"/",    "/var", "/home", "/srv",     "/tmp", "/etc",
+                                       "/usr", "/run", "/opt",  "/var/www", NULL};
+    for (int i = 0; deny[i] != NULL; i++) {
+        if (strcmp(canon, deny[i]) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int path_has_dotdot_component(const char *p)
+{
+    if (!p)
+        return 1;
+    const char *cur = p;
+    while (*cur) {
+        while (*cur == '/')
+            cur++;
+        const char *start = cur;
+        while (*cur && *cur != '/')
+            cur++;
+        size_t clen = (size_t)(cur - start);
+        if (clen == 2 && start[0] == '.' && start[1] == '.')
+            return 1;
+    }
+    return 0;
+}
+
+static int collect_allowed_auth_roots(lsi_session_t *session, const char *doc_root,
+                                      auth_path_scratch_t *sc)
+{
+    int count = 0;
+
+    if (!realpath(doc_root, sc->allowed_roots[0]))
+        return 0;
+    strip_trailing_slashes(sc->allowed_roots[0]);
+    if (strcmp(sc->allowed_roots[0], "/") == 0)
+        return 0;
+    int dr_depth = count_path_depth(sc->allowed_roots[0]);
+    count = 1;
+
+    /* 2. Process-level HTACCESS_VHROOT (NEVER read from session env) */
+    const char *vh_env = getenv("HTACCESS_VHROOT");
+    if (vh_env && vh_env[0]) {
+        if (vh_env[0] == '/' && !path_has_dotdot_component(vh_env) &&
+            realpath(vh_env, sc->tmp_path) != NULL) {
+            size_t vh_len = strip_trailing_slashes(sc->tmp_path);
+            int vh_depth = count_path_depth(sc->tmp_path);
+            int depth_diff = dr_depth - vh_depth;
+            if (vh_depth >= 2 && !is_disallowed_vhroot(sc->tmp_path) && depth_diff >= 1 &&
+                depth_diff <= 2 &&
+                is_strict_path_under(sc->allowed_roots[0], sc->tmp_path, vh_len)) {
+                memcpy(sc->allowed_roots[count], sc->tmp_path, vh_len + 1);
+                count++;
+            } else if (strcmp(sc->tmp_path, sc->allowed_roots[0]) != 0) {
+                lsi_log(session, LSI_LOG_WARN,
+                        "[htaccess] Ignoring HTACCESS_VHROOT='%s' for auth confinement "
+                        "(must be depth>=2 strict ancestor of docroot within 2 levels)",
+                        sc->tmp_path);
+            }
+        } else {
+            lsi_log(session, LSI_LOG_WARN,
+                    "[htaccess] Ignoring invalid HTACCESS_VHROOT for auth confinement");
+        }
+    }
+
+    /* 3. Process-level LITEHTTPD_AUTH_ALLOWED_DIRS (NEVER read from session env).
+     * Fail-closed: if ANY entry is malformed, non-existent, relative, contains '..',
+     * resolves to '/', is not a directory, or exceeds 16 entries, reject the entire
+     * allowlist. */
+    const char *allow_env = getenv("LITEHTTPD_AUTH_ALLOWED_DIRS");
+    if (allow_env && allow_env[0]) {
+        size_t alen = strlen(allow_env);
+        if (alen >= sizeof(sc->env_copy)) {
+            lsi_log(session, LSI_LOG_ERROR,
+                    "[htaccess] LITEHTTPD_AUTH_ALLOWED_DIRS too long — rejecting entire allowlist");
+            return count;
+        }
+        memcpy(sc->env_copy, allow_env, alen + 1);
+
+        int extra_start = count;
+        int valid = 1;
+        char *p = sc->env_copy;
+        for (;;) {
+            char *colon = strchr(p, ':');
+            if (colon)
+                *colon = '\0';
+
+            if (!p[0] || p[0] != '/' || path_has_dotdot_component(p)) {
+                valid = 0;
+                break;
+            }
+            if (count >= AUTH_MAX_ALLOWED_ROOTS) {
+                valid = 0;
+                break;
+            }
+            if (!realpath(p, sc->tmp_path)) {
+                valid = 0;
+                break;
+            }
+            size_t rlen = strip_trailing_slashes(sc->tmp_path);
+            struct stat dst;
+            if (strcmp(sc->tmp_path, "/") == 0 || stat(sc->tmp_path, &dst) != 0 ||
+                !S_ISDIR(dst.st_mode)) {
+                valid = 0;
+                break;
+            }
+            memcpy(sc->allowed_roots[count], sc->tmp_path, rlen + 1);
+            count++;
+
+            if (!colon)
+                break;
+            p = colon + 1;
+        }
+
+        if (!valid) {
+            lsi_log(session, LSI_LOG_ERROR,
+                    "[htaccess] Invalid entry in LITEHTTPD_AUTH_ALLOWED_DIRS — "
+                    "rejecting entire allowlist (fail-closed)");
+            count = extra_start;
+        }
+    }
+
+    return count;
+}
+
+static int open_under_confined_root(const char *root, size_t root_len, const char *canon_file,
+                                    char comp_buf[NAME_MAX + 1])
+{
+    int dirfd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0)
+        return -1;
+
+    const char *rel = canon_file + root_len + 1;
+    while (*rel) {
+        const char *slash = strchr(rel, '/');
+        if (!slash) {
+            size_t flen = strlen(rel);
+            if (flen == 0 || flen > NAME_MAX || (flen == 2 && rel[0] == '.' && rel[1] == '.') ||
+                (flen == 1 && rel[0] == '.')) {
+                close(dirfd);
+                return -1;
+            }
+            int fd = openat(dirfd, rel, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+            close(dirfd);
+            return fd;
+        }
+
+        size_t clen = (size_t)(slash - rel);
+        if (clen == 0 || clen > NAME_MAX || (clen == 2 && rel[0] == '.' && rel[1] == '.') ||
+            (clen == 1 && rel[0] == '.')) {
+            close(dirfd);
+            return -1;
+        }
+        memcpy(comp_buf, rel, clen);
+        comp_buf[clen] = '\0';
+
+        int next_fd = openat(dirfd, comp_buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(dirfd);
+        if (next_fd < 0)
+            return -1;
+        dirfd = next_fd;
+        rel = slash + 1;
+    }
+
+    close(dirfd);
+    return -1;
+}
+
+static FILE *open_confined_auth_file(lsi_session_t *session, const char *path, const char *label,
+                                     struct stat *out_st)
+{
+    if (!path || !path[0] || path[0] != '/' || path_has_dotdot_component(path))
         return NULL;
 
     int dr_len = 0;
@@ -480,25 +728,28 @@ static FILE *open_confined_htpasswd(lsi_session_t *session, const char *path, st
     if (!sc)
         return NULL;
 
-    if (!realpath(path, sc->real_auth) || !realpath(doc_root, sc->real_root)) {
+    int root_count = collect_allowed_auth_roots(session, doc_root, sc);
+    if (root_count <= 0 || !realpath(path, sc->real_auth)) {
         free(sc);
         return NULL;
     }
 
-    size_t rr_len = strlen(sc->real_root);
-    while (rr_len > 1 && sc->real_root[rr_len - 1] == '/')
-        sc->real_root[--rr_len] = '\0';
-    if (strncmp(sc->real_auth, sc->real_root, rr_len) != 0 ||
-        (sc->real_auth[rr_len] != '\0' && sc->real_auth[rr_len] != '/')) {
+    const char *matched_root = NULL;
+    size_t matched_len = 0;
+    for (int i = 0; i < root_count; i++) {
+        size_t rlen = strlen(sc->allowed_roots[i]);
+        if (is_strict_path_under(sc->real_auth, sc->allowed_roots[i], rlen)) {
+            matched_root = sc->allowed_roots[i];
+            matched_len = rlen;
+            break;
+        }
+    }
+    if (!matched_root) {
         free(sc);
         return NULL;
     }
 
-    /* O_NONBLOCK avoids hanging the single-threaded worker if real_auth is a
-     * FIFO/device (including a post-realpath swap); cleared after S_ISREG.
-     * Note: does not protect against hung NFS/FUSE mounts or all parent-dir
-     * TOCTOU (engine-level openat2/restrained handles the latter). */
-    int fd = open(sc->real_auth, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    int fd = open_under_confined_root(matched_root, matched_len, sc->real_auth, sc->comp);
     if (fd < 0) {
         free(sc);
         return NULL;
@@ -518,11 +769,8 @@ static FILE *open_confined_htpasswd(lsi_session_t *session, const char *path, st
         return NULL;
     }
 
-    /* TOCTOU defence: O_NOFOLLOW only guards the final component. An attacker
-     * who controls the docroot could swap an *intermediate* directory for a
-     * symlink between realpath() and open(), making the opened file escape the
-     * docroot. Re-resolve the path actually opened (via /proc/self/fd) and
-     * re-confirm it is still beneath the document root. */
+    /* Defense-in-depth TOCTOU check: confirm the opened fd path via /proc/self/fd
+     * still lies beneath matched_root at a strict '/' boundary. */
     {
         char fdlink[64];
         snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", fd);
@@ -533,12 +781,10 @@ static FILE *open_confined_htpasswd(lsi_session_t *session, const char *path, st
             return NULL;
         }
         sc->opened[rl] = '\0';
-        if (strncmp(sc->opened, sc->real_root, rr_len) != 0 ||
-            (sc->opened[rr_len] != '\0' && sc->opened[rr_len] != '/')) {
+        if (!is_strict_path_under(sc->opened, matched_root, matched_len)) {
             lsi_log(session, LSI_LOG_ERROR,
-                    "[htaccess] AuthUserFile resolved outside document root "
-                    "after open ('%s') — rejected",
-                    sc->opened);
+                    "[htaccess] %s resolved outside confined root after open ('%s') — rejected",
+                    label ? label : "AuthFile", sc->opened);
             close(fd);
             free(sc);
             return NULL;
@@ -547,9 +793,9 @@ static FILE *open_confined_htpasswd(lsi_session_t *session, const char *path, st
 
     if (st.st_mode & 0004)
         lsi_log(session, LSI_LOG_WARN,
-                "[htaccess] AuthUserFile '%s' is world-readable (mode %o), "
+                "[htaccess] %s '%s' is world-readable (mode %o), "
                 "consider restricting permissions",
-                sc->real_auth, (unsigned)(st.st_mode & 0777));
+                label ? label : "AuthFile", sc->real_auth, (unsigned)(st.st_mode & 0777));
 
     free(sc);
     FILE *fp = fdopen(fd, "r");
@@ -560,6 +806,256 @@ static FILE *open_confined_htpasswd(lsi_session_t *session, const char *path, st
     if (out_st)
         *out_st = st;
     return fp;
+}
+
+/* ------------------------------------------------------------------ */
+/*  AuthGroupFile parser & 32-slot per-worker cache                    */
+/* ------------------------------------------------------------------ */
+
+#define AUTH_GROUP_CACHE_SLOTS 32
+#define AUTH_GROUP_MAX_FILE_SIZE (256 * 1024)
+
+typedef struct {
+    dev_t dev;
+    ino_t ino;
+    time_t mtime_sec;
+    long mtime_nsec;
+    time_t ctime_sec;
+    long ctime_nsec;
+    off_t size;
+    uint64_t last_used;
+    char *data; /* Normalized logical lines (continuations folded), NUL-terminated */
+    uint8_t valid;
+} auth_group_cache_entry_t;
+
+static struct {
+    pid_t pid;
+    uint64_t seq;
+    auth_group_cache_entry_t slots[AUTH_GROUP_CACHE_SLOTS];
+} g_group_cache;
+
+void auth_group_cache_clear(void)
+{
+    for (int i = 0; i < AUTH_GROUP_CACHE_SLOTS; i++) {
+        free(g_group_cache.slots[i].data);
+        memset(&g_group_cache.slots[i], 0, sizeof(g_group_cache.slots[i]));
+    }
+    g_group_cache.pid = 0;
+    g_group_cache.seq = 0;
+}
+
+static void auth_group_cache_ensure_pid(void)
+{
+    pid_t pid = getpid();
+    if (g_group_cache.pid == pid)
+        return;
+    auth_group_cache_clear();
+    g_group_cache.pid = pid;
+}
+
+static const char *auth_group_cache_lookup(const struct stat *st)
+{
+    auth_group_cache_ensure_pid();
+    for (int i = 0; i < AUTH_GROUP_CACHE_SLOTS; i++) {
+        auth_group_cache_entry_t *e = &g_group_cache.slots[i];
+        if (!e->valid)
+            continue;
+        if (e->dev == st->st_dev && e->ino == st->st_ino && e->size == st->st_size &&
+            e->mtime_sec == st->st_mtim.tv_sec && e->mtime_nsec == st->st_mtim.tv_nsec &&
+            e->ctime_sec == st->st_ctim.tv_sec && e->ctime_nsec == st->st_ctim.tv_nsec) {
+            e->last_used = ++g_group_cache.seq;
+            return e->data;
+        }
+    }
+    return NULL;
+}
+
+static void auth_group_cache_insert(const struct stat *st, char *owned_data)
+{
+    auth_group_cache_ensure_pid();
+    int victim = -1;
+    uint64_t oldest_seq = UINT64_MAX;
+    for (int i = 0; i < AUTH_GROUP_CACHE_SLOTS; i++) {
+        auth_group_cache_entry_t *e = &g_group_cache.slots[i];
+        if (!e->valid) {
+            victim = i;
+            break;
+        }
+        if (e->last_used < oldest_seq) {
+            oldest_seq = e->last_used;
+            victim = i;
+        }
+    }
+    if (victim < 0) {
+        free(owned_data);
+        return;
+    }
+    auth_group_cache_entry_t *slot = &g_group_cache.slots[victim];
+    free(slot->data);
+    slot->dev = st->st_dev;
+    slot->ino = st->st_ino;
+    slot->mtime_sec = st->st_mtim.tv_sec;
+    slot->mtime_nsec = st->st_mtim.tv_nsec;
+    slot->ctime_sec = st->st_ctim.tv_sec;
+    slot->ctime_nsec = st->st_ctim.tv_nsec;
+    slot->size = st->st_size;
+    slot->last_used = ++g_group_cache.seq;
+    slot->data = owned_data;
+    slot->valid = 1;
+}
+
+/**
+ * Fold Apache backslash line continuations ('\' followed by '\n' or '\r\n')
+ * in-place into spaces and normalize '\r' to '\n' or space.
+ */
+static void normalize_group_file_buf(char *buf, size_t len)
+{
+    size_t r = 0, w = 0;
+    while (r < len) {
+        if (buf[r] == '\\' && r + 1 < len) {
+            if (buf[r + 1] == '\n') {
+                buf[w++] = ' ';
+                r += 2;
+                continue;
+            }
+            if (buf[r + 1] == '\r' && r + 2 < len && buf[r + 2] == '\n') {
+                buf[w++] = ' ';
+                r += 3;
+                continue;
+            }
+        }
+        if (buf[r] == '\r') {
+            r++;
+            continue;
+        }
+        buf[w++] = buf[r++];
+    }
+    buf[w] = '\0';
+}
+
+static int token_matches_slice(const char *slice, size_t slice_len, const char *list)
+{
+    if (!slice || slice_len == 0 || !list)
+        return 0;
+    const char *p = list;
+    while (*p) {
+        while (*p == ' ' || *p == '\t')
+            p++;
+        const char *start = p;
+        while (*p && *p != ' ' && *p != '\t')
+            p++;
+        size_t tlen = (size_t)(p - start);
+        if (tlen == slice_len && memcmp(start, slice, slice_len) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int scan_group_data_for_user(const char *data, const char *user, const char *group_list)
+{
+    if (!data || !user || !user[0] || !group_list || !group_list[0])
+        return 0;
+
+    size_t ulen = strlen(user);
+    const char *p = data;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        const char *line_end = eol ? eol : (p + strlen(p));
+
+        /* Trim leading whitespace */
+        const char *s = p;
+        while (s < line_end && (*s == ' ' || *s == '\t'))
+            s++;
+
+        if (s < line_end && *s != '#') {
+            const char *colon = (const char *)memchr(s, ':', (size_t)(line_end - s));
+            if (colon && colon > s) {
+                const char *g_end = colon;
+                while (g_end > s && (g_end[-1] == ' ' || g_end[-1] == '\t'))
+                    g_end--;
+                size_t glen = (size_t)(g_end - s);
+                if (glen > 0 && token_matches_slice(s, glen, group_list)) {
+                    /* Scan whitespace-separated member usernames after ':' */
+                    const char *m = colon + 1;
+                    while (m < line_end) {
+                        while (m < line_end && (*m == ' ' || *m == '\t'))
+                            m++;
+                        const char *m_start = m;
+                        while (m < line_end && *m != ' ' && *m != '\t')
+                            m++;
+                        size_t mlen = (size_t)(m - m_start);
+                        if (mlen == ulen && memcmp(m_start, user, ulen) == 0)
+                            return 1;
+                    }
+                }
+            }
+        }
+
+        if (!eol)
+            break;
+        p = eol + 1;
+    }
+    return 0;
+}
+
+auth_group_result_t auth_user_in_groups(lsi_session_t *session, const auth_cfg_t *cfg,
+                                        const char *user, const char *group_list)
+{
+    if (!session || !cfg || !user || !user[0] || !group_list || !group_list[0])
+        return AUTH_GROUP_DENIED;
+
+    if (!cfg->auth_group_file || !cfg->auth_group_file[0]) {
+        lsi_log(session, LSI_LOG_ERROR, "[htaccess] AuthGroupFile not specified for Require group");
+        return AUTH_GROUP_CONFIG_ERR;
+    }
+
+    struct stat st;
+    memset(&st, 0, sizeof(st));
+    FILE *fp = open_confined_auth_file(session, cfg->auth_group_file, "AuthGroupFile", &st);
+    if (!fp) {
+        lsi_log(session, LSI_LOG_ERROR, "[htaccess] AuthGroupFile rejected or unreadable: %s",
+                cfg->auth_group_file);
+        return AUTH_GROUP_CONFIG_ERR;
+    }
+
+    if (st.st_size < 0 || st.st_size > AUTH_GROUP_MAX_FILE_SIZE) {
+        lsi_log(session, LSI_LOG_ERROR,
+                "[htaccess] AuthGroupFile '%s' exceeds size cap (%d bytes) — rejected",
+                cfg->auth_group_file, AUTH_GROUP_MAX_FILE_SIZE);
+        fclose(fp);
+        return AUTH_GROUP_CONFIG_ERR;
+    }
+
+    const char *cached = auth_group_cache_lookup(&st);
+    if (cached) {
+        fclose(fp);
+        return scan_group_data_for_user(cached, user, group_list) ? AUTH_GROUP_MATCH
+                                                                  : AUTH_GROUP_DENIED;
+    }
+
+    size_t fsize = (size_t)st.st_size;
+    char *buf = (char *)malloc(fsize + 1);
+    if (!buf) {
+        fclose(fp);
+        return AUTH_GROUP_CONFIG_ERR;
+    }
+    size_t nread = fsize > 0 ? fread(buf, 1, fsize, fp) : 0;
+    int read_err = ferror(fp);
+    int extra = fgetc(fp);
+    fclose(fp);
+
+    if (read_err || nread != fsize || extra != EOF || memchr(buf, '\0', nread) != NULL) {
+        lsi_log(session, LSI_LOG_ERROR, "[htaccess] AuthGroupFile '%s' unreadable or corrupt",
+                cfg->auth_group_file);
+        free(buf);
+        return AUTH_GROUP_CONFIG_ERR;
+    }
+    buf[nread] = '\0';
+    normalize_group_file_buf(buf, nread);
+
+    int matched = scan_group_data_for_user(buf, user, group_list);
+    auth_group_cache_insert(&st, buf); /* cache takes ownership of buf */
+    return matched ? AUTH_GROUP_MATCH : AUTH_GROUP_DENIED;
 }
 
 /**
@@ -613,6 +1109,7 @@ void auth_collect_config(const htaccess_directive_t *directives, const auth_cfg_
         out->auth_type = NULL;
         out->auth_name = NULL;
         out->auth_user_file = NULL;
+        out->auth_group_file = NULL;
     }
     for (const htaccess_directive_t *dir = directives; dir; dir = dir->next) {
         switch (dir->type) {
@@ -624,6 +1121,9 @@ void auth_collect_config(const htaccess_directive_t *directives, const auth_cfg_
             break;
         case DIR_AUTH_USER_FILE:
             out->auth_user_file = dir->value;
+            break;
+        case DIR_AUTH_GROUP_FILE:
+            out->auth_group_file = dir->value;
             break;
         default:
             break;
@@ -747,7 +1247,7 @@ auth_status_t auth_verify_credentials(lsi_session_t *session, const auth_cfg_t *
 
     struct stat st;
     memset(&st, 0, sizeof(st));
-    FILE *fp = open_confined_htpasswd(session, cfg->auth_user_file, &st);
+    FILE *fp = open_confined_auth_file(session, cfg->auth_user_file, "AuthUserFile", &st);
     if (!fp) {
         lsi_log(session, LSI_LOG_ERROR, "[htaccess] AuthUserFile rejected or unreadable: %s",
                 cfg->auth_user_file);
@@ -811,18 +1311,21 @@ int exec_auth_basic(lsi_session_t *session, const htaccess_directive_t *directiv
             require_any_valid_user = 1;
             break;
         case DIR_REQUIRE_USER:
+        case DIR_REQUIRE_GROUP:
             require_valid_user = 1;
             break;
         case DIR_REQUIRE_ANY_OPEN:
         case DIR_REQUIRE_ALL_OPEN: {
             const htaccess_directive_t *child;
             for (child = dir->data.require_container.children; child; child = child->next) {
-                if (child->type == DIR_REQUIRE_VALID_USER || child->type == DIR_REQUIRE_USER)
+                if (child->type == DIR_REQUIRE_VALID_USER || child->type == DIR_REQUIRE_USER ||
+                    child->type == DIR_REQUIRE_GROUP)
                     require_valid_user = 1;
                 if ((child->type == DIR_REQUIRE_ANY_OPEN || child->type == DIR_REQUIRE_ALL_OPEN)) {
                     const htaccess_directive_t *gc;
                     for (gc = child->data.require_container.children; gc; gc = gc->next) {
-                        if (gc->type == DIR_REQUIRE_VALID_USER || gc->type == DIR_REQUIRE_USER)
+                        if (gc->type == DIR_REQUIRE_VALID_USER || gc->type == DIR_REQUIRE_USER ||
+                            gc->type == DIR_REQUIRE_GROUP)
                             require_valid_user = 1;
                     }
                 }
@@ -856,9 +1359,15 @@ int exec_auth_basic(lsi_session_t *session, const htaccess_directive_t *directiv
         return LSI_ERROR;
     }
 
-    if (!user_satisfies_require(user, directives, require_any_valid_user)) {
+    int group_config_err = 0;
+    if (!user_satisfies_require(session, &cfg, user, directives, require_any_valid_user,
+                                &group_config_err)) {
+        if (group_config_err) {
+            lsi_session_set_status(session, 500);
+            return LSI_ERROR;
+        }
         lsi_log(session, LSI_LOG_DEBUG,
-                "[htaccess] user '%s' authenticated but not in Require user list", user);
+                "[htaccess] user '%s' authenticated but not in Require user/group list", user);
         lsi_session_set_status(session, 403);
         return LSI_ERROR;
     }

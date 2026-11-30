@@ -17,6 +17,9 @@ description: 访问控制指令参考
 | `Require ip` | `Require ip ip\|cidr [...]` | 允许来自指定 IP 或 CIDR 范围的访问 |
 | `Require not ip` | `Require not ip ip\|cidr [...]` | 拒绝来自指定 IP 或 CIDR 范围的访问 |
 | `Require env` | `Require env VAR` | 当指定的环境变量被设置时允许访问 |
+| `Require expr` | `Require expr <ap_expr>` | 当 Apache 2.4 `ap_expr` 表达式为真时允许访问（v2.10.0+） |
+| `Require not expr` | `Require not expr <ap_expr>` | 在 `<RequireAll>` 内否定匹配 `ap_expr` 条件（v2.10.0+） |
+| `<RequireNone>` | `<RequireNone> ... </RequireNone>` | 否定容器：无子规则命中时为中性，任一子规则命中时拒绝访问（v2.10.0+） |
 
 ## 示例
 

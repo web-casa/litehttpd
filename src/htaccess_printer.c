@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 /* ------------------------------------------------------------------ */
 /*  Dynamic string buffer                                              */
@@ -254,30 +255,36 @@ static int print_directive(strbuf_t *sb, const htaccess_directive_t *d)
 
     /* --- Redirect directives --- */
     case DIR_REDIRECT:
-        if (strbuf_append(sb, "Redirect") != 0)
-            return -1;
-        if (d->data.redirect.status_code != 302) {
-            const char *kw = NULL;
-            switch (d->data.redirect.status_code) {
-            case 301:
-                kw = "permanent";
-                break;
-            case 303:
-                kw = "seeother";
-                break;
-            case 410:
-                kw = "gone";
-                break;
-            }
-            if (kw) {
-                if (strbuf_append(sb, " ") != 0)
-                    return -1;
-                if (strbuf_append(sb, kw) != 0)
-                    return -1;
-            } else {
-                snprintf(tmp, sizeof(tmp), " %d", d->data.redirect.status_code);
-                if (strbuf_append(sb, tmp) != 0)
-                    return -1;
+        if (d->directive_name && (strcasecmp(d->directive_name, "RedirectPermanent") == 0 ||
+                                  strcasecmp(d->directive_name, "RedirectTemp") == 0)) {
+            if (strbuf_append(sb, d->directive_name) != 0)
+                return -1;
+        } else {
+            if (strbuf_append(sb, "Redirect") != 0)
+                return -1;
+            if (d->data.redirect.status_code != 302) {
+                const char *kw = NULL;
+                switch (d->data.redirect.status_code) {
+                case 301:
+                    kw = "permanent";
+                    break;
+                case 303:
+                    kw = "seeother";
+                    break;
+                case 410:
+                    kw = "gone";
+                    break;
+                }
+                if (kw) {
+                    if (strbuf_append(sb, " ") != 0)
+                        return -1;
+                    if (strbuf_append(sb, kw) != 0)
+                        return -1;
+                } else {
+                    snprintf(tmp, sizeof(tmp), " %d", d->data.redirect.status_code);
+                    if (strbuf_append(sb, tmp) != 0)
+                        return -1;
+                }
             }
         }
         if (strbuf_append(sb, " ") != 0)
@@ -636,9 +643,33 @@ static int print_directive(strbuf_t *sb, const htaccess_directive_t *d)
         break;
 
     case DIR_REQUIRE_GROUP:
-        /* d->value holds the full unsupported requirement text (e.g.
-         * "group admins" or "ldap-group ...") captured verbatim by the
-         * parser, so emit it after a bare "Require " to round-trip cleanly. */
+        if (strbuf_append(sb, "Require group ") != 0)
+            return -1;
+        if (d->value) {
+            if (strbuf_append(sb, d->value) != 0)
+                return -1;
+        }
+        break;
+
+    case DIR_REQUIRE_EXPR:
+        if (strbuf_append(sb, d->data.require_expr.negated ? "Require not expr "
+                                                           : "Require expr ") != 0)
+            return -1;
+        if (d->value) {
+            if (strbuf_append(sb, d->value) != 0)
+                return -1;
+        } else if (d->data.require_expr.condition) {
+            char *expr_str = expr_to_string((const expr_node_t *)d->data.require_expr.condition);
+            if (expr_str) {
+                int rc = strbuf_append(sb, expr_str);
+                free(expr_str);
+                if (rc != 0)
+                    return -1;
+            }
+        }
+        break;
+
+    case DIR_REQUIRE_INVALID:
         if (strbuf_append(sb, "Require ") != 0)
             return -1;
         if (d->value) {
@@ -686,6 +717,15 @@ static int print_directive(strbuf_t *sb, const htaccess_directive_t *d)
         }
         break;
 
+    case DIR_AUTH_GROUP_FILE:
+        if (strbuf_append(sb, "AuthGroupFile ") != 0)
+            return -1;
+        if (d->value) {
+            if (strbuf_append(sb, d->value) != 0)
+                return -1;
+        }
+        break;
+
     case DIR_REQUIRE_ANY_OPEN:
         if (strbuf_append(sb, "<RequireAny>\n") != 0)
             return -1;
@@ -711,6 +751,20 @@ static int print_directive(strbuf_t *sb, const htaccess_directive_t *d)
                 return -1;
         }
         if (strbuf_append(sb, "</RequireAll>") != 0)
+            return -1;
+        break;
+
+    case DIR_REQUIRE_NONE_OPEN:
+        if (strbuf_append(sb, "<RequireNone>\n") != 0)
+            return -1;
+        for (const htaccess_directive_t *child = d->data.require_container.children; child;
+             child = child->next) {
+            if (print_directive(sb, child) != 0)
+                return -1;
+            if (strbuf_append(sb, "\n") != 0)
+                return -1;
+        }
+        if (strbuf_append(sb, "</RequireNone>") != 0)
             return -1;
         break;
 

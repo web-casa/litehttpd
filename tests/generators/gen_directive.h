@@ -18,6 +18,7 @@
 
 extern "C" {
 #include "htaccess_directive.h"
+#include "htaccess_expr.h"
 }
 
 #include "gen_header.h"
@@ -162,15 +163,21 @@ inline rc::Gen<directive_type_t> directiveTypeV8b()
                             DIR_ALTCHA_INVISIBLE, DIR_ALTCHA_IF);
 }
 
+inline rc::Gen<directive_type_t> directiveTypeV9()
+{
+    return rc::gen::element(DIR_REQUIRE_EXPR, DIR_REQUIRE_NONE_OPEN, DIR_AUTH_GROUP_FILE,
+                            DIR_REQUIRE_INVALID);
+}
+
 /**
- * Generate any of the 116 directive types.
+ * Generate any of the 120 directive types.
  */
 inline rc::Gen<directive_type_t> anyDirectiveType()
 {
     return rc::gen::oneOf(directiveType(), directiveTypeExtra(), directiveTypeV2a(),
                           directiveTypeV2b(), directiveTypeV3(), directiveTypeV4(),
                           directiveTypeV5(), directiveTypeV6(), directiveTypeV7(),
-                          directiveTypeV8a(), directiveTypeV8b());
+                          directiveTypeV8a(), directiveTypeV8b(), directiveTypeV9());
 }
 
 /**
@@ -528,11 +535,46 @@ inline rc::Gen<htaccess_directive_t *> directiveOfType(directive_type_t type)
                             });
 
     case DIR_REQUIRE_GROUP:
-        return rc::gen::map(rc::gen::element(std::string("group admins"),
-                                             std::string("group editors"),
-                                             std::string("ldap-group cn=ops,dc=example,dc=com")),
+        return rc::gen::map(rc::gen::element(std::string("admins"), std::string("editors"),
+                                             std::string("admins editors")),
                             [](const std::string &v) {
                                 auto *d = allocDir(DIR_REQUIRE_GROUP);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
+
+    case DIR_REQUIRE_EXPR:
+        return rc::gen::map(
+            rc::gen::pair(rc::gen::element(std::string("%{REQUEST_METHOD} == 'GET'"),
+                                           std::string("%{HTTP_HOST} == 'example.com'")),
+                          rc::gen::arbitrary<bool>()),
+            [](const std::pair<std::string, bool> &p) {
+                auto *d = allocDir(DIR_REQUIRE_EXPR);
+                d->value = strdup(p.first.c_str());
+                d->data.require_expr.condition = expr_parse(p.first.c_str());
+                d->data.require_expr.negated = p.second ? 1 : 0;
+                return d;
+            });
+
+    case DIR_REQUIRE_NONE_OPEN:
+        return rc::gen::just([]() {
+            auto *d = allocDir(DIR_REQUIRE_NONE_OPEN);
+            d->data.require_container.children = nullptr;
+            return d;
+        }());
+
+    case DIR_AUTH_GROUP_FILE:
+        return rc::gen::map(simpleValue(), [](const std::string &v) {
+            auto *d = allocDir(DIR_AUTH_GROUP_FILE);
+            d->value = strdup(("/etc/htgroups/" + v).c_str());
+            return d;
+        });
+
+    case DIR_REQUIRE_INVALID:
+        return rc::gen::map(rc::gen::element(std::string("ldap-group cn=ops,dc=example,dc=com"),
+                                             std::string("host example.org")),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_REQUIRE_INVALID);
                                 d->value = strdup(v.c_str());
                                 return d;
                             });
@@ -841,13 +883,12 @@ inline rc::Gen<htaccess_directive_t *> directiveOfType(directive_type_t type)
             });
 
     case DIR_BOT_CHALLENGE_MODE:
-        return rc::gen::map(
-            rc::gen::element(std::string("always"), std::string("on-demand")),
-            [](const std::string &v) {
-                auto *d = allocDir(DIR_BOT_CHALLENGE_MODE);
-                d->value = strdup(v.c_str());
-                return d;
-            });
+        return rc::gen::map(rc::gen::element(std::string("always"), std::string("on-demand")),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_BOT_CHALLENGE_MODE);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
 
     case DIR_BOT_CHALLENGE_CONN_LIMIT:
         return rc::gen::map(rc::gen::element(std::string("0"), std::string("200")),
@@ -965,14 +1006,13 @@ inline rc::Gen<htaccess_directive_t *> directiveOfType(directive_type_t type)
                             });
 
     case DIR_ALTCHA_IF:
-        return rc::gen::map(
-            rc::gen::element(std::string("%{REQUEST_METHOD} == 'POST'"),
-                             std::string("%{REQUEST_URI} =~ m#^/api/#")),
-            [](const std::string &v) {
-                auto *d = allocDir(DIR_ALTCHA_IF);
-                d->value = strdup(v.c_str());
-                return d;
-            });
+        return rc::gen::map(rc::gen::element(std::string("%{REQUEST_METHOD} == 'POST'"),
+                                             std::string("%{REQUEST_URI} =~ m#^/api/#")),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_ALTCHA_IF);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
 
     default:
         /* Fallback: generate a simple Header set directive */
@@ -994,8 +1034,9 @@ inline rc::Gen<htaccess_directive_t *> simpleDirective()
     return rc::gen::mapcat(anyDirectiveType(), [](directive_type_t type) {
         /* Skip container types to avoid recursion in simple contexts */
         if (type == DIR_FILES_MATCH || type == DIR_IFMODULE || type == DIR_FILES ||
-            type == DIR_REQUIRE_ANY_OPEN || type == DIR_REQUIRE_ALL_OPEN || type == DIR_LIMIT ||
-            type == DIR_LIMIT_EXCEPT || type == DIR_IF || type == DIR_ELSEIF || type == DIR_ELSE)
+            type == DIR_REQUIRE_ANY_OPEN || type == DIR_REQUIRE_ALL_OPEN ||
+            type == DIR_REQUIRE_NONE_OPEN || type == DIR_LIMIT || type == DIR_LIMIT_EXCEPT ||
+            type == DIR_IF || type == DIR_ELSEIF || type == DIR_ELSE)
             return directiveOfType(DIR_HEADER_SET);
         return directiveOfType(type);
     });

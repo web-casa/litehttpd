@@ -73,6 +73,8 @@ static htaccess_directive_t *copy_directive(const htaccess_directive_t *src)
         return NULL;
 
     d->type = src->type;
+    d->directive_name =
+        src->directive_name ? src->directive_name : directive_default_name(src->type);
     d->line_number = src->line_number;
     d->source_hash = src->source_hash;
     d->next = NULL;
@@ -142,12 +144,27 @@ static htaccess_directive_t *copy_directive(const htaccess_directive_t *src)
         break;
     case DIR_REQUIRE_ANY_OPEN:
     case DIR_REQUIRE_ALL_OPEN:
+    case DIR_REQUIRE_NONE_OPEN:
         d->data.require_container.children = NULL;
         if (src->data.require_container.children) {
             d->data.require_container.children =
                 copy_children(src->data.require_container.children);
             if (!d->data.require_container.children)
                 goto fail;
+        }
+        break;
+    case DIR_REQUIRE_EXPR:
+        d->data.require_expr.condition = NULL;
+        d->data.require_expr.negated = src->data.require_expr.negated;
+        if (src->data.require_expr.condition) {
+            d->data.require_expr.condition =
+                expr_clone((const expr_node_t *)src->data.require_expr.condition);
+            if (!d->data.require_expr.condition) {
+                /* Fail closed on OOM rather than silently dropping a Require rule */
+                d->type = DIR_REQUIRE_INVALID;
+                d->directive_name = directive_default_name(DIR_REQUIRE_INVALID);
+                d->data.require_expr.negated = 0;
+            }
         }
         break;
     case DIR_LIMIT:
@@ -330,10 +347,15 @@ static int directives_match_for_override(const htaccess_directive_t *a,
     case DIR_HEADER_APPEND:
     case DIR_HEADER_MERGE:
     case DIR_HEADER_ADD:
+    case DIR_HEADER_ALWAYS_SET:
+    case DIR_HEADER_ALWAYS_UNSET:
+    case DIR_HEADER_ALWAYS_APPEND:
+    case DIR_HEADER_ALWAYS_MERGE:
+    case DIR_HEADER_ALWAYS_ADD:
     case DIR_REQUEST_HEADER_SET:
     case DIR_REQUEST_HEADER_UNSET:
         if (a->name && b->name)
-            return strcmp(a->name, b->name) == 0;
+            return strcasecmp(a->name, b->name) == 0;
         return 0;
 
     /* PHP directives: match by ini setting name */
@@ -417,13 +439,17 @@ static int directives_match_for_override(const htaccess_directive_t *a,
                    strcmp(a->data.envif.pattern, b->data.envif.pattern) == 0;
         return 0;
 
-    /* RewriteEngine / RewriteBase: singleton (child overrides parent) */
+    /* RewriteEngine / RewriteBase / Auth singletons (child overrides parent) */
     case DIR_REWRITE_ENGINE:
     case DIR_REWRITE_BASE:
     case DIR_ADD_DEFAULT_CHARSET:
     case DIR_DEFAULT_TYPE:
     case DIR_SATISFY:
     case DIR_FALLBACK_RESOURCE:
+    case DIR_AUTH_TYPE:
+    case DIR_AUTH_NAME:
+    case DIR_AUTH_USER_FILE:
+    case DIR_AUTH_GROUP_FILE:
         return 1;
 
     /* RewriteRule / RewriteCond: accumulate (never override) */
@@ -436,6 +462,31 @@ static int directives_match_for_override(const htaccess_directive_t *a,
     }
 }
 
+static void trace_record_event(htaccess_walk_trace_t *trace, int is_blocked, const char *file,
+                               int line_number, const htaccess_directive_t *d, const char *reason)
+{
+    if (!trace)
+        return;
+    htaccess_trace_event_t *slot = NULL;
+    if (is_blocked) {
+        if (trace->blocked_count >= HTACCESS_TRACE_MAX_EVENTS)
+            return;
+        slot = &trace->blocked[trace->blocked_count++];
+    } else {
+        if (trace->shadowed_count >= HTACCESS_TRACE_MAX_EVENTS)
+            return;
+        slot = &trace->shadowed[trace->shadowed_count++];
+    }
+    memset(slot, 0, sizeof(*slot));
+    snprintf(slot->file, sizeof(slot->file), "%s", file ? file : "");
+    slot->line_number = line_number;
+    const char *dname = (d && d->directive_name)
+                            ? d->directive_name
+                            : (d ? directive_default_name(d->type) : "Unknown");
+    snprintf(slot->directive, sizeof(slot->directive), "%s", dname);
+    snprintf(slot->reason, sizeof(slot->reason), "%s", reason ? reason : "");
+}
+
 static int is_require_directive_type(directive_type_t t)
 {
     switch (t) {
@@ -445,10 +496,13 @@ static int is_require_directive_type(directive_type_t t)
     case DIR_REQUIRE_NOT_IP:
     case DIR_REQUIRE_ANY_OPEN:
     case DIR_REQUIRE_ALL_OPEN:
+    case DIR_REQUIRE_NONE_OPEN:
     case DIR_REQUIRE_ENV:
     case DIR_REQUIRE_VALID_USER:
     case DIR_REQUIRE_USER:
     case DIR_REQUIRE_GROUP:
+    case DIR_REQUIRE_EXPR:
+    case DIR_REQUIRE_INVALID:
         return 1;
     default:
         return 0;
@@ -461,7 +515,9 @@ static int is_legacy_acl_directive_type(directive_type_t t)
 }
 
 static htaccess_directive_t *strip_directive_pred(htaccess_directive_t *head,
-                                                  int (*pred)(directive_type_t))
+                                                  int (*pred)(directive_type_t),
+                                                  htaccess_walk_trace_t *trace,
+                                                  const char *child_file, const char *reason)
 {
     htaccess_directive_t *out = NULL;
     htaccess_directive_t *tail = NULL;
@@ -470,6 +526,7 @@ static htaccess_directive_t *strip_directive_pred(htaccess_directive_t *head,
         htaccess_directive_t *next = cur->next;
         cur->next = NULL;
         if (pred(cur->type)) {
+            trace_record_event(trace, 0, child_file, cur->line_number, cur, reason);
             htaccess_directives_free(cur);
         } else {
             if (!out)
@@ -495,7 +552,8 @@ static htaccess_directive_t *strip_directive_pred(htaccess_directive_t *head,
 /*     Order/Allow/Deny directives are replaced by the child's set.    */
 /* ------------------------------------------------------------------ */
 static htaccess_directive_t *merge_directives(htaccess_directive_t *parent,
-                                              const htaccess_directive_t *child)
+                                              const htaccess_directive_t *child,
+                                              htaccess_walk_trace_t *trace, const char *child_file)
 {
     if (!child)
         return parent;
@@ -511,9 +569,11 @@ static htaccess_directive_t *merge_directives(htaccess_directive_t *parent,
             child_has_legacy_acl = 1;
     }
     if (child_has_require)
-        parent = strip_directive_pred(parent, is_require_directive_type);
+        parent = strip_directive_pred(parent, is_require_directive_type, trace, child_file,
+                                      "replaced by child Require directive");
     if (child_has_legacy_acl)
-        parent = strip_directive_pred(parent, is_legacy_acl_directive_type);
+        parent = strip_directive_pred(parent, is_legacy_acl_directive_type, trace, child_file,
+                                      "replaced by child Order/Allow/Deny directive");
     if (!parent)
         return copy_directive_list(child);
 
@@ -532,6 +592,8 @@ static htaccess_directive_t *merge_directives(htaccess_directive_t *parent,
                 htaccess_directive_t *replacement = copy_directive(c);
                 if (!replacement)
                     break;
+                trace_record_event(trace, 0, child_file, p->line_number, p,
+                                   "overridden by child .htaccess");
                 replacement->next = p->next;
                 if (prev)
                     prev->next = replacement;
@@ -640,6 +702,7 @@ static void htaccess_stamp_source_hash(htaccess_directive_t *head, uint64_t src_
             break;
         case DIR_REQUIRE_ANY_OPEN:
         case DIR_REQUIRE_ALL_OPEN:
+        case DIR_REQUIRE_NONE_OPEN:
             htaccess_stamp_source_hash(d->data.require_container.children, src_hash);
             break;
         case DIR_LIMIT:
@@ -820,23 +883,138 @@ static htaccess_directive_t *read_and_cache(const char *htaccess_path, int *owne
 }
 
 /* ------------------------------------------------------------------ */
-/* Internal: filter directives by AllowOverride bitmask                */
+/* Internal: AllowOverrideList parsing & AllowOverride union filter    */
 /* ------------------------------------------------------------------ */
 
-/**
- * Filter a directive list by AllowOverride bitmask.
- * Removes directives whose category is not permitted.
- * Recursively filters container children.
- * Returns the filtered list (may be NULL if all removed).
- * Frees removed nodes.
- */
-static htaccess_directive_t *filter_by_allow_override(htaccess_directive_t *head,
-                                                      int allow_override, const char *path)
+#define ALLOW_OVERRIDE_LIST_MAX_TOKENS 64
+#define ALLOW_OVERRIDE_LIST_MAX_TOKEN_LEN 64
+#define ALLOW_OVERRIDE_LIST_MAX_RAW_LEN 2048
+
+typedef enum {
+    AOL_STATUS_NONE = 0,
+    AOL_STATUS_ACTIVE = 1,
+    AOL_STATUS_INVALID = -1,
+} aol_status_t;
+
+typedef struct {
+    char raw[ALLOW_OVERRIDE_LIST_MAX_RAW_LEN];
+    const char *tokens[ALLOW_OVERRIDE_LIST_MAX_TOKENS];
+    int count;
+} allow_override_list_t;
+
+static int aol_token_valid(const char *tok)
 {
-    if (allow_override == ALLOW_OVERRIDE_NONE) {
+    if (!tok || !tok[0])
+        return 0;
+    size_t len = strlen(tok);
+    if (len > ALLOW_OVERRIDE_LIST_MAX_TOKEN_LEN)
+        return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)tok[i];
+        if (!(isalnum(c) || c == '_' || c == '-' || c == '<' || c == '>'))
+            return 0;
+    }
+    return 1;
+}
+
+static int aol_names_equal(const char *a, const char *b)
+{
+    if (!a || !b)
+        return 0;
+    if (*a == '<')
+        a++;
+    if (*b == '<')
+        b++;
+    size_t la = strlen(a);
+    size_t lb = strlen(b);
+    if (la > 0 && a[la - 1] == '>')
+        la--;
+    if (lb > 0 && b[lb - 1] == '>')
+        lb--;
+    return la > 0 && la == lb && strncasecmp(a, b, la) == 0;
+}
+
+static aol_status_t parse_allow_override_list_env(const char *val, int val_len,
+                                                  allow_override_list_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!val || val_len <= 0)
+        return AOL_STATUS_NONE;
+    if ((size_t)val_len >= sizeof(out->raw))
+        return AOL_STATUS_INVALID;
+
+    memcpy(out->raw, val, (size_t)val_len);
+    out->raw[val_len] = '\0';
+
+    char *p = out->raw;
+    while (*p && isspace((unsigned char)*p))
+        p++;
+    if (!*p)
+        return AOL_STATUS_NONE;
+
+    int saw_none = 0;
+    char *saveptr = NULL;
+    for (char *tok = strtok_r(p, " \t,", &saveptr); tok; tok = strtok_r(NULL, " \t,", &saveptr)) {
+        if (strcasecmp(tok, "None") == 0) {
+            saw_none = 1;
+            continue;
+        }
+        if (saw_none)
+            return AOL_STATUS_INVALID; /* Mixing None with directives -> fail closed */
+        if (!aol_token_valid(tok))
+            return AOL_STATUS_INVALID;
+        if (out->count >= ALLOW_OVERRIDE_LIST_MAX_TOKENS)
+            return AOL_STATUS_INVALID;
+        out->tokens[out->count++] = tok;
+    }
+
+    if (saw_none)
+        return (out->count == 0) ? AOL_STATUS_NONE : AOL_STATUS_INVALID;
+    return (out->count > 0) ? AOL_STATUS_ACTIVE : AOL_STATUS_NONE;
+}
+
+static int aol_contains_directive(const allow_override_list_t *aol, const htaccess_directive_t *d)
+{
+    if (!aol || aol->count <= 0 || !d)
+        return 0;
+    const char *dname = d->directive_name ? d->directive_name : directive_default_name(d->type);
+    if (!dname || !dname[0])
+        return 0;
+    for (int i = 0; i < aol->count; i++) {
+        if (aol_names_equal(aol->tokens[i], dname))
+            return 1;
+    }
+    return 0;
+}
+
+/**
+ * Filter a directive list by the Apache 2.4 union of AllowOverride bitmask
+ * and optional AllowOverrideList directive names.
+ *
+ * Anti-fail-open invariants:
+ *   - If any child of <RequireAll> or <RequireNone> is blocked, replace the
+ *     container with DIR_REQUIRE_ALL_DENIED (never silently weaken AND/NONE).
+ *   - If all children of a non-empty <RequireAny> are blocked, replace the
+ *     container with DIR_REQUIRE_ALL_DENIED (never drop access control).
+ *   - If any RewriteCond of a RewriteRule is blocked, block the RewriteRule
+ *     itself so a conditional rule cannot turn unconditional.
+ */
+static htaccess_directive_t *
+filter_by_allow_override_ex(htaccess_directive_t *head, int allow_override,
+                            const allow_override_list_t *aol, const char *path,
+                            htaccess_walk_trace_t *trace, int *blocked_any_out)
+{
+    int aol_active = (aol && aol->count > 0);
+    if (allow_override == ALLOW_OVERRIDE_NONE && !aol_active) {
+        for (const htaccess_directive_t *d = head; d; d = d->next) {
+            trace_record_event(trace, 1, path, d->line_number, d, "blocked by AllowOverride None");
+            if (blocked_any_out)
+                *blocked_any_out = 1;
+        }
         htaccess_directives_free(head);
         return NULL;
     }
+
     htaccess_directive_t *result = NULL;
     htaccess_directive_t *tail = NULL;
     htaccess_directive_t *cur = head;
@@ -845,21 +1023,27 @@ static htaccess_directive_t *filter_by_allow_override(htaccess_directive_t *head
         htaccess_directive_t *next = cur->next;
         cur->next = NULL;
 
-        /* Special handling for DIR_OPTIONS: split Indexes flag vs other Options
-         * so AllowOverride Indexes permits Options -Indexes while blocking
-         * Options +ExecCGI, and AllowOverride Options permits non-Indexes. */
+        /* Special handling for DIR_OPTIONS: AllowOverrideList Options permits
+         * all Options flags; otherwise split Indexes vs Options bitmasks. */
         if (cur->type == DIR_OPTIONS) {
-            if (!(allow_override & ALLOW_OVERRIDE_INDEXES))
-                cur->data.options.indexes = 0;
-            if (!(allow_override & ALLOW_OVERRIDE_OPTIONS)) {
-                cur->data.options.follow_symlinks = 0;
-                cur->data.options.multiviews = 0;
-                cur->data.options.exec_cgi = 0;
+            int aol_ok = aol_contains_directive(aol, cur);
+            if (!aol_ok) {
+                if (!(allow_override & ALLOW_OVERRIDE_INDEXES))
+                    cur->data.options.indexes = 0;
+                if (!(allow_override & ALLOW_OVERRIDE_OPTIONS)) {
+                    cur->data.options.follow_symlinks = 0;
+                    cur->data.options.multiviews = 0;
+                    cur->data.options.exec_cgi = 0;
+                }
             }
             if (cur->data.options.indexes == 0 && cur->data.options.follow_symlinks == 0 &&
                 cur->data.options.multiviews == 0 && cur->data.options.exec_cgi == 0) {
                 lsi_log(NULL, LSI_LOG_WARN, "[htaccess] %s:%d: Options blocked by AllowOverride",
                         path ? path : "<unknown>", cur->line_number);
+                trace_record_event(trace, 1, path, cur->line_number, cur,
+                                   "Options blocked by AllowOverride");
+                if (blocked_any_out)
+                    *blocked_any_out = 1;
                 htaccess_directives_free(cur);
                 goto next_directive;
             }
@@ -872,63 +1056,125 @@ static htaccess_directive_t *filter_by_allow_override(htaccess_directive_t *head
         }
 
         int cat = directive_category(cur->type);
-        if (cat != ALLOW_OVERRIDE_ALL && (allow_override & cat) != cat) {
-            /* Directive not permitted — log and free */
-            lsi_log(NULL, LSI_LOG_WARN, "[htaccess] %s:%d: directive blocked by AllowOverride",
-                    path ? path : "<unknown>", cur->line_number);
-            htaccess_directives_free(cur);
-        } else {
-            /* Recursively filter container children */
-            switch (cur->type) {
-            case DIR_FILES_MATCH:
-                cur->data.files_match.children =
-                    filter_by_allow_override(cur->data.files_match.children, allow_override, path);
-                break;
-            case DIR_FILES:
-                cur->data.files.children =
-                    filter_by_allow_override(cur->data.files.children, allow_override, path);
-                break;
-            case DIR_IFMODULE:
-                cur->data.ifmodule.children =
-                    filter_by_allow_override(cur->data.ifmodule.children, allow_override, path);
-                break;
-            case DIR_REQUIRE_ANY_OPEN:
-            case DIR_REQUIRE_ALL_OPEN:
-                cur->data.require_container.children = filter_by_allow_override(
-                    cur->data.require_container.children, allow_override, path);
-                /* Remove empty containers to prevent spurious deny */
-                if (!cur->data.require_container.children) {
-                    htaccess_directives_free(cur);
-                    goto next_directive;
-                }
-                break;
-            case DIR_LIMIT:
-            case DIR_LIMIT_EXCEPT:
-                cur->data.limit.children =
-                    filter_by_allow_override(cur->data.limit.children, allow_override, path);
-                break;
-            case DIR_REWRITE_RULE:
-                /* Conditions are owned by the rule, filter them too */
-                cur->data.rewrite_rule.conditions = filter_by_allow_override(
-                    cur->data.rewrite_rule.conditions, allow_override, path);
-                break;
-            case DIR_IF:
-            case DIR_ELSEIF:
-            case DIR_ELSE:
-                cur->data.if_block.children =
-                    filter_by_allow_override(cur->data.if_block.children, allow_override, path);
-                break;
-            default:
-                break;
-            }
+        int allowed_by_mask = (cat == ALLOW_OVERRIDE_ALL) || ((allow_override & cat) == cat);
+        int allowed_by_list = aol_contains_directive(aol, cur);
 
-            /* Append to result */
-            if (!result)
-                result = cur;
-            else
-                tail->next = cur;
-            tail = cur;
+        if (!allowed_by_mask && !allowed_by_list) {
+            lsi_log(NULL, LSI_LOG_WARN,
+                    "[htaccess] %s:%d: directive '%s' blocked by AllowOverride/AllowOverrideList",
+                    path ? path : "<unknown>", cur->line_number,
+                    cur->directive_name ? cur->directive_name : directive_default_name(cur->type));
+            trace_record_event(trace, 1, path, cur->line_number, cur,
+                               "blocked by AllowOverride/AllowOverrideList");
+            if (blocked_any_out)
+                *blocked_any_out = 1;
+            htaccess_directives_free(cur);
+            goto next_directive;
         }
+
+        /* Recursively filter container children */
+        switch (cur->type) {
+        case DIR_FILES_MATCH:
+            cur->data.files_match.children = filter_by_allow_override_ex(
+                cur->data.files_match.children, allow_override, aol, path, trace, NULL);
+            break;
+        case DIR_FILES:
+            cur->data.files.children = filter_by_allow_override_ex(
+                cur->data.files.children, allow_override, aol, path, trace, NULL);
+            break;
+        case DIR_IFMODULE:
+            cur->data.ifmodule.children = filter_by_allow_override_ex(
+                cur->data.ifmodule.children, allow_override, aol, path, trace, NULL);
+            break;
+        case DIR_REQUIRE_ALL_OPEN:
+        case DIR_REQUIRE_NONE_OPEN: {
+            int child_blocked = 0;
+            cur->data.require_container.children =
+                filter_by_allow_override_ex(cur->data.require_container.children, allow_override,
+                                            aol, path, trace, &child_blocked);
+            if (child_blocked) {
+                /* Anti-fail-open: blocking any child of <RequireAll> or
+                 * <RequireNone> would weaken an AND/NONE constraint -> convert
+                 * entire container into DIR_REQUIRE_ALL_DENIED. */
+                lsi_log(NULL, LSI_LOG_WARN,
+                        "[htaccess] %s:%d: %s child blocked by AllowOverride/AllowOverrideList "
+                        "— failing closed (Require all denied)",
+                        path ? path : "<unknown>", cur->line_number,
+                        cur->type == DIR_REQUIRE_NONE_OPEN ? "<RequireNone>" : "<RequireAll>");
+                trace_record_event(
+                    trace, 1, path, cur->line_number, cur,
+                    "child blocked -> converted to Require all denied (fail-closed)");
+                htaccess_directives_free(cur->data.require_container.children);
+                cur->data.require_container.children = NULL;
+                cur->type = DIR_REQUIRE_ALL_DENIED;
+                cur->directive_name = directive_default_name(DIR_REQUIRE_ALL_DENIED);
+                if (blocked_any_out)
+                    *blocked_any_out = 1;
+            }
+            break;
+        }
+        case DIR_REQUIRE_ANY_OPEN: {
+            int had_children = (cur->data.require_container.children != NULL);
+            int child_blocked = 0;
+            cur->data.require_container.children =
+                filter_by_allow_override_ex(cur->data.require_container.children, allow_override,
+                                            aol, path, trace, &child_blocked);
+            if (had_children && !cur->data.require_container.children) {
+                /* Anti-fail-open: all children of <RequireAny> were blocked ->
+                 * fail closed instead of dropping the access control block. */
+                lsi_log(NULL, LSI_LOG_WARN,
+                        "[htaccess] %s:%d: all <RequireAny> children blocked by "
+                        "AllowOverride/AllowOverrideList — failing closed (Require all denied)",
+                        path ? path : "<unknown>", cur->line_number);
+                trace_record_event(
+                    trace, 1, path, cur->line_number, cur,
+                    "all <RequireAny> children blocked -> Require all denied (fail-closed)");
+                cur->type = DIR_REQUIRE_ALL_DENIED;
+                cur->directive_name = directive_default_name(DIR_REQUIRE_ALL_DENIED);
+                if (blocked_any_out)
+                    *blocked_any_out = 1;
+            }
+            break;
+        }
+        case DIR_LIMIT:
+        case DIR_LIMIT_EXCEPT:
+            cur->data.limit.children = filter_by_allow_override_ex(
+                cur->data.limit.children, allow_override, aol, path, trace, NULL);
+            break;
+        case DIR_REWRITE_RULE: {
+            int cond_blocked = 0;
+            cur->data.rewrite_rule.conditions = filter_by_allow_override_ex(
+                cur->data.rewrite_rule.conditions, allow_override, aol, path, trace, &cond_blocked);
+            if (cond_blocked) {
+                lsi_log(NULL, LSI_LOG_WARN,
+                        "[htaccess] %s:%d: RewriteRule blocked because attached RewriteCond was "
+                        "blocked by AllowOverride/AllowOverrideList",
+                        path ? path : "<unknown>", cur->line_number);
+                trace_record_event(trace, 1, path, cur->line_number, cur,
+                                   "RewriteRule blocked because RewriteCond was blocked");
+                if (blocked_any_out)
+                    *blocked_any_out = 1;
+                htaccess_directives_free(cur);
+                goto next_directive;
+            }
+            break;
+        }
+        case DIR_IF:
+        case DIR_ELSEIF:
+        case DIR_ELSE:
+            cur->data.if_block.children = filter_by_allow_override_ex(
+                cur->data.if_block.children, allow_override, aol, path, trace, NULL);
+            break;
+        default:
+            break;
+        }
+
+        /* Append to result */
+        if (!result)
+            result = cur;
+        else
+            tail->next = cur;
+        tail = cur;
 
     next_directive:
         cur = next;
@@ -982,6 +1228,10 @@ static int ifmodule_is_supported(const char *raw_name)
                                             "authz_core_module",
                                             "mod_authz_host.c",
                                             "authz_host_module",
+                                            "mod_authz_user.c",
+                                            "authz_user_module",
+                                            "mod_authz_groupfile.c",
+                                            "authz_groupfile_module",
                                             "mod_authn_core.c",
                                             "authn_core_module",
                                             "mod_authn_file.c",
@@ -1070,6 +1320,7 @@ static htaccess_directive_t *flatten_ifmodule(htaccess_directive_t *head)
                 break;
             case DIR_REQUIRE_ANY_OPEN:
             case DIR_REQUIRE_ALL_OPEN:
+            case DIR_REQUIRE_NONE_OPEN:
                 cp = &cur->data.require_container.children;
                 break;
             default:
@@ -1144,23 +1395,66 @@ static int parse_allow_override_env(const char *ao_val, int val_len)
     return recognized ? mask : ALLOW_OVERRIDE_NONE;
 }
 
-htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *doc_root,
-                                          const char *target_dir, int *err_out)
+htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char *doc_root,
+                                              const char *target_dir, int *err_out,
+                                              htaccess_walk_trace_t *trace)
 {
     if (err_out)
         *err_out = 0;
+    if (trace)
+        memset(trace, 0, sizeof(*trace));
 
-    /* Read AllowOverride FIRST: AllowOverride None (0) disables .htaccess
-     * completely — do not even stat/open/parse any .htaccess file. */
+    /* Read AllowOverride and AllowOverrideList FIRST (Apache 2.4 union semantics):
+     *   - AllowOverride None + AllowOverrideList unset/None -> skip .htaccess completely.
+     *   - AllowOverride None + AllowOverrideList <names> -> read & permit ONLY <names>.
+     *   - Invalid/overflow AllowOverrideList -> fail closed (*err_out = 1 -> HTTP 500). */
     int allow_override = ALLOW_OVERRIDE_ALL;
+    allow_override_list_t *aol = NULL;
+    int aol_active = 0;
     if (session) {
         int val_len = 0;
         const char *ao_val = lsi_session_get_env(session, "HTACCESS_ALLOW_OVERRIDE", 23, &val_len);
         if (ao_val && val_len > 0)
             allow_override = parse_allow_override_env(ao_val, val_len);
+
+        int aol_len = 0;
+        const char *aol_val =
+            lsi_session_get_env(session, "HTACCESS_ALLOW_OVERRIDE_LIST", 28, &aol_len);
+        if (aol_val && aol_len > 0) {
+            aol = (allow_override_list_t *)malloc(sizeof(*aol));
+            if (!aol) {
+                if (err_out)
+                    *err_out = 1;
+                return NULL;
+            }
+            aol_status_t st = parse_allow_override_list_env(aol_val, aol_len, aol);
+            if (st == AOL_STATUS_INVALID) {
+                lsi_log(session, LSI_LOG_ERROR,
+                        "[htaccess] Invalid or oversized HTACCESS_ALLOW_OVERRIDE_LIST — "
+                        "failing closed");
+                free(aol);
+                if (err_out)
+                    *err_out = 1;
+                return NULL;
+            }
+            if (st == AOL_STATUS_ACTIVE) {
+                aol_active = 1;
+            } else {
+                free(aol);
+                aol = NULL;
+            }
+        }
     }
-    if (allow_override == ALLOW_OVERRIDE_NONE)
+
+    if (trace) {
+        trace->effective_allow_override = allow_override;
+        trace->allow_override_list_active = aol_active;
+    }
+
+    if (allow_override == ALLOW_OVERRIDE_NONE && !aol_active) {
+        free(aol);
         return NULL;
+    }
 
     /* Configurable AccessFileName via env var (default: .htaccess).
      * OLS stores this per-vhost; we use an env var for simplicity.
@@ -1185,8 +1479,10 @@ htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *do
         }
     }
 
-    if (!doc_root || !target_dir)
+    if (!doc_root || !target_dir) {
+        free(aol);
         return NULL;
+    }
 
     /* Determine walk_root: use vhroot if valid and is a prefix of doc_root */
     const char *walk_root = doc_root;
@@ -1212,13 +1508,11 @@ htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *do
 
     /* target_dir must start with walk_root at a path segment boundary.
      * Prevent /var/www2 matching /var/www prefix. */
-    if (target_len < root_len)
+    if (target_len < root_len || strncmp(walk_root, target_dir, root_len) != 0 ||
+        (target_len > root_len && target_dir[root_len] != '/')) {
+        free(aol);
         return NULL;
-    if (strncmp(walk_root, target_dir, root_len) != 0)
-        return NULL;
-    /* After the prefix, next char must be / or \0 */
-    if (target_len > root_len && target_dir[root_len] != '/')
-        return NULL;
+    }
 
     /* Heap scratch obeys AGENTS.md §4.3 (<=8 KB stack frames in OLS workers). */
 #define INITIAL_DIR_DEPTH 8
@@ -1227,12 +1521,15 @@ htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *do
         char htaccess_path[MAX_PATH_LEN];
     };
     struct dirwalk_scratch *sc = (struct dirwalk_scratch *)malloc(sizeof(*sc));
-    if (!sc)
+    if (!sc) {
+        free(aol);
         return NULL;
+    }
 
     char(*paths)[MAX_PATH_LEN] = malloc((size_t)INITIAL_DIR_DEPTH * MAX_PATH_LEN);
     if (!paths) {
         free(sc);
+        free(aol);
         return NULL;
     }
     int paths_cap = INITIAL_DIR_DEPTH;
@@ -1242,6 +1539,7 @@ htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *do
     if (root_len >= MAX_PATH_LEN) {
         free(paths);
         free(sc);
+        free(aol);
         return NULL;
     }
 
@@ -1266,6 +1564,7 @@ htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *do
         if (comp_len == 2 && rest[0] == '.' && rest[1] == '.') {
             free(paths);
             free(sc);
+            free(aol);
             return NULL;
         }
 
@@ -1283,6 +1582,7 @@ htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *do
             if (!grown) {
                 free(paths);
                 free(sc);
+                free(aol);
                 return NULL;
             }
             memcpy(grown, paths, (size_t)num_paths * MAX_PATH_LEN);
@@ -1321,6 +1621,7 @@ htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *do
                 htaccess_directives_free(merged);
                 free(paths);
                 free(sc);
+                free(aol);
                 return NULL;
             }
             have_stat = 1;
@@ -1334,6 +1635,7 @@ htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *do
                 htaccess_directives_free(merged);
                 free(paths);
                 free(sc);
+                free(aol);
                 return NULL;
             }
             have_stat = 0;
@@ -1362,10 +1664,12 @@ htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *do
                 htaccess_directives_free(merged);
                 free(paths);
                 free(sc);
+                free(aol);
                 return NULL;
             }
         }
 
+        int level_count = 0;
         if (level_dirs) {
             /* Flatten <IfModule> BEFORE merging this level into `merged` so
              * child directives inside <IfModule> properly override parent
@@ -1374,9 +1678,19 @@ htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *do
                 level_owned ? flatten_ifmodule(level_dirs)
                             : flatten_ifmodule(copy_directive_list(level_dirs));
             if (level_flat) {
-                merged = merge_directives(merged, level_flat);
+                for (const htaccess_directive_t *cnt = level_flat; cnt; cnt = cnt->next)
+                    level_count++;
+                merged = merge_directives(merged, level_flat, trace, sc->htaccess_path);
                 htaccess_directives_free(level_flat);
             }
+        }
+
+        if (trace && trace->walked_count < HTACCESS_TRACE_MAX_WALKED) {
+            htaccess_trace_walked_t *w = &trace->walked[trace->walked_count++];
+            snprintf(w->path, sizeof(w->path), "%.*s", (int)(sizeof(w->path) - 1),
+                     sc->htaccess_path);
+            w->exists = have_stat;
+            w->directive_count = level_count;
         }
         /* If no directives at this level, skip (doesn't affect inheritance) */
     }
@@ -1384,12 +1698,20 @@ htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *do
     free(paths);
     free(sc);
 
-    /* Apply AllowOverride filter to the merged result.
+    /* Apply AllowOverride ∪ AllowOverrideList filter to the merged result.
      * merged is a freshly allocated deep copy — safe to modify in place. */
     if (merged && allow_override != ALLOW_OVERRIDE_ALL)
-        merged = filter_by_allow_override(merged, allow_override, "AllowOverride");
+        merged =
+            filter_by_allow_override_ex(merged, allow_override, aol, "AllowOverride", trace, NULL);
 
+    free(aol);
     return merged;
+}
+
+htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *doc_root,
+                                          const char *target_dir, int *err_out)
+{
+    return htaccess_dirwalk_traced(session, doc_root, target_dir, err_out, NULL);
 }
 
 htaccess_directive_t *htaccess_dirwalk(lsi_session_t *session, const char *doc_root,

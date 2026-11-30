@@ -68,7 +68,7 @@ static int substitute_backrefs(const char *tmpl, const char *uri, const htre_mat
         }
     }
 
-    if (pos >= out_size)
+    if (*p != '\0' || pos >= out_size)
         return -1;
 
     out[pos] = '\0';
@@ -173,12 +173,53 @@ int exec_redirect(lsi_session_t *session, const htaccess_directive_t *dir)
             url_len = snprintf(url_buf, sizeof(url_buf), "%s", dir->value);
         }
 
-        if (url_len < 0 || url_len >= (int)sizeof(url_buf))
-            return -1;
+        if (url_len < 0 || url_len >= (int)sizeof(url_buf)) {
+            /* Matched redirect failed URL construction — fail closed (414) so
+             * an attacker cannot bypass a Redirect by sending a long tail/query. */
+            lsi_log(session, LSI_LOG_WARN,
+                    "[htaccess] Redirect target URL exceeded buffer limit — rejecting (414)");
+            lsi_session_set_status(session, 414);
+            lsi_session_end_resp(session);
+            return 1;
+        }
 
-        /* Reject URLs containing CR/LF (header injection defense) */
-        if (memchr(url_buf, '\r', (size_t)url_len) || memchr(url_buf, '\n', (size_t)url_len))
-            return -1;
+        /* Preserve incoming query string (Apache mod_alias semantics) unless
+         * the target URL already contains '?' */
+        if (!memchr(url_buf, '?', (size_t)url_len)) {
+            int qs_len = 0;
+            const char *qs = lsi_session_get_query_string(session, &qs_len);
+            if (qs && qs_len > 0) {
+                if (url_len + 1 + qs_len >= (int)sizeof(url_buf)) {
+                    lsi_log(session, LSI_LOG_WARN,
+                            "[htaccess] Redirect target + query string exceeded buffer limit — "
+                            "rejecting (414)");
+                    lsi_session_set_status(session, 414);
+                    lsi_session_end_resp(session);
+                    return 1;
+                }
+                char *hash = (char *)memchr(url_buf, '#', (size_t)url_len);
+                if (hash) {
+                    size_t frag_len = (size_t)(url_buf + url_len - hash);
+                    memmove(hash + 1 + qs_len, hash, frag_len + 1);
+                    hash[0] = '?';
+                    memcpy(hash + 1, qs, (size_t)qs_len);
+                } else {
+                    url_buf[url_len] = '?';
+                    memcpy(url_buf + url_len + 1, qs, (size_t)qs_len);
+                    url_buf[url_len + 1 + qs_len] = '\0';
+                }
+                url_len += 1 + qs_len;
+            }
+        }
+
+        /* Reject URLs containing CR/LF (header injection defense) — fail closed */
+        if (memchr(url_buf, '\r', (size_t)url_len) || memchr(url_buf, '\n', (size_t)url_len)) {
+            lsi_log(session, LSI_LOG_WARN,
+                    "[htaccess] Redirect target contained CR/LF — rejecting (400)");
+            lsi_session_set_status(session, 400);
+            lsi_session_end_resp(session);
+            return 1;
+        }
 
         /* Collapse protocol-relative "//evil.com" on relative redirects */
         normalize_relative_redirect(url_buf, &url_len);
@@ -221,10 +262,19 @@ int exec_redirect_match(lsi_session_t *session, const htaccess_directive_t *dir)
     if (strlen(pattern) > MAX_REGEX_LEN)
         return -1;
 
-    /* Get request URI and copy to NUL-terminated buffer (heap scratch <=8KB stack rule) */
+    /* Get request URI and copy to NUL-terminated buffer (heap scratch <=8KB stack rule).
+     * Fail closed (414) if URI exceeds MAX_URL_LEN so an attacker cannot bypass
+     * a RedirectMatch rule via an oversized URI. */
     uri = lsi_session_get_uri(session, &uri_len);
-    if (!uri || uri_len <= 0 || (size_t)uri_len >= MAX_URL_LEN)
+    if (!uri || uri_len <= 0)
         return 0;
+    if ((size_t)uri_len >= MAX_URL_LEN) {
+        lsi_log(session, LSI_LOG_WARN,
+                "[htaccess] RedirectMatch request URI exceeded buffer limit — rejecting (414)");
+        lsi_session_set_status(session, 414);
+        lsi_session_end_resp(session);
+        return 1;
+    }
 
     struct {
         char uri_nul[MAX_URL_LEN];
@@ -271,15 +321,23 @@ int exec_redirect_match(lsi_session_t *session, const htaccess_directive_t *dir)
     if (substitute_backrefs(dir->value, sc->uri_nul, matches, MAX_CAPTURES, sc->url_buf,
                             sizeof(sc->url_buf)) != 0) {
         free(sc);
-        return -1; /* URL too long */
+        lsi_log(session, LSI_LOG_WARN,
+                "[htaccess] RedirectMatch target URL exceeded buffer limit — rejecting (414)");
+        lsi_session_set_status(session, 414);
+        lsi_session_end_resp(session);
+        return 1; /* Fail-closed short-circuit */
     }
 
     url_len = (int)strlen(sc->url_buf);
 
-    /* Reject URLs containing CR/LF (header injection defense) */
+    /* Reject URLs containing CR/LF (header injection defense) — fail closed */
     if (memchr(sc->url_buf, '\r', (size_t)url_len) || memchr(sc->url_buf, '\n', (size_t)url_len)) {
         free(sc);
-        return -1;
+        lsi_log(session, LSI_LOG_WARN,
+                "[htaccess] RedirectMatch target contained CR/LF — rejecting (400)");
+        lsi_session_set_status(session, 400);
+        lsi_session_end_resp(session);
+        return 1;
     }
 
     /* Collapse protocol-relative "//evil.com" on relative redirects */

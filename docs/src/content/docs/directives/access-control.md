@@ -17,6 +17,9 @@ Access control directives restrict who can access your site or specific director
 | `Require ip` | `Require ip ip\|cidr [...]` | Allow access from specified IPs or CIDR ranges |
 | `Require not ip` | `Require not ip ip\|cidr [...]` | Deny access from specified IPs or CIDR ranges |
 | `Require env` | `Require env VAR` | Allow access when the named environment variable is set |
+| `Require expr` | `Require expr <ap_expr>` | Allow access when an Apache 2.4 `ap_expr` evaluates to true (v2.10.0+) |
+| `Require not expr` | `Require not expr <ap_expr>` | Negated `ap_expr` requirement inside `<RequireAll>` (v2.10.0+) |
+| `<RequireNone>` | `<RequireNone> ... </RequireNone>` | Negation container: grants neutral when no child matches, denies if any child matches (v2.10.0+) |
 
 ## Examples
 

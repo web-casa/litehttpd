@@ -33,12 +33,13 @@ jobs:
       - name: Setup Rust toolchain (for litehttpd-core, firewalld, and litehttpd-audit)
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build module + Rust CLIs (runner-native amd64)
+      - name: Build module + Rust/C CLIs (runner-native amd64)
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq libpcre2-dev pkg-config
           cmake -B build -S . -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
-          cmake --build build -j"$(nproc)" --target litehttpd_htaccess
+          cmake --build build -j"$(nproc)" --target litehttpd_htaccess litehttpd-explain
           test -f build/litehttpd_htaccess.so
+          test -x build/litehttpd-explain
           cargo build --release --manifest-path firewalld/Cargo.toml
           test -x firewalld/target/release/litehttpd-firewalld
           cargo build --release --manifest-path rust/Cargo.toml -p litehttpd-audit
@@ -63,13 +64,15 @@ jobs:
           docker exec "$CT" apt-get update -qq
           docker exec -e DEBIAN_FRONTEND=noninteractive "$CT" apt-get install -y -qq nftables git curl
 
-      - name: Deploy module + daemon
+      - name: Deploy module + daemon + CLIs
         run: |
           docker cp build/litehttpd_htaccess.so "$CT":/usr/local/lsws/modules/litehttpd_htaccess.so
+          docker cp build/litehttpd-explain "$CT":/usr/local/bin/litehttpd-explain
           docker cp firewalld/target/release/litehttpd-firewalld "$CT":/usr/local/bin/litehttpd-firewalld
           docker cp rust/target/release/litehttpd-audit "$CT":/usr/local/bin/litehttpd-audit
           docker exec "$CT" sh -c '
             chmod 755 /usr/local/lsws/modules/litehttpd_htaccess.so \
+                      /usr/local/bin/litehttpd-explain \
                       /usr/local/bin/litehttpd-firewalld \
                       /usr/local/bin/litehttpd-audit
             # Reuse existing :443 SSL listener if shipped in the OLS image, otherwise add one
@@ -696,6 +699,92 @@ jobs:
           assert {"LHT-STRUCT-001", "LHT-CFG-001", "LHT-SEC-001"}.issubset(ids), ids
           '
           echo "E2E-12 passed: live nftables CIDR ops, RewriteRule [QSD] & audit deep checks OK"
+
+      # ── Check 13: v2.10.0 Apache 2.4 conformance + litehttpd-explain simulator ──
+      - name: E2E-13 v2.10.0 Require expr/RequireNone/AuthGroupFile/Redirect aliases & litehttpd-explain
+        run: |
+          set -e
+          docker exec "$CT" sh -eu -c '
+            D=/var/www/vhosts/localhost/html/v3
+            mkdir -p "$D/expr" "$D/none" "$D/grp" "$D/rdr" "$D/hdr"
+            echo expr-ok > "$D/expr/index.html"
+            echo none-ok > "$D/none/index.html"
+            echo grp-ok > "$D/grp/index.html"
+            echo hdr-ok > "$D/hdr/index.html"
+            printf "%s\n" \
+              "<RequireAll>" \
+              "  Require all granted" \
+              "  Require not expr %{HTTP_USER_AGENT} =~ /BadBot/i" \
+              "</RequireAll>" > "$D/expr/.htaccess"
+            printf "%s\n" \
+              "AuthType Basic" \
+              "AuthName \"V3None\"" \
+              "AuthUserFile $D/none/.htpasswd" \
+              "<RequireAll>" \
+              "  Require all granted" \
+              "  <RequireNone>" \
+              "    Require valid-user" \
+              "  </RequireNone>" \
+              "</RequireAll>" > "$D/none/.htaccess"
+            printf "alice:\$apr1\$lhtv3000\$gV0.qT2a/8zN2qG5o8Q3P.\n" > "$D/none/.htpasswd"
+            printf "alice:{SHA}5en6G6MezRroT3XKqkdPOmY/BfQ=\nbob:{SHA}5en6G6MezRroT3XKqkdPOmY/BfQ=\n" > "$D/grp/.htpasswd"
+            printf "admins: alice\nusers: bob\n" > "$D/grp/.htgroups"
+            printf "%s\n" \
+              "AuthType Basic" \
+              "AuthName \"V3Grp\"" \
+              "AuthUserFile $D/grp/.htpasswd" \
+              "AuthGroupFile $D/grp/.htgroups" \
+              "Require group admins" > "$D/grp/.htaccess"
+            printf "%s\n" \
+              "RedirectPermanent /v3/rdr/old /v3/rdr/new" \
+              "RedirectTemp /v3/rdr/tmp /v3/rdr/dst" > "$D/rdr/.htaccess"
+            printf "%s\n" \
+              "Header set X-Edit \"foo-bar-foo\"" \
+              "Header edit X-Edit \"foo\" \"baz\"" > "$D/hdr/.htaccess"
+            chown -R nobody:nogroup "$D"
+            chmod 640 "$D/none/.htpasswd" "$D/grp/.htpasswd" "$D/grp/.htgroups"
+            chmod 644 "$D/expr/.htaccess" "$D/none/.htaccess" "$D/grp/.htaccess" "$D/rdr/.htaccess" "$D/hdr/.htaccess"'
+
+          # 1. Live OLS: Require not expr
+          [ "$(curl -s -m 8 -A 'GoodUA' -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/v3/expr/index.html)" = "200" ]
+          [ "$(curl -s -m 8 -A 'BadBot/1.0' -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/v3/expr/index.html)" = "403" ]
+
+          # 2. Live OLS: <RequireNone> anonymous must pass 200 (no 401 prompt)
+          [ "$(curl -s -m 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/v3/none/index.html)" = "200" ]
+
+          # 3. Live OLS: AuthGroupFile + Require group (anon->401, alice->200, bob->403)
+          [ "$(curl -s -m 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/v3/grp/index.html)" = "401" ]
+          [ "$(curl -s -m 8 -u alice:secret -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/v3/grp/index.html)" = "200" ]
+          [ "$(curl -s -m 8 -u bob:secret -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/v3/grp/index.html)" = "403" ]
+
+          # 4. Live OLS: RedirectPermanent & RedirectTemp with suffix & query string preservation
+          R_PERM=$(curl -s -D- -o /dev/null -m 8 'http://127.0.0.1:8080/v3/rdr/old/sub?a=1&b=2' | tr -d '\r')
+          echo "$R_PERM" | head -n 1 | grep -q ' 301 '
+          echo "$R_PERM" | grep -qi '^location: .*/v3/rdr/new/sub?a=1&b=2$'
+          R_TEMP=$(curl -s -D- -o /dev/null -m 8 'http://127.0.0.1:8080/v3/rdr/tmp/x' | tr -d '\r')
+          echo "$R_TEMP" | head -n 1 | grep -q ' 302 '
+          echo "$R_TEMP" | grep -qi '^location: .*/v3/rdr/dst/x$'
+
+          # 5. Live OLS: Header edit replaces custom header without duplicating
+          X_EDIT_CNT=$(curl -s -D- -o /dev/null -m 8 http://127.0.0.1:8080/v3/hdr/index.html | tr -d '\r' | grep -ci '^x-edit:')
+          [ "$X_EDIT_CNT" -eq 1 ]
+          curl -s -D- -o /dev/null -m 8 http://127.0.0.1:8080/v3/hdr/index.html | tr -d '\r' | grep -qi '^x-edit: baz-bar-foo$'
+
+          # 6. litehttpd-explain: root refusal, non-root JSON/assertion, auth redaction & audit passthrough
+          if docker exec "$CT" /usr/local/bin/litehttpd-explain --root /var/www/vhosts/localhost/html --uri /v3/hdr/index.html >/dev/null 2>&1; then
+            echo "FAIL: litehttpd-explain ran as root without --allow-root" >&2
+            exit 1
+          fi
+          docker exec "$CT" su -s /bin/sh nobody -c \
+            '/usr/local/bin/litehttpd-explain --root /var/www/vhosts/localhost/html --uri /v3/hdr/index.html --expect-status 200 --expect-header "X-Edit: baz-bar-foo" --format json' \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["verdict"]["status"]==200 and any(h["name"]=="X-Edit" and h["value"]=="baz-bar-foo" for h in d["response_headers"])'
+          docker exec "$CT" su -s /bin/sh nobody -c \
+            'AUTH_VAL="Basic YWxpY2U6c2VjcmV0" /usr/local/bin/litehttpd-explain --root /var/www/vhosts/localhost/html --uri /v3/grp/index.html --auth-env AUTH_VAL --expect-status 200 --format json' \
+            | python3 -c 'import json,sys; s=sys.stdin.read(); assert "YWxpY2U6c2VjcmV0" not in s and "Basic <redacted>" in s'
+          docker exec "$CT" su -s /bin/sh nobody -c \
+            '/usr/local/bin/litehttpd-audit explain --root /var/www/vhosts/localhost/html --uri "/v3/rdr/old/sub?a=1" --expect-status 301 --expect-location /v3/rdr/new/sub?a=1' \
+            >/dev/null
+          echo "E2E-13 passed: live v2.10.0 conformance directives + litehttpd-explain + audit explain passthrough OK"
 
       - name: Collect evidence on failure
         if: failure()

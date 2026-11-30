@@ -1,0 +1,789 @@
+{
+  "name": "v3_conformance",
+  "description": "LiteHTTPD v2.10.0 real Apache 2.4 vs OpenLiteSpeed + litehttpd_htaccess.so differential conformance suite (L1/L2/L3)",
+  "cases": [
+    {
+      "id": "HDR-01",
+      "suite": "shared",
+      "family": "headers",
+      "level": "L1",
+      "title": "Header set / always set / append / merge / unset",
+      "dir": "hdr01",
+      "files": { "index.html": "hdr01-ok\n" },
+      "htaccess": "Header set X-Custom-Set \"alpha\"\nHeader always set X-Always \"yes\"\nHeader set X-Append \"one\"\nHeader append X-Append \"two\"\nHeader set X-Merge \"a\"\nHeader merge X-Merge \"a\"\nHeader merge X-Merge \"b\"\nHeader set X-Drop \"gone\"\nHeader unset X-Drop\n",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 200,
+        "headers": ["X-Custom-Set", "X-Always", "X-Append", "X-Merge"],
+        "absent_headers": ["X-Drop"]
+      }
+    },
+    {
+      "id": "HDR-02",
+      "suite": "shared",
+      "family": "headers",
+      "level": "L2",
+      "title": "Header edit and Header edit* regex rewriting",
+      "dir": "hdr02",
+      "files": { "index.html": "hdr02-ok\n" },
+      "htaccess": "Header set X-Edit \"foo-bar-foo\"\nHeader edit X-Edit \"foo\" \"baz\"\nHeader set X-EditAll \"aa-bb-aa\"\nHeader edit* X-EditAll \"aa\" \"cc\"\n",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 200,
+        "headers": ["X-Edit", "X-EditAll"]
+      }
+    },
+    {
+      "id": "HDR-03",
+      "suite": "shared",
+      "family": "headers",
+      "level": "L2",
+      "title": "Conditional Header set ... env=VAR with SetEnvIf",
+      "dir": "hdr03",
+      "files": { "index.html": "hdr03-ok\n" },
+      "htaccess": "SetEnvIf X-Trigger ^go$ TRIGGERED=1\nHeader set X-Cond-Hit \"fired\" env=TRIGGERED\nHeader set X-Cond-Miss \"nope\" env=UNSET_VAR\n",
+      "request": { "method": "GET", "path": "/index.html", "headers": { "X-Trigger": "go" } },
+      "compare": {
+        "expected_status": 200,
+        "headers": ["X-Cond-Hit"],
+        "absent_headers": ["X-Cond-Miss"]
+      }
+    },
+    {
+      "id": "HDR-04",
+      "suite": "shared",
+      "family": "headers",
+      "level": "L2",
+      "title": "RequestHeader set injects HTTP_* header visible to PHP backend",
+      "dir": "hdr04",
+      "files": { "__PROBE_PHP__": "" },
+      "htaccess": "RequestHeader set X-Injected \"from-htaccess\"\n",
+      "request": { "method": "GET", "path": "/probe.php" },
+      "compare": {
+        "expected_status": 200,
+        "php_probe": ["req_headers.x-injected"]
+      }
+    },
+    {
+      "id": "HDR-05",
+      "suite": "shared",
+      "family": "headers",
+      "level": "L2",
+      "title": "RequestHeader unset strips incoming value (Apache deletes key vs stock OLS clears to empty string)",
+      "dir": "hdr05",
+      "files": { "__PROBE_PHP__": "" },
+      "htaccess": "RequestHeader unset X-Secret-Drop\n",
+      "request": { "method": "GET", "path": "/probe.php", "headers": { "X-Secret-Drop": "leak" } },
+      "intentional_divergence": {
+        "apache_status": 200,
+        "litehttpd_status": 200,
+        "probe_key": "req_headers.x-secret-drop",
+        "apache_probe": null,
+        "litehttpd_probe": "",
+        "apache_summary": "HTTP `200` (header key omitted)",
+        "litehttpd_summary": "HTTP `200` (header value cleared to `\"\"`)",
+        "reason": "Stock OpenLiteSpeed lsi_api_t exposes set_req_env() without a remove_req_header() API; LiteHTTPD overwrites HTTP_* with empty string to ensure the client-supplied value is never leaked to backends."
+      }
+    },
+    {
+      "id": "RDR-01",
+      "suite": "shared",
+      "family": "redirects",
+      "level": "L1",
+      "title": "Redirect 301 explicit permanent redirect",
+      "dir": "rdr01",
+      "files": { "index.html": "ok\n" },
+      "htaccess": "Redirect 301 /_conformance/rdr01/old /_conformance/rdr01/new\n",
+      "request": { "method": "GET", "path": "/old" },
+      "compare": {
+        "expected_status": 301,
+        "location": true,
+        "expected_location": "/_conformance/rdr01/new"
+      }
+    },
+    {
+      "id": "RDR-02",
+      "suite": "shared",
+      "family": "redirects",
+      "level": "L1",
+      "title": "RedirectPermanent with path suffix and query string preservation",
+      "dir": "rdr02",
+      "files": { "index.html": "ok\n" },
+      "htaccess": "RedirectPermanent /_conformance/rdr02/legacy /_conformance/rdr02/modern\n",
+      "request": { "method": "GET", "path": "/legacy/sub/page?k=1&v=2" },
+      "compare": {
+        "expected_status": 301,
+        "location": true,
+        "expected_location": "/_conformance/rdr02/modern/sub/page?k=1&v=2"
+      }
+    },
+    {
+      "id": "RDR-03",
+      "suite": "shared",
+      "family": "redirects",
+      "level": "L1",
+      "title": "RedirectTemp (302) with suffix preservation",
+      "dir": "rdr03",
+      "files": { "index.html": "ok\n" },
+      "htaccess": "RedirectTemp /_conformance/rdr03/tmp /_conformance/rdr03/dst\n",
+      "request": { "method": "GET", "path": "/tmp/item" },
+      "compare": {
+        "expected_status": 302,
+        "location": true,
+        "expected_location": "/_conformance/rdr03/dst/item"
+      }
+    },
+    {
+      "id": "RDR-04",
+      "suite": "shared",
+      "family": "redirects",
+      "level": "L1",
+      "title": "Redirect 410 (gone) non-3xx status without Location",
+      "dir": "rdr04",
+      "files": { "index.html": "ok\n" },
+      "htaccess": "Redirect 410 /_conformance/rdr04/deleted\n",
+      "request": { "method": "GET", "path": "/deleted" },
+      "compare": {
+        "expected_status": 410,
+        "absent_headers": ["Location"]
+      }
+    },
+    {
+      "id": "RDR-05",
+      "suite": "shared",
+      "family": "redirects",
+      "level": "L2",
+      "title": "RedirectMatch 301 with regex backreference $1",
+      "dir": "rdr05",
+      "files": { "index.html": "ok\n" },
+      "htaccess": "RedirectMatch 301 ^/_conformance/rdr05/post/([0-9]+)$ /_conformance/rdr05/article/$1\n",
+      "request": { "method": "GET", "path": "/post/42" },
+      "compare": {
+        "expected_status": 301,
+        "location": true,
+        "expected_location": "/_conformance/rdr05/article/42"
+      }
+    },
+    {
+      "id": "RW-01",
+      "suite": "shared",
+      "family": "rewrites",
+      "level": "L1",
+      "title": "RewriteRule front-controller with RewriteCond !-f !-d and [QSA,L]",
+      "dir": "rw01",
+      "files": { "__PROBE_PHP__": "", "static.txt": "static-ok\n" },
+      "htaccess": "RewriteEngine On\nRewriteCond %{REQUEST_FILENAME} !-f\nRewriteCond %{REQUEST_FILENAME} !-d\nRewriteRule virtual/([a-z]+)$ /_conformance/rw01/probe.php?slug=$1 [QSA,L]\n",
+      "request": { "method": "GET", "path": "/virtual/hello?page=3" },
+      "compare": {
+        "expected_status": 200,
+        "php_probe": ["script", "query_string"]
+      }
+    },
+    {
+      "id": "RW-02",
+      "suite": "shared",
+      "family": "rewrites",
+      "level": "L1",
+      "title": "RewriteCond !-f serves existing static file directly",
+      "dir": "rw02",
+      "files": { "__PROBE_PHP__": "", "real.txt": "real-file-body\n" },
+      "htaccess": "RewriteEngine On\nRewriteCond %{REQUEST_FILENAME} !-f\nRewriteRule .* /_conformance/rw02/probe.php [L]\n",
+      "request": { "method": "GET", "path": "/real.txt" },
+      "compare": {
+        "expected_status": 200,
+        "body_contains": ["real-file-body"]
+      }
+    },
+    {
+      "id": "RW-03",
+      "suite": "shared",
+      "family": "rewrites",
+      "level": "L1",
+      "title": "RewriteRule [R=301,NC,L] case-insensitive external redirect",
+      "dir": "rw03",
+      "files": { "index.html": "ok\n" },
+      "htaccess": "RewriteEngine On\nRewriteRule oldpath$ /_conformance/rw03/newpath [R=301,NC,L]\n",
+      "request": { "method": "GET", "path": "/OlDpAtH" },
+      "compare": {
+        "expected_status": 301,
+        "location": true,
+        "expected_location": "/_conformance/rw03/newpath"
+      }
+    },
+    {
+      "id": "RW-04",
+      "suite": "shared",
+      "family": "rewrites",
+      "level": "L1",
+      "title": "RewriteRule [F,L] returns 403 Forbidden",
+      "dir": "rw04",
+      "files": { "secret.txt": "nope\n" },
+      "htaccess": "RewriteEngine On\nRewriteRule secret\\.txt$ - [F,L]\n",
+      "request": { "method": "GET", "path": "/secret.txt" },
+      "compare": {
+        "expected_status": 403
+      }
+    },
+    {
+      "id": "RW-05",
+      "suite": "shared",
+      "family": "rewrites",
+      "level": "L1",
+      "title": "RewriteRule [G,L] returns 410 Gone",
+      "dir": "rw05",
+      "files": { "old.txt": "gone\n" },
+      "htaccess": "RewriteEngine On\nRewriteRule old\\.txt$ - [G,L]\n",
+      "request": { "method": "GET", "path": "/old.txt" },
+      "compare": {
+        "expected_status": 410
+      }
+    },
+    {
+      "id": "RW-06",
+      "suite": "shared",
+      "family": "rewrites",
+      "level": "L2",
+      "title": "RewriteRule [QSD,L] discards incoming query string on internal rewrite",
+      "dir": "rw06",
+      "files": { "__PROBE_PHP__": "" },
+      "htaccess": "RewriteEngine On\nRewriteRule strip$ /_conformance/rw06/probe.php [QSD,L]\n",
+      "request": { "method": "GET", "path": "/strip?token=secret&foo=bar" },
+      "compare": {
+        "expected_status": 200,
+        "php_probe": ["script", "query_string"]
+      }
+    },
+    {
+      "id": "RW-07",
+      "suite": "shared",
+      "family": "rewrites",
+      "level": "L2",
+      "title": "RewriteRule [QSD,QSA,L] discards incoming query while keeping substitution query",
+      "dir": "rw07",
+      "files": { "__PROBE_PHP__": "" },
+      "htaccess": "RewriteEngine On\nRewriteRule keep$ /_conformance/rw07/probe.php?kept=1 [QSD,QSA,L]\n",
+      "request": { "method": "GET", "path": "/keep?drop=yes" },
+      "compare": {
+        "expected_status": 200,
+        "php_probe": ["script", "query_string"]
+      }
+    },
+    {
+      "id": "RW-08",
+      "suite": "shared",
+      "family": "rewrites",
+      "level": "L2",
+      "title": "RewriteRule [R=302,QSD,L] discards incoming query string on redirect",
+      "dir": "rw08",
+      "files": { "target.html": "ok\n" },
+      "htaccess": "RewriteEngine On\nRewriteRule clean$ /_conformance/rw08/target.html [R=302,QSD,L]\n",
+      "request": { "method": "GET", "path": "/clean?secret=123" },
+      "compare": {
+        "expected_status": 302,
+        "location": true,
+        "expected_location": "/_conformance/rw08/target.html"
+      }
+    },
+    {
+      "id": "RW-09",
+      "suite": "shared",
+      "family": "rewrites",
+      "level": "L2",
+      "title": "RewriteCond [OR,NC] with RewriteRule [E=RW_FLAG:hit,L]",
+      "dir": "rw09",
+      "files": { "__PROBE_PHP__": "" },
+      "htaccess": "RewriteEngine On\nRewriteCond %{HTTP:X-Tag} ^alpha$ [OR,NC]\nRewriteCond %{HTTP:X-Tag} ^beta$ [NC]\nRewriteRule probe\\.php$ - [E=RW_FLAG:hit,L]\n",
+      "request": { "method": "GET", "path": "/probe.php", "headers": { "X-Tag": "BETA" } },
+      "compare": {
+        "expected_status": 200,
+        "php_probe": ["env.RW_FLAG"]
+      }
+    },
+    {
+      "id": "AUTH-01",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L1",
+      "title": "Require all denied returns 403",
+      "dir": "auth01",
+      "files": { "index.html": "blocked\n" },
+      "htaccess": "Require all denied\n",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 403
+      }
+    },
+    {
+      "id": "AUTH-02",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L1",
+      "title": "Legacy Order Allow,Deny + Deny from all returns 403",
+      "dir": "auth02",
+      "files": { "index.html": "blocked\n" },
+      "htaccess": "Order Allow,Deny\nDeny from all\n",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 403
+      }
+    },
+    {
+      "id": "AUTH-03",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L1",
+      "title": "AuthType Basic + Require valid-user challenges anonymous with 401",
+      "dir": "auth03",
+      "files": {
+        "index.html": "secret\n",
+        ".htpasswd": "alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\nbob:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n"
+      },
+      "htaccess": "AuthType Basic\nAuthName \"Restricted\"\nAuthUserFile {CASE_DIR}/.htpasswd\nRequire valid-user\n",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 401,
+        "headers": [{ "name": "WWW-Authenticate", "mode": "contains", "value": "Basic" }]
+      }
+    },
+    {
+      "id": "AUTH-04",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L1",
+      "title": "AuthType Basic + Require valid-user allows valid credentials (200)",
+      "dir": "auth03",
+      "request": { "method": "GET", "path": "/index.html", "basic_auth": ["alice", "password"] },
+      "compare": {
+        "expected_status": 200,
+        "body_contains": ["secret"]
+      }
+    },
+    {
+      "id": "AUTH-05",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L1",
+      "title": "AuthType Basic rejects wrong password with 401",
+      "dir": "auth03",
+      "request": { "method": "GET", "path": "/index.html", "basic_auth": ["alice", "wrong"] },
+      "compare": {
+        "expected_status": 401
+      }
+    },
+    {
+      "id": "AUTH-06",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L2",
+      "title": "AuthGroupFile + Require group challenges anonymous with 401",
+      "dir": "auth06",
+      "files": {
+        "index.html": "ops-only\n",
+        ".htpasswd": "alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\nbob:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n",
+        ".htgroups": "# Ops group with line continuation\nadmins: root \\\n  alice\nviewers: bob\n"
+      },
+      "htaccess": "AuthType Basic\nAuthName \"Ops\"\nAuthUserFile {CASE_DIR}/.htpasswd\nAuthGroupFile {CASE_DIR}/.htgroups\nRequire group admins\n",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 401
+      }
+    },
+    {
+      "id": "AUTH-07",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L2",
+      "title": "AuthGroupFile + Require group grants group member (alice -> 200)",
+      "dir": "auth06",
+      "request": { "method": "GET", "path": "/index.html", "basic_auth": ["alice", "password"] },
+      "compare": {
+        "expected_status": 200,
+        "body_contains": ["ops-only"]
+      }
+    },
+    {
+      "id": "AUTH-08",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L2",
+      "title": "AuthGroupFile + Require group denies non-member (bob): Apache 401 vs LiteHTTPD 403",
+      "dir": "auth06",
+      "request": { "method": "GET", "path": "/index.html", "basic_auth": ["bob", "password"] },
+      "intentional_divergence": {
+        "apache_status": 401,
+        "litehttpd_status": 403,
+        "reason": "Apache mod_authz_core re-prompts with 401 for authenticated non-member; LiteHTTPD returns 403 Forbidden once Basic credentials are verified (matches RFC 9110 §15.5.4 and avoids re-prompt loops)."
+      }
+    },
+    {
+      "id": "AUTH-09",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L3",
+      "title": "Require expr positive match allows GET (200)",
+      "dir": "auth09",
+      "files": { "index.html": "expr-ok\n" },
+      "htaccess": "Require expr %{REQUEST_METHOD} == 'GET'\n",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 200,
+        "body_contains": ["expr-ok"]
+      }
+    },
+    {
+      "id": "AUTH-10",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L3",
+      "title": "Require expr positive non-match denies POST (403)",
+      "dir": "auth09",
+      "request": { "method": "POST", "path": "/index.html" },
+      "compare": {
+        "expected_status": 403
+      }
+    },
+    {
+      "id": "AUTH-11",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L3",
+      "title": "<RequireAll> + Require all granted + Require not expr allows non-matching UA (200)",
+      "dir": "auth11",
+      "files": { "index.html": "ua-ok\n" },
+      "htaccess": "<RequireAll>\n  Require all granted\n  Require not expr %{HTTP_USER_AGENT} =~ /BadBot/i\n</RequireAll>\n",
+      "request": { "method": "GET", "path": "/index.html", "headers": { "User-Agent": "GoodClient/1.0" } },
+      "compare": {
+        "expected_status": 200,
+        "body_contains": ["ua-ok"]
+      }
+    },
+    {
+      "id": "AUTH-12",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L3",
+      "title": "<RequireAll> + Require all granted + Require not expr denies matching UA (403)",
+      "dir": "auth11",
+      "request": { "method": "GET", "path": "/index.html", "headers": { "User-Agent": "EvilBadBot/2.0" } },
+      "compare": {
+        "expected_status": 403
+      }
+    },
+    {
+      "id": "AUTH-13",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L3",
+      "title": "Standalone Require not expr fails closed (Apache 500 vs LiteHTTPD 403)",
+      "dir": "auth13",
+      "files": { "index.html": "never\n" },
+      "htaccess": "Require not expr %{REQUEST_METHOD} == 'POST'\n",
+      "request": { "method": "GET", "path": "/index.html" },
+      "intentional_divergence": {
+        "apache_status": 500,
+        "litehttpd_status": 403,
+        "reason": "Apache rejects negated-only Require with 500 config error; LiteHTTPD evaluates 3-state AUTHZ_NEUTRAL to 403 Forbidden fail-closed."
+      }
+    },
+    {
+      "id": "AUTH-14",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L3",
+      "title": "<RequireAll> + Require all granted + <RequireNone><Require valid-user> allows anonymous (200, no 401!)",
+      "dir": "auth14",
+      "files": {
+        "index.html": "anon-only\n",
+        ".htpasswd": "alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n"
+      },
+      "htaccess": "AuthType Basic\nAuthName \"AnonCheck\"\nAuthUserFile {CASE_DIR}/.htpasswd\n<RequireAll>\n  Require all granted\n  <RequireNone>\n    Require valid-user\n  </RequireNone>\n</RequireAll>\n",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 200,
+        "body_contains": ["anon-only"]
+      }
+    },
+    {
+      "id": "AUTH-15",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L3",
+      "title": "<RequireAll> + Require valid-user + <RequireNone><Require user bob> allows alice (200)",
+      "dir": "auth15",
+      "files": {
+        "index.html": "not-bob\n",
+        ".htpasswd": "alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\nbob:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n"
+      },
+      "htaccess": "AuthType Basic\nAuthName \"Staff\"\nAuthUserFile {CASE_DIR}/.htpasswd\n<RequireAll>\n  Require valid-user\n  <RequireNone>\n    Require user bob\n  </RequireNone>\n</RequireAll>\n",
+      "request": { "method": "GET", "path": "/index.html", "basic_auth": ["alice", "password"] },
+      "compare": {
+        "expected_status": 200,
+        "body_contains": ["not-bob"]
+      }
+    },
+    {
+      "id": "CNT-01",
+      "suite": "shared",
+      "family": "containers",
+      "level": "L1",
+      "title": "<Files> blocks secret.env while allowing public.txt",
+      "dir": "cnt01",
+      "files": { "secret.env": "KEY=1\n", "public.txt": "pub-ok\n" },
+      "htaccess": "<Files \"secret.env\">\n  Require all denied\n</Files>\n",
+      "request": { "method": "GET", "path": "/secret.env" },
+      "compare": {
+        "expected_status": 403
+      }
+    },
+    {
+      "id": "CNT-02",
+      "suite": "shared",
+      "family": "containers",
+      "level": "L1",
+      "title": "<FilesMatch> regex sets custom header on matching extensions",
+      "dir": "cnt02",
+      "files": { "app.css": "body{}\n", "readme.txt": "hi\n" },
+      "htaccess": "<FilesMatch \"\\.(css|js)$\">\n  Header set X-Asset \"matched\"\n</FilesMatch>\n",
+      "request": { "method": "GET", "path": "/app.css" },
+      "compare": {
+        "expected_status": 200,
+        "headers": ["X-Asset"]
+      }
+    },
+    {
+      "id": "CNT-03",
+      "suite": "shared",
+      "family": "containers",
+      "level": "L1",
+      "title": "<IfModule mod_headers.c> positive and <!mod_headers.c> negated",
+      "dir": "cnt03",
+      "files": { "index.html": "ok\n" },
+      "htaccess": "<IfModule mod_headers.c>\n  Header set X-Mod-Yes \"1\"\n</IfModule>\n<IfModule !mod_headers.c>\n  Header set X-Mod-No \"1\"\n</IfModule>\n",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 200,
+        "headers": ["X-Mod-Yes"],
+        "absent_headers": ["X-Mod-No"]
+      }
+    },
+    {
+      "id": "CNT-04",
+      "suite": "shared",
+      "family": "containers",
+      "level": "L2",
+      "title": "<LimitExcept GET HEAD> denies POST with 403 while permitting GET",
+      "dir": "cnt04",
+      "files": { "index.html": "ok\n" },
+      "htaccess": "<LimitExcept GET HEAD>\n  Require all denied\n</LimitExcept>\n",
+      "request": { "method": "POST", "path": "/index.html" },
+      "compare": {
+        "expected_status": 403
+      }
+    },
+    {
+      "id": "CNT-05",
+      "suite": "shared",
+      "family": "containers",
+      "level": "L2",
+      "title": "<If>/<ElseIf>/<Else> ap_expr conditional header selection",
+      "dir": "cnt05",
+      "files": { "index.html": "ok\n" },
+      "htaccess": "<If \"%{HTTP:X-Mode} == 'a'\">\n  Header set X-Branch \"A\"\n</If>\n<ElseIf \"%{HTTP:X-Mode} == 'b'\">\n  Header set X-Branch \"B\"\n</ElseIf>\n<Else>\n  Header set X-Branch \"C\"\n</Else>\n",
+      "request": { "method": "GET", "path": "/index.html", "headers": { "X-Mode": "b" } },
+      "compare": {
+        "expected_status": 200,
+        "headers": ["X-Branch"]
+      }
+    },
+    {
+      "id": "ENV-01",
+      "suite": "shared",
+      "family": "env_vars",
+      "level": "L1",
+      "title": "SetEnv, SetEnvIf, SetEnvIfNoCase, and BrowserMatch visible to PHP",
+      "dir": "env01",
+      "files": { "__PROBE_PHP__": "" },
+      "htaccess": "SetEnv APP_ENV staging\nSetEnvIf X-Key ^magic$ MATCHED=yes\nSetEnvIfNoCase X-Case ^hello$ NOCASE_HIT=1\nBrowserMatch TestAgent BROWSER_HIT=ok\n",
+      "request": {
+        "method": "GET",
+        "path": "/probe.php",
+        "headers": { "X-Key": "magic", "X-Case": "HeLLo", "User-Agent": "MyTestAgent/3.0" }
+      },
+      "compare": {
+        "expected_status": 200,
+        "php_probe": ["env.APP_ENV", "env.MATCHED", "env.NOCASE_HIT", "env.BROWSER_HIT"]
+      }
+    },
+    {
+      "id": "EXP-01",
+      "suite": "shared",
+      "family": "expires_mime",
+      "level": "L1",
+      "title": "ExpiresActive On + ExpiresByType text/css emits max-age=3600 and Expires",
+      "dir": "exp01",
+      "files": { "style.css": "body { color: #000; }\n" },
+      "htaccess": "ExpiresActive On\nExpiresByType text/css \"access plus 1 hour\"\n",
+      "request": { "method": "GET", "path": "/style.css" },
+      "compare": {
+        "expected_status": 200,
+        "expires_max_age": 3600
+      }
+    },
+    {
+      "id": "EXP-02",
+      "suite": "shared",
+      "family": "expires_mime",
+      "level": "L2",
+      "title": "ForceType text/plain overrides response Content-Type",
+      "dir": "exp02",
+      "files": { "data.bin": "hello-plain\n" },
+      "htaccess": "ForceType text/plain\n",
+      "request": { "method": "GET", "path": "/data.bin" },
+      "compare": {
+        "expected_status": 200,
+        "content_type": true
+      }
+    },
+    {
+      "id": "OPT-01",
+      "suite": "shared",
+      "family": "options_dirindex",
+      "level": "L1",
+      "title": "Options -Indexes returns 403 on directory without index file",
+      "dir": "opt01",
+      "files": { "sub/note.txt": "hi\n" },
+      "htaccess": "Options -Indexes\n",
+      "request": { "method": "GET", "path": "/sub/" },
+      "compare": {
+        "expected_status": 403
+      }
+    },
+    {
+      "id": "OPT-02",
+      "suite": "shared",
+      "family": "options_dirindex",
+      "level": "L1",
+      "title": "DirectoryIndex serves custom landing file",
+      "dir": "opt02",
+      "files": { "home.html": "custom-home-page\n" },
+      "htaccess": "DirectoryIndex home.html\n",
+      "request": { "method": "GET", "path": "/" },
+      "compare": {
+        "expected_status": 200,
+        "body_contains": ["custom-home-page"]
+      }
+    },
+    {
+      "id": "OPT-03",
+      "suite": "shared",
+      "family": "options_dirindex",
+      "level": "L2",
+      "title": "Multi-level inheritance: child overrides parent Header and replaces parent Require",
+      "dir": "opt03",
+      "files": { "child/index.html": "child-denied\n", "index.html": "parent-ok\n" },
+      "htaccess": "Header always set X-Layer parent\nRequire all granted\n",
+      "extra_htaccess": {
+        "child": "Header always set X-Layer child\nRequire all denied\n"
+      },
+      "request": { "method": "GET", "path": "/child/index.html" },
+      "compare": {
+        "expected_status": 403,
+        "headers": ["X-Layer"]
+      }
+    },
+    {
+      "id": "AOL-01",
+      "suite": "shared",
+      "family": "allow_override_list",
+      "level": "L3",
+      "title": "AllowOverride None + AllowOverrideList Header permits Header while blocking SetEnv",
+      "dir": "aol01",
+      "allow_override": "None",
+      "allow_override_list": "Header",
+      "files": { "index.html": "aol01-ok\n" },
+      "htaccess": "Header set X-AOL \"allowed\"\n",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 200,
+        "headers": ["X-AOL"]
+      }
+    },
+    {
+      "id": "AOL-02",
+      "suite": "shared",
+      "family": "allow_override_list",
+      "level": "L3",
+      "title": "AllowOverride AuthConfig + AllowOverrideList Header union permits both Require and Header",
+      "dir": "aol02",
+      "allow_override": "AuthConfig",
+      "allow_override_list": "Header",
+      "files": { "index.html": "aol02-ok\n" },
+      "htaccess": "Require all granted\nHeader set X-Union \"both\"\n",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 200,
+        "headers": ["X-Union"]
+      }
+    },
+    {
+      "id": "EXT-01",
+      "suite": "litehttpd_only",
+      "family": "litehttpd_extensions",
+      "level": "L3",
+      "title": "CacheEnable public / emits X-LiteSpeed-Cache-Control header",
+      "dir": "ext01",
+      "files": { "index.html": "cached\n" },
+      "htaccess": "CacheEnable public /\nCacheMaxExpire 120\n",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 200,
+        "headers": [{ "name": "X-LiteSpeed-Cache-Control", "value": "public" }]
+      }
+    },
+    {
+      "id": "EXT-02",
+      "suite": "litehttpd_only",
+      "family": "litehttpd_extensions",
+      "level": "L3",
+      "title": "BotChallenge On challenges non-exempt client with Math.imul PoW page",
+      "dir": "ext02",
+      "files": { "index.html": "bot-protected-secret\n" },
+      "htaccess": "BotChallenge On\nBotChallengeExempt \"(?i)GoodCrawler\"\n",
+      "request": { "method": "GET", "path": "/index.html", "headers": { "User-Agent": "curl/8.0" } },
+      "compare": {
+        "expected_status": 200,
+        "body_contains": ["Math.imul"],
+        "body_not_contains": ["bot-protected-secret"]
+      }
+    },
+    {
+      "id": "EXT-03",
+      "suite": "litehttpd_only",
+      "family": "litehttpd_extensions",
+      "level": "L3",
+      "title": "BotChallengeExempt bypasses PoW gate for matching User-Agent",
+      "dir": "ext02",
+      "request": { "method": "GET", "path": "/index.html", "headers": { "User-Agent": "GoodCrawler/1.0" } },
+      "compare": {
+        "expected_status": 200,
+        "body_contains": ["bot-protected-secret"]
+      }
+    },
+    {
+      "id": "EXT-04",
+      "suite": "litehttpd_only",
+      "family": "litehttpd_extensions",
+      "level": "L3",
+      "title": "SecRuleEngine Off bridges cleanly without breaking request serving",
+      "dir": "ext04",
+      "files": { "index.html": "modsec-off-ok\n" },
+      "htaccess": "SecRuleEngine Off\nHeader set X-SecBridge \"ok\"\n",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 200,
+        "headers": [{ "name": "X-SecBridge", "value": "ok" }],
+        "body_contains": ["modsec-off-ok"]
+      }
+    }
+  ]
+}

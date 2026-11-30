@@ -189,6 +189,12 @@ typedef enum {
     DIR_ALTCHA_TTL,                   /* 113 — ALTCHA challenge TTL */
     DIR_ALTCHA_INVISIBLE,             /* 114 — On|Off auto-solve */
     DIR_ALTCHA_IF,                    /* 115 — optional ap_expr for ALTCHA */
+
+    /* === v2.10.0: Apache 2.4 conformance parity === */
+    DIR_REQUIRE_EXPR,      /* 116 — Require [not] expr <ap_expr> */
+    DIR_REQUIRE_NONE_OPEN, /* 117 — <RequireNone> ... </RequireNone> */
+    DIR_AUTH_GROUP_FILE,   /* 118 — AuthGroupFile <path> */
+    DIR_REQUIRE_INVALID,   /* 119 — unrecognized/malformed Require (fail-closed) */
 } directive_type_t;
 
 /**
@@ -217,10 +223,13 @@ typedef enum {
  * `value` fields carry the generic key/value pair used by most directives.
  * The `data` union holds type-specific fields that vary by directive type.
  */
+struct expr_node;
+
 typedef struct htaccess_directive {
     directive_type_t type;
     int line_number;      /* Source file line number (for logging) */
     uint64_t source_hash; /* FNV-1a 64-bit hash of declaring .htaccess path (0 if synthetic) */
+    const char *directive_name; /* Static Apache spelling for exact AllowOverrideList matching */
 
     /* Generic key-value pair (used by most directives) */
     char *name;          /* Directive/header/variable/MIME type name */
@@ -329,6 +338,12 @@ typedef struct htaccess_directive {
             void *condition;                     /* htaccess_expr_t* (opaque) */
             struct htaccess_directive *children; /* Nested directive list */
         } if_block;
+
+        /** Require [not] expr — Apache 2.4 expression authorization leaf */
+        struct {
+            struct expr_node *condition; /* Parsed ap_expr AST (owned) */
+            int negated;                 /* 1 for "Require not expr", 0 for "Require expr" */
+        } require_expr;
     } data;
 
     struct htaccess_directive *next; /* Next node in linked list */
@@ -362,6 +377,14 @@ void htaccess_directives_free(htaccess_directive_t *head);
  * Returns ALLOW_OVERRIDE_ALL for unrestricted directives (containers, module extensions).
  */
 int directive_category(directive_type_t type);
+
+/**
+ * Fallback canonical Apache directive name when dir->directive_name is NULL
+ * (e.g. synthetic AST nodes in tests). Parser sets dir->directive_name to the
+ * exact parsed spelling (e.g. "RedirectPermanent" vs "Redirect") so
+ * AllowOverrideList enforces strict per-directive authorization.
+ */
+const char *directive_default_name(directive_type_t type);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -387,7 +387,8 @@ TEST(Phase2Parser, NestedContainersFilesTildeAndUnsupportedSkip)
         }
         if (d->type == DIR_HEADER_SET && d->name && strncmp(d->name, "X-Leaked", 8) == 0)
             saw_leaked++;
-        if (d->type == DIR_REQUIRE_GROUP)
+        if (d->type == DIR_REQUIRE_NONE_OPEN && d->data.require_container.children &&
+            d->data.require_container.children->type == DIR_REQUIRE_ALL_GRANTED)
             saw_require_none++;
         if (d->type == DIR_ALLOW_FROM)
             allow_count++;

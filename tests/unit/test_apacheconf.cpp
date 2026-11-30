@@ -1652,3 +1652,95 @@ TEST(OLSConfigWriter, PiClosureOptionsSymlinksDeepDenyAndConflictingDocRoot)
     ap_config_free(config);
     free(config);
 }
+
+TEST(OLSConfigWriter, AllowOverrideListAndRedirectAliases)
+{
+    TempFile conf("Listen 80\n"
+                  "<VirtualHost *:80>\n"
+                  "  ServerName aol.example.com\n"
+                  "  DocumentRoot /var/www/aol\n"
+                  "  RedirectPermanent /legacy /modern\n"
+                  "  RedirectTemp /promo /sale\n"
+                  "  <Directory /var/www/aol>\n"
+                  "    AllowOverride None\n"
+                  "    AllowOverrideList Header RedirectPermanent\n"
+                  "  </Directory>\n"
+                  "</VirtualHost>\n");
+
+    auto *config = static_cast<ap_config_t *>(calloc(1, sizeof(ap_config_t)));
+    ASSERT_EQ(ap_parse_config(conf.path(), config), 0);
+    ASSERT_EQ(config->vhost_count, 1);
+    ASSERT_EQ(config->vhosts[0].context_count, 1);
+    ASSERT_NE(config->vhosts[0].contexts[0].allow_override_list, nullptr);
+    EXPECT_STREQ(config->vhosts[0].contexts[0].allow_override_list, "Header RedirectPermanent");
+
+    TempDir outdir;
+    ASSERT_EQ(ols_write_config(config, outdir.path()), 0);
+    std::string vhconf =
+        read_file(std::string(outdir.path()) + "/vhosts/aol.example.com/vhconf.conf");
+    EXPECT_NE(vhconf.find("RewriteRule ^/legacy(/.*)?$ /modern$1 [R=301,L]"), std::string::npos);
+    EXPECT_NE(vhconf.find("RewriteRule ^/promo(/.*)?$ /sale$1 [R=302,L]"), std::string::npos);
+    EXPECT_NE(vhconf.find("HTACCESS_ALLOW_OVERRIDE:None"), std::string::npos);
+    EXPECT_NE(vhconf.find("HTACCESS_ALLOW_OVERRIDE_LIST:Header,RedirectPermanent"),
+              std::string::npos);
+
+    ap_config_free(config);
+    free(config);
+}
+
+TEST(OLSConfigWriter, AllowOverrideInheritanceOptionsSubsetAndRedirectEscaping)
+{
+    TempFile conf("Listen 80\n"
+                  "<VirtualHost *:80>\n"
+                  "  ServerName inherit.example.com\n"
+                  "  DocumentRoot /var/www/inh\n"
+                  "  AllowOverride All\n"
+                  "  RedirectPermanent /old /new?x=1\n"
+                  "  Redirect /price /cost/$1\n"
+                  "  <Directory /var/www/inh/parent>\n"
+                  "    AllowOverride None\n"
+                  "    AllowOverrideList Header\n"
+                  "  </Directory>\n"
+                  "  <Directory /var/www/inh/parent/child>\n"
+                  "    DirectoryIndex app.php\n"
+                  "  </Directory>\n"
+                  "  <Directory /var/www/inh/opt>\n"
+                  "    AllowOverride Options=Indexes\n"
+                  "  </Directory>\n"
+                  "</VirtualHost>\n");
+
+    auto *config = static_cast<ap_config_t *>(calloc(1, sizeof(ap_config_t)));
+    ASSERT_EQ(ap_parse_config(conf.path(), config), 0);
+
+    TempDir outdir;
+    ASSERT_EQ(ols_write_config(config, outdir.path()), 0);
+    std::string vhconf =
+        read_file(std::string(outdir.path()) + "/vhosts/inherit.example.com/vhconf.conf");
+
+    /* 1. Redirect inserts $1 before ?query and escapes literal $1 */
+    EXPECT_NE(vhconf.find("RewriteRule ^/old(/.*)?$ /new$1?x=1 [R=301,L]"), std::string::npos);
+    EXPECT_NE(vhconf.find("RewriteRule ^/price(/.*)?$ /cost/\\$1$1 [R=302,L]"), std::string::npos);
+
+    /* 2. Child <Directory> inherits AllowOverride None + AllowOverrideList Header from parent
+     *    (must NOT fall back to vhost AllowOverride All!). */
+    size_t child_pos = vhconf.find("context /parent/child {");
+    ASSERT_NE(child_pos, std::string::npos);
+    size_t child_end = vhconf.find("\n}\n", child_pos);
+    ASSERT_NE(child_end, std::string::npos);
+    std::string child_block = vhconf.substr(child_pos, child_end - child_pos);
+    EXPECT_NE(child_block.find("allowOverride           0"), std::string::npos);
+    EXPECT_NE(child_block.find("HTACCESS_ALLOW_OVERRIDE:None"), std::string::npos);
+    EXPECT_NE(child_block.find("HTACCESS_ALLOW_OVERRIDE_LIST:Header"), std::string::npos);
+
+    /* 3. AllowOverride Options=Indexes fails closed to None/0 (never widens to full Options). */
+    size_t opt_pos = vhconf.find("context /opt {");
+    ASSERT_NE(opt_pos, std::string::npos);
+    size_t opt_end = vhconf.find("\n}\n", opt_pos);
+    ASSERT_NE(opt_end, std::string::npos);
+    std::string opt_block = vhconf.substr(opt_pos, opt_end - opt_pos);
+    EXPECT_NE(opt_block.find("allowOverride           0"), std::string::npos);
+    EXPECT_NE(opt_block.find("HTACCESS_ALLOW_OVERRIDE:None"), std::string::npos);
+
+    ap_config_free(config);
+    free(config);
+}

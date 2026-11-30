@@ -2,6 +2,111 @@
 
 All notable changes to litehttpd will be documented in this file.
 
+## [2.10.0] - 2026-11-30
+
+Apache 2.4 conformance closure (116 → 120 `DIR_*` directive types, zero
+consistency gaps), real Apache 2.4 vs real OpenLiteSpeed differential
+conformance engine with deterministic `COMPATIBILITY_SCOREBOARD.md` enforced
+as a blocking CI gate, and the standalone C11 offline `.htaccess` policy
+simulator & CI assertion CLI `litehttpd-explain` sharing the exact
+`litehttpd_core_objs` object library with `litehttpd_htaccess.so`.
+
+### Added — Apache 2.4 Conformance Closure (116 → 120 Directives)
+- **`Require expr` & `Require not expr` (`DIR_REQUIRE_EXPR`, `DIR_REQUIRE_INVALID`)**:
+  - Evaluates Apache 2.4 `ap_expr` boolean conditions inside `Require` via the
+    statically linked pure-`std` Rust `litehttpd-core` expression parser.
+  - Preserves Apache 2.4 3-state authorization semantics (`GRANTED` / `DENIED` /
+    `NEUTRAL`) across `<RequireAll>`, `<RequireAny>`, and `<RequireNone>`,
+    failing closed (HTTP `403` on standalone negated `Require not`, HTTP `500`
+    on malformed/unparseable `Require expr` expressions).
+- **`<RequireNone>` Container (`DIR_REQUIRE_NONE_OPEN`)**:
+  - Implements Apache 2.4 `<RequireNone>` negation semantics: any matching child
+    yields `AUTHZ_DENIED`, while non-matching children (including anonymous
+    `DENIED_NO_USER` folded to `AUTHZ_NEUTRAL`) do not spuriously trigger HTTP
+    `401` challenges inside `<RequireAll>`.
+- **`AuthGroupFile` + `Require group` (`DIR_AUTH_GROUP_FILE`) & Generalized Auth File Confinement**:
+  - Adds Apache 2.4 `AuthGroupFile` parsing (32-slot `(dev, ino, mtim, ctim, size)`
+    LRU cache, 256 KiB file cap, `\` line continuations, multiple group names per
+    `Require group g1 g2`) with verified `REMOTE_USER` propagation and early `401`
+    challenge before touching disk when unauthenticated.
+  - Generalizes `open_confined_auth_file()` (`src/htaccess_exec_auth.c`) across
+    both `AuthUserFile` and `AuthGroupFile`: confines paths strictly to
+    `doc_root`, validated `HTACCESS_VHROOT` (ancestor of `doc_root`, never `/`),
+    and opt-in fail-closed `LITEHTTPD_AUTH_ALLOWED_DIRS`, using component-by-component
+    `openat(O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)` descent plus `/proc/self/fd`
+    post-open re-verification.
+- **`RedirectPermanent` / `RedirectTemp` & Query-String Preservation**:
+  - Adds native parsing, printing, and `litehttpd-confconv` conversion for
+    `RedirectPermanent` (301) and `RedirectTemp` (302) while preserving directive
+    names for accurate `AllowOverrideList` matching.
+  - Preserves incoming query strings on `Redirect` / `RedirectPermanent` /
+    `RedirectTemp` when the target URL has no query component (matching Apache
+    `mod_alias` behavior, including `#fragment` insertion and CR/LF rejection).
+- **`AllowOverride` ∪ `AllowOverrideList` Server Governance**:
+  - Implements per-directive `AllowOverrideList` (max 64 tokens, union with
+    `AllowOverride`, fail-closed `*err_out = 1` on malformed/oversized lists)
+    across `htaccess_dirwalker.c` and `tools/apacheconf_parser.c` /
+    `tools/ols_config_writer.c` (`[E=HTACCESS_ALLOW_OVERRIDE_LIST:...]`).
+  - Anti-fail-open container guards replace stripped `<RequireAll>` /
+    `<RequireNone>` or emptied `<RequireAny>` with `DIR_REQUIRE_ALL_DENIED`,
+    and block `RewriteRule` whenever an attached `RewriteCond` is disallowed.
+
+### Added — Standalone Offline Policy Simulator (`litehttpd-explain`)
+- **Shared CMake Object Library (`litehttpd_core_objs`)**:
+  - Split `CMakeLists.txt` into 32 pure policy/parser/dirwalk/executor C files
+    (`litehttpd_core_objs`) shared between `litehttpd_htaccess.so` and
+    `litehttpd-explain`, plus 13 OLS-only runtime/SHM/UDS/ESI-fetch files,
+    guaranteeing zero parser or executor drift between offline simulation and
+    live OpenLiteSpeed execution.
+- **`litehttpd-explain` CLI (`include/htaccess_explain.h`, `src/htaccess_explain_session.c`, `tools/litehttpd-explain.c`)**:
+  - Pure-C11 in-memory LSI session simulator (zero OLS daemon, zero SHM, zero
+    network/UDS) with 10-stage trace (`dirwalk`, `options`, `env`, `conditionals`,
+    `scopes`, `authz`, `redirect`, `rewrite`, `defense` [simulated], `response`).
+  - Supports `--format text|json`, `--allow-override`, `--allow-override-list`,
+    `--vhroot`, `--auth-allowed-dirs`, `--auth-env` / `--auth-file` with strict
+    credential redaction (`Basic <redacted>`), default uid-0 refusal (`--allow-root`
+    opt-in), and CI assertion gates (`--expect-status`, `--expect-header`,
+    `--expect-location`, `--expect-uri`, `--allow-simulated`, exit codes `0`/`1`/`3`).
+  - Integrated `litehttpd-audit explain ...` passthrough (`rust/litehttpd-audit`)
+    and packaged `litehttpd-explain` in both `litehttpd.spec` and
+    `openlitespeed-litehttpd.spec` (`Release: 7.litehttpd`).
+
+### Added — Real Apache 2.4 Differential Conformance Engine & Scoreboard
+- **Differential Harness (`tests/e2e/compare/conformance.py`, `suites/v3_conformance.json`)**:
+  - Pure-stdlib Python 3 side-by-side harness running **51 test cases** (**47 `shared`**
+    across 9 Apache 2.4 directive families L1/L2/L3 + **4 `litehttpd_only`** native
+    edge extensions) against live **Apache httpd 2.4** and live **OpenLiteSpeed +
+    `litehttpd_htaccess.so`** with response normalization, explicit verification of
+    all 3 documented intentional divergences (`AUTH-08`, `AUTH-13`, `HDR-05`), and
+    byte-deterministic `COMPATIBILITY_SCOREBOARD.md` generation (**44/47 exact match,
+    3 verified intentional divergences, 0 failures; 4/4 `litehttpd_only` passing**).
+- **Blocking CI & Container E2E Gates**:
+  - Upgraded `.github/workflows/ci.yml` `apache-comparison` job into a blocking
+    dual-engine differential gate that verifies `COMPATIBILITY_SCOREBOARD.md`
+    sync on every commit, and updated `.su` stack-usage reporting to cover
+    `litehttpd_core_objs`, `litehttpd_htaccess`, and `litehttpd-explain`.
+  - Added `E2E-13` to `.github/workflows/e2e-ols-container.yml` validating all
+    v2.10.0 directives live on OLS plus `litehttpd-explain` root refusal, JSON
+    assertions, auth redaction, and `litehttpd-audit explain` passthrough.
+
+### Fixed
+- **OLS Custom Response-Header Duplication (`src/lsiapi_shim.c`, `src/htaccess_exec_header.c`)**:
+  - Caught by live Apache 2.4 differential testing (`HDR-02`): OpenLiteSpeed's
+    `set_resp_header(..., LSI_HEADEROP_SET)` appends a duplicate header line for
+    custom (`LSI_RSPHDR_UNKNOWN`) or backend-emitted headers instead of replacing
+    them. `lsi_session_set_resp_header()` now removes existing matching headers
+    before `LSI_HEADEROP_SET`, fixing `Header set`, `Header edit`, and `Header edit*`
+    on real OLS.
+- **`Header always` Child Override Shadowing (`src/htaccess_dirwalker.c`)**:
+  - Added `DIR_HEADER_ALWAYS_SET/UNSET/APPEND/MERGE/ADD` case-insensitive matching
+    to `directives_match_for_override()` so child `.htaccess` `Header always`
+    directives accurately shadow parent directives in dirwalk and `litehttpd-explain`.
+- **`litehttpd-audit` 120-Enum Completeness (`rust/litehttpd-audit/src/main.rs`)**:
+  - Updated enum contract test to 120 `DIR_*` directives, added real `ap_expr`
+    validation for `Require [not] expr`, recognized `<RequireNone>` and
+    `AuthGroupFile`/`Require group`, and aligned `LHT-SEC-001` with `HTACCESS_VHROOT`
+    / `LITEHTTPD_AUTH_ALLOWED_DIRS`.
+
 ## [2.9.0] - 2026-11-30
 
 Admin-only IPv4/IPv6 CIDR banning in `litehttpd-firewalld` with 3-state

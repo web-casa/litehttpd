@@ -417,6 +417,16 @@ int lsi_session_set_resp_header(lsi_session_t *session, const char *name, int na
     if (contains_crlf(val, val_len) || contains_crlf(name, name_len))
         return -1;
     unsigned int id = response_header_id_for_name(name, name_len);
+    /* Remove any existing response header first: on OpenLiteSpeed,
+     * set_resp_header(..., LSI_HEADEROP_SET) for LSI_RSPHDR_UNKNOWN (custom
+     * headers) or backend-emitted headers appends a duplicate header line
+     * instead of replacing the prior value. */
+    if (g_api->remove_resp_header) {
+        if (id != LSI_RSPHDR_UNKNOWN)
+            g_api->remove_resp_header((const lsi_session_t *)session, id, NULL, 0);
+        g_api->remove_resp_header((const lsi_session_t *)session, LSI_RSPHDR_UNKNOWN, name,
+                                  name_len);
+    }
     return g_api->set_resp_header(
         (const lsi_session_t *)session, id, id == LSI_RSPHDR_UNKNOWN ? name : NULL,
         id == LSI_RSPHDR_UNKNOWN ? name_len : 0, val, val_len, LSI_HEADEROP_SET);

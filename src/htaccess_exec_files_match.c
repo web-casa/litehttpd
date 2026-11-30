@@ -210,11 +210,15 @@ static int dispatch_child(lsi_session_t *session, const htaccess_directive_t *ch
     case DIR_REQUIRE_VALID_USER:
     case DIR_REQUIRE_USER:
     case DIR_REQUIRE_GROUP:
+    case DIR_REQUIRE_EXPR:
+    case DIR_REQUIRE_INVALID:
     case DIR_REQUIRE_ANY_OPEN:
     case DIR_REQUIRE_ALL_OPEN:
+    case DIR_REQUIRE_NONE_OPEN:
     case DIR_AUTH_TYPE:
     case DIR_AUTH_NAME:
     case DIR_AUTH_USER_FILE:
+    case DIR_AUTH_GROUP_FILE:
     case DIR_SATISFY:
     case DIR_ELSEIF:
     case DIR_ELSE:

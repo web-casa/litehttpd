@@ -137,16 +137,21 @@ function(litehttpd_link_rust_core target_name)
     target_link_libraries(${target_name} "${LITEHTTPD_RUST_CORE_LIB}" pthread dl m)
 endfunction()
 
-# Explicitly list all C source files (preferred over GLOB for reliable builds)
-set(MODULE_SOURCES
+# Explicitly list all C source files split into:
+#   - CORE_MODULE_SOURCES: pure policy/parser/dirwalk/executor objects shared by
+#     BOTH litehttpd_htaccess.so and the offline CLI simulator litehttpd-explain.
+#   - OLS_ONLY_MODULE_SOURCES: OLS server runtime hooks, SHM/UDS/ESI-fetch/stream
+#     files linked ONLY into litehttpd_htaccess.so.
+set(CORE_MODULE_SOURCES
+    src/htaccess_botcrypto.c
     src/htaccess_cache.c
     src/htaccess_cidr.c
+    src/htaccess_cidr_table.c
     src/htaccess_directive.c
     src/htaccess_dirwalker.c
     src/htaccess_exec_acl.c
-    src/htaccess_exec_altcha.c
     src/htaccess_exec_auth.c
-    src/htaccess_exec_brute_force.c
+    src/htaccess_exec_cache.c
     src/htaccess_exec_dirindex.c
     src/htaccess_exec_encoding.c
     src/htaccess_exec_env.c
@@ -157,69 +162,97 @@ set(MODULE_SOURCES
     src/htaccess_exec_handler.c
     src/htaccess_exec_header.c
     src/htaccess_exec_limit.c
+    src/htaccess_exec_modsec.c
     src/htaccess_exec_options.c
     src/htaccess_exec_php.c
     src/htaccess_exec_redirect.c
     src/htaccess_exec_require.c
-    src/htaccess_exec_rewrite.c
-    src/htaccess_expr.c
     src/htaccess_expires.c
-    src/htaccess_parser.c
-    src/htaccess_exec_ratelimit.c
-    src/htaccess_exec_cache.c
-    src/htaccess_exec_modsec.c
-    src/htaccess_firewall_client.c
-    src/htaccess_stream.c
-    src/htaccess_rewrite_native.c
-    src/htaccess_esi_fetch.c
-    src/htaccess_botcrypto.c
-    src/htaccess_exec_botchallenge.c
-    src/htaccess_esi.c
-    src/htaccess_cidr_table.c
-    src/htaccess_regex.c
-    src/htaccess_printer.c
+    src/htaccess_expr.c
     src/htaccess_metrics.c
-    src/htaccess_req_ctx.c
-    src/htaccess_shm.c
-    src/lsiapi_shim.c
-    src/mod_htaccess.c
+    src/htaccess_parser.c
+    src/htaccess_printer.c
+    src/htaccess_regex.c
+    src/htaccess_rewrite_native.c
     src/ols_native_api.c
 )
 
-# Build the shared library (.so)
-if(MODULE_SOURCES)
-    add_library(litehttpd_htaccess SHARED ${MODULE_SOURCES})
-    target_include_directories(litehttpd_htaccess PUBLIC ${CMAKE_SOURCE_DIR}/include)
-    target_compile_definitions(litehttpd_htaccess PRIVATE MNAME=litehttpd_htaccess)
-    target_compile_options(litehttpd_htaccess PRIVATE -Wall -Wextra -Wshadow -Wformat=2)
-    # Enforce AGENTS.md §4.3 (<= 8 KB stack frames in OLS workers) on non-sanitizer builds.
-    # ASan/UBSan instrumentation inflates stack layouts, so keep sanitizer builds clean.
-    if(NOT "${CMAKE_C_FLAGS}" MATCHES "-fsanitize=")
-        check_c_compiler_flag("-Wframe-larger-than=8192" HAVE_WFRAME_LARGER_THAN_8192)
-        if(HAVE_WFRAME_LARGER_THAN_8192)
-            target_compile_options(litehttpd_htaccess PRIVATE -Wframe-larger-than=8192)
-            check_c_compiler_flag("-Werror=frame-larger-than=8192" HAVE_WERROR_FRAME_LARGER_THAN)
-            if(HAVE_WERROR_FRAME_LARGER_THAN)
-                target_compile_options(litehttpd_htaccess PRIVATE -Werror=frame-larger-than=8192)
-            endif()
+set(OLS_ONLY_MODULE_SOURCES
+    src/htaccess_esi.c
+    src/htaccess_esi_fetch.c
+    src/htaccess_exec_altcha.c
+    src/htaccess_exec_botchallenge.c
+    src/htaccess_exec_brute_force.c
+    src/htaccess_exec_ratelimit.c
+    src/htaccess_exec_rewrite.c
+    src/htaccess_firewall_client.c
+    src/htaccess_req_ctx.c
+    src/htaccess_shm.c
+    src/htaccess_stream.c
+    src/lsiapi_shim.c
+    src/mod_htaccess.c
+)
+
+# Shared compile options helper for core objects, .so, and CLI binaries
+set(LITEHTTPD_WARN_FLAGS -Wall -Wextra -Wshadow -Wformat=2)
+if(NOT "${CMAKE_C_FLAGS}" MATCHES "-fsanitize=")
+    check_c_compiler_flag("-Wframe-larger-than=8192" HAVE_WFRAME_LARGER_THAN_8192)
+    if(HAVE_WFRAME_LARGER_THAN_8192)
+        list(APPEND LITEHTTPD_WARN_FLAGS -Wframe-larger-than=8192)
+        check_c_compiler_flag("-Werror=frame-larger-than=8192" HAVE_WERROR_FRAME_LARGER_THAN)
+        if(HAVE_WERROR_FRAME_LARGER_THAN)
+            list(APPEND LITEHTTPD_WARN_FLAGS -Werror=frame-larger-than=8192)
         endif()
     endif()
-    option(LITEHTTPD_STACK_USAGE "Emit compiler -fstack-usage reports for litehttpd_htaccess" OFF)
-    if(LITEHTTPD_STACK_USAGE)
-        check_c_compiler_flag("-fstack-usage" HAVE_FSTACK_USAGE)
-        if(HAVE_FSTACK_USAGE)
-            target_compile_options(litehttpd_htaccess PRIVATE -fstack-usage)
-        endif()
-    endif()
-    litehttpd_link_pcre2(litehttpd_htaccess)
-    litehttpd_link_rust_core(litehttpd_htaccess)
-    target_link_libraries(litehttpd_htaccess crypt dl)
-    set_target_properties(litehttpd_htaccess PROPERTIES
-        OUTPUT_NAME "litehttpd_htaccess"
-        PREFIX ""
-        SUFFIX ".so"
-    )
 endif()
+option(LITEHTTPD_STACK_USAGE "Emit compiler -fstack-usage reports for litehttpd targets" OFF)
+if(LITEHTTPD_STACK_USAGE)
+    check_c_compiler_flag("-fstack-usage" HAVE_FSTACK_USAGE)
+    if(HAVE_FSTACK_USAGE)
+        list(APPEND LITEHTTPD_WARN_FLAGS -fstack-usage)
+    endif()
+endif()
+
+# Shared OBJECT library (compiled once, linked into both .so and litehttpd-explain)
+add_library(litehttpd_core_objs OBJECT ${CORE_MODULE_SOURCES})
+target_include_directories(litehttpd_core_objs PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+    ${LITEHTTPD_PCRE2_INCLUDE_DIRS}
+)
+target_compile_options(litehttpd_core_objs PRIVATE ${LITEHTTPD_WARN_FLAGS})
+if(LITEHTTPD_PCRE2_STATIC)
+    target_compile_definitions(litehttpd_core_objs PRIVATE PCRE2_STATIC)
+endif()
+
+# Build the shared library (.so)
+add_library(litehttpd_htaccess SHARED
+    $<TARGET_OBJECTS:litehttpd_core_objs>
+    ${OLS_ONLY_MODULE_SOURCES}
+)
+target_include_directories(litehttpd_htaccess PUBLIC ${CMAKE_SOURCE_DIR}/include)
+target_compile_definitions(litehttpd_htaccess PRIVATE MNAME=litehttpd_htaccess)
+target_compile_options(litehttpd_htaccess PRIVATE ${LITEHTTPD_WARN_FLAGS})
+litehttpd_link_pcre2(litehttpd_htaccess)
+litehttpd_link_rust_core(litehttpd_htaccess)
+target_link_libraries(litehttpd_htaccess crypt dl)
+set_target_properties(litehttpd_htaccess PROPERTIES
+    OUTPUT_NAME "litehttpd_htaccess"
+    PREFIX ""
+    SUFFIX ".so"
+)
+
+# Offline .htaccess policy simulator & CI assertion tool (litehttpd-explain)
+add_executable(litehttpd-explain
+    $<TARGET_OBJECTS:litehttpd_core_objs>
+    src/htaccess_explain_session.c
+    tools/litehttpd-explain.c
+)
+target_include_directories(litehttpd-explain PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_options(litehttpd-explain PRIVATE ${LITEHTTPD_WARN_FLAGS})
+litehttpd_link_pcre2(litehttpd-explain)
+litehttpd_link_rust_core(litehttpd-explain)
+target_link_libraries(litehttpd-explain crypt dl)
+install(TARGETS litehttpd-explain DESTINATION bin)
 
 # Testing dependencies — only when BUILD_TESTING is ON (default).
 # Use -DBUILD_TESTING=OFF to build only the .so without network access.

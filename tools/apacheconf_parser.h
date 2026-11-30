@@ -29,6 +29,7 @@ typedef struct ap_context {
     char *path;
     char *options; /* Options directive value */
     char *allow_override;
+    char *allow_override_list;
     char *dir_index;
     char *handler;       /* SetHandler value */
     int allow_browse;    /* 1 = +Indexes, 0 = -Indexes, -1 = unset */
@@ -68,6 +69,7 @@ typedef struct ap_vhost {
     int context_count;
     /* Global-level directives within vhost */
     char *allow_override;
+    char *allow_override_list;
     char *dir_index;
     char *options;
     /* Alias mappings: stored as "uri path" pairs separated by newlines */

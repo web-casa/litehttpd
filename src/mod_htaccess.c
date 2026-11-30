@@ -1175,6 +1175,8 @@ static const char *directive_type_str(directive_type_t type)
         return "RequireAny";
     case DIR_REQUIRE_ALL_OPEN:
         return "RequireAll";
+    case DIR_REQUIRE_NONE_OPEN:
+        return "RequireNone";
     case DIR_LIMIT:
         return "Limit";
     case DIR_LIMIT_EXCEPT:
@@ -1185,12 +1187,18 @@ static const char *directive_type_str(directive_type_t type)
         return "AuthName";
     case DIR_AUTH_USER_FILE:
         return "AuthUserFile";
+    case DIR_AUTH_GROUP_FILE:
+        return "AuthGroupFile";
     case DIR_REQUIRE_VALID_USER:
         return "Require valid-user";
     case DIR_REQUIRE_USER:
         return "Require user";
     case DIR_REQUIRE_GROUP:
         return "Require group";
+    case DIR_REQUIRE_EXPR:
+        return "Require expr";
+    case DIR_REQUIRE_INVALID:
+        return "Require (invalid)";
     case DIR_REQUIRE_ENV:
         return "Require env";
     case DIR_ADD_HANDLER:
@@ -1424,7 +1432,8 @@ static int mod_htaccess_init(lsi_module_t *module)
     }
 
     lsi_log(NULL, LSI_LOG_INFO,
-            "mod_htaccess: module initialized successfully (71 directive types)");
+            "mod_htaccess: module initialized successfully (%d directive types)",
+            (int)DIR_REQUIRE_INVALID + 1);
     return LSI_OK;
 }
 
@@ -1447,6 +1456,7 @@ int mod_htaccess_cleanup(lsi_module_t *module)
     fm_regex_cache_cleanup();
     htre_thread_cleanup();
     bc_reset_secret_cache();
+    auth_group_cache_clear();
     htaccess_cache_destroy();
     shm_destroy();
     lsi_log(NULL, LSI_LOG_INFO, "mod_htaccess: module cleaned up");
@@ -1460,13 +1470,14 @@ int mod_htaccess_cleanup(lsi_module_t *module)
 static int is_modern_require_type(directive_type_t t)
 {
     return t == DIR_REQUIRE_ALL_GRANTED || t == DIR_REQUIRE_ALL_DENIED || t == DIR_REQUIRE_IP ||
-           t == DIR_REQUIRE_NOT_IP || t == DIR_REQUIRE_ENV || t == DIR_REQUIRE_GROUP ||
-           t == DIR_REQUIRE_ANY_OPEN || t == DIR_REQUIRE_ALL_OPEN;
+           t == DIR_REQUIRE_NOT_IP || t == DIR_REQUIRE_ENV || t == DIR_REQUIRE_EXPR ||
+           t == DIR_REQUIRE_INVALID || t == DIR_REQUIRE_ANY_OPEN || t == DIR_REQUIRE_ALL_OPEN ||
+           t == DIR_REQUIRE_NONE_OPEN;
 }
 
 static int is_auth_require_type(directive_type_t t)
 {
-    return t == DIR_REQUIRE_VALID_USER || t == DIR_REQUIRE_USER;
+    return t == DIR_REQUIRE_VALID_USER || t == DIR_REQUIRE_USER || t == DIR_REQUIRE_GROUP;
 }
 
 static int container_has_acl_or_auth(const htaccess_directive_t *children)
@@ -1759,6 +1770,7 @@ static int exec_if_child_request(lsi_session_t *session, const htaccess_directiv
     case DIR_AUTH_TYPE:
     case DIR_AUTH_NAME:
     case DIR_AUTH_USER_FILE:
+    case DIR_AUTH_GROUP_FILE:
     case DIR_REQUIRE_VALID_USER:
     case DIR_REQUIRE_USER:
     case DIR_REQUIRE_GROUP:
@@ -1767,8 +1779,11 @@ static int exec_if_child_request(lsi_session_t *session, const htaccess_directiv
     case DIR_REQUIRE_IP:
     case DIR_REQUIRE_NOT_IP:
     case DIR_REQUIRE_ENV:
+    case DIR_REQUIRE_EXPR:
+    case DIR_REQUIRE_INVALID:
     case DIR_REQUIRE_ANY_OPEN:
     case DIR_REQUIRE_ALL_OPEN:
+    case DIR_REQUIRE_NONE_OPEN:
     case DIR_ORDER:
     case DIR_ALLOW_FROM:
     case DIR_DENY_FROM:
