@@ -42,6 +42,7 @@ Apache mod_rewrite 子集——无需补丁。
 替换串内可展开：
 
 - `$0` … `$9` —— 规则 pattern 的捕获组
+- `%1` … `%9` —— 最近一次匹配的 `RewriteCond` 正则捕获组
 - `%{VAR}` —— 服务器变量（与 RewriteCond 同集，见下）
 
 ## RewriteRule 标志
@@ -52,8 +53,10 @@ Apache mod_rewrite 子集——无需补丁。
 | `[R]` / `[R=301..308]` | 外部重定向（裸 `[R]` 默认 302） |
 | `[NC]` | 不区分大小写 |
 | `[QSA]` | 追加原始查询串 |
+| `[QSD]` | 丢弃原始查询串（Apache 2.4 语义；与 `[QSA]` 同时存在时 `[QSD]` 优先，同时保留替换目标中显式书写的 `?query`） |
 | `[F]` | 403 禁止（substitution 用 `-`） |
 | `[G]` | 410 已删除 |
+| `[E=NAME:VAL]` | 设置请求环境变量（支持 `[E=verifycaptcha]` / `[E=verifycaptcha:deny]` 触发 BotChallenge） |
 | `[NE]`、`[PT]` | 接受但在此子集中为空操作 |
 
 ## RewriteCond
@@ -112,11 +115,8 @@ RewriteRule ^/secret - [F]
 
 ## 与 Apache 的文档化差异
 
-- 规则按文件序**单遍**执行；内部重写后**不**从头重扫（Apache 的目录
-  上下文会重新扫描）。主流真实场景——单一 catch-all 前端控制器——行为
-  完全一致。
+- 规则按文件序**单遍**执行；不含 `[L]` 的内部重写会原子更新后续规则看到的 `path` 与 `%{QUERY_STRING}`，但**不**从头重扫（Apache 的目录上下文会重新扫描）。主流真实场景——单一 catch-all 前端控制器——行为完全一致。
 - RewriteCond 测试串中的 `$N` 反向引用在首条规则匹配前近似为空。
-- 替换串中的 `%N` 条件组引用 v1 中预留未填充。
 
 ## GeoIP 条件（零额外代码）
 

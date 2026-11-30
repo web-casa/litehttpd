@@ -616,6 +616,25 @@ int lsi_session_set_uri_internal(lsi_session_t *session, const char *uri, int ur
     return LSI_OK;
 }
 
+int lsi_session_set_uri_internal_qs(lsi_session_t *session, const char *uri, int uri_len,
+                                    const char *qs, int qs_len, int delete_qs)
+{
+    if (!session || !uri || uri_len <= 0)
+        return LSI_ERROR;
+    auto *m = to_mock(session);
+    std::string path(uri, static_cast<size_t>(uri_len));
+    if (!delete_qs && qs && qs_len > 0) {
+        std::string q(qs, static_cast<size_t>(qs_len));
+        m->internal_uri_ = path + "?" + q;
+        m->query_string_ = q;
+    } else {
+        m->internal_uri_ = path;
+        if (delete_qs)
+            m->query_string_.clear();
+    }
+    return LSI_OK;
+}
+
 /* ---- v2: path + query rewrite (BotChallenge __lhc cleanup) ---- */
 
 int lsi_session_rewrite_uri_qs(lsi_session_t *session, const char *uri, int uri_len, const char *qs,

@@ -303,8 +303,12 @@ static int bc_load_or_init_secret(int allow_root_provision)
                 struct stat fst;
                 if (fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode)) {
                     if (fst.st_uid != 0 || (fst.st_mode & 0027) != 0) {
-                        (void)fchown(fd, 0, worker_gid);
-                        (void)fchmod(fd, worker_gid != 0 ? 0640 : 0600);
+                        if (fchown(fd, 0, worker_gid) != 0 ||
+                            fchmod(fd, worker_gid != 0 ? 0640 : 0600) != 0) {
+                            lsi_log(NULL, LSI_LOG_WARN,
+                                    "[htaccess] botchallenge: failed to tighten permissions on "
+                                    "secret file");
+                        }
                     }
                 }
                 close(fd);
@@ -894,7 +898,14 @@ static void bc_normalize_ip_key(const char *raw, char *out, size_t out_sz)
         if (inet_ntop(AF_INET6, v6, out, (socklen_t)out_sz) != NULL)
             return;
     }
-    snprintf(out, out_sz, "%s", (raw && raw[0]) ? raw : "unknown");
+    if (out && out_sz > 0) {
+        const char *src = (raw && raw[0]) ? raw : "unknown";
+        size_t slen = strlen(src);
+        if (slen >= out_sz)
+            slen = out_sz - 1;
+        memcpy(out, src, slen);
+        out[slen] = '\0';
+    }
 }
 
 static int has_lhc_param(const char *qs, int qs_len)

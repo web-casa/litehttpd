@@ -43,18 +43,23 @@ systemctl daemon-reload && systemctl enable --now litehttpd-firewalld
 
 ```
 table inet litehttpd {
-  set blocked4 { type ipv4_addr; flags timeout; }
-  set blocked6 { type ipv6_addr; flags timeout; }
-  chain input    { type filter hook input    priority -1; ip saddr @blocked4 drop; ip6 saddr @blocked6 drop; }
-  chain blockfwd { type filter hook forward  priority -1; ip saddr @blocked4 drop; ip6 saddr @blocked6 drop; }
+  set blocked4      { type ipv4_addr; flags timeout; }
+  set blocked6      { type ipv6_addr; flags timeout; }
+  set blocked4_cidr { type ipv4_addr; flags interval, timeout; } # 首次 CIDR 封禁时按需懒初始化
+  set blocked6_cidr { type ipv6_addr; flags interval, timeout; } # 首次 CIDR 封禁时按需懒初始化
+  chain input    { type filter hook input    priority -1; ip saddr @blocked4 drop; ip6 saddr @blocked6 drop; ip saddr @blocked4_cidr drop; ip6 saddr @blocked6_cidr drop; }
+  chain blockfwd { type filter hook forward  priority -1; ip saddr @blocked4 drop; ip6 saddr @blocked6 drop; ip saddr @blocked4_cidr drop; ip6 saddr @blocked6_cidr drop; }
 }
 ```
 
 两条钩子链是因为 DNAT 流量（容器端口映射、NAT 网关）走 FORWARD 而非
 INPUT——与 fail2ban 相同的双链做法。逐块 TTL 是内核 element 超时
-（上限 30 天），即使守护进程死亡规则也会自动过期。无 `nftables` 时
-自动回退到 `iptables` + `ip6tables`（`INPUT` + `FORWARD` 去重）。
-回环、链路本地、多播、未指定、广播地址及运维配置的保护 IP 一律拒绝封禁。
+（上限 30 天），即使守护进程死亡规则也会自动过期。单 IP 集合
+（`@blocked4`/`@blocked6`）与 CIDR interval 集合（`@blocked4_cidr`/`@blocked6_cidr`）
+采用独立三态解耦设计：即使老旧内核对 `flags interval, timeout;` 返回 `EOPNOTSUPP`，
+单 IP nftables 封禁仍不受影响，CIDR 路径则优雅回退至 `iptables`/`ip6tables`。
+无 `nftables` 时自动回退到 `iptables` + `ip6tables`（`INPUT` + `FORWARD` 去重）。
+回环、私有/保留、链路本地、多播、未指定、广播网段及运维配置的保护 IP/CIDR 一律拒绝封禁。
 
 ## 持久化
 
@@ -74,20 +79,24 @@ nft:       elements = { <ip> timeout 20s expires ... }
 TTL 后:    流量恢复（内核超时 + 守护进程清理）
 ```
 
-## 运维管理 CLI 与权限分级（v2.8.0+）
+## 运维管理 CLI、CIDR 封禁与权限分级（v2.8.0+ / v2.9.0+）
 
-管理员（`root` 或与守护进程相同的 `euid`）可直接通过受保护的 UDS 运维单 IP 封禁：
+管理员（`root` 或与守护进程相同的 `euid`）可直接通过受保护的 UDS 管理单 IP 与 IPv4/IPv6 CIDR 网段封禁：
 
 ```bash
-# 查询活跃封禁（表格或 JSON）
+# 查询活跃封禁（表格或 JSON，支持按来源过滤）
 litehttpd-firewalld status
-litehttpd-firewalld status --json
+litehttpd-firewalld status --source manual
+litehttpd-firewalld status --source rate-limit --json
 
-# 封禁单个 IPv4/IPv6（TTL 单位秒，省略为永久封禁）
+# 封禁单个 IP 或规范化 CIDR 网段（TTL 单位秒，省略为永久封禁）
 litehttpd-firewalld ban 203.0.113.50 3600 --source manual
+litehttpd-firewalld ban 203.0.113.0/24 7200 --source manual
+litehttpd-firewalld ban 2001:db8:cafe::/48 3600 --source manual
 
-# 解封单个 IP（仅管理员）
+# 解封单个 IP 或精确匹配的 CIDR（仅管理员）
 litehttpd-firewalld unban 203.0.113.50
+litehttpd-firewalld unban 203.0.113.0/24
 
 # 按来源清空或全部清空（仅管理员；--all 必须显式加 --yes）
 litehttpd-firewalld flush --source rate-limit
@@ -95,8 +104,18 @@ litehttpd-firewalld flush --all --yes
 ```
 
 - **`SO_PEERCRED` 权限分级**：OLS worker（`allowed_uid`/`allowed_gid`）仅允许调用
-  `b`/`s`/`sj`/`sa`/`q`；解封 `u` 与清空 `f` 强制要求 `cred.uid == 0 || cred.uid == daemon_euid`，
-  防止被攻陷的 `nobody` worker 清空防火墙规则。
+  单 IP `b`、`s`、`sj`、`sa`、`q`；**CIDR 封禁**、解封 `u` 与清空 `f` 强制要求
+  `cred.uid == 0 || cred.uid == daemon_euid`（在策略/内核调用前立即校验），
+  防止被攻陷的 `nobody` worker 封禁整段 CIDR 或清空防火墙规则。
+- **CIDR 安全护栏（v2.9.0+）**：
+  - 含非零主机位的 CIDR（如 `203.0.113.55/24`）会被**严格拒绝**，并返回规范网段提示
+    （`use 203.0.113.0/24`）。
+  - 默认最小前缀限制：IPv4 `/16`（`LITEHTTPD_FW_MIN_CIDR_V4`，范围 `8..=32`）、
+    IPv6 `/32`（`LITEHTTPD_FW_MIN_CIDR_V6`，范围 `16..=128`）。
+  - **统一非重叠校验**：与任意现有活跃单 IP 或 CIDR 存在交集的新目标一律拒绝
+    （完全相同键重复封禁仅刷新 TTL/source），避免 nftables interval 冲突及部分解封语义歧义。
+  - **启动配置 fail-closed**：`LITEHTTPD_FW_PROTECTED_IPS`（支持单 IP 与规范化 CIDR）
+    或 `LITEHTTPD_FW_MIN_CIDR_*` 存在非法项时守护进程启动即报错退出，绝不静默放行。
 - **诚实 `flush` 与 5 秒子进程超时**：所有 `nft`/`iptables` 调用均受 5 秒有界超时保护；
   `flush` 逐项执行 `unblock()`，仅移除内核确认解除的条目，失败条目保留并置 `dirty=true`
   等待周期重试，返回 `ok f removed=N failed=M`（`failed > 0` 时 CLI 返回非零退出码）。
@@ -110,4 +129,6 @@ litehttpd-firewalld flush --all --yes
 | `LITEHTTPD_FW_SOCK_GROUP` | `nogroup,nobody` | 授予 socket 访问的组 |
 | `LITEHTTPD_FW_SOCK_GID` | （按组名查找） | 数字组覆盖 |
 | `LITEHTTPD_FW_ALLOWED_UID` | （未设置） | 允许通过 `SO_PEERCRED` 的额外 UID |
-| `LITEHTTPD_FW_PROTECTED_IPS` | （未设置） | 逗号/空格分隔的保护 IP 列表（拒绝封禁） |
+| `LITEHTTPD_FW_PROTECTED_IPS` | （未设置） | 逗号/空格分隔的保护 IP 或规范化 CIDR 列表（非法项启动时 fail-closed） |
+| `LITEHTTPD_FW_MIN_CIDR_V4` | `16` | 允许的 IPv4 CIDR 最小前缀长度（`8..=32`） |
+| `LITEHTTPD_FW_MIN_CIDR_V6` | `32` | 允许的 IPv6 CIDR 最小前缀长度（`16..=128`） |

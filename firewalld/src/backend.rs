@@ -2,18 +2,26 @@
 //!
 //! nftables layout (created idempotently on first use without duplicating rules):
 //!   table inet litehttpd {
-//!     set blocked4 { type ipv4_addr; flags timeout; }
-//!     set blocked6 { type ipv6_addr; flags timeout; }
-//!     chain input { type filter hook input priority -1; policy accept;
-//!                   ip  saddr @blocked4 drop
-//!                   ip6 saddr @blocked6 drop }
-//!     chain blockfwd { type filter hook forward priority -1; policy accept;
-//!                      ip  saddr @blocked4 drop
-//!                      ip6 saddr @blocked6 drop }
+//!     set blocked4      { type ipv4_addr; flags timeout; }
+//!     set blocked6      { type ipv6_addr; flags timeout; }
+//!     # Created lazily on first CIDR ban (Linux >= 4.18 nft_set_rbtree):
+//!     set blocked4_cidr { type ipv4_addr; flags interval, timeout; }
+//!     set blocked6_cidr { type ipv6_addr; flags interval, timeout; }
+//!     chain input    { type filter hook input    priority -1; policy accept;
+//!                      ip  saddr @blocked4      drop
+//!                      ip6 saddr @blocked6      drop
+//!                      ip  saddr @blocked4_cidr drop
+//!                      ip6 saddr @blocked6_cidr drop }
+//!     chain blockfwd { type filter hook forward  priority -1; policy accept;
+//!                      ip  saddr @blocked4      drop
+//!                      ip6 saddr @blocked6      drop
+//!                      ip  saddr @blocked4_cidr drop
+//!                      ip6 saddr @blocked6_cidr drop }
 //!   }
 //! Element timeouts carry the per-block TTL, so the kernel ages rules out
 //! even if this daemon dies (defense in depth alongside the daemon's own
-//! expiry sweep).
+//! expiry sweep). `auto-merge` is deliberately NOT enabled so every CIDR
+//! entry stays 1:1 with daemon state and unblocks deterministically.
 
 use std::io::Read;
 use std::net::IpAddr;
@@ -21,12 +29,14 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::cidr::BanTarget;
+
 const BACKEND_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CMD_OUTPUT_BYTES: usize = 256 * 1024;
 
 pub trait FirewallBackend: Send + Sync {
-    fn block(&self, ip: &str, ttl_secs: Option<u64>) -> Result<(), String>;
-    fn unblock(&self, ip: &str) -> Result<(), String>;
+    fn block(&self, target: &BanTarget, ttl_secs: Option<u64>) -> Result<(), String>;
+    fn unblock(&self, target: &BanTarget) -> Result<(), String>;
     fn name(&self) -> &str;
 }
 
@@ -74,8 +84,10 @@ pub(crate) fn run_cmd_bounded(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
+                    // Detach reader threads instead of joining so a descendant that
+                    // inherited the pipe write-end cannot stall op_lock past deadline.
+                    drop(out_handle);
+                    drop(err_handle);
                     return Err(format!(
                         "command '{}' timed out after {}ms",
                         bin,
@@ -87,8 +99,8 @@ pub(crate) fn run_cmd_bounded(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
+                drop(out_handle);
+                drop(err_handle);
                 return Err(e.to_string());
             }
         }
@@ -103,8 +115,10 @@ pub(crate) fn run_cmd_bounded(
     })
 }
 
-/// Run `nft` and treat "already exists" as success (idempotent setup).
-fn nft_ok(args: &[&str]) -> Result<(), String> {
+/// Run `nft` for idempotent object setup (`add table` / `add set` / `add chain` / `add rule`)
+/// where `File exists` / `already exists` means the object is already in place.
+/// NEVER use this for `add element` (see [`nft_add_element_strict`]).
+fn nft_ensure_object(args: &[&str]) -> Result<(), String> {
     let out = run_cmd_bounded("nft", args, BACKEND_CMD_TIMEOUT)?;
     if out.status.success() {
         return Ok(());
@@ -113,8 +127,84 @@ fn nft_ok(args: &[&str]) -> Result<(), String> {
     if err.contains("File exists") || err.contains("already exists") {
         Ok(())
     } else {
-        Err(err.to_string())
+        Err(err.trim().to_string())
     }
+}
+
+/// Run `nft add element ...` strictly: ANY non-zero exit (including `File exists`
+/// or overlapping interval conflict) is returned as an error so a failed delete
+/// or kernel conflict can never silently fail open.
+fn nft_add_element_strict(args: &[&str]) -> Result<(), String> {
+    let out = run_cmd_bounded("nft", args, BACKEND_CMD_TIMEOUT)?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if err.is_empty() {
+        Err(format!("nft exited with status {}", out.status))
+    } else {
+        Err(err)
+    }
+}
+
+/// Delete a single IP or CIDR element from a named set. Tolerates only
+/// missing-element/missing-set errors; real errors fail explicitly.
+fn nft_delete_element(set: &str, elem: &str) -> Result<(), String> {
+    let element = format!("{{ {} }}", elem);
+    let out = run_cmd_bounded(
+        "nft",
+        &["delete", "element", "inet", "litehttpd", set, &element],
+        BACKEND_CMD_TIMEOUT,
+    )?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    if err.contains("No such file or directory") || err.contains("does not exist") {
+        Ok(())
+    } else {
+        Err(err.trim().to_string())
+    }
+}
+
+/// Detect kernel/nftables errors indicating `flags interval, timeout;` is not
+/// supported on the current host kernel (requires Linux >= 4.18 `nft_set_rbtree`).
+pub(crate) fn is_nft_unsupported_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("operation not supported")
+        || lower.contains("not supported")
+        || lower.contains("eopnotsupp")
+}
+
+/// Exact whitespace-delimited token check against `nft list chain` output so
+/// `@blocked4` never false-matches `@blocked4_cidr`, while tolerating optional
+/// `counter packets N bytes M` and trailing `# handle N` comments.
+pub(crate) fn chain_has_drop_rule(chain_listing: &str, family: &str, set: &str) -> bool {
+    let at_set = format!("@{}", set);
+    for raw_line in chain_listing.lines() {
+        let line = raw_line.split('#').next().unwrap_or("");
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 4 {
+            continue;
+        }
+        if tokens[0] == family
+            && tokens[1] == "saddr"
+            && tokens[2] == at_set
+            && tokens[tokens.len() - 1] == "drop"
+        {
+            let middle = &tokens[3..tokens.len() - 1];
+            let only_counter_tokens = middle.iter().all(|t| {
+                *t == "counter"
+                    || *t == "packets"
+                    || *t == "bytes"
+                    || (!t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+            });
+            if only_counter_tokens {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Ensure a drop rule for `@set` exists once in `chain` (prevents unbounded
@@ -125,14 +215,13 @@ fn nft_ensure_drop_rule(chain: &str, family: &str, set: &str) -> Result<(), Stri
         &["list", "chain", "inet", "litehttpd", chain],
         BACKEND_CMD_TIMEOUT,
     )?;
-    let expected = format!("{} saddr @{} drop", family, set);
     if existing.status.success() {
         let stdout = String::from_utf8_lossy(&existing.stdout);
-        if stdout.contains(&expected) {
+        if chain_has_drop_rule(&stdout, family, set) {
             return Ok(());
         }
     }
-    nft_ok(&[
+    nft_ensure_object(&[
         "add",
         "rule",
         "inet",
@@ -145,6 +234,9 @@ fn nft_ensure_drop_rule(chain: &str, family: &str, set: &str) -> Result<(), Stri
     ])
 }
 
+/// Initialize the base single-IP nftables layout (`blocked4` / `blocked6`).
+/// Deliberately decoupled from CIDR interval sets so single-IP blocking always
+/// works even on older kernels without `flags interval, timeout;`.
 fn ensure_nft_layout() -> Result<(), String> {
     static LAYOUT_GUARD: Mutex<bool> = Mutex::new(false);
     let mut done = match LAYOUT_GUARD.lock() {
@@ -154,8 +246,8 @@ fn ensure_nft_layout() -> Result<(), String> {
     if *done {
         return Ok(());
     }
-    nft_ok(&["add", "table", "inet", "litehttpd"])?;
-    nft_ok(&[
+    nft_ensure_object(&["add", "table", "inet", "litehttpd"])?;
+    nft_ensure_object(&[
         "add",
         "set",
         "inet",
@@ -168,7 +260,7 @@ fn ensure_nft_layout() -> Result<(), String> {
         "timeout;",
         "}",
     ])?;
-    nft_ok(&[
+    nft_ensure_object(&[
         "add",
         "set",
         "inet",
@@ -185,7 +277,7 @@ fn ensure_nft_layout() -> Result<(), String> {
     // DNAT'd traffic (container port maps, gateways, VMs behind NAT)
     // traverses FORWARD — block both so the rule bites in every
     // deployment shape (same approach fail2ban uses).
-    nft_ok(&[
+    nft_ensure_object(&[
         "add",
         "chain",
         "inet",
@@ -205,7 +297,7 @@ fn ensure_nft_layout() -> Result<(), String> {
     nft_ensure_drop_rule("input", "ip", "blocked4")?;
     nft_ensure_drop_rule("input", "ip6", "blocked6")?;
 
-    nft_ok(&[
+    nft_ensure_object(&[
         "add",
         "chain",
         "inet",
@@ -229,21 +321,112 @@ fn ensure_nft_layout() -> Result<(), String> {
     Ok(())
 }
 
-/// Which named set an IP belongs in (v4/v6 are distinct nft types).
-pub(crate) fn set_for(ip: &str) -> Result<&'static str, String> {
-    match ip.parse::<IpAddr>() {
-        Ok(IpAddr::V4(_)) => Ok("blocked4"),
-        Ok(IpAddr::V6(_)) => Ok("blocked6"),
-        Err(_) => Err(format!("invalid IP: {}", ip)),
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CidrLayoutState {
+    Uninit,
+    Ready,
+    Unsupported(String),
+}
+
+pub(crate) fn ensure_cidr_layout_with<F>(
+    state: &mut CidrLayoutState,
+    setup_fn: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    match state {
+        CidrLayoutState::Ready => return Ok(()),
+        CidrLayoutState::Unsupported(ref reason) => return Err(reason.clone()),
+        CidrLayoutState::Uninit => {}
+    }
+
+    match setup_fn() {
+        Ok(()) => {
+            *state = CidrLayoutState::Ready;
+            Ok(())
+        }
+        Err(e) => {
+            if is_nft_unsupported_error(&e) {
+                let msg = format!(
+                    "nftables kernel does not support CIDR interval+timeout sets (requires Linux >= 4.18): {}",
+                    e
+                );
+                *state = CidrLayoutState::Unsupported(msg.clone());
+                Err(msg)
+            } else {
+                // Transient error: keep Uninit so a later call can retry.
+                Err(e)
+            }
+        }
     }
 }
 
-/// Pick the appropriate iptables binary for an IPv4 or IPv6 address.
-pub(crate) fn iptables_bin_for(ip: &str) -> Result<&'static str, String> {
-    match ip.parse::<IpAddr>() {
-        Ok(IpAddr::V4(_)) => Ok("iptables"),
-        Ok(IpAddr::V6(_)) => Ok("ip6tables"),
-        Err(_) => Err(format!("invalid IP: {}", ip)),
+/// Lazily initialize the CIDR interval+timeout sets (`blocked4_cidr`,
+/// `blocked6_cidr`) and their drop rules. Negatively caches `EOPNOTSUPP` so
+/// unsupported kernels fail fast without stalling `BACKEND_OP_LOCK`.
+fn ensure_nft_cidr_layout() -> Result<(), String> {
+    ensure_nft_layout()?;
+
+    static CIDR_LAYOUT_GUARD: Mutex<CidrLayoutState> = Mutex::new(CidrLayoutState::Uninit);
+    let mut state = match CIDR_LAYOUT_GUARD.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+
+    ensure_cidr_layout_with(&mut state, || {
+        nft_ensure_object(&[
+            "add",
+            "set",
+            "inet",
+            "litehttpd",
+            "blocked4_cidr",
+            "{",
+            "type",
+            "ipv4_addr;",
+            "flags",
+            "interval,",
+            "timeout;",
+            "}",
+        ])?;
+        nft_ensure_object(&[
+            "add",
+            "set",
+            "inet",
+            "litehttpd",
+            "blocked6_cidr",
+            "{",
+            "type",
+            "ipv6_addr;",
+            "flags",
+            "interval,",
+            "timeout;",
+            "}",
+        ])?;
+        nft_ensure_drop_rule("input", "ip", "blocked4_cidr")?;
+        nft_ensure_drop_rule("input", "ip6", "blocked6_cidr")?;
+        nft_ensure_drop_rule("blockfwd", "ip", "blocked4_cidr")?;
+        nft_ensure_drop_rule("blockfwd", "ip6", "blocked6_cidr")?;
+        Ok(())
+    })
+}
+
+/// Which named nftables set a canonical target belongs in.
+pub(crate) fn set_for(target: &BanTarget) -> &'static str {
+    match target {
+        BanTarget::Ip(IpAddr::V4(_)) => "blocked4",
+        BanTarget::Ip(IpAddr::V6(_)) => "blocked6",
+        BanTarget::Cidr4(_, _) => "blocked4_cidr",
+        BanTarget::Cidr6(_, _) => "blocked6_cidr",
+    }
+}
+
+/// Pick the appropriate iptables binary for an IPv4 or IPv6 target (IP or CIDR).
+pub(crate) fn iptables_bin_for(target: &BanTarget) -> &'static str {
+    if target.is_ipv4() {
+        "iptables"
+    } else {
+        "ip6tables"
     }
 }
 
@@ -259,19 +442,20 @@ fn lock_backend_op() -> std::sync::MutexGuard<'static, ()> {
 }
 
 impl FirewallBackend for NftablesBackend {
-    fn block(&self, ip: &str, ttl_secs: Option<u64>) -> Result<(), String> {
+    fn block(&self, target: &BanTarget, ttl_secs: Option<u64>) -> Result<(), String> {
         let _guard = lock_backend_op();
-        ensure_nft_layout()?;
-        let set = set_for(ip)?;
-        // Refresh an existing element's TTL cleanly: nft's `add element`
-        // keeps the previous timeout on an already-present entry, so delete
-        // first (best-effort) and then add with the requested timeout.
-        let del_el = format!("{{ {} }}", ip);
-        let _ = run_cmd_bounded(
-            "nft",
-            &["delete", "element", "inet", "litehttpd", set, &del_el],
-            BACKEND_CMD_TIMEOUT,
-        );
+        if target.is_cidr() {
+            ensure_nft_cidr_layout()?;
+        } else {
+            ensure_nft_layout()?;
+        }
+        let set = set_for(target);
+        let spec = target.to_string();
+
+        // Refresh an existing element's TTL cleanly: nft's `add element` keeps
+        // the previous timeout (or errors with File exists on interval sets), so
+        // delete first and fail explicitly if a real delete error occurs.
+        nft_delete_element(set, &spec)?;
 
         // "timeout <n>s" element clause; a block without TTL is permanent
         // until explicitly unblocked. TTL 0 = no timeout requested.
@@ -279,28 +463,15 @@ impl FirewallBackend for NftablesBackend {
             Some(t) if t > 0 => format!(" timeout {}s", t),
             _ => String::new(),
         };
-        let element = format!("{{ {}{} }}", ip, ttl_str);
-        nft_ok(&["add", "element", "inet", "litehttpd", set, &element])
+        let element = format!("{{ {}{} }}", spec, ttl_str);
+        nft_add_element_strict(&["add", "element", "inet", "litehttpd", set, &element])
     }
 
-    fn unblock(&self, ip: &str) -> Result<(), String> {
+    fn unblock(&self, target: &BanTarget) -> Result<(), String> {
         let _guard = lock_backend_op();
-        let set = set_for(ip)?;
-        let element = format!("{{ {} }}", ip);
-        let out = run_cmd_bounded(
-            "nft",
-            &["delete", "element", "inet", "litehttpd", set, &element],
-            BACKEND_CMD_TIMEOUT,
-        )?;
-        if out.status.success() {
-            return Ok(());
-        }
-        let err = String::from_utf8_lossy(&out.stderr);
-        if err.contains("No such file or directory") || err.contains("does not exist") {
-            Ok(())
-        } else {
-            Err(err.to_string())
-        }
+        let set = set_for(target);
+        let spec = target.to_string();
+        nft_delete_element(set, &spec)
     }
 
     fn name(&self) -> &str {
@@ -310,10 +481,10 @@ impl FirewallBackend for NftablesBackend {
 
 const IPTABLES_CHAINS: [&str; 2] = ["INPUT", "FORWARD"];
 
-fn iptables_block_chain(bin: &str, chain: &str, ip: &str) -> Result<(), String> {
+fn iptables_block_chain(bin: &str, chain: &str, spec: &str) -> Result<(), String> {
     if run_cmd_bounded(
         bin,
-        &["-C", chain, "-s", ip, "-j", "DROP"],
+        &["-C", chain, "-s", spec, "-j", "DROP"],
         BACKEND_CMD_TIMEOUT,
     )
     .map(|o| o.status.success())
@@ -323,21 +494,21 @@ fn iptables_block_chain(bin: &str, chain: &str, ip: &str) -> Result<(), String> 
     }
     let out = run_cmd_bounded(
         bin,
-        &["-I", chain, "-s", ip, "-j", "DROP"],
+        &["-I", chain, "-s", spec, "-j", "DROP"],
         BACKEND_CMD_TIMEOUT,
     )?;
     if out.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).to_string())
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
     }
 }
 
-fn iptables_unblock_chain(bin: &str, chain: &str, ip: &str) -> Result<(), String> {
+fn iptables_unblock_chain(bin: &str, chain: &str, spec: &str) -> Result<(), String> {
     for _ in 0..32 {
         let out = run_cmd_bounded(
             bin,
-            &["-D", chain, "-s", ip, "-j", "DROP"],
+            &["-D", chain, "-s", spec, "-j", "DROP"],
             BACKEND_CMD_TIMEOUT,
         )?;
         if out.status.success() {
@@ -347,23 +518,24 @@ fn iptables_unblock_chain(bin: &str, chain: &str, ip: &str) -> Result<(), String
         if err.contains("Bad rule") || err.contains("matching") || err.contains("does not exist") {
             return Ok(());
         }
-        return Err(err.to_string());
+        return Err(err.trim().to_string());
     }
     Ok(())
 }
 
 impl FirewallBackend for IptablesBackend {
-    fn block(&self, ip: &str, ttl_secs: Option<u64>) -> Result<(), String> {
+    fn block(&self, target: &BanTarget, ttl_secs: Option<u64>) -> Result<(), String> {
         let _guard = lock_backend_op();
         // iptables has no native per-rule timeout; the daemon's expiry
         // sweep removes the rule when the block entry lapses.
         let _ = ttl_secs;
-        let bin = iptables_bin_for(ip)?;
+        let bin = iptables_bin_for(target);
+        let spec = target.to_string();
         let mut applied: Vec<&str> = Vec::new();
         for chain in IPTABLES_CHAINS {
-            if let Err(e) = iptables_block_chain(bin, chain, ip) {
+            if let Err(e) = iptables_block_chain(bin, chain, &spec) {
                 for prev in applied {
-                    let _ = iptables_unblock_chain(bin, prev, ip);
+                    let _ = iptables_unblock_chain(bin, prev, &spec);
                 }
                 return Err(e);
             }
@@ -372,12 +544,13 @@ impl FirewallBackend for IptablesBackend {
         Ok(())
     }
 
-    fn unblock(&self, ip: &str) -> Result<(), String> {
+    fn unblock(&self, target: &BanTarget) -> Result<(), String> {
         let _guard = lock_backend_op();
-        let bin = iptables_bin_for(ip)?;
+        let bin = iptables_bin_for(target);
+        let spec = target.to_string();
         let mut first_err: Option<String> = None;
         for chain in IPTABLES_CHAINS {
-            if let Err(e) = iptables_unblock_chain(bin, chain, ip) {
+            if let Err(e) = iptables_unblock_chain(bin, chain, &spec) {
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -395,10 +568,10 @@ impl FirewallBackend for IptablesBackend {
 }
 
 impl FirewallBackend for NoopBackend {
-    fn block(&self, _ip: &str, _ttl_secs: Option<u64>) -> Result<(), String> {
+    fn block(&self, _target: &BanTarget, _ttl_secs: Option<u64>) -> Result<(), String> {
         Ok(())
     }
-    fn unblock(&self, _ip: &str) -> Result<(), String> {
+    fn unblock(&self, _target: &BanTarget) -> Result<(), String> {
         Ok(())
     }
     fn name(&self) -> &str {
@@ -426,42 +599,124 @@ pub fn detect() -> Box<dyn FirewallBackend + Send + Sync> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cidr::{parse_target, DEFAULT_MIN_CIDR_V4, DEFAULT_MIN_CIDR_V6};
 
     #[test]
-    fn selects_v4_and_v6_sets_and_binaries() {
-        assert_eq!(set_for("203.0.113.5").unwrap(), "blocked4");
-        assert_eq!(set_for("2001:db8::1").unwrap(), "blocked6");
-        assert!(set_for("not-an-ip").is_err());
+    fn selects_v4_v6_ip_and_cidr_sets_and_binaries() {
+        let v4_ip = parse_target("203.0.113.5", DEFAULT_MIN_CIDR_V4, DEFAULT_MIN_CIDR_V6).unwrap();
+        let v6_ip = parse_target("2001:db8::1", DEFAULT_MIN_CIDR_V4, DEFAULT_MIN_CIDR_V6).unwrap();
+        let v4_cidr =
+            parse_target("203.0.113.0/24", DEFAULT_MIN_CIDR_V4, DEFAULT_MIN_CIDR_V6).unwrap();
+        let v6_cidr =
+            parse_target("2001:db8::/32", DEFAULT_MIN_CIDR_V4, DEFAULT_MIN_CIDR_V6).unwrap();
 
-        assert_eq!(iptables_bin_for("203.0.113.5").unwrap(), "iptables");
-        assert_eq!(iptables_bin_for("2001:db8::1").unwrap(), "ip6tables");
-        assert!(iptables_bin_for("bad").is_err());
+        assert_eq!(set_for(&v4_ip), "blocked4");
+        assert_eq!(set_for(&v6_ip), "blocked6");
+        assert_eq!(set_for(&v4_cidr), "blocked4_cidr");
+        assert_eq!(set_for(&v6_cidr), "blocked6_cidr");
+
+        assert_eq!(iptables_bin_for(&v4_ip), "iptables");
+        assert_eq!(iptables_bin_for(&v4_cidr), "iptables");
+        assert_eq!(iptables_bin_for(&v6_ip), "ip6tables");
+        assert_eq!(iptables_bin_for(&v6_cidr), "ip6tables");
     }
 
     #[test]
-    fn rejects_injection_payloads_in_backend_routing() {
-        for bad in [
-            "203.0.113.5; rm -rf /",
-            "203.0.113.5\n",
-            "203.0.113.5 } ; flush ruleset",
-            "",
-        ] {
-            assert!(set_for(bad).is_err(), "set_for accepted {:?}", bad);
-            assert!(
-                iptables_bin_for(bad).is_err(),
-                "iptables_bin_for accepted {:?}",
-                bad
-            );
-        }
+    fn chain_drop_rule_token_matching_distinguishes_blocked4_from_cidr_set() {
+        let only_cidr = "\
+table inet litehttpd {
+    chain input {
+        type filter hook input priority filter - 1; policy accept;
+        ip saddr @blocked4_cidr drop
+        ip6 saddr @blocked6_cidr counter packets 12 bytes 840 drop # handle 9
+    }
+}";
+        assert!(!chain_has_drop_rule(only_cidr, "ip", "blocked4"));
+        assert!(!chain_has_drop_rule(only_cidr, "ip6", "blocked6"));
+        assert!(chain_has_drop_rule(only_cidr, "ip", "blocked4_cidr"));
+        assert!(chain_has_drop_rule(only_cidr, "ip6", "blocked6_cidr"));
+
+        let restricted_rule = "\
+table inet litehttpd {
+    chain input {
+        tcp dport 80 ip saddr @blocked4 drop
+        ip saddr @blocked4 accept
+        ip saddr @blocked4 log drop
+    }
+}";
+        assert!(!chain_has_drop_rule(restricted_rule, "ip", "blocked4"));
+
+        let both = "\
+table inet litehttpd {
+    chain input {
+        ip saddr @blocked4 drop # handle 3
+        ip saddr @blocked4_cidr drop # handle 4
+    }
+}";
+        assert!(chain_has_drop_rule(both, "ip", "blocked4"));
+        assert!(chain_has_drop_rule(both, "ip", "blocked4_cidr"));
+    }
+
+    #[test]
+    fn cidr_layout_three_state_machine_caches_eopnotsupp_and_retries_transient() {
+        let mut st = CidrLayoutState::Uninit;
+        let mut calls = 0usize;
+
+        // Transient error keeps Uninit so a retry runs setup again.
+        let r1 = ensure_cidr_layout_with(&mut st, || {
+            calls += 1;
+            Err("command 'nft' timed out after 5000ms".to_string())
+        });
+        assert!(r1.is_err());
+        assert_eq!(st, CidrLayoutState::Uninit);
+        assert_eq!(calls, 1);
+
+        // Permanent EOPNOTSUPP transitions to Unsupported and is cached.
+        let r2 = ensure_cidr_layout_with(&mut st, || {
+            calls += 1;
+            Err("Error: Could not process rule: Operation not supported".to_string())
+        });
+        assert!(r2.unwrap_err().contains("requires Linux >= 4.18"));
+        assert!(matches!(st, CidrLayoutState::Unsupported(_)));
+        assert_eq!(calls, 2);
+
+        // Subsequent call MUST fast-fail from cache without invoking setup_fn.
+        let r3 = ensure_cidr_layout_with(&mut st, || {
+            calls += 1;
+            Ok(())
+        });
+        assert!(r3.is_err());
+        assert_eq!(calls, 2);
+
+        // Separate state machine transitioning Uninit -> Ready caches success.
+        let mut st2 = CidrLayoutState::Uninit;
+        let mut calls2 = 0usize;
+        assert!(ensure_cidr_layout_with(&mut st2, || {
+            calls2 += 1;
+            Ok(())
+        })
+        .is_ok());
+        assert_eq!(st2, CidrLayoutState::Ready);
+        assert!(ensure_cidr_layout_with(&mut st2, || {
+            calls2 += 1;
+            Err("should not run".to_string())
+        })
+        .is_ok());
+        assert_eq!(calls2, 1);
     }
 
     #[test]
     fn noop_backend_succeeds_and_reports_name() {
         let noop = NoopBackend;
+        let v4 = parse_target("203.0.113.1", 16, 32).unwrap();
+        let v6 = parse_target("2001:db8::1", 16, 32).unwrap();
+        let cidr = parse_target("203.0.113.0/24", 16, 32).unwrap();
         assert_eq!(noop.name(), "noop");
-        assert!(noop.block("203.0.113.1", Some(60)).is_ok());
-        assert!(noop.block("2001:db8::1", None).is_ok());
-        assert!(noop.unblock("203.0.113.1").is_ok());
+        assert!(noop.block(&v4, Some(60)).is_ok());
+        assert!(noop.block(&v6, None).is_ok());
+        assert!(noop.block(&cidr, Some(300)).is_ok());
+        assert!(noop.unblock(&v4).is_ok());
+        assert!(noop.unblock(&cidr).is_ok());
     }
 
     #[test]

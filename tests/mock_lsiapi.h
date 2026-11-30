@@ -247,6 +247,8 @@ int lsi_session_redirect_uri_qs(lsi_session_t *session, const char *uri, int uri
 int lsi_session_rewrite_uri_qs(lsi_session_t *session, const char *uri, int uri_len, const char *qs,
                                int qs_len, int delete_qs);
 int lsi_session_set_uri_internal(lsi_session_t *session, const char *uri, int uri_len);
+int lsi_session_set_uri_internal_qs(lsi_session_t *session, const char *uri, int uri_len,
+                                    const char *qs, int qs_len, int delete_qs);
 int lsiapi_has_custom_extensions(void);
 int lsiapi_has_php_config_extensions(void);
 int lsiapi_has_rewrite_extensions(void);
@@ -430,6 +432,8 @@ class MockSession {
     friend int ::lsi_session_set_dir_option(lsi_session_t *, const char *, int);
     friend int ::lsi_session_get_dir_option(lsi_session_t *, const char *);
     friend int ::lsi_session_set_uri_internal(lsi_session_t *, const char *, int);
+    friend int ::lsi_session_set_uri_internal_qs(lsi_session_t *, const char *, int, const char *,
+                                                 int, int);
     friend int ::lsi_session_rewrite_uri_qs(lsi_session_t *, const char *, int, const char *, int,
                                             int);
     friend int ::lsi_session_redirect_uri_qs(lsi_session_t *, const char *, int, const char *, int,

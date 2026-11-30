@@ -1,0 +1,6 @@
+/blog/hello?foo=1
+---
+RewriteEngine On
+RewriteBase /
+RewriteCond %{REQUEST_URI} !^/wp-admin
+RewriteRule ^blog/(.+)$ /index.php?slug=$1 [QSA,L]

@@ -184,35 +184,44 @@ int altcha_serve_page(lsi_session_t *session, const altcha_ctx_params_t *p)
     int qs_len = 0;
     const char *qs = lsi_session_get_query_string(session, &qs_len);
 
-    char clean_qs[2048];
-    int cql = altcha_strip_lha_from_qs(qs, qs_len, clean_qs, sizeof(clean_qs));
-
-    char safe_path[2048];
-    bc_build_safe_target_uri_pub(uri, uri_len, NULL, 0, safe_path, sizeof(safe_path));
-
-    char safe_target[2048];
-    bc_build_safe_target_uri_pub(uri, uri_len, cql > 0 ? clean_qs : NULL, cql, safe_target,
-                                 sizeof(safe_target));
-
-    size_t slen = 0;
-    const uint8_t *secret = bc_secret(&slen);
-    if (!secret || slen == 0)
-        return altcha_emit_internal_error(session, "page_secret");
-
-    char tsig[65];
-    if (lht_altcha_sign_target(secret, slen, safe_target, strlen(safe_target), tsig,
-                               sizeof(tsig)) != LHT_RS_OK)
-        return altcha_emit_internal_error(session, "page_sign_target");
-
-    char *html = (char *)malloc(ALTCHA_PAGE_BUF_CAP);
-    if (!html)
+    /* Combine URI scratch and rendered HTML into one heap allocation so
+     * altcha_serve_page() stays < 512 B of stack (down from 6,352 B). */
+    struct {
+        char clean_qs[2048];
+        char safe_path[2048];
+        char safe_target[2048];
+        char html[ALTCHA_PAGE_BUF_CAP];
+    } *sc = malloc(sizeof(*sc));
+    if (!sc)
         return altcha_emit_internal_error(session, "page_oom");
 
+    int cql = altcha_strip_lha_from_qs(qs, qs_len, sc->clean_qs, sizeof(sc->clean_qs));
+
+    bc_build_safe_target_uri_pub(uri, uri_len, NULL, 0, sc->safe_path, sizeof(sc->safe_path));
+    bc_build_safe_target_uri_pub(uri, uri_len, cql > 0 ? sc->clean_qs : NULL, cql, sc->safe_target,
+                                 sizeof(sc->safe_target));
+
+    const char *err_reason = NULL;
+    size_t slen = 0;
+    const uint8_t *secret = bc_secret(&slen);
+    if (!secret || slen == 0) {
+        err_reason = "page_secret";
+        goto fail;
+    }
+
+    char tsig[65];
+    if (lht_altcha_sign_target(secret, slen, sc->safe_target, strlen(sc->safe_target), tsig,
+                               sizeof(tsig)) != LHT_RS_OK) {
+        err_reason = "page_sign_target";
+        goto fail;
+    }
+
     size_t hlen = 0;
-    if (lht_altcha_render_page(safe_path, strlen(safe_path), safe_target, strlen(safe_target), tsig,
-                               64, p->invisible, html, ALTCHA_PAGE_BUF_CAP, &hlen) != LHT_RS_OK) {
-        free(html);
-        return altcha_emit_internal_error(session, "page_render");
+    if (lht_altcha_render_page(sc->safe_path, strlen(sc->safe_path), sc->safe_target,
+                               strlen(sc->safe_target), tsig, 64, p->invisible, sc->html,
+                               sizeof(sc->html), &hlen) != LHT_RS_OK) {
+        err_reason = "page_render";
+        goto fail;
     }
 
     static const char csp[] = "default-src 'none'; script-src 'unsafe-inline'; "
@@ -228,11 +237,15 @@ int altcha_serve_page(lsi_session_t *session, const altcha_ctx_params_t *p)
         lsi_session_set_resp_header(session, "X-LiteHTTPD-Challenge", 21, p->debug_reason,
                                     (int)strlen(p->debug_reason));
     }
-    lsi_session_set_resp_body(session, html, (int)hlen);
-    free(html);
+    lsi_session_set_resp_body(session, sc->html, (int)hlen);
+    free(sc);
     LHT_METRICS_INC(altcha_issued_total);
     lsi_session_end_resp(session);
     return BC_CHALLENGE;
+
+fail:
+    free(sc);
+    return altcha_emit_internal_error(session, err_reason);
 }
 
 int altcha_arm_verify_body(lsi_session_t *session, htaccess_req_ctx_t *rctx,

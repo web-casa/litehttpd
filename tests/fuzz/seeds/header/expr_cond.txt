@@ -1,0 +1,2 @@
+Header set X-Test "1" env=HTTPS
+Header set X-Miss "0" env=!HTTPS

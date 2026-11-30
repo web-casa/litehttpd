@@ -1,0 +1,4 @@
+/old/path?secret=1&a=2
+---
+RewriteEngine On
+RewriteRule ^old/(.*)$ https://example.com/new/$1 [R=301,QSD,L]

@@ -542,6 +542,8 @@ int lsi_session_redirect_uri_qs(lsi_session_t *session, const char *uri, int uri
 int lsi_session_rewrite_uri_qs(lsi_session_t *session, const char *uri, int uri_len, const char *qs,
                                int qs_len, int delete_qs);
 int lsi_session_set_uri_internal(lsi_session_t *session, const char *uri, int uri_len);
+int lsi_session_set_uri_internal_qs(lsi_session_t *session, const char *uri, int uri_len,
+                                    const char *qs, int qs_len, int delete_qs);
 int lsi_session_file_exists(lsi_session_t *session, const char *path);
 const char *lsi_session_get_method(lsi_session_t *session, int *len);
 const char *lsi_session_get_auth_header(lsi_session_t *session, int *len);

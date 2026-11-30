@@ -203,6 +203,18 @@ mod tests {
                 None,
                 "bot-challenge".to_string(),
             ),
+            (
+                "203.0.113.0/24".to_string(),
+                1700000200,
+                Some(3600),
+                "manual".to_string(),
+            ),
+            (
+                "2001:db8:abcd::/48".to_string(),
+                1700000300,
+                None,
+                "manual".to_string(),
+            ),
         ];
         save_to_path(&db, &entries).expect("save should succeed");
 

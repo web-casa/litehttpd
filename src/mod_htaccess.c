@@ -1899,9 +1899,9 @@ static int uri_has_php_extension(const char *uri, int uri_len)
             i++;
         int seg_len = i - start;
         for (int e = 0; exts[e]; e++) {
-            int elen = (int)strlen(exts[e]);
-            if (seg_len > elen &&
-                strncasecmp(uri + start + seg_len - elen, exts[e], (size_t)elen) == 0)
+            size_t elen = strlen(exts[e]);
+            if (seg_len > 0 && (size_t)seg_len > elen &&
+                strncasecmp(uri + start + (size_t)seg_len - elen, exts[e], elen) == 0)
                 return 1;
         }
     }

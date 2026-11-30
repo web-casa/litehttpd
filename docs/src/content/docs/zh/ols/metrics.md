@@ -88,7 +88,8 @@ Environment=LITEHTTPD_METRICS_LISTEN=127.0.0.1:9199
 | `litehttpd_esi_includes_total{kind=...}` | counter | ESI include 结果（`static` / `dynamic` / `failed` / `chunked`） |
 | `litehttpd_altcha_table_saturated_total` | counter | ALTCHA 4-way 重放桶未过期满表触发 fail-closed 拒绝次数（v2.8.0 Cacheline 6） |
 | `litehttpd_firewalld_notify_errors_total` | counter | OLS Worker 通知 `firewalld` 失败次数（v2.8.0 Cacheline 6） |
-| `litehttpd_firewalld_available` / `_active_bans` / `_uptime_seconds` | gauge | `litehttpd-firewalld` 健康状态与当前活跃封禁数 |
+| `litehttpd_firewalld_available` / `_active_bans` / `_uptime_seconds` | gauge | `litehttpd-firewalld` 健康状态与当前活跃封禁总数（单 IP + CIDR） |
+| `litehttpd_firewalld_active_cidr_bans` | gauge | 当前活跃的 IPv4/IPv6 CIDR 封禁数（v2.9.0+；向 v2.8 旧版守护进程查询时 Prometheus 中自动省略、JSON 中为 `null`） |
 | `litehttpd_firewalld_bans_total{source=...}` | counter | 各来源累计内核封禁数（`bot-challenge` / `brute-force` / `rate-limit` / `manual`） |
 
 ## 滚动升级兼容（`feature_flags`）

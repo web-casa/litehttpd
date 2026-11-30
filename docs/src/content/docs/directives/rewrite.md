@@ -46,6 +46,7 @@ the same `.htaccess` works on both.
 Expansions inside the substitution:
 
 - `$0` … `$9` — capture groups from the rule pattern
+- `%1` … `%9` — capture groups from the last matched `RewriteCond` regex
 - `%{VAR}` — server variables (same set as RewriteCond, below)
 
 ## RewriteRule Flags
@@ -56,8 +57,10 @@ Expansions inside the substitution:
 | `[R]` / `[R=301..308]` | External redirect (default 302 when bare) |
 | `[NC]` | Case-insensitive pattern |
 | `[QSA]` | Append the original query string |
+| `[QSD]` | Discard the incoming query string (Apache 2.4 semantics; takes precedence over `[QSA]` while preserving any `?query` explicitly written in the substitution) |
 | `[F]` | 403 Forbidden (use `-` as substitution) |
 | `[G]` | 410 Gone |
+| `[E=NAME:VAL]` | Set request environment variable (including `[E=verifycaptcha]` / `[E=verifycaptcha:deny]` for BotChallenge) |
 | `[NE]`, `[PT]` | Accepted, no-op in this subset |
 
 ## RewriteCond
@@ -117,14 +120,8 @@ RewriteRule ^/secret - [F]
 
 ## Documented Divergences from Apache
 
-- Rules run **once in file order**; after an internal rewrite the chain is
-  not restarted (Apache's per-directory context re-scans from the top).
-  The dominant real-world pattern — a single catch-all front controller —
-  behaves identically.
-- `$N` back-references inside `RewriteCond` test strings are approximated
-  as empty until the first rule has matched.
-- `%N` cond-group references inside substitutions are reserved but not
-  filled in v1.
+- Rules run **once in file order**; after an internal rewrite without `[L]`, subsequent rules see the atomically updated `path` and `%{QUERY_STRING}`, but the chain is not restarted from line 1 (Apache's per-directory context re-scans from the top). The dominant real-world pattern — a single catch-all front controller — behaves identically.
+- `$N` back-references inside `RewriteCond` test strings are approximated as empty until the first rule has matched.
 
 ## GeoIP Conditions (zero extra code)
 

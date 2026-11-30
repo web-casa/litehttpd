@@ -258,6 +258,7 @@ pub struct FirewalldAggregateSnapshot {
     pub backend: String,
     pub uptime_secs: u64,
     pub active_bans: u64,
+    pub active_cidr_bans: Option<u64>,
     pub total_bot_challenge: u64,
     pub total_brute_force: u64,
     pub total_rate_limit: u64,
@@ -793,9 +794,17 @@ pub fn render_prometheus(shm: Option<&ShmMetrics>, fw: &FirewalldAggregateSnapsh
         push_metric_gauge(
             &mut out,
             "litehttpd_firewalld_active_bans",
-            "Number of currently active firewall bans.",
+            "Number of currently active firewall bans (IPs and CIDR subnets).",
             fw.active_bans,
         );
+        if let Some(cidr_bans) = fw.active_cidr_bans {
+            push_metric_gauge(
+                &mut out,
+                "litehttpd_firewalld_active_cidr_bans",
+                "Number of currently active CIDR subnet bans.",
+                cidr_bans,
+            );
+        }
         out.push_str("# HELP litehttpd_firewalld_bans_total Cumulative bans applied by litehttpd-firewalld per source.\n");
         out.push_str("# TYPE litehttpd_firewalld_bans_total counter\n");
         out.push_str(&format!(
@@ -893,12 +902,17 @@ pub fn render_json(shm: Option<&ShmMetrics>, fw: &FirewalldAggregateSnapshot) ->
         None => "{\"available\":false,\"generation\":0,\"started_at\":0,\"feature_flags\":0}".to_string(),
     };
 
+    let active_cidr_json = match fw.active_cidr_bans {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    };
     let fw_json = format!(
-        "{{\"available\":{},\"backend\":\"{}\",\"uptime_secs\":{},\"active_bans\":{},\"totals\":{{\"bot-challenge\":{},\"brute-force\":{},\"rate-limit\":{},\"manual\":{}}}}}",
+        "{{\"available\":{},\"backend\":\"{}\",\"uptime_secs\":{},\"active_bans\":{},\"active_cidr_bans\":{},\"totals\":{{\"bot-challenge\":{},\"brute-force\":{},\"rate-limit\":{},\"manual\":{}}}}}",
         fw.available,
         json_escape_str(&fw.backend),
         fw.uptime_secs,
         fw.active_bans,
+        active_cidr_json,
         fw.total_bot_challenge,
         fw.total_brute_force,
         fw.total_rate_limit,
@@ -1378,6 +1392,7 @@ mod tests {
             backend: "nftables".to_string(),
             uptime_secs: 120,
             active_bans: 3,
+            active_cidr_bans: Some(1),
             total_bot_challenge: 2,
             total_brute_force: 1,
             total_rate_limit: 4,
@@ -1389,6 +1404,17 @@ mod tests {
         assert!(p_unavail.contains("litehttpd_metrics_available 0\n"));
         assert!(!p_unavail.contains("litehttpd_requests_total"));
         assert!(p_unavail.contains("litehttpd_firewalld_active_bans 3\n"));
+        assert!(p_unavail.contains("litehttpd_firewalld_active_cidr_bans 1\n"));
+
+        // Legacy daemon snapshot (active_cidr_bans: None) omits the CIDR gauge and emits null in JSON
+        let fw_legacy = FirewalldAggregateSnapshot {
+            active_cidr_bans: None,
+            ..fw.clone()
+        };
+        let p_legacy = render_prometheus(None, &fw_legacy);
+        assert!(!p_legacy.contains("litehttpd_firewalld_active_cidr_bans"));
+        let j_legacy = render_json(None, &fw_legacy);
+        assert!(j_legacy.contains("\"active_cidr_bans\":null"));
 
         // Available SHM exposes full _total counters and zero IP lists
         let shm = parse_shm_bytes(&make_valid_shm_buf(3, 1700000100, 123, 9)).unwrap();
@@ -1403,6 +1429,7 @@ mod tests {
         assert!(j.contains("\"available\":true"));
         assert!(j.contains("\"generation\":3"));
         assert!(j.contains("\"active_bans\":3"));
+        assert!(j.contains("\"active_cidr_bans\":1"));
         assert!(!j.contains("\"entries\""));
     }
 
@@ -1417,6 +1444,7 @@ mod tests {
             backend: "nftables".to_string(),
             uptime_secs: 42,
             active_bans: 2,
+            active_cidr_bans: Some(1),
             total_bot_challenge: 1,
             total_brute_force: 1,
             total_rate_limit: 0,

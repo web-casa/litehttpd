@@ -91,7 +91,8 @@ Security constraints enforced by the HTTP exporter:
 | `litehttpd_esi_includes_total{kind=...}` | counter | ESI includes (`static`, `dynamic`, `failed`, `chunked`) |
 | `litehttpd_altcha_table_saturated_total` | counter | ALTCHA 4-way replay bucket saturation fail-closed rejections (v2.8.0 Cacheline 6) |
 | `litehttpd_firewalld_notify_errors_total` | counter | Worker-to-`firewalld` UDS notification errors (v2.8.0 Cacheline 6) |
-| `litehttpd_firewalld_available` / `_active_bans` / `_uptime_seconds` | gauge | `litehttpd-firewalld` health and active ban count |
+| `litehttpd_firewalld_available` / `_active_bans` / `_uptime_seconds` | gauge | `litehttpd-firewalld` health and total active ban count (single IPs + CIDRs) |
+| `litehttpd_firewalld_active_cidr_bans` | gauge | Active IPv4/IPv6 CIDR ban count (v2.9.0+; omitted in Prometheus and `null` in JSON when querying legacy pre-v2.9 daemons) |
 | `litehttpd_firewalld_bans_total{source=...}` | counter | Cumulative bans per source (`bot-challenge`, `brute-force`, `rate-limit`, `manual`) |
 
 ## Rolling-Upgrade Compatibility (`feature_flags`)

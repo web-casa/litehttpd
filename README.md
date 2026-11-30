@@ -18,11 +18,11 @@ Apache .htaccess compatibility module for OpenLiteSpeed, plus the `litehttpd-con
 
 ## Features
 
-- **116 .htaccess directives** -- Header, Redirect, RewriteRule/RewriteCond (`[E=verifycaptcha]`), SetEnv, Expires, php\_value/php\_flag, Options (`-Indexes`, `-FollowSymLinks`), Require, hardened AuthType Basic (`$apr1$`/`{SHA}`/`crypt` + bcrypt cost cap & HMAC-keyed positive cache), DirectoryIndex, FilesMatch, ESI, 5D BotChallenge + ALTCHA v1, RateLimit (`action=challenge|ban`), LSCache, ModSecurity bridge, and more
+- **116 .htaccess directives** -- Header, Redirect, RewriteRule/RewriteCond (`[QSD]`, `[QSA]`, `[E=verifycaptcha]`), SetEnv, Expires, php\_value/php\_flag, Options (`-Indexes`, `-FollowSymLinks`), Require, hardened AuthType Basic (`$apr1$`/`{SHA}`/`crypt` + bcrypt cost cap & HMAC-keyed positive cache), DirectoryIndex, FilesMatch, ESI, 5D BotChallenge + ALTCHA v1, RateLimit (`action=challenge|ban`), LSCache, ModSecurity bridge, and more
 - **Pure-`std` Rust Security Core (`litehttpd-core` ABI v3)** -- Statically linked into `litehttpd_htaccess.so` (zero external crates, MSRV 1.75.0, `catch_unwind` FFI isolation) powering unified SHA-256/HMAC/MD5/SHA-1 crypto, Basic Auth/`$apr1$`/`{SHA}`, BotChallenge parsers & HTML/JS renderers, ALTCHA v1 PoW/HMAC, the quote-aware ESI streaming state machine, bounded incremental HTTP/1.1 + RFC 9112 chunked dynamic ESI parsing, and the single-pass `ap_expr` lexer/AST parser
-- **Zero-Intrusion Security Observability** -- 4 KB cacheline-aligned atomic SHM page (`/run/litehttpd/metrics.shm`, Master-`mmap` `0640` with immediate `close(fd)` before `fork()`, rolling-upgrade `feature_flags` + Cacheline 6), `litehttpd-firewalld metrics [--prometheus|--json]` CLI, and opt-in non-blocking loopback HTTP `/metrics` exporter (zero IP lists exposed)
+- **Zero-Intrusion Security Observability** -- 4 KB cacheline-aligned atomic SHM page (`/run/litehttpd/metrics.shm`, Master-`mmap` `0640` with immediate `close(fd)` before `fork()`, rolling-upgrade `feature_flags` + Cacheline 6), `litehttpd-firewalld metrics [--prometheus|--json]` CLI (including `litehttpd_firewalld_active_cidr_bans`), and opt-in non-blocking loopback HTTP `/metrics` exporter (zero IP lists exposed)
 - **Native 5D Bot Defense & Pure-`std` Rust ALTCHA v1** -- `BotChallengeMode on-demand`, `RateLimit action=challenge|ban`, opt-in `BotChallengeFailLimit`, `BotChallengeConnLimit`, `BruteForceAction challenge|challenge-drop`, `[E=verifycaptcha]`, `BotChallengePreset`, `BotChallengeEscalate firewall`, `BotChallengeDebugHeader`, and zero-CDN SHA-256 `BotChallengeProvider altcha`
-- **Rust Ops & Migration CLI** -- `litehttpd-firewalld` (`ban`/`unban`/`flush --source|--all --yes` with `SO_PEERCRED` admin tiering, `status [--json]`, `metrics [--prometheus|--json]`) and `litehttpd-audit [--format text|json|sarif] [--strict]` (read-only `.htaccess` & real `ap_expr` compatibility auditor)
+- **Rust Ops & Migration CLI** -- `litehttpd-firewalld` (admin-only IPv4/IPv6 CIDR & single-IP `ban`/`unban`/`flush --source|--all --yes` with `SO_PEERCRED` tiering & non-overlap guards, `status [--source <src>] [--json]`, `metrics [--prometheus|--json]`) and `litehttpd-audit [--format text|json|sarif] [--strict]` (read-only `.htaccess` structural stack, real `ap_expr`, config-bounds & security-advisory auditor)
 - **If/ElseIf/Else** conditional blocks with **ap\_expr** engine (`&&`, `||`, `!`, `-f`, `-d`, `-ipmatch`, regex, functions)
 - **RewriteOptions** inherit/IgnoreInherit and native/OLS RewriteEngine execution
 - **IPv4/IPv6 CIDR** access control with IPv4-mapped IPv6 unwrapping (`::ffff:`), `Require ip`/`Require not ip`, `Require env`, and `Satisfy`
@@ -175,7 +175,7 @@ cmake --build build -j$(nproc)
 
 ## Testing
 
-The project includes 1,290+ C/C++ tests via CTest plus pure-`std` Rust unit, deterministic mutation fuzz, and UDS integration tests for `litehttpd-core`, `litehttpd-audit`, and `litehttpd-firewalld`:
+The project includes 1,296+ C/C++ tests via CTest, 104+ pure-`std` Rust unit/mutation-fuzz/UDS integration tests (`litehttpd-core`, `litehttpd-audit`, `litehttpd-firewalld`), and a 6-target Clang libFuzzer suite (`-DBUILD_FUZZING=ON`) gated in CI (`fuzz-smoke`):
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Debug

@@ -788,6 +788,23 @@ int lsi_session_set_uri_internal(lsi_session_t *session, const char *uri, int ur
                              uri_len, NULL, 0);
 }
 
+/* Internal redirect with explicit query-string control (SET or DELETE).
+ * Needed by native RewriteRule [QSD]/trailing-'?'/replacement queries because
+ * lsi_session_set_uri_internal() leaves OLS's QS action as LSI_URL_QS_NOCHANGE. */
+int lsi_session_set_uri_internal_qs(lsi_session_t *session, const char *uri, int uri_len,
+                                    const char *qs, int qs_len, int delete_qs)
+{
+    GUARD_API_INT();
+    if (!uri || uri_len <= 0 || contains_crlf(uri, uri_len))
+        return -1;
+    if (!delete_qs && qs && qs_len > 0 && contains_crlf(qs, qs_len))
+        return -1;
+    /* LSI_URL_REDIRECT_INTERNAL=2; LSI_URL_QS_SET=2<<4, LSI_URL_QS_DELETE=3<<4 */
+    int op = delete_qs ? (2 | (3 << 4)) : (2 | (2 << 4));
+    return g_api->set_uri_qs((const lsi_session_t *)session, op, uri, uri_len,
+                             delete_qs ? NULL : qs, delete_qs ? 0 : qs_len);
+}
+
 /* Internal rewrite of path AND query. qs=NULL/qs_len=0 with delete_qs=1
  * drops the query string entirely; otherwise the query is replaced.
  * lsi_session_set_uri_internal() alone PRESERVES the existing query

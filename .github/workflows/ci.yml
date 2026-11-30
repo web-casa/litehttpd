@@ -324,6 +324,46 @@ jobs:
           cargo test --offline --manifest-path firewalld/Cargo.toml
           cargo test --offline --manifest-path rust/Cargo.toml --workspace
 
+  # ── Job 4c: Blocking Cross-Language Fuzz Smoke (Clang libFuzzer + Rust) ──
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Clang libFuzzer dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang cmake libpcre2-dev ninja-build pkg-config
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build all 6 Clang libFuzzer targets
+        run: |
+          cmake -B build-fuzz -G Ninja \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DBUILD_FUZZING=ON -DBUILD_TESTING=OFF
+          jobs="$(nproc)"
+          cmake --build build-fuzz --parallel "$jobs" \
+            --target fuzz_parser fuzz_redirect fuzz_cidr fuzz_rewrite_native fuzz_header fuzz_rust_ffi
+
+      - name: Run libFuzzer smoke tests and verify non-zero coverage
+        run: |
+          set -o pipefail
+          ctest --test-dir build-fuzz --output-on-failure --verbose 2>&1 | tee build-fuzz/ctest-fuzz.log
+          for t in fuzz_parser fuzz_redirect fuzz_cidr fuzz_rewrite_native fuzz_header fuzz_rust_ffi; do
+            awk "/Test command:.*\/${t} /,/Test #[0-9]+: ${t}-smoke.*Passed/" build-fuzz/ctest-fuzz.log \
+              | grep -E 'DONE[[:space:]]+cov: [1-9][0-9]*' \
+              || { echo "ERROR: ${t} reported zero libFuzzer coverage!"; exit 1; }
+          done
+
+      - name: Run Rust mutation fuzz suite (60,000 iterations)
+        env:
+          LHT_FUZZ_ITERS: "10000"
+        run: |
+          cargo test --offline --locked --release --manifest-path rust/Cargo.toml --workspace
+
   # ── Job 5: Consistency Check ───────────────────────────────────────
   consistency:
     runs-on: ubuntu-latest

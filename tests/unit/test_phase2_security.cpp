@@ -1273,4 +1273,147 @@ TEST(V250Security, RewriteMapDirectiveRejectedByNativeHtaccessEngine)
     htaccess_directives_free(dirs);
 }
 
+TEST(V290RewriteNative, InternalRewriteQueryMatrix)
+{
+    struct Case {
+        const char *rule;
+        const char *expect_uri;
+        const char *expect_qs;
+    };
+    const Case cases[] = {
+        {"RewriteRule ^old$ /new [L]\n", "/new?a=1&b=2", "a=1&b=2"},
+        {"RewriteRule ^old$ /new [QSA,L]\n", "/new?a=1&b=2", "a=1&b=2"},
+        {"RewriteRule ^old$ /new [QSD,L]\n", "/new", ""},
+        {"RewriteRule ^old$ /new [QSD,QSA,L]\n", "/new", ""},
+        {"RewriteRule ^old$ /new? [L]\n", "/new", ""},
+        {"RewriteRule ^old$ /new? [QSA,L]\n", "/new?a=1&b=2", "a=1&b=2"},
+        {"RewriteRule ^old$ /new? [QSD,L]\n", "/new", ""},
+        {"RewriteRule ^old$ /new? [QSD,QSA,L]\n", "/new", ""},
+        {"RewriteRule ^old$ /new?x=9 [L]\n", "/new?x=9", "x=9"},
+        {"RewriteRule ^old$ /new?x=9 [QSA,L]\n", "/new?x=9&a=1&b=2", "x=9&a=1&b=2"},
+        {"RewriteRule ^old$ /new?x=9 [QSD,L]\n", "/new?x=9", "x=9"},
+        {"RewriteRule ^old$ /new?x=9 [QSD,QSA,L]\n", "/new?x=9", "x=9"},
+    };
+
+    for (const auto &c : cases) {
+        MockSession s;
+        s.set_request_uri("/old");
+        s.set_query_string("a=1&b=2");
+        std::string conf = std::string("RewriteEngine On\n") + c.rule;
+        auto *dirs = parse_str(conf.c_str());
+        ASSERT_NE(dirs, nullptr) << c.rule;
+        EXPECT_EQ(rewrite_native_exec(s.handle(), dirs, "/"), 1) << c.rule;
+        EXPECT_EQ(s.get_internal_uri(), c.expect_uri) << c.rule;
+        EXPECT_EQ(s.get_query_string(), c.expect_qs) << c.rule;
+        htaccess_directives_free(dirs);
+    }
+}
+
+TEST(V290RewriteNative, RedirectQueryMatrix)
+{
+    struct Case {
+        const char *rule;
+        const char *expect_loc;
+    };
+    const Case cases[] = {
+        {"RewriteRule ^old$ /new [R=301,L]\n", "http://example.com/new?a=1"},
+        {"RewriteRule ^old$ /new [R=301,QSA,L]\n", "http://example.com/new?a=1"},
+        {"RewriteRule ^old$ /new [R=301,QSD,L]\n", "http://example.com/new"},
+        {"RewriteRule ^old$ /new [R=301,QSD,QSA,L]\n", "http://example.com/new"},
+        {"RewriteRule ^old$ /new? [R=301,L]\n", "http://example.com/new"},
+        {"RewriteRule ^old$ /new? [R=301,QSA,L]\n", "http://example.com/new?a=1"},
+        {"RewriteRule ^old$ /new? [R=301,QSD,L]\n", "http://example.com/new"},
+        {"RewriteRule ^old$ /new? [R=301,QSD,QSA,L]\n", "http://example.com/new"},
+        {"RewriteRule ^old$ /new?x=9 [R=301,L]\n", "http://example.com/new?x=9"},
+        {"RewriteRule ^old$ /new?x=9 [R=301,QSA,L]\n", "http://example.com/new?x=9&a=1"},
+        {"RewriteRule ^old$ /new?x=9 [R=301,QSD,L]\n", "http://example.com/new?x=9"},
+        {"RewriteRule ^old$ /new?x=9 [R=301,QSD,QSA,L]\n", "http://example.com/new?x=9"},
+        {"RewriteRule ^old$ https://cdn.example.com/abs [R=302,QSD,L]\n",
+         "https://cdn.example.com/abs"},
+    };
+
+    for (const auto &c : cases) {
+        MockSession s;
+        s.set_request_uri("/old");
+        s.set_query_string("a=1");
+        s.add_request_header("Host", "example.com");
+        std::string conf = std::string("RewriteEngine On\n") + c.rule;
+        auto *dirs = parse_str(conf.c_str());
+        ASSERT_NE(dirs, nullptr) << c.rule;
+        int rc = rewrite_native_exec(s.handle(), dirs, "/");
+        EXPECT_TRUE(rc == 301 || rc == 302) << c.rule;
+        EXPECT_EQ(s.get_response_header("Location"), c.expect_loc) << c.rule;
+        htaccess_directives_free(dirs);
+    }
+}
+
+TEST(V290RewriteNative, ChainedRulesSyncPathAndQueryAtomically)
+{
+    /* Chain 1: rule 1 replaces query, rule 2 matches %{QUERY_STRING} and QSA-appends */
+    {
+        MockSession s;
+        s.set_request_uri("/step1");
+        s.set_query_string("orig=1");
+        auto *dirs = parse_str("RewriteEngine On\n"
+                               "RewriteRule ^step1$ /step2?mid=2\n"
+                               "RewriteCond %{QUERY_STRING} ^mid=2$\n"
+                               "RewriteRule ^step2$ /step3?end=3 [QSA,L]\n");
+        ASSERT_NE(dirs, nullptr);
+        EXPECT_EQ(rewrite_native_exec(s.handle(), dirs, "/"), 1);
+        EXPECT_EQ(s.get_internal_uri(), "/step3?end=3&mid=2");
+        EXPECT_EQ(s.get_query_string(), "end=3&mid=2");
+        htaccess_directives_free(dirs);
+    }
+
+    /* Chain 2: rule 1 discards query via [QSD], rule 2 [QSA] must NOT resurrect orig query */
+    {
+        MockSession s;
+        s.set_request_uri("/drop1");
+        s.set_query_string("secret=99");
+        auto *dirs = parse_str("RewriteEngine On\n"
+                               "RewriteRule ^drop1$ /drop2 [QSD]\n"
+                               "RewriteRule ^drop2$ /drop3 [QSA,L]\n");
+        ASSERT_NE(dirs, nullptr);
+        EXPECT_EQ(rewrite_native_exec(s.handle(), dirs, "/"), 1);
+        EXPECT_EQ(s.get_internal_uri(), "/drop3");
+        EXPECT_EQ(s.get_query_string(), "");
+        htaccess_directives_free(dirs);
+    }
+
+    /* Chain 3: rule 1 strips query via bare trailing '?', rule 2 redirects cleanly */
+    {
+        MockSession s;
+        s.set_request_uri("/strip1");
+        s.set_query_string("secret=99");
+        s.add_request_header("Host", "example.com");
+        auto *dirs = parse_str("RewriteEngine On\n"
+                               "RewriteRule ^strip1$ /strip2?\n"
+                               "RewriteRule ^strip2$ /strip3 [R=302,L]\n");
+        ASSERT_NE(dirs, nullptr);
+        EXPECT_EQ(rewrite_native_exec(s.handle(), dirs, "/"), 302);
+        EXPECT_EQ(s.get_response_header("Location"), "http://example.com/strip3");
+        htaccess_directives_free(dirs);
+    }
+}
+
+TEST(V290RewriteNative, OversizeInternalTargetRejectedAtomically)
+{
+    MockSession s;
+    std::string big(300, 'x');
+    s.set_request_uri("/" + big);
+    s.set_query_string("k=1");
+    /* Rule 1 rewrites cleanly; Rule 2 expands 10x $1 (> 2048 B query) -> must be skipped
+     * without mutating session URI or local path/query. */
+    auto *dirs = parse_str("RewriteEngine On\n"
+                           "RewriteRule ^(x+)$ /ok/$1\n"
+                           "RewriteRule ^ok/(x+)$ /too-big?q=$1$1$1$1$1$1$1$1$1$1\n"
+                           "RewriteRule ^ok/(x+)$ /final [QSD,L]\n");
+    ASSERT_NE(dirs, nullptr);
+    EXPECT_EQ(rewrite_native_exec(s.handle(), dirs, "/"), 1);
+    /* Because Rule 2 failed atomically, local path stayed "/ok/xxx..." so Rule 3 ran! */
+    EXPECT_EQ(s.get_internal_uri(), "/final");
+    EXPECT_EQ(s.get_query_string(), "");
+    htaccess_directives_free(dirs);
+}
+
 } /* namespace */

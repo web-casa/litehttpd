@@ -96,6 +96,7 @@ typedef struct {
     int last;     /* [L] or [END] */
     int nocase;
     int qsa;
+    int qsd;       /* [QSD] Query String Discard (Apache 2.4, overrides QSA) */
     int forbidden; /* [F] -> 403 */
     int gone;      /* [G] -> 410 */
     int proxy;     /* [P] -> rejected in .htaccess (SSRF defense) */
@@ -125,12 +126,17 @@ static void parse_flags(const char *flags_raw, rw_flags_t *out)
     for (char *tok = strtok_r(tmp, ",", &saveptr); tok; tok = strtok_r(NULL, ",", &saveptr)) {
         while (*tok == ' ' || *tok == '\t')
             tok++;
+        size_t tlen = strlen(tok);
+        while (tlen > 0 && (tok[tlen - 1] == ' ' || tok[tlen - 1] == '\t'))
+            tok[--tlen] = '\0';
         if (strcasecmp(tok, "L") == 0 || strcasecmp(tok, "END") == 0)
             out->last = 1;
         else if (strcasecmp(tok, "NC") == 0)
             out->nocase = 1;
         else if (strcasecmp(tok, "QSA") == 0)
             out->qsa = 1;
+        else if (strcasecmp(tok, "QSD") == 0)
+            out->qsd = 1;
         else if (strcasecmp(tok, "F") == 0)
             out->forbidden = 1;
         else if (strcasecmp(tok, "G") == 0)
@@ -171,6 +177,10 @@ static void parse_flags(const char *flags_raw, rw_flags_t *out)
         }
         /* NE / PT / CO / etc: accepted, no-op in this subset */
     }
+
+    /* Apache 2.4 mod_rewrite: [QSD] takes precedence over [QSA]. */
+    if (out->qsd)
+        out->qsa = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -188,10 +198,12 @@ static int rw_path_within_root(const char *target, const char *real_root, size_t
 }
 
 /* Evaluate one cond against the expanded test string.
+ * Caller provides heap scratch `tmp_subj` (`tmp_cap` bytes) so GCC -O2 inlining
+ * keeps rewrite_native_exec() well under 2.5 KB of stack.
  * Returns 1 = cond satisfied, 0 = not, -1 = error/limit (abort chain). */
 static int eval_cond(lsi_session_t *session, const htaccess_directive_t *cond, const char *teststr,
                      size_t teststr_len, htre_match_t *cond_m, char *cond_subject, size_t subj_cap,
-                     int *have_cond_match)
+                     char *tmp_subj, size_t tmp_cap, int *have_cond_match)
 {
     const char *cp = cond->data.rewrite_cond.cond_pattern;
     if (!cp)
@@ -298,12 +310,9 @@ static int eval_cond(lsi_session_t *session, const htaccess_directive_t *cond, c
     if (!re)
         return -1;
 
-    if (teststr_len >= subj_cap)
+    if (teststr_len >= subj_cap || teststr_len >= tmp_cap)
         return 0;
 
-    char tmp_subj[2048];
-    if (teststr_len >= sizeof(tmp_subj))
-        return 0;
     memcpy(tmp_subj, teststr, teststr_len);
     tmp_subj[teststr_len] = '\0';
 
@@ -327,6 +336,7 @@ static int eval_cond(lsi_session_t *session, const htaccess_directive_t *cond, c
  * Returns 1 all satisfied, 0 no, -1 abort. */
 static int eval_cond_chain(lsi_session_t *session, const htaccess_directive_t *conds,
                            htre_match_t *cond_m, char *cond_subject, size_t subj_cap,
+                           char *expanded, size_t expanded_cap, char *tmp_subj, size_t tmp_cap,
                            int *have_cond_match)
 {
     int in_or_group = 0;
@@ -349,10 +359,9 @@ static int eval_cond_chain(lsi_session_t *session, const htaccess_directive_t *c
 
         /* Build the test string (expand %{VAR}) */
         const char *raw = c->name;
-        char expanded[2048];
         size_t elen = 0;
-        if (raw) {
-            for (const char *p = raw; *p && elen < sizeof(expanded) - 1; p++) {
+        if (raw && expanded_cap > 1) {
+            for (const char *p = raw; *p && elen < expanded_cap - 1; p++) {
                 if (p[0] == '%' && p[1] == '{') {
                     const char *end = strchr(p + 2, '}');
                     if (end) {
@@ -366,8 +375,8 @@ static int eval_cond_chain(lsi_session_t *session, const htaccess_directive_t *c
                             const char *v = expr_expand_var(session, full);
                             if (v) {
                                 size_t vl = strlen(v);
-                                if (vl > sizeof(expanded) - 1 - elen)
-                                    vl = sizeof(expanded) - 1 - elen;
+                                if (vl > expanded_cap - 1 - elen)
+                                    vl = expanded_cap - 1 - elen;
                                 memcpy(expanded + elen, v, vl);
                                 elen += vl;
                             }
@@ -381,8 +390,8 @@ static int eval_cond_chain(lsi_session_t *session, const htaccess_directive_t *c
         }
         expanded[elen] = '\0';
 
-        int rc =
-            eval_cond(session, c, expanded, elen, cond_m, cond_subject, subj_cap, have_cond_match);
+        int rc = eval_cond(session, c, expanded, elen, cond_m, cond_subject, subj_cap, tmp_subj,
+                           tmp_cap, have_cond_match);
         if (rc < 0)
             return -1;
 
@@ -408,6 +417,19 @@ static int eval_cond_chain(lsi_session_t *session, const htaccess_directive_t *c
 /*  Engine entry                                                       */
 /* ------------------------------------------------------------------ */
 
+typedef struct {
+    char path[4096];
+    char query[2048];
+    char next_query[2048];
+    char withbase[4096];
+    char cond_subj[2048];
+    char cond_expanded[2048];
+    char cond_tmp[2048];
+    rw_flags_t fl;
+    htre_match_t m[HTRE_MAX_GROUPS];
+    htre_match_t cm[HTRE_MAX_GROUPS];
+} rw_exec_scratch_t;
+
 int rewrite_native_exec(lsi_session_t *session, const htaccess_directive_t *directives,
                         const char *rewrite_base)
 {
@@ -419,11 +441,9 @@ int rewrite_native_exec(lsi_session_t *session, const htaccess_directive_t *dire
     if (!uri || uri_len <= 0)
         return 0;
 
-    /* Heap scratch obeys AGENTS.md §4.3 (keeps frame <= 8 KB even at -O0). */
-    struct {
-        char path[4096];
-        char query[2048];
-    } *bufs = malloc(sizeof(*bufs));
+    /* Single heap scratch keeps rewrite_native_exec() stack frame < 2.5 KB
+     * at both -O0 and -O2 (AGENTS.md §4.3) and avoids per-rule allocations. */
+    rw_exec_scratch_t *bufs = malloc(sizeof(*bufs));
     if (!bufs)
         return 0;
 
@@ -451,6 +471,7 @@ int rewrite_native_exec(lsi_session_t *session, const htaccess_directive_t *dire
     char *path = bufs->path;
     const size_t path_cap = sizeof(bufs->path);
     char *query = bufs->query;
+    const size_t query_cap = sizeof(bufs->query);
 
     int result = 0;       /* 0 none, 1 internal rewrite, 3xx redirect */
     int final_status = 0; /* 403/410 from F/G */
@@ -464,11 +485,10 @@ int rewrite_native_exec(lsi_session_t *session, const htaccess_directive_t *dire
         if (!pat || !subst)
             continue;
 
-        rw_flags_t fl;
-        parse_flags(d->data.rewrite_rule.flags_raw, &fl);
+        parse_flags(d->data.rewrite_rule.flags_raw, &bufs->fl);
 
         /* Security: reject [P] proxy rules and malformed/oversized flags */
-        if (fl.proxy || fl.invalid) {
+        if (bufs->fl.proxy || bufs->fl.invalid) {
             lsi_log(session, LSI_LOG_WARN,
                     "[htaccess] rewrite: forbidden [P] or invalid/oversized flags in .htaccess, "
                     "rule skipped");
@@ -485,7 +505,7 @@ int rewrite_native_exec(lsi_session_t *session, const htaccess_directive_t *dire
 
         char err[128];
         htre_regex_t *re =
-            htre_get_cached(RW_HTRE_TAG, pat, fl.nocase ? HTRE_ICASE : 0, err, sizeof(err));
+            htre_get_cached(RW_HTRE_TAG, pat, bufs->fl.nocase ? HTRE_ICASE : 0, err, sizeof(err));
         if (!re)
             continue;
 
@@ -496,8 +516,7 @@ int rewrite_native_exec(lsi_session_t *session, const htaccess_directive_t *dire
         int use_full_path = (pat[0] == '/' || (pat[0] == '^' && pat[1] == '/'));
         const char *match_subj = (!use_full_path && path[0] == '/') ? (path + 1) : path;
 
-        htre_match_t m[HTRE_MAX_GROUPS];
-        int rc = htre_exec(re, match_subj, HTRE_MAX_GROUPS, m);
+        int rc = htre_exec(re, match_subj, HTRE_MAX_GROUPS, bufs->m);
         if (rc == HTRE_HIT_LIMIT || rc == HTRE_ERROR) {
             lsi_log(session, LSI_LOG_WARN, "[htaccess] rewrite: pattern '%s' aborted (limit/error)",
                     pat);
@@ -509,18 +528,18 @@ int rewrite_native_exec(lsi_session_t *session, const htaccess_directive_t *dire
         if (negate)
             matched = !matched;
         if (negate)
-            memset(m, -1, sizeof(m));
+            memset(bufs->m, -1, sizeof(bufs->m));
 
         if (matched) {
-            htre_match_t cm[HTRE_MAX_GROUPS];
-            memset(cm, -1, sizeof(cm));
-            char cond_subj[2048];
-            cond_subj[0] = '\0';
+            memset(bufs->cm, -1, sizeof(bufs->cm));
+            bufs->cond_subj[0] = '\0';
             int have_cm = 0;
 
             if (d->data.rewrite_rule.conditions) {
-                int crc = eval_cond_chain(session, d->data.rewrite_rule.conditions, cm, cond_subj,
-                                          sizeof(cond_subj), &have_cm);
+                int crc = eval_cond_chain(session, d->data.rewrite_rule.conditions, bufs->cm,
+                                          bufs->cond_subj, sizeof(bufs->cond_subj),
+                                          bufs->cond_expanded, sizeof(bufs->cond_expanded),
+                                          bufs->cond_tmp, sizeof(bufs->cond_tmp), &have_cm);
                 if (crc < 0) {
                     free(bufs);
                     return result; /* limit — stop chain */
@@ -530,26 +549,27 @@ int rewrite_native_exec(lsi_session_t *session, const htaccess_directive_t *dire
             }
 
             /* Apply safe [E=VAR:VAL] assignments (filtered through env blacklist) */
-            for (int ei = 0; ei < fl.env_count; ei++) {
-                if (htaccess_env_is_blacklisted(fl.envs[ei].name)) {
+            for (int ei = 0; ei < bufs->fl.env_count; ei++) {
+                if (htaccess_env_is_blacklisted(bufs->fl.envs[ei].name)) {
                     lsi_log(session, LSI_LOG_WARN,
                             "[htaccess] rewrite: [E=%s:...] blocked by env blacklist",
-                            fl.envs[ei].name);
+                            bufs->fl.envs[ei].name);
                     continue;
                 }
-                lsi_session_set_env(session, fl.envs[ei].name, (int)strlen(fl.envs[ei].name),
-                                    fl.envs[ei].val, (int)strlen(fl.envs[ei].val));
+                lsi_session_set_env(session, bufs->fl.envs[ei].name,
+                                    (int)strlen(bufs->fl.envs[ei].name), bufs->fl.envs[ei].val,
+                                    (int)strlen(bufs->fl.envs[ei].val));
             }
 
             /* F / G short-circuit: set HTTP status and terminate response (C9) */
-            if (fl.forbidden) {
+            if (bufs->fl.forbidden) {
                 lsi_session_set_status(session, 403);
                 lsi_session_end_resp(session);
                 final_status = 403;
                 stop = 1;
                 break;
             }
-            if (fl.gone) {
+            if (bufs->fl.gone) {
                 lsi_session_set_status(session, 410);
                 lsi_session_end_resp(session);
                 final_status = 410;
@@ -565,17 +585,18 @@ int rewrite_native_exec(lsi_session_t *session, const htaccess_directive_t *dire
                     if (*p == '$' && p[1] >= '0' && p[1] <= '9') {
                         int idx = p[1] - '0';
                         p++;
-                        if (!negate && m[idx].so >= 0 && m[idx].eo >= m[idx].so)
-                            rws_append(&out, match_subj + m[idx].so,
-                                       (size_t)(m[idx].eo - m[idx].so));
+                        if (!negate && bufs->m[idx].so >= 0 && bufs->m[idx].eo >= bufs->m[idx].so)
+                            rws_append(&out, match_subj + bufs->m[idx].so,
+                                       (size_t)(bufs->m[idx].eo - bufs->m[idx].so));
                         continue;
                     }
                     if (*p == '%' && p[1] >= '1' && p[1] <= '9') {
                         int idx = p[1] - '0';
                         p++;
-                        if (have_cm && cm[idx].so >= 0 && cm[idx].eo >= cm[idx].so)
-                            rws_append(&out, cond_subj + cm[idx].so,
-                                       (size_t)(cm[idx].eo - cm[idx].so));
+                        if (have_cm && bufs->cm[idx].so >= 0 &&
+                            bufs->cm[idx].eo >= bufs->cm[idx].so)
+                            rws_append(&out, bufs->cond_subj + bufs->cm[idx].so,
+                                       (size_t)(bufs->cm[idx].eo - bufs->cm[idx].so));
                         continue;
                     }
                     if (p[0] == '%' && p[1] == '{') {
@@ -606,7 +627,7 @@ int rewrite_native_exec(lsi_session_t *session, const htaccess_directive_t *dire
                     int is_absolute = (strncasecmp(newuri, "http://", 7) == 0 ||
                                        strncasecmp(newuri, "https://", 8) == 0);
 
-                    if (is_absolute || fl.redirect) {
+                    if (is_absolute || bufs->fl.redirect) {
                         /* External redirect: preserve https/http and single '/' */
                         rw_str_t loc;
                         rws_init(&loc, 512);
@@ -662,82 +683,168 @@ int rewrite_native_exec(lsi_session_t *session, const htaccess_directive_t *dire
                             }
                             rws_append(&loc, rel, rel_len);
                         }
-                        /* QSA on redirect: append original query */
-                        if (fl.qsa && query[0] && loc.buf) {
-                            rws_append(&loc, strchr(loc.buf, '?') ? "&" : "?", 1);
-                            rws_append(&loc, query, strlen(query));
+                        /* Apache 2.4 redirect query-string semantics:
+                         * - [QSD] overrides [QSA]: keeps substitution's own ?newq, discards
+                         *   original query, strips bare trailing '?'.
+                         * - Bare trailing '?' without [QSA]: strips '?' and discards original.
+                         * - [QSA] appends original query to substitution's query (or bare '?').
+                         * - No '?' in substitution and no [QSD]: preserves original query. */
+                        if (!loc.oom && loc.buf) {
+                            char *qpos = strchr(loc.buf, '?');
+                            if (qpos) {
+                                if (qpos[1] == '\0') {
+                                    /* Bare trailing '?': strip '?' */
+                                    loc.len = (size_t)(qpos - loc.buf);
+                                    loc.buf[loc.len] = '\0';
+                                    if (!bufs->fl.qsd && bufs->fl.qsa && query[0]) {
+                                        rws_append(&loc, "?", 1);
+                                        rws_append(&loc, query, strlen(query));
+                                    }
+                                } else if (!bufs->fl.qsd && bufs->fl.qsa && query[0]) {
+                                    rws_append(&loc, "&", 1);
+                                    rws_append(&loc, query, strlen(query));
+                                }
+                            } else if (!bufs->fl.qsd && query[0]) {
+                                rws_append(&loc, "?", 1);
+                                rws_append(&loc, query, strlen(query));
+                            }
                         }
                         if (!loc.oom && loc.len > 0 && !memchr(loc.buf, '\r', loc.len) &&
                             !memchr(loc.buf, '\n', loc.len)) {
                             loc.buf[loc.len] = '\0';
-                            int code = fl.redirect ? fl.redirect : 302;
+                            int code = bufs->fl.redirect ? bufs->fl.redirect : 302;
                             lsi_session_redirect(session, code, loc.buf, (int)loc.len);
                             result = code;
                             stop = 1;
                         }
                         rws_free(&loc);
                     } else {
-                        /* Internal rewrite (reject traversal/CRLF/protocol-relative targets) */
-                        struct {
-                            char withbase[4096];
-                            char full[4096 + 2048];
-                        } *rw_sc = malloc(sizeof(*rw_sc));
-                        if (!rw_sc) {
-                            rws_free(&out);
-                            continue;
-                        }
+                        /* Internal rewrite (reject traversal/CRLF/protocol-relative/oversize
+                         * targets) */
                         const char *target = newuri;
                         if (target[0] != '/' && rewrite_base && rewrite_base[0] &&
                             !strstr(rewrite_base, "..") && !strchr(rewrite_base, '\r') &&
                             !strchr(rewrite_base, '\n')) {
-                            snprintf(rw_sc->withbase, sizeof(rw_sc->withbase), "%s%s", rewrite_base,
-                                     target);
-                            target = rw_sc->withbase;
+                            int wb = snprintf(bufs->withbase, sizeof(bufs->withbase), "%s%s",
+                                              rewrite_base, target);
+                            if (wb <= 0 || (size_t)wb >= sizeof(bufs->withbase)) {
+                                lsi_log(session, LSI_LOG_WARN,
+                                        "[htaccess] rewrite: internal target with RewriteBase "
+                                        "exceeds buffer limit, rule skipped");
+                                rws_free(&out);
+                                continue;
+                            }
+                            target = bufs->withbase;
                         }
                         if (strstr(target, "..") || strchr(target, '\r') || strchr(target, '\n') ||
                             (target[0] == '/' && (target[1] == '/' || target[1] == '\\'))) {
                             lsi_log(session, LSI_LOG_WARN,
                                     "[htaccess] rewrite: unsafe internal target rejected");
-                            free(rw_sc);
                             rws_free(&out);
                             continue;
                         }
+
                         const char *qpos = strchr(target, '?');
                         size_t plen = qpos ? (size_t)(qpos - target) : strlen(target);
-                        const char *newq = qpos ? qpos + 1 : "";
-                        int n = -1;
-                        if (fl.qsa && query[0]) {
-                            n = snprintf(rw_sc->full, sizeof(rw_sc->full), "%.*s%s%s%s", (int)plen,
-                                         target, newq[0] ? "?" : "", newq[0] ? newq : "",
-                                         newq[0] ? "&" : "?");
-                            if (n > 0 && (size_t)n < sizeof(rw_sc->full))
-                                n += snprintf(rw_sc->full + n, sizeof(rw_sc->full) - (size_t)n,
-                                              "%s", query);
-                        } else if (qpos) {
-                            n = snprintf(rw_sc->full, sizeof(rw_sc->full), "%s", target);
-                        } else {
-                            n = snprintf(rw_sc->full, sizeof(rw_sc->full), "%.*s%s", (int)plen,
-                                         target, query[0] ? "?" : "");
-                            if (n > 0 && (size_t)n < sizeof(rw_sc->full) && query[0])
-                                n += snprintf(rw_sc->full + n, sizeof(rw_sc->full) - (size_t)n,
-                                              "%s", query);
+                        const char *sub_q = qpos ? (qpos + 1) : "";
+                        size_t sub_qlen = strlen(sub_q);
+                        size_t orig_qlen = strlen(query);
+
+                        /* Compute effective next query strictly into bufs->next_query and
+                         * validate BOTH path and query capacities BEFORE mutating session
+                         * or local path/query so all three stay atomically identical. */
+                        int overflow = (plen == 0 || plen >= path_cap);
+                        size_t next_qlen = 0;
+                        bufs->next_query[0] = '\0';
+
+                        if (!overflow) {
+                            if (bufs->fl.qsd) {
+                                /* [QSD] overrides [QSA]: keep target's own ?newq if non-empty,
+                                 * strip bare trailing '?' and discard original query. */
+                                if (qpos && sub_qlen > 0) {
+                                    if (sub_qlen >= query_cap) {
+                                        overflow = 1;
+                                    } else {
+                                        memcpy(bufs->next_query, sub_q, sub_qlen + 1);
+                                        next_qlen = sub_qlen;
+                                    }
+                                }
+                            } else if (bufs->fl.qsa) {
+                                if (sub_qlen > 0 && orig_qlen > 0) {
+                                    if (sub_qlen >= query_cap ||
+                                        orig_qlen >= query_cap - 1 - sub_qlen) {
+                                        overflow = 1;
+                                    } else {
+                                        memcpy(bufs->next_query, sub_q, sub_qlen);
+                                        bufs->next_query[sub_qlen] = '&';
+                                        memcpy(bufs->next_query + sub_qlen + 1, query,
+                                               orig_qlen + 1);
+                                        next_qlen = sub_qlen + 1 + orig_qlen;
+                                    }
+                                } else if (sub_qlen > 0) {
+                                    if (sub_qlen >= query_cap) {
+                                        overflow = 1;
+                                    } else {
+                                        memcpy(bufs->next_query, sub_q, sub_qlen + 1);
+                                        next_qlen = sub_qlen;
+                                    }
+                                } else if (orig_qlen > 0) {
+                                    if (orig_qlen >= query_cap) {
+                                        overflow = 1;
+                                    } else {
+                                        memcpy(bufs->next_query, query, orig_qlen + 1);
+                                        next_qlen = orig_qlen;
+                                    }
+                                }
+                            } else if (qpos) {
+                                /* Explicit '?' without QSA/QSD: ?newq replaces, bare '?' clears. */
+                                if (sub_qlen > 0) {
+                                    if (sub_qlen >= query_cap) {
+                                        overflow = 1;
+                                    } else {
+                                        memcpy(bufs->next_query, sub_q, sub_qlen + 1);
+                                        next_qlen = sub_qlen;
+                                    }
+                                }
+                            } else if (orig_qlen > 0) {
+                                /* No '?' and no [QSD]: preserve original query string. */
+                                if (orig_qlen >= query_cap) {
+                                    overflow = 1;
+                                } else {
+                                    memcpy(bufs->next_query, query, orig_qlen + 1);
+                                    next_qlen = orig_qlen;
+                                }
+                            }
                         }
-                        const char *final = (n > 0) ? rw_sc->full : target;
-                        size_t flen = strlen(final);
-                        lsi_session_set_uri_internal(session, final, (int)flen);
-                        if (flen < path_cap)
-                            memcpy(path, final, flen + 1);
-                        char *q = strchr(path, '?');
-                        if (q)
-                            *q = '\0';
-                        free(rw_sc);
+
+                        if (overflow) {
+                            lsi_log(session, LSI_LOG_WARN,
+                                    "[htaccess] rewrite: internal target exceeds path/query buffer "
+                                    "limits, rule skipped");
+                            rws_free(&out);
+                            continue;
+                        }
+
+                        if (lsi_session_set_uri_internal_qs(
+                                session, target, (int)plen, next_qlen > 0 ? bufs->next_query : NULL,
+                                (int)next_qlen, next_qlen == 0 ? 1 : 0) != LSI_OK) {
+                            lsi_log(session, LSI_LOG_WARN,
+                                    "[htaccess] rewrite: session internal URI update failed, "
+                                    "rule skipped");
+                            rws_free(&out);
+                            continue;
+                        }
+
+                        memcpy(path, target, plen);
+                        path[plen] = '\0';
+                        memcpy(query, bufs->next_query, next_qlen + 1);
                         result = 1;
                     }
                 }
                 rws_free(&out);
             }
 
-            if (fl.last)
+            if (bufs->fl.last)
                 stop = 1;
         }
     }

@@ -255,6 +255,13 @@ if(BUILD_TESTING)
     add_subdirectory(tests)
 endif()
 
+# Clang libFuzzer targets — opt-in via -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DBUILD_FUZZING=ON
+option(BUILD_FUZZING "Build Clang libFuzzer targets (requires Clang)" OFF)
+if(BUILD_FUZZING)
+    enable_testing()
+    add_subdirectory(tests/fuzz)
+endif()
+
 # Apache config converter tool (litehttpd-confconv)
 add_executable(litehttpd-confconv
     tools/ols-confconv.c

@@ -2,6 +2,92 @@
 
 All notable changes to litehttpd will be documented in this file.
 
+## [2.9.0] - 2026-11-30
+
+Admin-only IPv4/IPv6 CIDR banning in `litehttpd-firewalld` with 3-state
+`nftables` interval sets and non-overlap guards, cross-language Clang libFuzzer
+repair + blocking CI `fuzz-smoke` gate, Apache 2.4 `[QSD]` & atomic chained
+rewrite semantics + `< 2.5 KB` stack remediation + zero GCC Release warnings,
+and C-parser/executor-aligned deep static analysis in `litehttpd-audit`.
+
+### Added — Firewalld CIDR Ops, Cross-Language Fuzzing & Audit Deep Checks
+- **`litehttpd-firewalld` IPv4/IPv6 CIDR Banning & Guardrails (`firewalld/src/cidr.rs`,
+  `backend.rs`, `main.rs`, `persist.rs`, `metrics.rs`)**:
+  - Added pure-`std` CIDR module supporting canonical IPv4/IPv6 host & CIDR
+    targets (`ban <ip|cidr> [ttl] [--source <src>]`, `unban <ip|cidr>`,
+    `status [--source <src>] [--json]`).
+  - Strictly rejects non-canonical CIDR host bits (e.g., `203.0.113.55/24`) with
+    an actionable canonical network hint (`use 203.0.113.0/24`), rejects private/
+    reserved/loopback/link-local/multicast/broadcast/documentation-protected
+    ranges overlapping protected targets, and enforces default minimum prefixes
+    (`/16` IPv4 via `LITEHTTPD_FW_MIN_CIDR_V4` in `8..=32`; `/32` IPv6 via
+    `LITEHTTPD_FW_MIN_CIDR_V6` in `16..=128`). Invalid `LITEHTTPD_FW_PROTECTED_IPS`
+    or `LITEHTTPD_FW_MIN_CIDR_*` fail closed at daemon startup.
+  - Enforces `SO_PEERCRED` admin-only gate (`cred.uid == 0 || cred.uid == daemon_euid`)
+    for CIDR bans before policy, backend, or state mutations — OLS workers remain
+    confined to single-IP escalation only.
+  - Unified non-overlap invariant across all active single-IP and CIDR targets
+    with deterministic persistence restore ordering (`manual` → shorter prefix →
+    lex key → permanent → longer TTL).
+  - Decoupled 3-state `nftables` CIDR backend (`Uninit` / `Ready` / `Unsupported`)
+    using `blocked4_cidr` / `blocked6_cidr` (`flags interval, timeout;`, without
+    `auto-merge`), exact token-based chain rule matching, strict `nft_add_element_strict`
+    / `nft_delete_element`, `EOPNOTSUPP` negative caching with `iptables`/`ip6tables`
+    CIDR fallback, and `litehttpd_firewalld_active_cidr_bans` metric (omitted /
+    JSON `null` when querying legacy pre-v2.9 daemons).
+- **Cross-Language Clang libFuzzer Repair & Blocking CI `fuzz-smoke` (`CMakeLists.txt`,
+  `tests/fuzz/`, `.github/workflows/ci.yml`)**:
+  - Wired `BUILD_FUZZING=ON` into root `CMakeLists.txt`, fixed `tests/fuzz/CMakeLists.txt`
+    linkage (full C/C++ core + PCRE2 + Rust `litehttpd_core` + `libcrypt`,
+    `-fsanitize=fuzzer-no-link,address,undefined`, `-DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION`,
+    isolated per-target build work directories keeping git seeds clean).
+  - Expanded libFuzzer coverage to 6 targets (`fuzz_parser`, `fuzz_cidr`,
+    `fuzz_redirect`, `fuzz_rewrite_native`, `fuzz_header`, `fuzz_rust_ffi`
+    covering all 8 Rust FFI surfaces with `LHT_RS_ERR_PANIC` trap) plus per-target
+    seed corpora.
+  - Added blocking `fuzz-smoke` job (`timeout-minutes: 20`) to `.github/workflows/ci.yml`
+    enforcing non-zero edge coverage (`DONE cov:`) on every C/C++/FFI target and
+    `LHT_FUZZ_ITERS=10000` (60,000 iterations) across the pure-`std` Rust fuzz suite.
+- **`litehttpd-audit` Parser/Executor-Aligned Deep Checks (`rust/litehttpd-audit/src/main.rs`)**:
+  - Added `LHT-STRUCT-001` (`Unsupported`): C-parser-aligned container nesting
+    stack (`MAX_CONTAINER_DEPTH = 16`), EOF unclosed blocks, stray closes, outer-close
+    inner unwind, If-family mismatched closes, and same-depth orphaned `<Else>` /
+    `<ElseIf>` detection without double-reporting unsupported `<Directory>`/`<Location>`.
+  - Added `LHT-CFG-001`: executor-aligned validation for `BotChallengeTTL`
+    (`0..=2592000` parser / `60..=2592000` effective clamp), `BotChallengeDifficulty`
+    (`0..=i32::MAX` parser / `8..=24` effective clamp), `RateLimit` (missing `/`
+    as `Unsupported`, out-of-range/fallback/invalid options as `Partial`, accepting
+    `60s`/`60S`), and empty `AuthUserFile`.
+  - Added `LHT-SEC-001` (`Partial`, non-blocking under `--strict`): flags `Options +Indexes`
+    / `Indexes` / `All` (unless cancelled by `-Indexes`) and relative or web-root
+    `AuthUserFile` paths; added SARIF 2.1.0 descriptions for all three rules.
+
+### Changed — Native Rewrite `[QSD]`, Stack Margin & Release Warning Elimination
+- **Apache 2.4 `[QSD]` & Atomic Chained Rewrite Semantics (`include/ls.h`,
+  `src/lsiapi_shim.c`, `src/htaccess_rewrite_native.c`, `include/htaccess_rewrite_native.h`)**:
+  - Added `lsi_session_set_uri_internal_qs()` (`LSI_URL_REDIRECT_INTERNAL | LSI_URL_QS_SET`
+    or `LSI_URL_QS_DELETE`) so internal rewrites with `[QSD]` or bare trailing `?`
+    genuinely clear `QUERY_STRING` on live OpenLiteSpeed instead of falling back to
+    `LSI_URL_QS_NOCHANGE`.
+  - Implemented Apache 2.4 `[QSD]` across internal rewrites and external redirects
+    with `[QSD]` precedence over `[QSA]`, preserving target-supplied `?newq`, and
+    pre-validating path/query buffer bounds + OLS return codes before committing
+    in-memory `path`/`query` for subsequent chained rules.
+- **Stack Margin & Zero GCC Release Warnings (`src/htaccess_rewrite_native.c`,
+  `src/htaccess_exec_altcha.c`, `src/mod_htaccess.c`, `src/htaccess_exec_botchallenge.c`)**:
+  - Consolidated `rewrite_native_exec` (plus inlined `eval_cond_chain` / `eval_cond`)
+    and `altcha_serve_page` local scratch buffers into single heap structs, dropping
+    Release `-O2` stack frames from **7,984 B → 1,104 B** and **6,352 B → 208 B**
+    (repository-wide max frame now **4,592 B**).
+  - Eliminated all 3 remaining GCC Release `-O2` warnings (`-Wsign-compare` in
+    `mod_htaccess.c`, `-Wunused-result` on `fchown`/`fchmod` and `-Wformat-truncation`
+    in `htaccess_exec_botchallenge.c`) for clean `-O2 -Werror` builds across all 46 C files.
+- **Documentation & E2E Refresh**:
+  - Refreshed `COMPATIBILITY.md` from v1.0 (59 directives) to v2.9.0 (116 directives,
+    dual-track Rust core, live test counts), updated English/Chinese `firewall.md`,
+    `metrics.md`, `rewrite.md`, and `testing.md`, and added `E2E-12` (live `nftables`
+    CIDR + OLS `[QSD]` + `litehttpd-audit` deep checks) to `.github/workflows/e2e-ols-container.yml`.
+
 ## [2.8.0] - 2026-11-30
 
 Dual-track Rust Wave 3 (unified crypto + Basic Auth/`$apr1$`/`{SHA}` +

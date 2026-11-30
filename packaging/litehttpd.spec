@@ -5,7 +5,7 @@
 %global _lto_cflags %{nil}
 
 Name:           litehttpd
-Version:        2.8.0
+Version:        2.9.0
 Release:        1%{?dist}
 Summary:        Apache .htaccess compatibility module for OpenLiteSpeed
 
@@ -171,6 +171,21 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Mon Nov 30 2026 LiteHTTPD <noreply@litehttpd.com> - 2.9.0-1
+- Release LiteHTTPD 2.9.0 (CIDR Firewalld, Cross-Language Fuzzing, QSD & Audit Deepening):
+  - Added admin-only IPv4/IPv6 CIDR banning in litehttpd-firewalld (strict canonical
+    host-bit enforcement, 3-state nftables interval set layout with EOPNOTSUPP fallback,
+    non-overlap guards, deterministic restore, status --source, active_cidr_bans metric)
+  - Repaired Clang libFuzzer CMake wiring across 6 C/C++/Rust FFI targets with blocking
+    CI fuzz-smoke job and Rust 60k-iteration mutation fuzz gate
+  - Added Apache 2.4 [QSD] support and atomic chained path/query updates in
+    htaccess_rewrite_native.c with lsi_session_set_uri_internal_qs(), dropped
+    rewrite_native_exec & altcha_serve_page stack frames (< 2.5 KB), and eliminated
+    all GCC Release -O2 compiler warnings
+  - Deepened litehttpd-audit with C-parser-aligned container nesting & If/ElseIf/Else
+    sibling validation (LHT-STRUCT-001), executor-aligned config bounds (LHT-CFG-001),
+    and non-blocking security advisories (LHT-SEC-001)
+
 * Mon Nov 30 2026 LiteHTTPD <noreply@litehttpd.com> - 2.8.0-1
 - Release LiteHTTPD 2.8.0 (Rust Wave 3, Stack Hardening, Ops CLI & Audit/Metrics Upgrades):
   - Migrated unified crypto (SHA-256/HMAC/cteq/FNV-1a), Basic Auth / $apr1$ / {SHA}

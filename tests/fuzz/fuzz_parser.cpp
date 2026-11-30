@@ -1,26 +1,19 @@
 /**
  * fuzz_parser.cpp — Fuzzing harness for htaccess_parse()
  *
- * Build with libFuzzer:
- *   clang++ -g -fsanitize=fuzzer,address -I include \
- *     tests/fuzz/fuzz_parser.cpp src/htaccess_parser.c \
- *     src/htaccess_directive.c src/htaccess_expires.c \
- *     -o fuzz_parser
- *
- * Or with AFL:
- *   afl-clang++ -g -I include tests/fuzz/fuzz_parser.cpp \
- *     src/htaccess_parser.c src/htaccess_directive.c \
- *     src/htaccess_expires.c -o fuzz_parser
- *
- * Run: ./fuzz_parser corpus/
- *
- * Targets: memory safety (buffer overflow, use-after-free, double-free),
- *          crashes, hangs, and assertion failures in the parser.
+ * Build with CMake + Clang libFuzzer:
+ *   cmake -B build-fuzz -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+ *         -DBUILD_FUZZING=ON -DBUILD_TESTING=OFF
+ *   cmake --build build-fuzz --target fuzz_parser
  */
 
+#ifdef HTACCESS_UNIT_TEST
+#include "../mock_lsiapi.h"
+#endif
+
 extern "C" {
-#include "htaccess_parser.h"
 #include "htaccess_directive.h"
+#include "htaccess_parser.h"
 }
 
 #include <cstdint>
@@ -33,15 +26,19 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     char *buf = (char *)malloc(size + 1);
     if (!buf)
         return 0;
-    memcpy(buf, data, size);
+    if (size > 0)
+        memcpy(buf, data, size);
     buf[size] = '\0';
 
-    /* Parse and free — should never crash */
+    /* Parse and free — should never crash or leak */
     htaccess_directive_t *dirs = htaccess_parse(buf, size, "<fuzz>");
     if (dirs)
         htaccess_directives_free(dirs);
 
     free(buf);
+#ifdef HTACCESS_UNIT_TEST
+    mock_lsiapi::reset_global_state();
+#endif
     return 0;
 }
 
@@ -62,11 +59,19 @@ int main(int argc, char **argv)
     }
     fseek(f, 0, SEEK_END);
     long len = ftell(f);
+    if (len < 0) {
+        fclose(f);
+        return 1;
+    }
     fseek(f, 0, SEEK_SET);
-    uint8_t *buf = (uint8_t *)malloc(len);
-    fread(buf, 1, len, f);
+    uint8_t *buf = (uint8_t *)malloc((size_t)len);
+    if (!buf) {
+        fclose(f);
+        return 1;
+    }
+    size_t nread = fread(buf, 1, (size_t)len, f);
     fclose(f);
-    LLVMFuzzerTestOneInput(buf, len);
+    LLVMFuzzerTestOneInput(buf, nread);
     free(buf);
     printf("OK: %s (%ld bytes)\n", argv[1], len);
     return 0;

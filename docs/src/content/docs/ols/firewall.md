@@ -45,20 +45,26 @@ isolated from BotChallenge's `/run/litehttpd`) holds the socket at
 
 ```
 table inet litehttpd {
-  set blocked4 { type ipv4_addr; flags timeout; }
-  set blocked6 { type ipv6_addr; flags timeout; }
-  chain input    { type filter hook input    priority -1; ip saddr @blocked4 drop; ip6 saddr @blocked6 drop; }
-  chain blockfwd { type filter hook forward  priority -1; ip saddr @blocked4 drop; ip6 saddr @blocked6 drop; }
+  set blocked4      { type ipv4_addr; flags timeout; }
+  set blocked6      { type ipv6_addr; flags timeout; }
+  set blocked4_cidr { type ipv4_addr; flags interval, timeout; } # created lazily on first CIDR ban
+  set blocked6_cidr { type ipv6_addr; flags interval, timeout; } # created lazily on first CIDR ban
+  chain input    { type filter hook input    priority -1; ip saddr @blocked4 drop; ip6 saddr @blocked6 drop; ip saddr @blocked4_cidr drop; ip6 saddr @blocked6_cidr drop; }
+  chain blockfwd { type filter hook forward  priority -1; ip saddr @blocked4 drop; ip6 saddr @blocked6 drop; ip saddr @blocked4_cidr drop; ip6 saddr @blocked6_cidr drop; }
 }
 ```
 
 Two hook chains because DNAT'd traffic (container port maps, NAT gateways)
 traverses FORWARD, not INPUT — the same dual approach fail2ban uses.
 Per-block TTLs are kernel element timeouts (capped at 30 days), so rules
-age out even if the daemon dies. When `nftables` is unavailable, the
-daemon falls back to `iptables` + `ip6tables` (`INPUT` + `FORWARD` with
-deduplication). Loopback, link-local, multicast, unspecified, broadcast,
-and operator-configured protected IPs are never blocked.
+age out even if the daemon dies. Single-IP banning (`@blocked4`/`@blocked6`) is
+completely decoupled from CIDR interval sets (`@blocked4_cidr`/`@blocked6_cidr`):
+if an older kernel rejects interval+timeout sets with `EOPNOTSUPP`, single-IP
+nftables banning continues unaffected while CIDR operations gracefully fall back
+to `iptables`/`ip6tables`. When `nftables` is unavailable, the daemon falls back
+to `iptables` + `ip6tables` (`INPUT` + `FORWARD` with deduplication). Loopback,
+private/reserved, link-local, multicast, unspecified, broadcast, and
+operator-configured protected IPs/CIDRs are never blocked.
 
 ## Persistence
 
@@ -78,21 +84,25 @@ nft:         elements = { <ip> timeout 20s expires ... }
 after TTL:   traffic served again (kernel timeout + daemon sweep)
 ```
 
-## Ops CLI & Privilege Tiering (v2.8.0+)
+## Ops CLI, CIDR Banning & Privilege Tiering (v2.8.0+ / v2.9.0+)
 
-Administrators (`root` or the daemon's `euid`) can manage single-IP kernel bans
-directly via the same Unix domain socket:
+Administrators (`root` or the daemon's `euid`) can manage both single-IP and
+IPv4/IPv6 CIDR kernel bans directly via the same Unix domain socket:
 
 ```bash
-# Query active bans (table or JSON)
+# Query active bans (table or JSON, optionally filtered by source)
 litehttpd-firewalld status
-litehttpd-firewalld status --json
+litehttpd-firewalld status --source manual
+litehttpd-firewalld status --source rate-limit --json
 
-# Block a single IPv4/IPv6 address (optional TTL in seconds; omit for permanent)
+# Block a single IP or canonical CIDR subnet (optional TTL in seconds; omit for permanent)
 litehttpd-firewalld ban 203.0.113.50 3600 --source manual
+litehttpd-firewalld ban 203.0.113.0/24 7200 --source manual
+litehttpd-firewalld ban 2001:db8:cafe::/48 3600 --source manual
 
-# Unblock a single IP (admin only)
+# Unblock a single IP or exact CIDR (admin only)
 litehttpd-firewalld unban 203.0.113.50
+litehttpd-firewalld unban 203.0.113.0/24
 
 # Flush bans by source or clear all (admin only; --all requires --yes)
 litehttpd-firewalld flush --source rate-limit
@@ -100,10 +110,24 @@ litehttpd-firewalld flush --all --yes
 ```
 
 - **Privilege tiering (`SO_PEERCRED`)**: OLS worker peers (`allowed_uid` /
-  `allowed_gid`) may only issue `b`, `s`, `sj`, `sa`, and `q`. Destructive verbs
-  `u` (unban) and `f` (flush) strictly require `cred.uid == 0 || cred.uid == daemon_euid`.
+  `allowed_gid`) may only issue single-IP `b`, `s`, `sj`, `sa`, and `q`.
+  **CIDR bans**, `u` (unban), and `f` (flush) strictly require
+  `cred.uid == 0 || cred.uid == daemon_euid` (checked before policy/backend work).
+- **Strict CIDR safety rails (v2.9.0+)**:
+  - Non-canonical host bits (e.g. `203.0.113.55/24`) are **strictly rejected**
+    with a canonical hint (`use 203.0.113.0/24`).
+  - Default minimum prefix lengths are `/16` for IPv4 (`LITEHTTPD_FW_MIN_CIDR_V4`,
+    valid `8..=32`) and `/32` for IPv6 (`LITEHTTPD_FW_MIN_CIDR_V6`, valid
+    `16..=128`).
+  - **Unified non-overlap guard**: Overlapping active single-IP or CIDR targets
+    are rejected (same-key re-ban refreshes TTL/source) to avoid nftables
+    interval conflicts and silent bypasses on partial unbans.
+  - **Fail-closed startup config**: Invalid entries in `LITEHTTPD_FW_PROTECTED_IPS`
+    (which accepts both IPs and canonical CIDRs) or out-of-range
+    `LITEHTTPD_FW_MIN_CIDR_*` abort daemon startup instead of silently ignoring
+    protection rules.
 - **Honest `flush` semantics & timeouts**: Every `nft`/`iptables` command has a
-  5-second bounded timeout. `flush` unblocks matching IPs item by item, removes
+  5-second bounded timeout. `flush` unblocks matching entries item by item, removes
   only kernel-confirmed entries, retains failed entries with `dirty = true` for
   retry, and reports `ok f removed=N failed=M` (exiting non-zero if `failed > 0`).
 
@@ -116,4 +140,6 @@ litehttpd-firewalld flush --all --yes
 | `LITEHTTPD_FW_SOCK_GROUP` | `nogroup,nobody` | Group granted socket access |
 | `LITEHTTPD_FW_SOCK_GID` | (from group lookup) | Numeric group override |
 | `LITEHTTPD_FW_ALLOWED_UID` | (unset) | Additional UID permitted by `SO_PEERCRED` |
-| `LITEHTTPD_FW_PROTECTED_IPS` | (unset) | Comma/space-separated IPs refused from blocking |
+| `LITEHTTPD_FW_PROTECTED_IPS` | (unset) | Comma/space-separated IPs or canonical CIDRs refused from blocking (invalid values fail closed at startup) |
+| `LITEHTTPD_FW_MIN_CIDR_V4` | `16` | Minimum allowed IPv4 CIDR prefix length (`8..=32`) |
+| `LITEHTTPD_FW_MIN_CIDR_V6` | `32` | Minimum allowed IPv6 CIDR prefix length (`16..=128`) |

@@ -1,0 +1,1 @@
+<div><esi:include src="/frag.html"/><esi:comment text="x"/><esi:remove>drop</esi:remove><esi:vars>$(HTTP_HOST)</esi:vars></div>

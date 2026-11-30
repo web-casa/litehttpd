@@ -1,10 +1,10 @@
 mod backend;
+mod cidr;
 mod metrics;
 mod persist;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -120,6 +120,7 @@ mod sys {
 
 pub struct BlockEntry {
     pub ip: String,
+    pub target: cidr::BanTarget,
     pub blocked_at: SystemTime,
     pub ttl: Option<u64>,
     pub expires_at: Option<SystemTime>,
@@ -148,7 +149,9 @@ struct DaemonCtx {
     backend: Arc<dyn backend::FirewallBackend + Send + Sync>,
     allowed_gid: Option<u32>,
     allowed_uid: Option<u32>,
-    protected_ips: Arc<Vec<IpAddr>>,
+    protected_targets: Arc<Vec<cidr::BanTarget>>,
+    min_cidr_v4: u8,
+    min_cidr_v6: u8,
     db_path: Option<PathBuf>,
     started_at: SystemTime,
 }
@@ -163,11 +166,17 @@ fn build_aggregate_snapshot(
         .duration_since(started_at)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let active_cidr_bans = state
+        .blocked
+        .values()
+        .filter(|e| e.target.is_cidr())
+        .count() as u64;
     metrics::FirewalldAggregateSnapshot {
         available: true,
         backend: backend_name.to_string(),
         uptime_secs,
         active_bans: state.blocked.len() as u64,
+        active_cidr_bans: Some(active_cidr_bans),
         total_bot_challenge: state.totals.get("bot-challenge").copied().unwrap_or(0),
         total_brute_force: state.totals.get("brute-force").copied().unwrap_or(0),
         total_rate_limit: state.totals.get("rate-limit").copied().unwrap_or(0),
@@ -192,10 +201,11 @@ fn build_aggregate_json(ctx: &DaemonCtx, now: SystemTime) -> String {
     };
     publish_aggregate_snapshot(&ctx.agg_snapshot, snap.clone());
     format!(
-        "{{\"backend\":\"{}\",\"uptime_secs\":{},\"active_count\":{},\"totals\":{{\"bot-challenge\":{},\"brute-force\":{},\"manual\":{},\"rate-limit\":{}}}}}\n",
+        "{{\"backend\":\"{}\",\"uptime_secs\":{},\"active_count\":{},\"active_cidr_count\":{},\"totals\":{{\"bot-challenge\":{},\"brute-force\":{},\"manual\":{},\"rate-limit\":{}}}}}\n",
         json_escape(&snap.backend),
         snap.uptime_secs,
         snap.active_bans,
+        snap.active_cidr_bans.unwrap_or(0),
         snap.total_bot_challenge,
         snap.total_brute_force,
         snap.total_manual,
@@ -228,76 +238,6 @@ fn lock_op(op_lock: &Arc<Mutex<()>>) -> MutexGuard<'_, ()> {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     }
-}
-
-/// Validate that a string is a legitimate IP address (prevents command injection).
-fn parse_valid_ip(s: &str) -> Option<IpAddr> {
-    s.parse::<IpAddr>().ok()
-}
-
-/// Unwrap IPv4-mapped IPv6 (`::ffff:a.b.c.d`) using octet inspection for EL8/Ubuntu 22.04 MSRV.
-fn ipv4_mapped(v6: Ipv6Addr) -> Option<Ipv4Addr> {
-    let o = v6.octets();
-    if o[..10] == [0; 10] && o[10] == 0xff && o[11] == 0xff {
-        Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]))
-    } else {
-        None
-    }
-}
-
-/// Normalize IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to native IPv4 so kernel rules
-/// always target the IPv4 set/chain (`blocked4` / `iptables`) instead of silently
-/// missing IPv4 packets in `blocked6` / `ip6tables`.
-fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => match ipv4_mapped(v6) {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(v6),
-        },
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-    }
-}
-
-/// Refuse to block loopback, unspecified, link-local, multicast, or operator-protected IPs.
-fn is_protected_ip(ip: IpAddr, extra_protected: &[IpAddr]) -> bool {
-    let canonical = canonical_ip(ip);
-
-    if extra_protected
-        .iter()
-        .any(|&p| p == ip || p == canonical || canonical_ip(p) == canonical)
-    {
-        return true;
-    }
-
-    match canonical {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_unspecified()
-                || v4.is_link_local()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-                || v4 == Ipv4Addr::new(0, 0, 0, 0)
-        }
-        IpAddr::V6(v6) => {
-            let seg0 = v6.segments()[0];
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || is_link_local
-                || v6 == Ipv6Addr::LOCALHOST
-        }
-    }
-}
-
-fn load_protected_ips() -> Vec<IpAddr> {
-    let raw = match std::env::var("LITEHTTPD_FW_PROTECTED_IPS") {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    raw.split([',', ' ', '\t'])
-        .filter_map(|tok| tok.trim().parse::<IpAddr>().ok())
-        .collect()
 }
 
 /// Parse optional TTL field. Returns:
@@ -657,37 +597,71 @@ fn snapshot_entries(state: &State) -> Vec<PersistEntry> {
         .collect()
 }
 
-/// Restore non-expired persisted entries and apply them with their remaining TTL.
+struct RestorableCandidate {
+    canonical: String,
+    target: cidr::BanTarget,
+    blocked_at: SystemTime,
+    ttl: Option<u64>,
+    expires_at: Option<SystemTime>,
+    remaining_ttl: Option<u64>,
+    source: String,
+}
+
+/// Restore non-expired persisted entries deterministically and apply them with
+/// their remaining TTL while preserving the global non-overlap invariant.
 fn restore_entries(
     saved: Vec<PersistEntry>,
     now: SystemTime,
     backend: &dyn backend::FirewallBackend,
-    protected_ips: &[IpAddr],
+    protected_targets: &[cidr::BanTarget],
+    min_cidr_v4: u8,
+    min_cidr_v6: u8,
 ) -> (HashMap<String, BlockEntry>, bool) {
-    let mut restored = HashMap::new();
+    let mut restored: HashMap<String, BlockEntry> = HashMap::new();
+    let mut candidates: Vec<RestorableCandidate> = Vec::new();
     let mut dirty = false;
 
-    for (ip, ts, ttl, raw_source) in saved {
-        let parsed_ip = match parse_valid_ip(&ip) {
-            Some(addr) if !is_protected_ip(addr, protected_ips) => addr,
-            _ => {
+    for (raw_target, ts, ttl, raw_source) in saved {
+        let target = match cidr::parse_target(&raw_target, min_cidr_v4, min_cidr_v6) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!(
+                    "warn: dropping invalid persisted ban '{}': {}",
+                    raw_target, e
+                );
                 dirty = true;
                 continue;
             }
         };
-        let canonical_ip = canonical_ip(parsed_ip).to_string();
-        if canonical_ip != ip {
+        if let Some(conflict) = target.protected_conflict(protected_targets) {
+            eprintln!(
+                "warn: dropping persisted ban '{}' overlapping protected target {}",
+                raw_target, conflict
+            );
+            dirty = true;
+            continue;
+        }
+        let canonical = target.to_string();
+        if canonical != raw_target {
             dirty = true;
         }
         let source = persist::normalize_source(Some(raw_source.as_str())).to_string();
+        if source != raw_source {
+            dirty = true;
+        }
 
-        let blocked_at = match UNIX_EPOCH.checked_add(Duration::from_secs(ts)) {
+        let mut blocked_at = match UNIX_EPOCH.checked_add(Duration::from_secs(ts)) {
             Some(t) => t,
             None => {
                 dirty = true;
                 continue;
             }
         };
+        if blocked_at > now {
+            // Guard against wall-clock rollback extending a persisted ban beyond its TTL.
+            blocked_at = now;
+            dirty = true;
+        }
 
         let (valid_ttl, expires_at, remaining_ttl) = match ttl {
             None => (None, None, None),
@@ -711,20 +685,65 @@ fn restore_entries(
             },
         };
 
-        if let Err(e) = backend.block(&canonical_ip, remaining_ttl) {
-            eprintln!("restored block {} failed: {}", canonical_ip, e);
+        candidates.push(RestorableCandidate {
+            canonical,
+            target,
+            blocked_at,
+            ttl: valid_ttl,
+            expires_at,
+            remaining_ttl,
+            source,
+        });
+    }
+
+    // Deterministic priority: manual bans first -> shorter (broader) prefix ->
+    // lexicographical key -> permanent before timed -> longer remaining TTL.
+    candidates.sort_by(|a, b| {
+        let a_non_manual = a.source != "manual";
+        let b_non_manual = b.source != "manual";
+        a_non_manual
+            .cmp(&b_non_manual)
+            .then_with(|| a.target.prefix_len().cmp(&b.target.prefix_len()))
+            .then_with(|| a.canonical.cmp(&b.canonical))
+            .then_with(|| a.remaining_ttl.is_some().cmp(&b.remaining_ttl.is_some()))
+            .then_with(|| b.remaining_ttl.cmp(&a.remaining_ttl))
+    });
+
+    for cand in candidates {
+        if restored.contains_key(&cand.canonical) {
+            eprintln!(
+                "warn: dropping duplicate persisted ban {} (source={})",
+                cand.canonical, cand.source
+            );
             dirty = true;
             continue;
         }
-        eprintln!("restored block: {} (source={})", canonical_ip, source);
+        if let Some(existing) = restored.values().find(|e| e.target.overlaps(&cand.target)) {
+            eprintln!(
+                "warn: dropping overlapping persisted ban {} (source={}) in favor of {} (source={})",
+                cand.canonical, cand.source, existing.ip, existing.source
+            );
+            dirty = true;
+            continue;
+        }
+        if let Err(e) = backend.block(&cand.target, cand.remaining_ttl) {
+            eprintln!("restored block {} failed: {}", cand.canonical, e);
+            dirty = true;
+            continue;
+        }
+        eprintln!(
+            "restored block: {} (source={})",
+            cand.canonical, cand.source
+        );
         restored.insert(
-            canonical_ip.clone(),
+            cand.canonical.clone(),
             BlockEntry {
-                ip: canonical_ip,
-                blocked_at,
-                ttl: valid_ttl,
-                expires_at,
-                source,
+                ip: cand.canonical,
+                target: cand.target,
+                blocked_at: cand.blocked_at,
+                ttl: cand.ttl,
+                expires_at: cand.expires_at,
+                source: cand.source,
             },
         );
     }
@@ -734,7 +753,7 @@ fn restore_entries(
 
 /// Sweep expired entries from `state` at timestamp `now`, serialized under
 /// `op_lock` with `b`/`u` mutations so an expiring entry can never unblock a
-/// concurrently re-blocked IP. Failed unblocks remain in `state` to be retried.
+/// concurrently re-blocked IP/CIDR. Failed unblocks remain in `state` to be retried.
 fn sweep_expired(
     op_lock: &Arc<Mutex<()>>,
     state: &Arc<Mutex<State>>,
@@ -742,19 +761,19 @@ fn sweep_expired(
     now: SystemTime,
 ) -> (Vec<String>, Option<Vec<PersistEntry>>) {
     let _op_guard = lock_op(op_lock);
-    let candidates: Vec<String> = {
+    let candidates: Vec<(String, cidr::BanTarget)> = {
         let guard = lock_state(state);
         guard
             .blocked
             .iter()
             .filter(|(_, e)| matches!(e.expires_at, Some(t) if t <= now))
-            .map(|(ip, _)| ip.clone())
+            .map(|(ip, e)| (ip.clone(), e.target))
             .collect()
     };
 
     let mut unblocked = Vec::new();
-    for ip in candidates {
-        match backend.unblock(&ip) {
+    for (ip, target) in candidates {
+        match backend.unblock(&target) {
             Ok(()) => unblocked.push(ip),
             Err(e) => eprintln!("warn: expire unblock {} failed (will retry): {}", ip, e),
         }
@@ -802,13 +821,15 @@ fn build_status_json(ctx: &DaemonCtx, now: SystemTime) -> String {
 
     let mut entries: Vec<&BlockEntry> = st.blocked.values().collect();
     entries.sort_by(|a, b| a.ip.cmp(&b.ip));
+    let active_cidr_count = entries.iter().filter(|e| e.target.is_cidr()).count();
 
     let mut out = String::new();
     out.push_str(&format!(
-        "{{\"backend\":\"{}\",\"uptime_secs\":{},\"active_count\":{},\"totals\":{{",
+        "{{\"backend\":\"{}\",\"uptime_secs\":{},\"active_count\":{},\"active_cidr_count\":{},\"totals\":{{",
         json_escape(ctx.backend.name()),
         uptime_secs,
-        entries.len()
+        entries.len(),
+        active_cidr_count
     ));
     for (idx, src) in KNOWN_SOURCES.iter().enumerate() {
         if idx > 0 {
@@ -870,7 +891,10 @@ fn extract_json_val<'a>(s: &'a str, key: &str) -> Option<&'a str> {
     Some(rest[..end].trim())
 }
 
-fn render_status_table(json_line: &str) -> Result<String, String> {
+fn render_status_table_filtered(
+    json_line: &str,
+    source_filter: Option<&str>,
+) -> Result<String, String> {
     let trimmed = json_line.trim();
     if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
         return Err(format!("unexpected status payload: {}", trimmed));
@@ -878,6 +902,7 @@ fn render_status_table(json_line: &str) -> Result<String, String> {
     let backend = extract_json_str(trimmed, "backend").unwrap_or("unknown");
     let uptime = extract_json_val(trimmed, "uptime_secs").unwrap_or("0");
     let active = extract_json_val(trimmed, "active_count").unwrap_or("0");
+    let active_cidr = extract_json_val(trimmed, "active_cidr_count").filter(|v| *v != "null");
 
     let totals_slice = trimmed
         .find("\"totals\":{")
@@ -895,7 +920,11 @@ fn render_status_table(json_line: &str) -> Result<String, String> {
     out.push_str("LiteHTTPD Firewalld Status\n");
     out.push_str(&format!("  Backend:      {}\n", backend));
     out.push_str(&format!("  Uptime:       {}s\n", uptime));
-    out.push_str(&format!("  Active bans:  {}\n", active));
+    if let Some(cidr_n) = active_cidr {
+        out.push_str(&format!("  Active bans:  {} ({} CIDR)\n", active, cidr_n));
+    } else {
+        out.push_str(&format!("  Active bans:  {}\n", active));
+    }
     out.push_str(&format!(
         "  Totals:       brute-force={}  rate-limit={}  bot-challenge={}  manual={}\n",
         bf, rl, bc, man
@@ -909,16 +938,7 @@ fn render_status_table(json_line: &str) -> Result<String, String> {
         })
         .unwrap_or("");
 
-    if entries_slice.trim().is_empty() {
-        out.push_str("\nNo active bans.\n");
-        return Ok(out);
-    }
-
-    out.push_str(&format!(
-        "\n{:<39} {:<15} {:<10} {:<11} {}\n",
-        "IP", "SOURCE", "TTL", "REMAINING", "BLOCKED_AT"
-    ));
-
+    let mut rows: Vec<(&str, &str, String, String, &str)> = Vec::new();
     let mut cursor = entries_slice;
     while let Some(open) = cursor.find('{') {
         let rest = &cursor[open + 1..];
@@ -929,22 +949,113 @@ fn render_status_table(json_line: &str) -> Result<String, String> {
         let obj = &rest[..close];
         let ip = extract_json_str(obj, "ip").unwrap_or("-");
         let src = extract_json_str(obj, "source").unwrap_or("manual");
-        let blocked_at = extract_json_val(obj, "blocked_at").unwrap_or("0");
-        let ttl = match extract_json_val(obj, "ttl") {
-            Some("null") | None => "perm".to_string(),
-            Some(v) => format!("{}s", v),
-        };
-        let rem = match extract_json_val(obj, "remaining_secs") {
-            Some("null") | None => "-".to_string(),
-            Some(v) => format!("{}s", v),
-        };
-        out.push_str(&format!(
-            "{:<39} {:<15} {:<10} {:<11} {}\n",
-            ip, src, ttl, rem, blocked_at
-        ));
+        if source_filter.map(|want| want == src).unwrap_or(true) {
+            let blocked_at = extract_json_val(obj, "blocked_at").unwrap_or("0");
+            let ttl = match extract_json_val(obj, "ttl") {
+                Some("null") | None => "perm".to_string(),
+                Some(v) => format!("{}s", v),
+            };
+            let rem = match extract_json_val(obj, "remaining_secs") {
+                Some("null") | None => "-".to_string(),
+                Some(v) => format!("{}s", v),
+            };
+            rows.push((ip, src, ttl, rem, blocked_at));
+        }
         cursor = &rest[close + 1..];
     }
 
+    if let Some(src) = source_filter {
+        let matched_cidr = rows.iter().filter(|r| r.0.contains('/')).count();
+        out.push_str(&format!(
+            "  Filter:       source={} (matched: {}, {} CIDR)\n",
+            src,
+            rows.len(),
+            matched_cidr
+        ));
+    }
+
+    if rows.is_empty() {
+        if let Some(src) = source_filter {
+            out.push_str(&format!("\nNo active bans matching source '{}'.\n", src));
+        } else {
+            out.push_str("\nNo active bans.\n");
+        }
+        return Ok(out);
+    }
+
+    out.push_str(&format!(
+        "\n{:<43} {:<15} {:<10} {:<11} {}\n",
+        "TARGET", "SOURCE", "TTL", "REMAINING", "BLOCKED_AT"
+    ));
+    for (ip, src, ttl, rem, blocked_at) in rows {
+        out.push_str(&format!(
+            "{:<43} {:<15} {:<10} {:<11} {}\n",
+            ip, src, ttl, rem, blocked_at
+        ));
+    }
+
+    Ok(out)
+}
+
+#[cfg(test)]
+fn render_status_table(json_line: &str) -> Result<String, String> {
+    render_status_table_filtered(json_line, None)
+}
+
+fn filter_status_json_by_source(json_line: &str, source_filter: &str) -> Result<String, String> {
+    let trimmed = json_line.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return Err(format!("unexpected status payload: {}", trimmed));
+    }
+    let entries_key = "\"entries\":[";
+    let entries_pos = trimmed
+        .find(entries_key)
+        .ok_or_else(|| "missing entries field in status payload".to_string())?;
+    let prefix = &trimmed[..entries_pos];
+    let rest_after_key = &trimmed[entries_pos + entries_key.len()..];
+    let entries_end = rest_after_key
+        .rfind(']')
+        .ok_or_else(|| "unterminated entries array in status payload".to_string())?;
+    let entries_slice = &rest_after_key[..entries_end];
+
+    let mut matched: Vec<&str> = Vec::new();
+    let mut matched_cidr = 0usize;
+    let mut cursor = entries_slice;
+    while let Some(open) = cursor.find('{') {
+        let rest = &cursor[open + 1..];
+        let close = match rest.find('}') {
+            Some(c) => c,
+            None => break,
+        };
+        let obj_inner = &rest[..close];
+        let obj_full = &cursor[open..open + 1 + close + 1];
+        if extract_json_str(obj_inner, "source") == Some(source_filter) {
+            if extract_json_str(obj_inner, "ip")
+                .map(|s| s.contains('/'))
+                .unwrap_or(false)
+            {
+                matched_cidr += 1;
+            }
+            matched.push(obj_full);
+        }
+        cursor = &rest[close + 1..];
+    }
+
+    let mut out = String::with_capacity(trimmed.len() + 96);
+    out.push_str(prefix);
+    out.push_str(&format!(
+        "\"filter_source\":\"{}\",\"filtered_count\":{},\"filtered_cidr_count\":{},\"entries\":[",
+        json_escape(source_filter),
+        matched.len(),
+        matched_cidr
+    ));
+    for (idx, obj) in matched.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(obj);
+    }
+    out.push_str("]}\n");
     Ok(out)
 }
 
@@ -996,6 +1107,8 @@ fn parse_aggregate_from_json(json_line: &str) -> Option<metrics::FirewalldAggreg
     let active_bans = extract_json_val(trimmed, "active_count")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
+    let active_cidr_bans =
+        extract_json_val(trimmed, "active_cidr_count").and_then(|v| v.parse::<u64>().ok());
     let totals_slice = trimmed
         .find("\"totals\":{")
         .and_then(|pos| {
@@ -1020,6 +1133,7 @@ fn parse_aggregate_from_json(json_line: &str) -> Option<metrics::FirewalldAggreg
         backend,
         uptime_secs,
         active_bans,
+        active_cidr_bans,
         total_bot_challenge,
         total_brute_force,
         total_rate_limit,
@@ -1043,7 +1157,7 @@ fn query_aggregate_snapshot(sock_path: &Path) -> metrics::FirewalldAggregateSnap
 
 fn print_usage() {
     eprintln!(
-        "litehttpd-firewalld {}\n\nUsage:\n  litehttpd-firewalld                                         Run firewall daemon\n  litehttpd-firewalld status [OPTIONS]                        Query active bans and source totals\n  litehttpd-firewalld metrics [OPTIONS]                       Read OLS SHM & firewalld aggregate metrics\n  litehttpd-firewalld ban <IP> [TTL] [OPTIONS]                Block a single IPv4/IPv6 address\n  litehttpd-firewalld unban <IP> [OPTIONS]                    Unblock a single IPv4/IPv6 address (admin only)\n  litehttpd-firewalld flush (--source <SRC> | --all --yes)    Flush bans by source or all (admin only)\n\nStatus options:\n  --json                  Emit raw JSON status from daemon (UDS 'sj' command)\n  --sock <PATH>           Override Unix domain socket path (default: $LITEHTTPD_FW_SOCK or {})\n\nMetrics options:\n  --prometheus            Emit Prometheus text format (default)\n  --json                  Emit JSON metrics (no IP lists)\n  --metrics-shm <PATH>    Override OLS SHM metrics path (default: $LITEHTTPD_METRICS_PATH or {})\n  --sock <PATH>           Override Unix domain socket path\n\nBan / Unban / Flush options:\n  --source <SRC>          Source tag: bot-challenge, brute-force, manual, rate-limit\n  --ttl <SECS>            Optional ban duration in seconds (1..={}, omit for permanent)\n  --all                   Flush all active bans (requires --yes)\n  --yes                   Confirm destructive 'flush --all'\n  --sock <PATH>           Override Unix domain socket path\n\nGeneral options:\n  -V, --version           Print version\n  -h, --help              Show this help message",
+        "litehttpd-firewalld {}\n\nUsage:\n  litehttpd-firewalld                                         Run firewall daemon\n  litehttpd-firewalld status [OPTIONS]                        Query active bans and source totals\n  litehttpd-firewalld metrics [OPTIONS]                       Read OLS SHM & firewalld aggregate metrics\n  litehttpd-firewalld ban <IP|CIDR> [TTL] [OPTIONS]           Block an IPv4/IPv6 address or canonical CIDR (CIDR: admin only)\n  litehttpd-firewalld unban <IP|CIDR> [OPTIONS]               Unblock an IPv4/IPv6 address or canonical CIDR (admin only)\n  litehttpd-firewalld flush (--source <SRC> | --all --yes)    Flush bans by source or all (admin only)\n\nStatus options:\n  --source <SRC>          Filter displayed entries by source tag\n  --json                  Emit raw JSON status from daemon (UDS 'sj' command)\n  --sock <PATH>           Override Unix domain socket path (default: $LITEHTTPD_FW_SOCK or {})\n\nMetrics options:\n  --prometheus            Emit Prometheus text format (default)\n  --json                  Emit JSON metrics (no IP lists)\n  --metrics-shm <PATH>    Override OLS SHM metrics path (default: $LITEHTTPD_METRICS_PATH or {})\n  --sock <PATH>           Override Unix domain socket path\n\nBan / Unban / Flush options:\n  --source <SRC>          Source tag: bot-challenge, brute-force, manual, rate-limit\n  --ttl <SECS>            Optional ban duration in seconds (1..={}, omit for permanent)\n  --all                   Flush all active bans (requires --yes)\n  --yes                   Confirm destructive 'flush --all'\n  --sock <PATH>           Override Unix domain socket path\n\nGeneral options:\n  -V, --version           Print version\n  -h, --help              Show this help message",
         VERSION, DEFAULT_SOCK_PATH, metrics::DEFAULT_METRICS_SHM_PATH, MAX_TTL_SECS
     );
 }
@@ -1182,11 +1296,17 @@ fn parse_ban_args(args: &[String]) -> Result<BanCliArgs, CliParseError> {
     }
 
     let raw_ip =
-        ip.ok_or_else(|| CliParseError::Error("ban requires an IP address".to_string()))?;
-    let parsed_ip = parse_valid_ip(&raw_ip)
-        .ok_or_else(|| CliParseError::Error(format!("invalid IP address '{}'", raw_ip)))?;
+        ip.ok_or_else(|| CliParseError::Error("ban requires an IP or CIDR address".to_string()))?;
+    // Validate canonical syntax and absolute prefix floors on the CLI; the daemon
+    // enforces its configured LITEHTTPD_FW_MIN_CIDR_V4 / _V6 limits authoritatively.
+    let target = cidr::parse_target(
+        &raw_ip,
+        cidr::ABSOLUTE_MIN_CIDR_V4,
+        cidr::ABSOLUTE_MIN_CIDR_V6,
+    )
+    .map_err(CliParseError::Error)?;
     Ok(BanCliArgs {
-        ip: canonical_ip(parsed_ip).to_string(),
+        ip: target.to_string(),
         ttl,
         source,
         sock_override,
@@ -1283,11 +1403,15 @@ fn parse_unban_args(args: &[String]) -> Result<UnbanCliArgs, CliParseError> {
     }
 
     let raw_ip =
-        ip.ok_or_else(|| CliParseError::Error("unban requires an IP address".to_string()))?;
-    let parsed_ip = parse_valid_ip(&raw_ip)
-        .ok_or_else(|| CliParseError::Error(format!("invalid IP address '{}'", raw_ip)))?;
+        ip.ok_or_else(|| CliParseError::Error("unban requires an IP or CIDR address".to_string()))?;
+    let target = cidr::parse_target(
+        &raw_ip,
+        cidr::ABSOLUTE_MIN_CIDR_V4,
+        cidr::ABSOLUTE_MIN_CIDR_V6,
+    )
+    .map_err(CliParseError::Error)?;
     Ok(UnbanCliArgs {
-        ip: canonical_ip(parsed_ip).to_string(),
+        ip: target.to_string(),
         sock_override,
     })
 }
@@ -1553,47 +1677,125 @@ fn run_metrics_cli(args: &[String]) -> i32 {
     0
 }
 
-fn run_status_cli(args: &[String]) -> i32 {
+#[derive(Debug, PartialEq, Eq)]
+struct StatusCliArgs {
+    json_mode: bool,
+    source_filter: Option<String>,
+    sock_override: Option<String>,
+}
+
+fn parse_status_args(args: &[String]) -> Result<StatusCliArgs, CliParseError> {
     let mut json_mode = false;
+    let mut source_filter: Option<String> = None;
     let mut sock_override: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json_mode = true,
+            "--source" => {
+                if source_filter.is_some() {
+                    return Err(CliParseError::Error(
+                        "duplicate --source option".to_string(),
+                    ));
+                }
+                i += 1;
+                if i >= args.len() {
+                    return Err(CliParseError::Error(
+                        "--source requires a source name".to_string(),
+                    ));
+                }
+                let s = args[i].trim();
+                if !is_known_source(s) {
+                    return Err(CliParseError::Error(format!(
+                        "unknown source '{}' (valid: {})",
+                        s,
+                        KNOWN_SOURCES.join(", ")
+                    )));
+                }
+                source_filter = Some(s.to_string());
+            }
+            s if s.starts_with("--source=") => {
+                if source_filter.is_some() {
+                    return Err(CliParseError::Error(
+                        "duplicate --source option".to_string(),
+                    ));
+                }
+                let v = s["--source=".len()..].trim();
+                if !is_known_source(v) {
+                    return Err(CliParseError::Error(format!(
+                        "unknown source '{}' (valid: {})",
+                        v,
+                        KNOWN_SOURCES.join(", ")
+                    )));
+                }
+                source_filter = Some(v.to_string());
+            }
             "--sock" => {
                 i += 1;
                 if i >= args.len() {
-                    eprintln!("error: --sock requires a path argument");
-                    return 1;
+                    return Err(CliParseError::Error(
+                        "--sock requires a path argument".to_string(),
+                    ));
                 }
                 sock_override = Some(args[i].clone());
             }
             s if s.starts_with("--sock=") => {
                 sock_override = Some(s["--sock=".len()..].to_string());
             }
-            "-h" | "--help" => {
-                print_usage();
-                return 0;
-            }
+            "-h" | "--help" => return Err(CliParseError::Help),
             other => {
-                eprintln!("error: unknown status option '{}'", other);
-                print_usage();
-                return 1;
+                return Err(CliParseError::Error(format!(
+                    "unknown status option '{}'",
+                    other
+                )));
             }
         }
         i += 1;
     }
 
-    let sock_path_str = sock_override.unwrap_or_else(|| {
+    Ok(StatusCliArgs {
+        json_mode,
+        source_filter,
+        sock_override,
+    })
+}
+
+fn run_status_cli(args: &[String]) -> i32 {
+    let parsed = match parse_status_args(args) {
+        Ok(v) => v,
+        Err(CliParseError::Help) => {
+            print_usage();
+            return 0;
+        }
+        Err(CliParseError::Error(msg)) => {
+            eprintln!("error: {}", msg);
+            return 1;
+        }
+    };
+
+    let sock_path_str = parsed.sock_override.clone().unwrap_or_else(|| {
         std::env::var("LITEHTTPD_FW_SOCK").unwrap_or_else(|_| DEFAULT_SOCK_PATH.to_string())
     });
     match query_status_json(Path::new(&sock_path_str)) {
         Ok(line) => {
-            if json_mode {
-                print!("{}", line);
-                0
+            if parsed.json_mode {
+                if let Some(ref src) = parsed.source_filter {
+                    match filter_status_json_by_source(&line, src) {
+                        Ok(filtered) => {
+                            print!("{}", filtered);
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("error: {}", e);
+                            1
+                        }
+                    }
+                } else {
+                    print!("{}", line);
+                    0
+                }
             } else {
-                match render_status_table(&line) {
+                match render_status_table_filtered(&line, parsed.source_filter.as_deref()) {
                     Ok(table) => {
                         print!("{}", table);
                         0
@@ -1642,10 +1844,24 @@ fn main() {
     let sock_path = Path::new(&sock_path_str);
     let sock_gid = sock_group_gid();
     let allowed_uid = allowed_peer_uid();
-    let protected_ips = Arc::new(load_protected_ips());
 
-    // Validate opt-in loopback metrics HTTP config BEFORE binding UDS so
-    // invalid/non-loopback values fail closed immediately at startup.
+    // Validate protected IP/CIDR list, minimum CIDR prefix floors, and opt-in
+    // loopback metrics HTTP config BEFORE binding UDS so any misconfiguration
+    // fails closed immediately at daemon startup.
+    let (min_cidr_v4, min_cidr_v6) = match cidr::load_min_cidr_limits() {
+        Ok(limits) => limits,
+        Err(e) => {
+            eprintln!("fatal: {}", e);
+            std::process::exit(1);
+        }
+    };
+    let protected_targets = match cidr::load_protected_targets() {
+        Ok(list) => Arc::new(list),
+        Err(e) => {
+            eprintln!("fatal: {}", e);
+            std::process::exit(1);
+        }
+    };
     let metrics_listen_addr = match std::env::var("LITEHTTPD_METRICS_LISTEN") {
         Ok(raw) if !raw.trim().is_empty() => match metrics::parse_loopback_listen_addr(&raw) {
             Ok(addr) => Some(addr),
@@ -1667,14 +1883,23 @@ fn main() {
 
     let fw_backend: Arc<dyn backend::FirewallBackend + Send + Sync> = Arc::from(backend::detect());
     eprintln!(
-        "litehttpd-firewalld listening on {} (backend: {})",
+        "litehttpd-firewalld listening on {} (backend: {}, min_cidr: v4=/{}, v6=/{}, protected={})",
         sock_path.display(),
-        fw_backend.name()
+        fw_backend.name(),
+        min_cidr_v4,
+        min_cidr_v6,
+        protected_targets.len()
     );
 
     let now = SystemTime::now();
-    let (restored, restored_dirty) =
-        restore_entries(persist::load(), now, fw_backend.as_ref(), &protected_ips);
+    let (restored, restored_dirty) = restore_entries(
+        persist::load(),
+        now,
+        fw_backend.as_ref(),
+        &protected_targets,
+        min_cidr_v4,
+        min_cidr_v6,
+    );
     let mut initial_totals = new_totals();
     for entry in restored.values() {
         *initial_totals.entry(entry.source.clone()).or_insert(0) += 1;
@@ -1696,7 +1921,9 @@ fn main() {
         backend: fw_backend.clone(),
         allowed_gid: sock_gid,
         allowed_uid,
-        protected_ips,
+        protected_targets,
+        min_cidr_v4,
+        min_cidr_v6,
         db_path: Some(persist::db_path()),
         started_at: now,
     };
@@ -1908,12 +2135,30 @@ fn process_command_with_auth(cmd: &str, ctx: &DaemonCtx, is_admin: bool) -> Stri
     match parts[0] {
         "b" if parts.len() >= 2 => {
             let ip_str = parts[1].trim();
-            let parsed_ip = match parse_valid_ip(ip_str) {
-                Some(addr) => addr,
-                None => return format!("err b {}: invalid IP address\n", ip_str),
+            // Reject any CIDR notation from non-admin worker peers BEFORE any
+            // policy/backend/state interaction so a compromised worker cannot
+            // escalate to subnet bans or probe prefix/protected-range policy.
+            if !is_admin && ip_str.contains('/') {
+                return "err forbidden: admin privileges required for CIDR bans\n".to_string();
+            }
+            let target = match cidr::parse_target(ip_str, ctx.min_cidr_v4, ctx.min_cidr_v6) {
+                Ok(t) => t,
+                Err(msg) => return format!("err b {}: {}\n", ip_str, msg),
             };
-            if is_protected_ip(parsed_ip, &ctx.protected_ips) {
-                return format!("err b {}: protected IP address\n", ip_str);
+            if target.is_cidr() && !is_admin {
+                return "err forbidden: admin privileges required for CIDR bans\n".to_string();
+            }
+            if let Some(conflict) = target.protected_conflict(&ctx.protected_targets) {
+                if target.is_cidr() {
+                    return format!(
+                        "err b {}: protected range conflict ({})\n",
+                        target, conflict
+                    );
+                }
+                return format!(
+                    "err b {}: protected IP address (overlaps {})\n",
+                    ip_str, conflict
+                );
             }
             if parts.len() > 4 {
                 return format!("err b {}: too many arguments\n", ip_str);
@@ -1933,17 +2178,49 @@ fn process_command_with_auth(cmd: &str, ctx: &DaemonCtx, is_admin: bool) -> Stri
                 None => None,
             };
 
-            let canonical = canonical_ip(parsed_ip).to_string();
+            let canonical = target.to_string();
 
-            // Serialize kernel mutation + state update against concurrent b/u/f/sweep.
+            // Serialize overlap check + kernel mutation + state update against concurrent b/u/f/sweep.
             let _op_guard = lock_op(&ctx.op_lock);
-            let result = ctx.backend.block(&canonical, ttl);
+            {
+                let st = lock_state(&ctx.state);
+                let mut overlap: Option<&str> = None;
+                for entry in st.blocked.values() {
+                    if entry.target != target && entry.target.overlaps(&target) {
+                        match overlap {
+                            Some(prev) if entry.ip.as_str() >= prev => {}
+                            _ => overlap = Some(entry.ip.as_str()),
+                        }
+                    }
+                }
+                if let Some(existing_ip) = overlap {
+                    return format!(
+                        "err b {}: overlaps existing ban {} (unban or flush it first)\n",
+                        canonical, existing_ip
+                    );
+                }
+            }
+
+            let result = ctx.backend.block(&target, ttl);
             if let Err(e) = result {
                 // Re-block delete-then-add may have cleared an old kernel rule;
                 // drop any stale tracked entry so state stays truthful.
-                let mut st = lock_state(&ctx.state);
-                if st.blocked.remove(&canonical).is_some() {
-                    st.dirty = true;
+                let removed_snap = {
+                    let mut st = lock_state(&ctx.state);
+                    if st.blocked.remove(&canonical).is_some() {
+                        st.dirty = true;
+                        Some(build_aggregate_snapshot(
+                            &st,
+                            ctx.backend.name(),
+                            ctx.started_at,
+                            SystemTime::now(),
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snap) = removed_snap {
+                    publish_aggregate_snapshot(&ctx.agg_snapshot, snap);
                 }
                 return format!("err b {}: {}\n", canonical, e);
             }
@@ -1955,6 +2232,7 @@ fn process_command_with_auth(cmd: &str, ctx: &DaemonCtx, is_admin: bool) -> Stri
                     canonical.clone(),
                     BlockEntry {
                         ip: canonical.clone(),
+                        target,
                         blocked_at: now,
                         ttl,
                         expires_at: expires,
@@ -1970,16 +2248,29 @@ fn process_command_with_auth(cmd: &str, ctx: &DaemonCtx, is_admin: bool) -> Stri
         "u" if !is_admin => "err forbidden: admin privileges required\n".to_string(),
         "u" if parts.len() == 2 => {
             let ip_str = parts[1].trim();
-            let parsed_ip = match parse_valid_ip(ip_str) {
-                Some(addr) => addr,
-                None => return format!("err u {}: invalid IP address\n", ip_str),
+            let target = match cidr::parse_target(
+                ip_str,
+                cidr::ABSOLUTE_MIN_CIDR_V4,
+                cidr::ABSOLUTE_MIN_CIDR_V6,
+            ) {
+                Ok(t) => t,
+                Err(msg) => return format!("err u {}: {}\n", ip_str, msg),
             };
-            if is_protected_ip(parsed_ip, &ctx.protected_ips) {
-                return format!("err u {}: protected IP address\n", ip_str);
+            if let Some(conflict) = target.protected_conflict(&ctx.protected_targets) {
+                if target.is_cidr() {
+                    return format!(
+                        "err u {}: protected range conflict ({})\n",
+                        target, conflict
+                    );
+                }
+                return format!(
+                    "err u {}: protected IP address (overlaps {})\n",
+                    ip_str, conflict
+                );
             }
-            let canonical = canonical_ip(parsed_ip).to_string();
+            let canonical = target.to_string();
             let _op_guard = lock_op(&ctx.op_lock);
-            match ctx.backend.unblock(&canonical) {
+            match ctx.backend.unblock(&target) {
                 Ok(_) => {
                     let snap = {
                         let mut st = lock_state(&ctx.state);
@@ -2014,7 +2305,7 @@ fn process_command_with_auth(cmd: &str, ctx: &DaemonCtx, is_admin: bool) -> Stri
             };
 
             let _op_guard = lock_op(&ctx.op_lock);
-            let mut candidates: Vec<String> = {
+            let mut candidates: Vec<(String, cidr::BanTarget)> = {
                 let st = lock_state(&ctx.state);
                 st.blocked
                     .iter()
@@ -2022,15 +2313,15 @@ fn process_command_with_auth(cmd: &str, ctx: &DaemonCtx, is_admin: bool) -> Stri
                         FlushTarget::All => true,
                         FlushTarget::Source(src) => entry.source == src,
                     })
-                    .map(|(ip, _)| ip.clone())
+                    .map(|(ip, entry)| (ip.clone(), entry.target))
                     .collect()
             };
-            candidates.sort();
+            candidates.sort_by(|a, b| a.0.cmp(&b.0));
 
             let mut unblocked = Vec::new();
             let mut failed: usize = 0;
-            for ip in candidates {
-                match ctx.backend.unblock(&ip) {
+            for (ip, ban_target) in candidates {
+                match ctx.backend.unblock(&ban_target) {
                     Ok(()) => unblocked.push(ip),
                     Err(e) => {
                         eprintln!("warn: flush unblock {} failed (retained): {}", ip, e);
@@ -2130,15 +2421,18 @@ mod tests {
     }
 
     impl backend::FirewallBackend for MockBackend {
-        fn block(&self, ip: &str, ttl_secs: Option<u64>) -> Result<(), String> {
+        fn block(&self, target: &cidr::BanTarget, ttl_secs: Option<u64>) -> Result<(), String> {
             self.calls
                 .lock()
                 .unwrap()
-                .push((format!("b:{}", ip), ttl_secs));
+                .push((format!("b:{}", target), ttl_secs));
             Ok(())
         }
-        fn unblock(&self, ip: &str) -> Result<(), String> {
-            self.calls.lock().unwrap().push((format!("u:{}", ip), None));
+        fn unblock(&self, target: &cidr::BanTarget) -> Result<(), String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((format!("u:{}", target), None));
             Ok(())
         }
         fn name(&self) -> &str {
@@ -2158,7 +2452,9 @@ mod tests {
             backend: be,
             allowed_gid: None,
             allowed_uid: None,
-            protected_ips: Arc::new(vec!["198.51.100.1".parse().unwrap()]),
+            protected_targets: Arc::new(vec![cidr::parse_target("198.51.100.1", 1, 1).unwrap()]),
+            min_cidr_v4: cidr::DEFAULT_MIN_CIDR_V4,
+            min_cidr_v6: cidr::DEFAULT_MIN_CIDR_V6,
             db_path: None,
             started_at: SystemTime::now(),
         }
@@ -2243,7 +2539,14 @@ mod tests {
                 "manual".to_string(),
             ),
         ];
-        let (restored, dirty) = restore_entries(saved, now, be.as_ref(), &[]);
+        let (restored, dirty) = restore_entries(
+            saved,
+            now,
+            be.as_ref(),
+            &[],
+            cidr::DEFAULT_MIN_CIDR_V4,
+            cidr::DEFAULT_MIN_CIDR_V6,
+        );
         assert!(dirty);
         assert_eq!(restored.len(), 1);
         assert!(restored.contains_key("203.0.113.2"));
@@ -2340,10 +2643,10 @@ mod tests {
     struct FailingBackend;
 
     impl backend::FirewallBackend for FailingBackend {
-        fn block(&self, _ip: &str, _ttl_secs: Option<u64>) -> Result<(), String> {
+        fn block(&self, _target: &cidr::BanTarget, _ttl_secs: Option<u64>) -> Result<(), String> {
             Err("simulated nft failure".to_string())
         }
-        fn unblock(&self, _ip: &str) -> Result<(), String> {
+        fn unblock(&self, _target: &cidr::BanTarget) -> Result<(), String> {
             Err("simulated unblock failure".to_string())
         }
         fn name(&self) -> &str {
@@ -2352,9 +2655,10 @@ mod tests {
     }
 
     #[test]
-    fn valid_ip_rejects_command_injection_and_malformed_inputs() {
-        assert!(parse_valid_ip("203.0.113.10").is_some());
-        assert!(parse_valid_ip("2001:db8::42").is_some());
+    fn valid_target_rejects_command_injection_and_malformed_inputs() {
+        assert!(cidr::parse_target("203.0.113.10", 16, 32).is_ok());
+        assert!(cidr::parse_target("2001:db8::42", 16, 32).is_ok());
+        assert!(cidr::parse_target("203.0.113.0/24", 16, 32).is_ok());
         for bad in [
             "",
             "203.0.113.10; rm -rf /",
@@ -2366,16 +2670,16 @@ mod tests {
             "example.com",
         ] {
             assert!(
-                parse_valid_ip(bad).is_none(),
-                "expected invalid IP rejection for {:?}",
+                cidr::parse_target(bad, 16, 32).is_err(),
+                "expected invalid target rejection for {:?}",
                 bad
             );
         }
     }
 
     #[test]
-    fn protected_ip_rejects_multicast_broadcast_and_v4_mapped_extra() {
-        let extra: Vec<IpAddr> = vec!["198.51.100.7".parse().unwrap()];
+    fn protected_target_rejects_multicast_broadcast_and_v4_mapped_extra() {
+        let extra = cidr::parse_protected_targets("198.51.100.7").unwrap();
         for ip_str in [
             "224.0.0.1",
             "255.255.255.255",
@@ -2383,15 +2687,21 @@ mod tests {
             "::ffff:198.51.100.7",
             "::ffff:169.254.169.254",
         ] {
-            let ip: IpAddr = ip_str.parse().unwrap();
+            let t = cidr::parse_target(ip_str, 16, 32).unwrap();
             assert!(
-                is_protected_ip(ip, &extra),
+                t.protected_conflict(&extra).is_some(),
                 "expected protected for {}",
                 ip_str
             );
         }
-        assert!(!is_protected_ip("203.0.113.42".parse().unwrap(), &extra));
-        assert!(!is_protected_ip("2001:db8::99".parse().unwrap(), &extra));
+        assert!(cidr::parse_target("203.0.113.42", 16, 32)
+            .unwrap()
+            .protected_conflict(&extra)
+            .is_none());
+        assert!(cidr::parse_target("2001:db8::99", 16, 32)
+            .unwrap()
+            .protected_conflict(&extra)
+            .is_none());
     }
 
     #[test]
@@ -2475,7 +2785,9 @@ mod tests {
             backend: Arc::new(FailingBackend),
             allowed_gid: None,
             allowed_uid: None,
-            protected_ips: Arc::new(Vec::new()),
+            protected_targets: Arc::new(Vec::new()),
+            min_cidr_v4: cidr::DEFAULT_MIN_CIDR_V4,
+            min_cidr_v6: cidr::DEFAULT_MIN_CIDR_V6,
             db_path: None,
             started_at: SystemTime::now(),
         };
@@ -2490,6 +2802,7 @@ mod tests {
             "203.0.113.30".to_string(),
             BlockEntry {
                 ip: "203.0.113.30".to_string(),
+                target: cidr::parse_target("203.0.113.30", 16, 32).unwrap(),
                 blocked_at: now,
                 ttl: Some(60),
                 expires_at: Some(now + Duration::from_secs(60)),
@@ -2530,6 +2843,8 @@ mod tests {
             now,
             &FailingBackend,
             &[],
+            cidr::DEFAULT_MIN_CIDR_V4,
+            cidr::DEFAULT_MIN_CIDR_V6,
         );
         assert!(dirty);
         assert!(restored.is_empty());
@@ -2547,6 +2862,7 @@ mod tests {
                 "203.0.113.1".to_string(),
                 BlockEntry {
                     ip: "203.0.113.1".to_string(),
+                    target: cidr::parse_target("203.0.113.1", 16, 32).unwrap(),
                     blocked_at: t0,
                     ttl: Some(60),
                     expires_at: Some(t0 + Duration::from_secs(60)),
@@ -2557,6 +2873,7 @@ mod tests {
                 "203.0.113.2".to_string(),
                 BlockEntry {
                     ip: "203.0.113.2".to_string(),
+                    target: cidr::parse_target("203.0.113.2", 16, 32).unwrap(),
                     blocked_at: t0,
                     ttl: Some(300),
                     expires_at: Some(t0 + Duration::from_secs(300)),
@@ -2567,6 +2884,7 @@ mod tests {
                 "203.0.113.3".to_string(),
                 BlockEntry {
                     ip: "203.0.113.3".to_string(),
+                    target: cidr::parse_target("203.0.113.3", 16, 32).unwrap(),
                     blocked_at: t0,
                     ttl: None,
                     expires_at: None,
@@ -2632,7 +2950,14 @@ mod tests {
                 "manual".to_string(),
             ),
         ];
-        let (restored, dirty) = restore_entries(saved, now, be.as_ref(), &[]);
+        let (restored, dirty) = restore_entries(
+            saved,
+            now,
+            be.as_ref(),
+            &[],
+            cidr::DEFAULT_MIN_CIDR_V4,
+            cidr::DEFAULT_MIN_CIDR_V6,
+        );
         assert!(dirty);
         assert_eq!(restored.len(), 1);
         assert!(restored["203.0.113.8"].expires_at.is_none());
@@ -2943,6 +3268,8 @@ mod tests {
             now,
             be2.as_ref(),
             &[],
+            cidr::DEFAULT_MIN_CIDR_V4,
+            cidr::DEFAULT_MIN_CIDR_V6,
         );
         assert!(dirty);
         assert!(restored.contains_key("203.0.113.10"));
@@ -2954,11 +3281,11 @@ mod tests {
     }
 
     impl backend::FirewallBackend for SelectiveUnblockFailBackend {
-        fn block(&self, _ip: &str, _ttl_secs: Option<u64>) -> Result<(), String> {
+        fn block(&self, _target: &cidr::BanTarget, _ttl_secs: Option<u64>) -> Result<(), String> {
             Ok(())
         }
-        fn unblock(&self, ip: &str) -> Result<(), String> {
-            if ip == self.fail_ip {
+        fn unblock(&self, target: &cidr::BanTarget) -> Result<(), String> {
+            if target.to_string() == self.fail_ip {
                 Err("simulated kernel busy".to_string())
             } else {
                 Ok(())
@@ -3109,7 +3436,9 @@ mod tests {
             }),
             allowed_gid: None,
             allowed_uid: None,
-            protected_ips: Arc::new(Vec::new()),
+            protected_targets: Arc::new(Vec::new()),
+            min_cidr_v4: cidr::DEFAULT_MIN_CIDR_V4,
+            min_cidr_v6: cidr::DEFAULT_MIN_CIDR_V6,
             db_path: Some(db_file.clone()),
             started_at: SystemTime::now(),
         };
@@ -3207,9 +3536,22 @@ mod tests {
         let b3 = parse_ban_args(&s(&["203.0.113.7", "--source=rate-limit"])).unwrap();
         assert_eq!(format_ban_wire_cmd(&b3), "b,203.0.113.7,perm,rate-limit\n");
 
-        // Reject CIDR, bad source, zero TTL
+        // Canonical CIDR accepted on CLI; non-canonical, too-broad (< /8), bad source, zero TTL rejected
+        let b_cidr = parse_ban_args(&s(&["203.0.113.0/24", "600"])).unwrap();
+        assert_eq!(b_cidr.ip, "203.0.113.0/24");
+        assert_eq!(b_cidr.ttl, Some(600));
+        assert_eq!(
+            format_ban_wire_cmd(&b_cidr),
+            "b,203.0.113.0/24,600,manual\n"
+        );
+        let b_cidr_v6 = parse_ban_args(&s(&["2001:0db8::/32"])).unwrap();
+        assert_eq!(b_cidr_v6.ip, "2001:db8::/32");
         assert!(matches!(
-            parse_ban_args(&s(&["203.0.113.0/24"])),
+            parse_ban_args(&s(&["203.0.113.55/24"])),
+            Err(CliParseError::Error(ref m)) if m.contains("use 203.0.113.0/24")
+        ));
+        assert!(matches!(
+            parse_ban_args(&s(&["203.0.0.0/7"])),
             Err(CliParseError::Error(_))
         ));
         assert!(matches!(
@@ -3221,10 +3563,16 @@ mod tests {
             Err(CliParseError::Error(_))
         ));
 
-        // unban parsing
+        // unban parsing (IP & canonical CIDR)
         let u1 = parse_unban_args(&s(&["2001:0db8::0001", "--sock=/tmp/fw.sock"])).unwrap();
         assert_eq!(u1.ip, "2001:db8::1");
         assert_eq!(u1.sock_override.as_deref(), Some("/tmp/fw.sock"));
+        let u2 = parse_unban_args(&s(&["203.0.113.0/24"])).unwrap();
+        assert_eq!(u2.ip, "203.0.113.0/24");
+        assert!(matches!(
+            parse_unban_args(&s(&["203.0.113.9/24"])),
+            Err(CliParseError::Error(_))
+        ));
         assert!(matches!(
             parse_unban_args(&s(&[])),
             Err(CliParseError::Error(_))
@@ -3312,5 +3660,245 @@ mod tests {
         assert!(ctx.state.lock().unwrap().blocked.is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cidr_lifecycle_non_overlap_and_admin_privilege_guard() {
+        let be = MockBackend::new();
+        let ctx = make_test_ctx(be.clone());
+
+        // Non-admin worker MUST be rejected on ANY CIDR ban before touching backend/state
+        assert_eq!(
+            process_command_with_auth("b,203.0.113.0/24,300,rate-limit", &ctx, false),
+            "err forbidden: admin privileges required for CIDR bans\n"
+        );
+        assert_eq!(
+            process_command_with_auth("b,203.0.113.5/32,300,rate-limit", &ctx, false),
+            "err forbidden: admin privileges required for CIDR bans\n"
+        );
+        assert!(be.calls.lock().unwrap().is_empty());
+        assert!(ctx.state.lock().unwrap().blocked.is_empty());
+
+        // Non-canonical CIDR rejected with canonical hint
+        let bad_host = process_command("b,203.0.113.55/24,300", &ctx);
+        assert!(bad_host.contains("non-canonical CIDR"), "got: {}", bad_host);
+        assert!(bad_host.contains("use 203.0.113.0/24"), "got: {}", bad_host);
+
+        // Overly broad CIDR rejected against default /16 & /32
+        assert!(process_command("b,198.51.0.0/15,300", &ctx).contains("too broad"));
+        assert!(process_command("b,2001:db8::/31,300", &ctx).contains("too broad"));
+
+        // Protected overlap (ctx has 198.51.100.1 protected, plus built-ins)
+        let prot_resp = process_command("b,198.51.100.0/24,300", &ctx);
+        assert!(prot_resp.contains("protected"), "got: {}", prot_resp);
+        assert!(prot_resp.contains("198.51.100.1"), "got: {}", prot_resp);
+
+        // Admin blocks IPv4 & IPv6 CIDRs + disjoint single IP
+        assert_eq!(
+            process_command("b,203.0.113.0/24,300,manual", &ctx),
+            "ok b 203.0.113.0/24\n"
+        );
+        assert_eq!(
+            process_command("b,2001:0db8::/32,600,manual", &ctx),
+            "ok b 2001:db8::/32\n"
+        );
+        assert_eq!(
+            process_command("b,192.0.2.10,120,rate-limit", &ctx),
+            "ok b 192.0.2.10\n"
+        );
+
+        // Exact same CIDR refreshes TTL in place
+        assert_eq!(
+            process_command("b,203.0.113.0/24,900,manual", &ctx),
+            "ok b 203.0.113.0/24\n"
+        );
+        assert_eq!(
+            ctx.state.lock().unwrap().blocked["203.0.113.0/24"].ttl,
+            Some(900)
+        );
+
+        // Unified non-overlap: IP inside CIDR, subnet inside CIDR, supernet over CIDR,
+        // supernet over existing IP — ALL rejected without backend mutation!
+        let call_count_before = be.calls.lock().unwrap().len();
+        let ov1 = process_command("b,203.0.113.42,60,rate-limit", &ctx);
+        assert!(
+            ov1.contains("overlaps existing ban 203.0.113.0/24"),
+            "got: {}",
+            ov1
+        );
+        let ov2 = process_command("b,203.0.113.0/25,60,manual", &ctx);
+        assert!(
+            ov2.contains("overlaps existing ban 203.0.113.0/24"),
+            "got: {}",
+            ov2
+        );
+        let ov3 = process_command("b,203.0.0.0/16,60,manual", &ctx);
+        assert!(
+            ov3.contains("overlaps existing ban 203.0.113.0/24"),
+            "got: {}",
+            ov3
+        );
+        let ov4 = process_command("b,192.0.2.0/24,60,manual", &ctx);
+        assert!(
+            ov4.contains("overlaps existing ban 192.0.2.10"),
+            "got: {}",
+            ov4
+        );
+        let ov5 = process_command("b,2001:db8:1::/48,60,manual", &ctx);
+        assert!(
+            ov5.contains("overlaps existing ban 2001:db8::/32"),
+            "got: {}",
+            ov5
+        );
+        assert_eq!(be.calls.lock().unwrap().len(), call_count_before);
+
+        // sa & sj report active_count=3 and active_cidr_count=2
+        let sa = process_command("sa", &ctx);
+        assert!(sa.contains("\"active_count\":3"), "got: {}", sa);
+        assert!(sa.contains("\"active_cidr_count\":2"), "got: {}", sa);
+        let snap = parse_aggregate_from_json(&sa).unwrap();
+        assert_eq!(snap.active_bans, 3);
+        assert_eq!(snap.active_cidr_bans, Some(2));
+
+        // Legacy v2.8 JSON without active_cidr_count leaves active_cidr_bans as None
+        let legacy_sa = r#"{"backend":"nftables","uptime_secs":50,"active_count":4,"totals":{"bot-challenge":1,"brute-force":1,"manual":1,"rate-limit":1}}"#;
+        let legacy_snap = parse_aggregate_from_json(legacy_sa).unwrap();
+        assert_eq!(legacy_snap.active_bans, 4);
+        assert_eq!(legacy_snap.active_cidr_bans, None);
+
+        // Unbanning CIDR frees the subnet so a single IP inside can now be banned
+        assert_eq!(
+            process_command("u,203.0.113.0/24", &ctx),
+            "ok u 203.0.113.0/24\n"
+        );
+        assert_eq!(
+            process_command("b,203.0.113.42,60,rate-limit", &ctx),
+            "ok b 203.0.113.42\n"
+        );
+        assert_eq!(ctx.agg_snapshot.read().unwrap().active_cidr_bans, Some(1));
+    }
+
+    #[test]
+    fn restore_entries_resolves_overlaps_deterministically() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_500);
+        // Deliberately reversed order: specific auto IP before broader manual CIDR,
+        // and specific manual /25 before broader manual /24.
+        let saved = vec![
+            (
+                "203.0.113.5".to_string(),
+                1_700_000_400,
+                Some(300),
+                "rate-limit".to_string(),
+            ),
+            (
+                "203.0.113.0/25".to_string(),
+                1_700_000_400,
+                Some(300),
+                "manual".to_string(),
+            ),
+            (
+                "203.0.113.0/24".to_string(),
+                1_700_000_400,
+                Some(300),
+                "manual".to_string(),
+            ),
+            // Separate non-overlapping auto IP + manual IP that overlaps an auto CIDR:
+            // manual IP MUST take precedence over auto CIDR!
+            (
+                "192.0.2.0/24".to_string(),
+                1_700_000_400,
+                Some(300),
+                "rate-limit".to_string(),
+            ),
+            (
+                "192.0.2.9".to_string(),
+                1_700_000_400,
+                Some(300),
+                "manual".to_string(),
+            ),
+        ];
+
+        let be = MockBackend::new();
+        let (restored, dirty) = restore_entries(
+            saved,
+            now,
+            be.as_ref(),
+            &[],
+            cidr::DEFAULT_MIN_CIDR_V4,
+            cidr::DEFAULT_MIN_CIDR_V6,
+        );
+        assert!(dirty);
+        assert_eq!(restored.len(), 2);
+        // manual /24 beat manual /25 and auto .5
+        assert!(restored.contains_key("203.0.113.0/24"));
+        assert!(!restored.contains_key("203.0.113.0/25"));
+        assert!(!restored.contains_key("203.0.113.5"));
+        // manual 192.0.2.9 beat rate-limit 192.0.2.0/24
+        assert!(restored.contains_key("192.0.2.9"));
+        assert!(!restored.contains_key("192.0.2.0/24"));
+    }
+
+    #[test]
+    fn status_source_filter_parses_and_filters_table_and_json() {
+        let s = |vals: &[&str]| -> Vec<String> { vals.iter().map(|x| (*x).to_string()).collect() };
+
+        let st1 = parse_status_args(&s(&["--source", "manual", "--json"])).unwrap();
+        assert!(st1.json_mode);
+        assert_eq!(st1.source_filter.as_deref(), Some("manual"));
+
+        let st2 = parse_status_args(&s(&["--source=rate-limit", "--sock=/tmp/x.sock"])).unwrap();
+        assert!(!st2.json_mode);
+        assert_eq!(st2.source_filter.as_deref(), Some("rate-limit"));
+        assert_eq!(st2.sock_override.as_deref(), Some("/tmp/x.sock"));
+
+        // Reject unknown and duplicate --source
+        assert!(matches!(
+            parse_status_args(&s(&["--source", "bogus"])),
+            Err(CliParseError::Error(_))
+        ));
+        assert!(matches!(
+            parse_status_args(&s(&["--source", "manual", "--source=rate-limit"])),
+            Err(CliParseError::Error(_))
+        ));
+
+        let be = MockBackend::new();
+        let ctx = make_test_ctx(be);
+        assert_eq!(
+            process_command("b,203.0.113.0/24,300,manual", &ctx),
+            "ok b 203.0.113.0/24\n"
+        );
+        assert_eq!(
+            process_command("b,192.0.2.10,120,rate-limit", &ctx),
+            "ok b 192.0.2.10\n"
+        );
+        let sj = process_command("sj", &ctx);
+
+        // Table filter for manual shows CIDR and omits rate-limit IP
+        let tbl_manual = render_status_table_filtered(&sj, Some("manual")).unwrap();
+        assert!(tbl_manual.contains("Active bans:  2 (1 CIDR)"));
+        assert!(tbl_manual.contains("Filter:       source=manual (matched: 1, 1 CIDR)"));
+        assert!(tbl_manual.contains("203.0.113.0/24"));
+        assert!(!tbl_manual.contains("192.0.2.10"));
+
+        // Table filter with zero matches displays explicit message
+        let tbl_empty = render_status_table_filtered(&sj, Some("brute-force")).unwrap();
+        assert!(tbl_empty.contains("No active bans matching source 'brute-force'."));
+
+        // JSON filter preserves global totals & emits filtered entries cleanly
+        let json_rl = filter_status_json_by_source(&sj, "rate-limit").unwrap();
+        assert!(json_rl.contains("\"active_count\":2"));
+        assert!(json_rl.contains("\"active_cidr_count\":1"));
+        assert!(json_rl.contains("\"filter_source\":\"rate-limit\""));
+        assert!(json_rl.contains("\"filtered_count\":1,\"filtered_cidr_count\":0"));
+        assert!(json_rl.contains("192.0.2.10"));
+        assert!(!json_rl.contains("203.0.113.0/24"));
+
+        let json_manual = filter_status_json_by_source(&sj, "manual").unwrap();
+        assert!(json_manual.contains("\"filtered_count\":1,\"filtered_cidr_count\":1"));
+
+        let json_empty = filter_status_json_by_source(&sj, "bot-challenge").unwrap();
+        assert!(
+            json_empty.contains("\"filtered_count\":0,\"filtered_cidr_count\":0,\"entries\":[]}")
+        );
     }
 }

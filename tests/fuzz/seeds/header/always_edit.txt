@@ -1,0 +1,5 @@
+Header always set Strict-Transport-Security "max-age=31536000"
+Header edit Set-Cookie "^(.*)$" "$1; Secure; HttpOnly"
+Header edit* Cache-Control "public" "private"
+RequestHeader set X-Forwarded-Proto "https"
+RequestHeader unset X-Forwarded-For

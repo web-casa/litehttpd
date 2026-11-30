@@ -1,5 +1,5 @@
 %global ols_version  1.9.5
-%global litehttpd_version 2.8.0
+%global litehttpd_version 2.9.0
 %global install_dir  /usr/local/lsws
 %global third_party_commit 2f45015407c5c4baa5bbe30d7a37c2f82ec050a3
 %global php_version 7.4.33
@@ -35,7 +35,7 @@
 
 Name:           openlitespeed-litehttpd
 Version:        %{ols_version}
-Release:        5.litehttpd%{?dist}
+Release:        6.litehttpd%{?dist}
 Summary:        OpenLiteSpeed with LiteHTTPD patches (fully static, like official)
 AutoReqProv:    no
 
@@ -1414,6 +1414,18 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Mon Nov 30 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.5-6.litehttpd
+- LiteHTTPD 2.9.0 on OpenLiteSpeed 1.9.5 (CIDR Firewalld, Cross-Language Fuzzing, QSD & Audit):
+  - Upgraded litehttpd-firewalld with admin-only IPv4/IPv6 CIDR banning (canonical
+    network validation, decoupled 3-state nftables interval sets, unified non-overlap
+    guard, status --source, litehttpd_firewalld_active_cidr_bans metric)
+  - Repaired Clang libFuzzer build across 6 C/C++/Rust FFI targets with blocking CI gate
+  - Added Apache 2.4 [QSD] support & atomic chained path/query synchronization in
+    htaccess_rewrite_native.c, dropped rewrite_native_exec & altcha_serve_page stack
+    frames below 2.5 KB, and achieved zero GCC Release -O2 warnings across all C files
+  - Deepened litehttpd-audit with C-parser-aligned container stack (LHT-STRUCT-001),
+    executor-aligned config bounds (LHT-CFG-001), and security advisories (LHT-SEC-001)
+
 * Mon Nov 30 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.5-5.litehttpd
 - LiteHTTPD 2.8.0 on OpenLiteSpeed 1.9.5 (Rust Wave 3, Stack Hardening & Ops/Audit):
   - Migrated unified crypto, Basic Auth/$apr1$/{SHA}, BotChallenge parsers/renderers,

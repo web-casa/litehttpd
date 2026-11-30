@@ -18,11 +18,11 @@ RPM 包含：基于 OLS 1.9.5 的打补丁二进制（含静态链接 `zstd 1.5.
 
 ## 功能特性
 
-- **116 种 .htaccess 指令类型** — Header、Redirect、RewriteRule/RewriteCond（含 `[E=verifycaptcha]`）、SetEnv、Expires、php_value/php_flag、Options（含 `-Indexes` / `-FollowSymLinks`）、Require、加固版 AuthType Basic（bcrypt cost 上限 + 正向 HMAC 缓存）、DirectoryIndex、FilesMatch、ESI、5 维 BotChallenge + ALTCHA v1、RateLimit（`action=challenge|ban`）、LSCache、ModSecurity 桥接等
+- **116 种 .htaccess 指令类型** — Header、Redirect、RewriteRule/RewriteCond（含 `[QSD]`、`[QSA]`、`[E=verifycaptcha]`）、SetEnv、Expires、php_value/php_flag、Options（含 `-Indexes` / `-FollowSymLinks`）、Require、加固版 AuthType Basic（bcrypt cost 上限 + 正向 HMAC 缓存）、DirectoryIndex、FilesMatch、ESI、5 维 BotChallenge + ALTCHA v1、RateLimit（`action=challenge|ban`）、LSCache、ModSecurity 桥接等
 - **纯 `std` Rust 安全核心（`litehttpd-core` ABI v3）** — 零外部 crate、静态链接进 `litehttpd_htaccess.so`（`catch_unwind` FFI 隔离），驱动统一密码学与 Basic Auth/`$apr1$`/`{SHA}`、BotChallenge 解析与安全渲染、ALTCHA v1、引号感知 ESI 流式状态机、动态 ESI 有界增量 HTTP/1.1 + RFC 9112 Chunked 解析器与单趟 `ap_expr` 词法/AST 解析器
-- **零侵入安全可观测性** — Master-`mmap` `0640` 无锁原子 SHM 指标页（`/run/litehttpd/metrics.shm`，`fork()` 前立即 `close(fd)`，支持 `feature_flags` 滚动升级与 Cacheline 6 扩展）、`litehttpd-firewalld metrics [--prometheus|--json]` CLI 与默认关闭的纯数字回环 HTTP `/metrics` Exporter（绝不暴露 IP 列表）
+- **零侵入安全可观测性** — Master-`mmap` `0640` 无锁原子 SHM 指标页（`/run/litehttpd/metrics.shm`，`fork()` 前立即 `close(fd)`，支持 `feature_flags` 滚动升级与 Cacheline 6 扩展）、`litehttpd-firewalld metrics [--prometheus|--json]` CLI（含 `litehttpd_firewalld_active_cidr_bans`）与默认关闭的纯数字回环 HTTP `/metrics` Exporter（绝不暴露 IP 列表）
 - **原生 5 维人机防御与纯 `std` Rust ALTCHA v1** — `BotChallengeMode on-demand`、`RateLimit action=challenge|ban`、可选 `BotChallengeFailLimit`、`BotChallengeConnLimit`、`BruteForceAction challenge|challenge-drop`、`BotChallengePreset`、`BotChallengeEscalate firewall`、`BotChallengeDebugHeader`，以及零 CDN 的 SHA-256 `BotChallengeProvider altcha`
-- **Rust 运维与迁移工具链** — `litehttpd-firewalld`（权限分级 `ban`/`unban`/`flush`、`status [--json]`、`metrics [--prometheus|--json]`）与 `litehttpd-audit [--format text|json|sarif] [--strict]`（只读 `.htaccess` 与真实 `ap_expr` 语法审计器）
+- **Rust 运维与迁移工具链** — `litehttpd-firewalld`（管理员分级 IPv4/IPv6 CIDR 与单 IP `ban`/`unban`/`flush`、防重叠与保护网段护栏、`status [--source <src>] [--json]`、`metrics [--prometheus|--json]`）与 `litehttpd-audit [--format text|json|sarif] [--strict]`（只读 `.htaccess` 容器结构栈、真实 `ap_expr`、配置边界与安全提示审计器）
 - **If/ElseIf/Else** 条件块 + 完整 **ap_expr** 表达式引擎
 - **RewriteOptions** inherit/IgnoreInherit（`RewriteMap` 出于安全防御在 `.htaccess` 模块引擎中禁用，请改用 OLS 原生 vhost 配置）
 - **IPv4/IPv6 CIDR** 访问控制，支持 `::ffff:` 映射解包与 `Require ip`/`Require not ip` 前缀匹配
@@ -77,7 +77,7 @@ cmake --build build -j$(nproc)
 
 ## 测试
 
-1036 个测试，四个测试套件：
+包含 1,296+ C/C++ 测试（CTest）、104+ 纯 `std` Rust 单元/变异模糊/UDS 集成测试与 6 路跨语言 Clang libFuzzer 套件（`-DBUILD_FUZZING=ON`）：
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Debug

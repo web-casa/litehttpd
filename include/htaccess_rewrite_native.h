@@ -8,7 +8,7 @@
  *
  * Supported (Apache subset):
  *   RewriteRule pattern substitution [flags]
- *     flags: R[=301..308] L NC QSA F G END NE PT(accepted,no-op)
+ *     flags: R[=301..308] L NC QSA QSD F G END NE PT(accepted,no-op)
  *     pattern: PCRE2, leading '!' negates, '-' substitution = no-op
  *     substitution: $0..$9 groups, %1..%9 last-cond groups,
  *       %{VAR} via expr_expand_var, absolute http(s):// = redirect

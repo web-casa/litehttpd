@@ -583,6 +583,120 @@ jobs:
           '
           echo "E2E-11 passed: chunked dynamic ESI, Cacheline 6 metrics, privilege-tiered firewalld CLI & SARIF audit OK"
 
+      # ── Check 12: v2.9.0 nftables CIDR banning, RewriteRule [QSD] & audit deep checks ──
+      - name: E2E-12 v2.9.0 nftables CIDR ops, RewriteRule [QSD] & audit deep checks
+        run: |
+          set -e
+          # 1. Live nftables CIDR banning + non-canonical / overlap / SO_PEERCRED / status --source / metrics
+          docker exec "$CT" /usr/local/bin/litehttpd-firewalld ban 203.0.113.0/24 120 --source manual \
+            | grep -q '^ok b 203\.0\.113\.0/24$'
+          docker exec "$CT" /usr/local/bin/litehttpd-firewalld ban 2001:db8:cafe::/48 120 --source manual \
+            | grep -q '^ok b 2001:db8:cafe::/48$'
+          # Verify real nftables interval sets & drop rules exist cleanly
+          docker exec "$CT" nft list set inet litehttpd blocked4_cidr | grep -q '203\.0\.113\.0/24'
+          docker exec "$CT" nft list set inet litehttpd blocked6_cidr | grep -q '2001:db8:cafe::/48'
+          docker exec "$CT" nft list chain inet litehttpd input | grep -q '@blocked4_cidr'
+          docker exec "$CT" nft list chain inet litehttpd blockfwd | grep -q '@blocked6_cidr'
+          # TTL refresh on identical CIDR key must succeed
+          docker exec "$CT" /usr/local/bin/litehttpd-firewalld ban 203.0.113.0/24 180 --source manual \
+            | grep -q '^ok b 203\.0\.113\.0/24$'
+          # Overlapping host IP inside active /24 MUST be rejected
+          if docker exec "$CT" /usr/local/bin/litehttpd-firewalld ban 203.0.113.42 120 --source manual 2>/tmp/e2e12_overlap.err; then
+            echo "FAIL: overlapping IP inside active CIDR was accepted" >&2
+            exit 1
+          fi
+          grep -qi 'overlap' /tmp/e2e12_overlap.err
+          # Non-canonical CIDR host bits MUST be rejected with canonical hint
+          if docker exec "$CT" /usr/local/bin/litehttpd-firewalld ban 203.0.113.55/24 120 --source manual 2>/tmp/e2e12_noncanon.err; then
+            echo "FAIL: non-canonical CIDR was accepted" >&2
+            exit 1
+          fi
+          grep -q '203\.0\.113\.0/24' /tmp/e2e12_noncanon.err
+          # Non-admin worker (nobody) MUST be forbidden from CIDR bans via SO_PEERCRED
+          docker exec "$CT" su -s /bin/sh nobody -c \
+            '/usr/local/bin/litehttpd-firewalld ban 198.51.100.0/24 60 --source manual 2>&1 || true' \
+            | grep -qi 'forbidden'
+          # status --source manual (table & JSON) + metrics active_cidr_bans == 2
+          docker exec "$CT" /usr/local/bin/litehttpd-firewalld status --source manual \
+            | grep -q '203\.0\.113\.0/24'
+          docker exec "$CT" /usr/local/bin/litehttpd-firewalld status --source manual --json | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          ips = {e["ip"] for e in d["entries"]}
+          assert "203.0.113.0/24" in ips and "2001:db8:cafe::/48" in ips
+          assert d.get("active_cidr_count") == 2
+          '
+          # Wait briefly for aggregate snapshot refresh, then verify Prometheus & JSON CIDR gauge
+          sleep 3
+          PROM_CIDR=$(docker exec "$CT" /usr/local/bin/litehttpd-firewalld metrics --prometheus)
+          echo "$PROM_CIDR" | grep -q '^litehttpd_firewalld_active_cidr_bans 2$'
+          docker exec "$CT" /usr/local/bin/litehttpd-firewalld metrics --json | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          assert d["firewalld"]["active_cidr_bans"] == 2
+          '
+          # Restart firewalld and verify CIDR restore without duplicate nft drop rules
+          FWD_PID=$(docker exec "$CT" pidof litehttpd-firewalld)
+          docker exec "$CT" sh -eu -c "kill -TERM $FWD_PID; sleep 1"
+          docker exec -d "$CT" sh -c 'LITEHTTPD_METRICS_LISTEN=127.0.0.1:9199 /usr/local/bin/litehttpd-firewalld > /tmp/fwd_v29.log 2>&1'
+          sleep 2
+          C4_CNT=$(docker exec "$CT" nft list chain inet litehttpd input | grep -c '@blocked4_cidr' || true)
+          [ "$C4_CNT" -eq 1 ]
+          # Unban both CIDRs cleanly
+          docker exec "$CT" /usr/local/bin/litehttpd-firewalld unban 203.0.113.0/24 \
+            | grep -q '^ok u 203\.0\.113\.0/24$'
+          docker exec "$CT" /usr/local/bin/litehttpd-firewalld unban 2001:db8:cafe::/48 \
+            | grep -q '^ok u 2001:db8:cafe::/48$'
+
+          # 2. Live OLS RewriteRule [QSD] (internal rewrite & redirect)
+          docker exec "$CT" sh -eu -c '
+            D=/var/www/vhosts/localhost/html/qsd
+            mkdir -p "$D"
+            printf "%s\n" \
+              "<?php" \
+              "header(\"Content-Type: text/plain\");" \
+              "echo \"QS=[\" . (\$_SERVER[\"QUERY_STRING\"] ?? \"\") . \"]\";" \
+              "?>" > "$D/echo.php"
+            printf "%s\n" \
+              "RewriteEngine On" \
+              "RewriteRule ^/qsd/strip$ /qsd/echo.php [QSD,L]" \
+              "RewriteRule ^/qsd/keep$ /qsd/echo.php?kept=1 [QSD,QSA,L]" \
+              "RewriteRule ^/qsd/redir$ /qsd/echo.php [R=302,QSD,L]" \
+              > "$D/.htaccess"
+            chmod 644 "$D/echo.php" "$D/.htaccess"'
+          QS_STRIP=$(curl -s -m 8 'http://127.0.0.1:8080/qsd/strip?secret=1&foo=bar')
+          echo "QSD strip body: $QS_STRIP"
+          [ "$QS_STRIP" = "QS=[]" ]
+          QS_KEEP=$(curl -s -m 8 'http://127.0.0.1:8080/qsd/keep?secret=1&foo=bar')
+          echo "QSD+QSA keep body: $QS_KEEP"
+          [ "$QS_KEEP" = "QS=[kept=1]" ]
+          LOC_REDIR=$(curl -s -D- -o /dev/null -m 8 'http://127.0.0.1:8080/qsd/redir?secret=1' \
+            | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}')
+          echo "QSD redirect location: $LOC_REDIR"
+          case "$LOC_REDIR" in
+            */qsd/echo.php) ;;
+            *) echo "FAIL: unexpected QSD redirect Location: $LOC_REDIR" >&2; exit 1 ;;
+          esac
+
+          # 3. litehttpd-audit deep checks (LHT-STRUCT-001, LHT-CFG-001, LHT-SEC-001 non-blocking under --strict)
+          docker exec "$CT" sh -eu -c '
+            printf "%s\n" "<IfModule mod_rewrite.c>" "BotChallengeTTL 9999999" "Options +Indexes" > /tmp/v29_deep.htaccess
+            set +e
+            /usr/local/bin/litehttpd-audit --format sarif --strict /tmp/v29_deep.htaccess > /tmp/v29_deep.sarif
+            rc=$?
+            set -e
+            [ "$rc" -eq 2 ]
+            printf "%s\n" "Options +Indexes" "AuthUserFile /var/www/html/.htpasswd" > /tmp/v29_sec_only.htaccess
+            /usr/local/bin/litehttpd-audit --format sarif --strict /tmp/v29_sec_only.htaccess > /tmp/v29_sec_only.sarif
+            rm -f /tmp/v29_deep.htaccess /tmp/v29_sec_only.htaccess'
+          docker exec "$CT" cat /tmp/v29_deep.sarif | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          ids = {r["ruleId"] for r in d["runs"][0]["results"]}
+          assert {"LHT-STRUCT-001", "LHT-CFG-001", "LHT-SEC-001"}.issubset(ids), ids
+          '
+          echo "E2E-12 passed: live nftables CIDR ops, RewriteRule [QSD] & audit deep checks OK"
+
       - name: Collect evidence on failure
         if: failure()
         run: |

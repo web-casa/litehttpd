@@ -50,6 +50,9 @@ impl FindingStatus {
 fn rule_short_description(rule_id: &str) -> &'static str {
     match rule_id {
         "LHT-EXPR-001" => "Invalid Apache ap_expr syntax in conditional directive",
+        "LHT-STRUCT-001" => "Unbalanced, mismatched, or orphaned Apache container block",
+        "LHT-CFG-001" => "Invalid or runtime-clamped LiteHTTPD configuration directive value",
+        "LHT-SEC-001" => "Security hardening advisory in .htaccess configuration",
         "LHT-CONT-001" => "Server/vhost-scope container not allowed in .htaccess",
         "LHT-CONT-002" => "Unsupported or unknown Apache container in .htaccess",
         "LHT-MODSEC-001" => "SecRuleEngine caveat or invalid mode",
@@ -326,9 +329,7 @@ fn is_supported_simple_directive(name_lower: &str) -> bool {
             | "bruteforcewhitelist"
             | "bruteforceprotectpath"
             | "bruteforcetrustedproxy"
-            | "options"
             | "authname"
-            | "authuserfile"
             | "addhandler"
             | "sethandler"
             | "addtype"
@@ -351,11 +352,8 @@ fn is_supported_simple_directive(name_lower: &str) -> bool {
             | "cachedisable"
             | "cachemaxexpire"
             | "cachedefaultexpire"
-            | "ratelimit"
             | "esienable"
             | "botchallenge"
-            | "botchallengettl"
-            | "botchallengedifficulty"
             | "botchallengeexempt"
             | "botchallengetrustedproxy"
             | "botchallengepage"
@@ -385,6 +383,282 @@ fn extract_bracket_flags(raw: &str) -> Option<&str> {
     Some(&raw[start + 1..end])
 }
 
+const MAX_CONTAINER_DEPTH: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SiblingKind {
+    Other,
+    If,
+    ElseIf,
+    Else,
+}
+
+struct ContainerFrame {
+    tag_lower: String,
+    tag_display: String,
+    open_line: usize,
+    last_sibling: SiblingKind,
+    orphaned: bool,
+    had_error: bool,
+    skipped: bool,
+}
+
+fn is_if_family_tag(tag_lower: &str) -> bool {
+    matches!(tag_lower, "if" | "elseif" | "else")
+}
+
+fn current_last_sibling(stack: &[ContainerFrame], top_last_sibling: SiblingKind) -> SiblingKind {
+    stack
+        .last()
+        .map(|f| f.last_sibling)
+        .unwrap_or(top_last_sibling)
+}
+
+fn set_current_last_sibling(
+    stack: &mut [ContainerFrame],
+    top_last_sibling: &mut SiblingKind,
+    kind: SiblingKind,
+) {
+    if let Some(top) = stack.last_mut() {
+        top.last_sibling = kind;
+    } else {
+        *top_last_sibling = kind;
+    }
+}
+
+/// Strict non-negative integer parser matching C `parse_bot_challenge_int` (ASCII digits only, 0..=i32::MAX).
+fn parse_c_nonneg_i32(raw: &str) -> Option<i32> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<i32>().ok()
+}
+
+fn normalize_posix_abs_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+fn is_webroot_auth_path(path: &str) -> bool {
+    if !path.starts_with('/') {
+        return true;
+    }
+    let norm = normalize_posix_abs_path(path).to_ascii_lowercase();
+    let webroot_prefixes = [
+        "/var/www",
+        "/srv/www",
+        "/srv/http",
+        "/usr/local/lsws/example/html",
+        "/usr/share/nginx/html",
+    ];
+    if webroot_prefixes
+        .iter()
+        .any(|p| norm == *p || norm.starts_with(&format!("{}/", p)))
+    {
+        return true;
+    }
+    let webroot_segments = ["/public_html/", "/htdocs/", "/wwwroot/", "/www/", "/html/"];
+    webroot_segments.iter().any(|seg| norm.contains(seg))
+}
+
+fn audit_ratelimit_directive(line_no: usize, trimmed: &str, tokens: &[String]) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let spec = match tokens.get(1).map(String::as_str) {
+        Some(s) if !s.starts_with('#') => s,
+        _ => {
+            findings.push(Finding {
+                line: line_no,
+                status: FindingStatus::Unsupported,
+                rule_id: "LHT-CFG-001",
+                directive: "RateLimit".to_string(),
+                raw: trimmed.to_string(),
+                message: "RateLimit is missing required '<requests>/<window>' specification (silent no-op at runtime)."
+                    .to_string(),
+                suggestion: "Use 'RateLimit 60/60s [burst=10] [action=deny|throttle|log|challenge|ban]'."
+                    .to_string(),
+            });
+            return findings;
+        }
+    };
+
+    let (req_str, win_raw) = match spec.split_once('/') {
+        Some(pair) => pair,
+        None => {
+            findings.push(Finding {
+                line: line_no,
+                status: FindingStatus::Unsupported,
+                rule_id: "LHT-CFG-001",
+                directive: "RateLimit".to_string(),
+                raw: trimmed.to_string(),
+                message: format!(
+                    "RateLimit '{}' lacks '/' separator (runtime ignores rule as silent no-op).",
+                    spec
+                ),
+                suggestion: "Specify '<requests>/<window>', e.g. 'RateLimit 60/60s action=deny'."
+                    .to_string(),
+            });
+            return findings;
+        }
+    };
+
+    // Mirrors ratelimit_parse() / parse_clamped_pos() in src/htaccess_exec_ratelimit.c:
+    // invalid or <=0 requests/window silently fall back to 100 / 60; values above caps clamp.
+    match req_str.parse::<i64>() {
+        Ok(v) if (1..=1_000_000).contains(&v) => {}
+        Ok(v) if v > 1_000_000 => {
+            findings.push(Finding {
+                line: line_no,
+                status: FindingStatus::Partial,
+                rule_id: "LHT-CFG-001",
+                directive: "RateLimit".to_string(),
+                raw: trimmed.to_string(),
+                message: format!(
+                    "RateLimit requests {} exceeds maximum 1000000; runtime clamps it to 1000000.",
+                    v
+                ),
+                suggestion: "Set RateLimit requests within 1..=1000000.".to_string(),
+            });
+        }
+        _ => {
+            findings.push(Finding {
+                line: line_no,
+                status: FindingStatus::Partial,
+                rule_id: "LHT-CFG-001",
+                directive: "RateLimit".to_string(),
+                raw: trimmed.to_string(),
+                message: format!(
+                    "RateLimit requests '{}' is invalid or non-positive; runtime silently falls back to default 100.",
+                    req_str
+                ),
+                suggestion: "Use a positive integer (1..=1000000) before '/'.".to_string(),
+            });
+        }
+    }
+
+    let win_num_str = win_raw
+        .strip_suffix('s')
+        .or_else(|| win_raw.strip_suffix('S'))
+        .unwrap_or(win_raw);
+    match win_num_str.parse::<i64>() {
+        Ok(v) if (1..=86_400).contains(&v) => {}
+        Ok(v) if v > 86_400 => {
+            findings.push(Finding {
+                line: line_no,
+                status: FindingStatus::Partial,
+                rule_id: "LHT-CFG-001",
+                directive: "RateLimit".to_string(),
+                raw: trimmed.to_string(),
+                message: format!(
+                    "RateLimit window {}s exceeds maximum 86400s; runtime clamps it to 86400s.",
+                    v
+                ),
+                suggestion: "Set RateLimit window within 1..=86400 seconds.".to_string(),
+            });
+        }
+        _ => {
+            findings.push(Finding {
+                line: line_no,
+                status: FindingStatus::Partial,
+                rule_id: "LHT-CFG-001",
+                directive: "RateLimit".to_string(),
+                raw: trimmed.to_string(),
+                message: format!(
+                    "RateLimit window '{}' is invalid, non-positive, or uses an unsupported unit suffix (runtime parses seconds only or falls back to 60s).",
+                    win_raw
+                ),
+                suggestion: "Use a positive duration in seconds (1..=86400, optional 's' suffix) after '/'."
+                    .to_string(),
+            });
+        }
+    }
+
+    for tok in tokens.iter().skip(2) {
+        if tok.starts_with('#') {
+            break;
+        }
+        if let Some(b_raw) = tok.strip_prefix("burst=") {
+            match b_raw.parse::<i64>() {
+                Ok(b) if (0..=1_000_000).contains(&b) => {}
+                Ok(b) if b > 1_000_000 => {
+                    findings.push(Finding {
+                        line: line_no,
+                        status: FindingStatus::Partial,
+                        rule_id: "LHT-CFG-001",
+                        directive: "RateLimit".to_string(),
+                        raw: trimmed.to_string(),
+                        message: format!(
+                            "RateLimit burst={} exceeds maximum 1000000; runtime clamps it to 1000000.",
+                            b
+                        ),
+                        suggestion: "Set burst= within 0..=1000000.".to_string(),
+                    });
+                }
+                _ => {
+                    findings.push(Finding {
+                        line: line_no,
+                        status: FindingStatus::Partial,
+                        rule_id: "LHT-CFG-001",
+                        directive: "RateLimit".to_string(),
+                        raw: trimmed.to_string(),
+                        message: format!(
+                            "Invalid RateLimit option '{}'; runtime silently resets burst to 0.",
+                            tok
+                        ),
+                        suggestion: "Use a non-negative integer for burst= (0..=1000000)."
+                            .to_string(),
+                    });
+                }
+            }
+        } else if let Some(act) = tok.strip_prefix("action=") {
+            if !matches!(act, "deny" | "throttle" | "log" | "challenge" | "ban") {
+                findings.push(Finding {
+                    line: line_no,
+                    status: FindingStatus::Partial,
+                    rule_id: "LHT-CFG-001",
+                    directive: "RateLimit".to_string(),
+                    raw: trimmed.to_string(),
+                    message: format!(
+                        "Unknown RateLimit action '{}'; runtime silently falls back to action=deny.",
+                        act
+                    ),
+                    suggestion:
+                        "Valid actions (lowercase): deny, throttle, log, challenge, ban."
+                            .to_string(),
+                });
+            }
+        } else {
+            findings.push(Finding {
+                line: line_no,
+                status: FindingStatus::Partial,
+                rule_id: "LHT-CFG-001",
+                directive: "RateLimit".to_string(),
+                raw: trimmed.to_string(),
+                message: format!(
+                    "Unrecognized RateLimit parameter '{}' is silently ignored at runtime.",
+                    tok
+                ),
+                suggestion: "Supported RateLimit parameters are burst=<N> and action=<deny|throttle|log|challenge|ban>."
+                    .to_string(),
+            });
+        }
+    }
+
+    findings
+}
+
 fn audit_content(path_display: &str, content: &str) -> FileReport {
     let mut report = FileReport {
         path: path_display.to_string(),
@@ -397,6 +671,8 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
     let logical_lines = split_logical_lines(content);
     let mut has_bot_challenge_on = false;
     let mut verifycaptcha_lines: Vec<(usize, String)> = Vec::new();
+    let mut container_stack: Vec<ContainerFrame> = Vec::new();
+    let mut top_last_sibling = SiblingKind::Other;
 
     for l in &logical_lines {
         let trimmed = l.text.trim();
@@ -426,28 +702,191 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
             let tag_name = tag_body.split_whitespace().next().unwrap_or("").to_string();
             let tag_lower = tag_name.to_ascii_lowercase();
 
-            if !is_close && (tag_lower == "if" || tag_lower == "elseif") {
-                let expr_opt = extract_if_tag_expr(trimmed, &tag_lower);
-                if let Some(finding) = validate_ap_expr_finding(
-                    l.line_no,
-                    format!("<{}>", tag_name),
-                    trimmed,
-                    expr_opt,
-                    true,
-                ) {
-                    report.unsupported += 1;
-                    report.findings.push(finding);
+            if is_supported_container(&tag_lower) {
+                if is_close {
+                    // Exact mirror of src/htaccess_parser.c:3623-3666
+                    let match_idx = container_stack
+                        .iter()
+                        .rposition(|f| f.tag_lower == tag_lower);
+                    match match_idx {
+                        None => {
+                            let mismatch_if = container_stack
+                                .last()
+                                .map(|f| {
+                                    is_if_family_tag(&f.tag_lower) && is_if_family_tag(&tag_lower)
+                                })
+                                .unwrap_or(false);
+                            report.unsupported += 1;
+                            if mismatch_if {
+                                let popped = container_stack.pop().unwrap();
+                                set_current_last_sibling(
+                                    &mut container_stack,
+                                    &mut top_last_sibling,
+                                    SiblingKind::Other,
+                                );
+                                report.findings.push(Finding {
+                                    line: l.line_no,
+                                    status: FindingStatus::Unsupported,
+                                    rule_id: "LHT-STRUCT-001",
+                                    directive: format!("</{}>", tag_name),
+                                    raw: trimmed.to_string(),
+                                    message: format!(
+                                        "Closing tag </{}> does not match open <{}> (opened at L{}); LiteHTTPD discards this block.",
+                                        tag_name, popped.tag_display, popped.open_line
+                                    ),
+                                    suggestion: format!(
+                                        "Close <{}> with </{}>.",
+                                        popped.tag_display, popped.tag_display
+                                    ),
+                                });
+                            } else {
+                                report.findings.push(Finding {
+                                    line: l.line_no,
+                                    status: FindingStatus::Unsupported,
+                                    rule_id: "LHT-STRUCT-001",
+                                    directive: format!("</{}>", tag_name),
+                                    raw: trimmed.to_string(),
+                                    message: format!(
+                                        "Unexpected closing tag </{}> with no matching opening container.",
+                                        tag_name
+                                    ),
+                                    suggestion: format!(
+                                        "Remove the stray </{}> or add its matching <{}> opener.",
+                                        tag_name, tag_name
+                                    ),
+                                });
+                            }
+                        }
+                        Some(idx) => {
+                            while container_stack.len() - 1 > idx {
+                                let unclosed = container_stack.pop().unwrap();
+                                report.unsupported += 1;
+                                report.findings.push(Finding {
+                                    line: unclosed.open_line,
+                                    status: FindingStatus::Unsupported,
+                                    rule_id: "LHT-STRUCT-001",
+                                    directive: format!("<{}>", unclosed.tag_display),
+                                    raw: format!("<{}>", unclosed.tag_display),
+                                    message: format!(
+                                        "Unclosed <{}> block inside <{}> (closed at L{}); LiteHTTPD discards the inner block.",
+                                        unclosed.tag_display, tag_name, l.line_no
+                                    ),
+                                    suggestion: format!(
+                                        "Add </{}> before </{}>.",
+                                        unclosed.tag_display, tag_name
+                                    ),
+                                });
+                            }
+                            let matched = container_stack.pop().unwrap();
+                            if !matched.orphaned && !matched.skipped {
+                                let sib = match matched.tag_lower.as_str() {
+                                    "if" => SiblingKind::If,
+                                    "elseif" => SiblingKind::ElseIf,
+                                    "else" => SiblingKind::Else,
+                                    _ => SiblingKind::Other,
+                                };
+                                set_current_last_sibling(
+                                    &mut container_stack,
+                                    &mut top_last_sibling,
+                                    sib,
+                                );
+                            }
+                            if !matched.orphaned && !matched.had_error && !matched.skipped {
+                                report.supported += 1;
+                            }
+                        }
+                    }
                 } else {
-                    report.supported += 1;
+                    // Opening supported container
+                    let parent_skipped = container_stack.last().map(|f| f.skipped).unwrap_or(false);
+                    let mut orphaned = false;
+                    let mut had_error = false;
+                    let mut skipped = parent_skipped;
+                    if !parent_skipped && (tag_lower == "elseif" || tag_lower == "else") {
+                        let prev = current_last_sibling(&container_stack, top_last_sibling);
+                        if prev != SiblingKind::If && prev != SiblingKind::ElseIf {
+                            orphaned = true;
+                            had_error = true;
+                            report.unsupported += 1;
+                            report.findings.push(Finding {
+                                line: l.line_no,
+                                status: FindingStatus::Unsupported,
+                                rule_id: "LHT-STRUCT-001",
+                                directive: format!("<{}>", tag_name),
+                                raw: trimmed.to_string(),
+                                message: format!(
+                                    "Orphaned <{}> without an immediately preceding <If> or <ElseIf> at the same nesting level; LiteHTTPD skips this block.",
+                                    tag_name
+                                ),
+                                suggestion: format!(
+                                    "Place <{}> directly after a closing </If> or </ElseIf> in the same scope.",
+                                    tag_name
+                                ),
+                            });
+                        }
+                    }
+
+                    if !parent_skipped && (tag_lower == "if" || tag_lower == "elseif") {
+                        let expr_opt = extract_if_tag_expr(trimmed, &tag_lower);
+                        if let Some(finding) = validate_ap_expr_finding(
+                            l.line_no,
+                            format!("<{}>", tag_name),
+                            trimmed,
+                            expr_opt,
+                            true,
+                        ) {
+                            had_error = true;
+                            report.unsupported += 1;
+                            report.findings.push(finding);
+                        }
+                    }
+
+                    if !parent_skipped && container_stack.len() >= MAX_CONTAINER_DEPTH {
+                        had_error = true;
+                        skipped = true;
+                        report.unsupported += 1;
+                        report.findings.push(Finding {
+                            line: l.line_no,
+                            status: FindingStatus::Unsupported,
+                            rule_id: "LHT-STRUCT-001",
+                            directive: format!("<{}>", tag_name),
+                            raw: trimmed.to_string(),
+                            message: format!(
+                                "Container <{}> exceeds maximum nesting depth ({}); LiteHTTPD skips this block.",
+                                tag_name, MAX_CONTAINER_DEPTH
+                            ),
+                            suggestion: format!(
+                                "Flatten nested containers to {} levels or fewer.",
+                                MAX_CONTAINER_DEPTH
+                            ),
+                        });
+                    }
+
+                    container_stack.push(ContainerFrame {
+                        tag_lower,
+                        tag_display: tag_name,
+                        open_line: l.line_no,
+                        last_sibling: SiblingKind::Other,
+                        orphaned,
+                        had_error,
+                        skipped,
+                    });
+
+                    if !had_error && !skipped {
+                        report.supported += 1;
+                    }
                 }
-            } else if is_supported_container(&tag_lower) {
-                report.supported += 1;
             } else if matches!(
                 tag_lower.as_str(),
                 "directory" | "directorymatch" | "location" | "locationmatch" | "virtualhost"
             ) {
                 report.unsupported += 1;
                 if !is_close {
+                    set_current_last_sibling(
+                        &mut container_stack,
+                        &mut top_last_sibling,
+                        SiblingKind::Other,
+                    );
                     report.findings.push(Finding {
                         line: l.line_no,
                         status: FindingStatus::Unsupported,
@@ -466,6 +905,11 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
             } else if matches!(tag_lower.as_str(), "litespeed" | "ifdefine" | "ifversion") {
                 report.unsupported += 1;
                 if !is_close {
+                    set_current_last_sibling(
+                        &mut container_stack,
+                        &mut top_last_sibling,
+                        SiblingKind::Other,
+                    );
                     report.findings.push(Finding {
                         line: l.line_no,
                         status: FindingStatus::Unsupported,
@@ -481,6 +925,11 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
             } else {
                 report.unsupported += 1;
                 if !is_close {
+                    set_current_last_sibling(
+                        &mut container_stack,
+                        &mut top_last_sibling,
+                        SiblingKind::Other,
+                    );
                     report.findings.push(Finding {
                         line: l.line_no,
                         status: FindingStatus::Unsupported,
@@ -501,10 +950,24 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
         if tokens.is_empty() {
             continue;
         }
+        if container_stack.last().map(|f| f.skipped).unwrap_or(false) {
+            // LiteHTTPD skips directives inside depth-overflowed blocks; do not count them supported.
+            continue;
+        }
         let name = &tokens[0];
         let name_lower = name.to_ascii_lowercase();
 
-        // Special-case directives with semantic/partial/ap_expr checks
+        // Any directive other than RewriteCond (which attaches to the following RewriteRule)
+        // resets the If/ElseIf/Else sibling chain at the current nesting depth.
+        if name_lower != "rewritecond" {
+            set_current_last_sibling(
+                &mut container_stack,
+                &mut top_last_sibling,
+                SiblingKind::Other,
+            );
+        }
+
+        // Special-case directives with semantic/partial/ap_expr/config/security checks
         match name_lower.as_str() {
             "botchallengeif" | "altchaif" => {
                 let raw_args = trimmed
@@ -517,6 +980,183 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                 {
                     report.unsupported += 1;
                     report.findings.push(finding);
+                } else {
+                    report.supported += 1;
+                }
+            }
+            "botchallengettl" => {
+                let raw_val = tokens
+                    .get(1)
+                    .map(String::as_str)
+                    .filter(|s| !s.starts_with('#'))
+                    .unwrap_or("");
+                match parse_c_nonneg_i32(raw_val) {
+                    Some(v) if (60..=2_592_000).contains(&v) => {
+                        report.supported += 1;
+                    }
+                    Some(v) if (0..60).contains(&v) => {
+                        report.partial += 1;
+                        report.findings.push(Finding {
+                            line: l.line_no,
+                            status: FindingStatus::Partial,
+                            rule_id: "LHT-CFG-001",
+                            directive: "BotChallengeTTL".to_string(),
+                            raw: trimmed.to_string(),
+                            message: format!(
+                                "BotChallengeTTL {} is below minimum effective 60s; runtime clamps it up to 60s.",
+                                v
+                            ),
+                            suggestion: "Use a TTL between 60 and 2592000 seconds (30 days)."
+                                .to_string(),
+                        });
+                    }
+                    _ => {
+                        report.unsupported += 1;
+                        report.findings.push(Finding {
+                            line: l.line_no,
+                            status: FindingStatus::Unsupported,
+                            rule_id: "LHT-CFG-001",
+                            directive: "BotChallengeTTL".to_string(),
+                            raw: trimmed.to_string(),
+                            message: format!(
+                                "Invalid BotChallengeTTL '{}' (parser requires integer 0..=2592000, effective 60..=2592000).",
+                                raw_val
+                            ),
+                            suggestion: "Set BotChallengeTTL to an integer in 60..=2592000."
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+            "botchallengedifficulty" => {
+                let raw_val = tokens
+                    .get(1)
+                    .map(String::as_str)
+                    .filter(|s| !s.starts_with('#'))
+                    .unwrap_or("");
+                match parse_c_nonneg_i32(raw_val) {
+                    Some(v) if (8..=24).contains(&v) => {
+                        report.supported += 1;
+                    }
+                    Some(v) => {
+                        report.partial += 1;
+                        report.findings.push(Finding {
+                            line: l.line_no,
+                            status: FindingStatus::Partial,
+                            rule_id: "LHT-CFG-001",
+                            directive: "BotChallengeDifficulty".to_string(),
+                            raw: trimmed.to_string(),
+                            message: format!(
+                                "BotChallengeDifficulty {} is outside effective range 8..=24; runtime clamps it to {}.",
+                                v,
+                                if v < 8 { 8 } else { 24 }
+                            ),
+                            suggestion: "Set BotChallengeDifficulty within 8..=24 (default 16)."
+                                .to_string(),
+                        });
+                    }
+                    None => {
+                        report.unsupported += 1;
+                        report.findings.push(Finding {
+                            line: l.line_no,
+                            status: FindingStatus::Unsupported,
+                            rule_id: "LHT-CFG-001",
+                            directive: "BotChallengeDifficulty".to_string(),
+                            raw: trimmed.to_string(),
+                            message: format!(
+                                "Invalid BotChallengeDifficulty '{}' (parser rejects non-numeric or negative values).",
+                                raw_val
+                            ),
+                            suggestion: "Set BotChallengeDifficulty to an integer in 8..=24."
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+            "ratelimit" => {
+                let rl_findings = audit_ratelimit_directive(l.line_no, trimmed, &tokens);
+                if rl_findings.is_empty() {
+                    report.supported += 1;
+                } else {
+                    for f in rl_findings {
+                        match f.status {
+                            FindingStatus::Partial => report.partial += 1,
+                            FindingStatus::Unsupported => report.unsupported += 1,
+                        }
+                        report.findings.push(f);
+                    }
+                }
+            }
+            "options" => {
+                let mut enabling_tok: Option<String> = None;
+                for tok in tokens.iter().skip(1) {
+                    if tok.starts_with('#') {
+                        break;
+                    }
+                    if tok.eq_ignore_ascii_case("+Indexes")
+                        || tok.eq_ignore_ascii_case("Indexes")
+                        || tok.eq_ignore_ascii_case("All")
+                    {
+                        enabling_tok = Some(tok.clone());
+                    } else if tok.eq_ignore_ascii_case("-Indexes")
+                        || tok.eq_ignore_ascii_case("None")
+                    {
+                        enabling_tok = None;
+                    }
+                }
+                if let Some(tok) = enabling_tok {
+                    report.partial += 1;
+                    report.findings.push(Finding {
+                        line: l.line_no,
+                        status: FindingStatus::Partial,
+                        rule_id: "LHT-SEC-001",
+                        directive: format!("Options {}", tok),
+                        raw: trimmed.to_string(),
+                        message: "Options enables directory listing (+Indexes), which may expose unintended files."
+                            .to_string(),
+                        suggestion:
+                            "Use 'Options -Indexes' unless public directory browsing is intentionally required."
+                                .to_string(),
+                    });
+                } else {
+                    report.supported += 1;
+                }
+            }
+            "authuserfile" => {
+                let path_arg = tokens
+                    .get(1)
+                    .map(String::as_str)
+                    .filter(|s| !s.starts_with('#'))
+                    .unwrap_or("");
+                if path_arg.is_empty() {
+                    report.unsupported += 1;
+                    report.findings.push(Finding {
+                        line: l.line_no,
+                        status: FindingStatus::Unsupported,
+                        rule_id: "LHT-CFG-001",
+                        directive: "AuthUserFile".to_string(),
+                        raw: trimmed.to_string(),
+                        message: "AuthUserFile is missing a file path argument.".to_string(),
+                        suggestion:
+                            "Provide an absolute path outside the web root, e.g. 'AuthUserFile /etc/litehttpd/.htpasswd'."
+                                .to_string(),
+                    });
+                } else if is_webroot_auth_path(path_arg) {
+                    report.partial += 1;
+                    report.findings.push(Finding {
+                        line: l.line_no,
+                        status: FindingStatus::Partial,
+                        rule_id: "LHT-SEC-001",
+                        directive: "AuthUserFile".to_string(),
+                        raw: trimmed.to_string(),
+                        message: format!(
+                            "AuthUserFile '{}' is relative or appears to reside under a web-accessible document root.",
+                            path_arg
+                        ),
+                        suggestion:
+                            "Store .htpasswd outside the web root (e.g. /etc/litehttpd/.htpasswd, mode 0640) and reference it by absolute path."
+                                .to_string(),
+                    });
                 } else {
                     report.supported += 1;
                 }
@@ -880,6 +1520,23 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                 });
             }
         }
+    }
+
+    // Discard any unclosed supported containers remaining on stack (mirrors src/htaccess_parser.c:3833)
+    while let Some(unclosed) = container_stack.pop() {
+        report.unsupported += 1;
+        report.findings.push(Finding {
+            line: unclosed.open_line,
+            status: FindingStatus::Unsupported,
+            rule_id: "LHT-STRUCT-001",
+            directive: format!("<{}>", unclosed.tag_display),
+            raw: format!("<{}>", unclosed.tag_display),
+            message: format!(
+                "Unclosed <{}> container reaching end of file; LiteHTTPD discards this block.",
+                unclosed.tag_display
+            ),
+            suggestion: format!("Add matching </{}> closing tag.", unclosed.tag_display),
+        });
     }
 
     if !has_bot_challenge_on {
@@ -1524,7 +2181,10 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
                     ("RedirectMatch 301 ^/old/(.*)$ /new/$1", Expected::Supported)
                 }
                 "DIR_ERROR_DOCUMENT" => ("ErrorDocument 404 /404.html", Expected::Supported),
-                "DIR_FILES_MATCH" => ("<FilesMatch \"\\.php$\">", Expected::Supported),
+                "DIR_FILES_MATCH" => (
+                    "<FilesMatch \"\\.php$\">\n</FilesMatch>",
+                    Expected::Supported,
+                ),
                 "DIR_EXPIRES_ACTIVE" => ("ExpiresActive On", Expected::Supported),
                 "DIR_EXPIRES_BY_TYPE" => (
                     "ExpiresByType text/css \"access plus 1 week\"",
@@ -1542,9 +2202,12 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
                 "DIR_BRUTE_FORCE_THROTTLE_DURATION" => {
                     ("BruteForceThrottleDuration 30", Expected::Supported)
                 }
-                "DIR_IFMODULE" => ("<IfModule mod_rewrite.c>", Expected::Supported),
+                "DIR_IFMODULE" => (
+                    "<IfModule mod_rewrite.c>\n</IfModule>",
+                    Expected::Supported,
+                ),
                 "DIR_OPTIONS" => ("Options -Indexes", Expected::Supported),
-                "DIR_FILES" => ("<Files wp-config.php>", Expected::Supported),
+                "DIR_FILES" => ("<Files wp-config.php>\n</Files>", Expected::Supported),
                 "DIR_HEADER_ALWAYS_SET" => ("Header always set X-F DENY", Expected::Supported),
                 "DIR_HEADER_ALWAYS_UNSET" => ("Header always unset Server", Expected::Supported),
                 "DIR_HEADER_ALWAYS_APPEND" => {
@@ -1562,13 +2225,19 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
                 "DIR_REQUIRE_ALL_DENIED" => ("Require all denied", Expected::Supported),
                 "DIR_REQUIRE_IP" => ("Require ip 203.0.113.0/24", Expected::Supported),
                 "DIR_REQUIRE_NOT_IP" => ("Require not ip 198.51.100.1", Expected::Supported),
-                "DIR_REQUIRE_ANY_OPEN" => ("<RequireAny>", Expected::Supported),
-                "DIR_REQUIRE_ALL_OPEN" => ("<RequireAll>", Expected::Supported),
-                "DIR_LIMIT" => ("<Limit POST PUT>", Expected::Supported),
-                "DIR_LIMIT_EXCEPT" => ("<LimitExcept GET HEAD>", Expected::Supported),
+                "DIR_REQUIRE_ANY_OPEN" => ("<RequireAny>\n</RequireAny>", Expected::Supported),
+                "DIR_REQUIRE_ALL_OPEN" => ("<RequireAll>\n</RequireAll>", Expected::Supported),
+                "DIR_LIMIT" => ("<Limit POST PUT>\n</Limit>", Expected::Supported),
+                "DIR_LIMIT_EXCEPT" => (
+                    "<LimitExcept GET HEAD>\n</LimitExcept>",
+                    Expected::Supported,
+                ),
                 "DIR_AUTH_TYPE" => ("AuthType Basic", Expected::Supported),
                 "DIR_AUTH_NAME" => ("AuthName \"Admin\"", Expected::Supported),
-                "DIR_AUTH_USER_FILE" => ("AuthUserFile /var/www/.htpasswd", Expected::Supported),
+                "DIR_AUTH_USER_FILE" => (
+                    "AuthUserFile /etc/litehttpd/.htpasswd",
+                    Expected::Supported,
+                ),
                 "DIR_REQUIRE_VALID_USER" => ("Require valid-user", Expected::Supported),
                 "DIR_ADD_HANDLER" => (
                     "AddHandler application/x-httpd-php .php",
@@ -1616,9 +2285,15 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
                 "DIR_SATISFY" => ("Satisfy Any", Expected::Supported),
                 "DIR_REWRITE_OPTIONS" => ("RewriteOptions inherit", Expected::Supported),
                 "DIR_REWRITE_MAP" => ("RewriteMap lc int:tolower", Expected::Partial),
-                "DIR_IF" => ("<If \"%{REQUEST_URI} == '/a'\">", Expected::Supported),
-                "DIR_ELSEIF" => ("<ElseIf \"%{REQUEST_URI} == '/b'\">", Expected::Supported),
-                "DIR_ELSE" => ("<Else>", Expected::Supported),
+                "DIR_IF" => ("<If \"%{REQUEST_URI} == '/a'\">\n</If>", Expected::Supported),
+                "DIR_ELSEIF" => (
+                    "<If \"%{REQUEST_URI} == '/a'\">\n</If>\n<ElseIf \"%{REQUEST_URI} == '/b'\">\n</ElseIf>",
+                    Expected::Supported,
+                ),
+                "DIR_ELSE" => (
+                    "<If \"%{REQUEST_URI} == '/a'\">\n</If>\n<Else>\n</Else>",
+                    Expected::Supported,
+                ),
                 "DIR_REQUIRE_ENV" => ("Require env TRUSTED", Expected::Supported),
                 "DIR_REMOVE_TYPE" => ("RemoveType .php", Expected::Supported),
                 "DIR_REMOVE_HANDLER" => ("RemoveHandler .php", Expected::Supported),
@@ -1692,7 +2367,7 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
             let rep = audit_content("enum-check/.htaccess", sample);
             match expected {
                 Expected::Supported => assert!(
-                    rep.supported == 1 && rep.partial == 0 && rep.unsupported == 0,
+                    rep.supported >= 1 && rep.partial == 0 && rep.unsupported == 0,
                     "{} ({:?}) should be supported, got {:?}",
                     name,
                     sample,
@@ -1753,5 +2428,224 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
             assert!(err.contains("symlink"));
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_structural_container_errors_aligned_with_c_parser() {
+        // 1. Unclosed container at EOF
+        let rep = audit_content(
+            "eof/.htaccess",
+            "<IfModule mod_rewrite.c>\nRewriteEngine On\n",
+        );
+        assert_eq!(rep.unsupported, 1);
+        assert_eq!(rep.findings[0].rule_id, "LHT-STRUCT-001");
+        assert_eq!(rep.findings[0].line, 1);
+        assert!(rep.findings[0].message.contains("end of file"));
+
+        // 2. Unexpected stray closing tag
+        let rep = audit_content("stray/.htaccess", "Header set X-A 1\n</FilesMatch>\n");
+        assert_eq!(rep.unsupported, 1);
+        assert_eq!(rep.findings[0].rule_id, "LHT-STRUCT-001");
+        assert_eq!(rep.findings[0].line, 2);
+
+        // 3. Outer close unwinds unclosed inner block
+        let ht = "<IfModule mod_rewrite.c>\n<Files secret.txt>\nRequire all denied\n</IfModule>\n";
+        let rep = audit_content("unwind/.htaccess", ht);
+        assert_eq!(rep.unsupported, 1, "findings: {:?}", rep.findings);
+        assert_eq!(rep.findings[0].rule_id, "LHT-STRUCT-001");
+        assert_eq!(rep.findings[0].line, 2);
+        assert!(rep.findings[0].message.contains("Unclosed <Files>"));
+
+        // 4. Mismatched If-family close (<If> closed with </Else>)
+        let ht = "<If \"%{REQUEST_URI} == '/a'\">\nHeader set X-A 1\n</Else>\n";
+        let rep = audit_content("mismatch/.htaccess", ht);
+        assert_eq!(rep.unsupported, 1, "findings: {:?}", rep.findings);
+        assert_eq!(rep.findings[0].rule_id, "LHT-STRUCT-001");
+        assert!(rep.findings[0].message.contains("does not match open <If>"));
+
+        // 5. Orphaned <Else> / <ElseIf>: top-level, broken by intervening directive, or duplicate after </Else>
+        for ht in [
+            "<Else>\nHeader set X-A 1\n</Else>\n",
+            "<ElseIf \"%{REQUEST_URI} == '/b'\">\n</ElseIf>\n",
+            "<If \"%{REQUEST_URI} == '/a'\">\n</If>\nHeader set X-Break 1\n<Else>\n</Else>\n",
+            "<If \"%{REQUEST_URI} == '/a'\">\n</If>\n<Else>\n</Else>\n<Else>\n</Else>\n",
+        ] {
+            let rep = audit_content("orphan/.htaccess", ht);
+            assert_eq!(
+                rep.unsupported, 1,
+                "ht={:?} findings={:?}",
+                ht, rep.findings
+            );
+            assert_eq!(rep.findings[0].rule_id, "LHT-STRUCT-001");
+            assert!(rep.findings[0].message.contains("Orphaned"));
+        }
+
+        // 6. Nested <If> isolation: outer <Else> still matches outer </If>, while inner <Else> stays scoped
+        let ht = concat!(
+            "<If \"%{REQUEST_URI} == '/outer'\">\n",
+            "  <If \"%{REQUEST_METHOD} == 'POST'\">\n",
+            "    Header set X-Inner 1\n",
+            "  </If>\n",
+            "  <Else>\n",
+            "    Header set X-Inner 0\n",
+            "  </Else>\n",
+            "</If>\n",
+            "<Else>\n",
+            "  Header set X-Outer 0\n",
+            "</Else>\n"
+        );
+        let rep = audit_content("nested-if/.htaccess", ht);
+        assert_eq!(rep.unsupported, 0, "findings: {:?}", rep.findings);
+        assert_eq!(rep.partial, 0, "findings: {:?}", rep.findings);
+
+        // 7. Unsupported container (<Directory>) reports LHT-CONT-001 only, never LHT-STRUCT-001
+        let rep = audit_content("cont/.htaccess", "<Directory /var/www>\n</Directory>\n");
+        assert!(rep.findings.iter().all(|f| f.rule_id == "LHT-CONT-001"));
+        assert!(!rep.findings.iter().any(|f| f.rule_id == "LHT-STRUCT-001"));
+
+        // 8. Depth > MAX_CONTAINER_DEPTH (16) reports LHT-STRUCT-001
+        let mut deep = String::new();
+        for _ in 0..17 {
+            deep.push_str("<IfModule mod_rewrite.c>\n");
+        }
+        for _ in 0..17 {
+            deep.push_str("</IfModule>\n");
+        }
+        let rep = audit_content("deep/.htaccess", &deep);
+        assert_eq!(rep.unsupported, 1, "findings: {:?}", rep.findings);
+        assert_eq!(rep.findings[0].rule_id, "LHT-STRUCT-001");
+        assert!(rep.findings[0].message.contains("nesting depth"));
+    }
+
+    #[test]
+    fn validates_config_values_aligned_with_c_parser_and_executors() {
+        // BotChallengeTTL: 60..=2592000 clean; 0..60 partial (clamped); negative/non-int/>2592000 unsupported
+        for ok in ["BotChallengeTTL 60\n", "BotChallengeTTL 2592000\n"] {
+            let rep = audit_content("ttl/.htaccess", ok);
+            assert_eq!(rep.supported, 1);
+            assert_eq!(rep.partial, 0);
+            assert_eq!(rep.unsupported, 0);
+        }
+        for warn in ["BotChallengeTTL 0\n", "BotChallengeTTL 30\n"] {
+            let rep = audit_content("ttl/.htaccess", warn);
+            assert_eq!(rep.partial, 1);
+            assert_eq!(rep.unsupported, 0);
+            assert_eq!(rep.findings[0].rule_id, "LHT-CFG-001");
+        }
+        for err in [
+            "BotChallengeTTL\n",
+            "BotChallengeTTL -1\n",
+            "BotChallengeTTL abc\n",
+            "BotChallengeTTL 2592001\n",
+        ] {
+            let rep = audit_content("ttl/.htaccess", err);
+            assert_eq!(rep.unsupported, 1, "err={:?} rep={:?}", err, rep);
+            assert_eq!(rep.findings[0].rule_id, "LHT-CFG-001");
+        }
+
+        // BotChallengeDifficulty: 8..=24 clean; 0..8 or >24 partial (clamped); negative/non-int unsupported
+        for ok in ["BotChallengeDifficulty 8\n", "BotChallengeDifficulty 24\n"] {
+            let rep = audit_content("diff/.htaccess", ok);
+            assert_eq!(rep.supported, 1);
+            assert_eq!(rep.partial, 0);
+            assert_eq!(rep.unsupported, 0);
+        }
+        for warn in [
+            "BotChallengeDifficulty 0\n",
+            "BotChallengeDifficulty 4\n",
+            "BotChallengeDifficulty 30\n",
+        ] {
+            let rep = audit_content("diff/.htaccess", warn);
+            assert_eq!(rep.partial, 1);
+            assert_eq!(rep.unsupported, 0);
+            assert_eq!(rep.findings[0].rule_id, "LHT-CFG-001");
+        }
+        for err in [
+            "BotChallengeDifficulty\n",
+            "BotChallengeDifficulty -3\n",
+            "BotChallengeDifficulty hard\n",
+        ] {
+            let rep = audit_content("diff/.htaccess", err);
+            assert_eq!(rep.unsupported, 1);
+            assert_eq!(rep.findings[0].rule_id, "LHT-CFG-001");
+        }
+
+        // RateLimit: valid forms (including 's'/'S' suffix and explicit burst=0)
+        for ok in [
+            "RateLimit 60/60s\n",
+            "RateLimit 100/60 burst=0 action=deny\n",
+            "RateLimit 100/60 burst=20 action=challenge\n",
+            "RateLimit 10/10S action=ban\n",
+        ] {
+            let rep = audit_content("rl/.htaccess", ok);
+            assert_eq!(rep.supported, 1, "ok={:?} rep={:?}", ok, rep);
+            assert_eq!(rep.partial, 0);
+            assert_eq!(rep.unsupported, 0);
+        }
+        // RateLimit silent no-op (missing spec or '/') -> Unsupported
+        for err in ["RateLimit\n", "RateLimit 60\n"] {
+            let rep = audit_content("rl/.htaccess", err);
+            assert_eq!(rep.unsupported, 1);
+            assert_eq!(rep.findings[0].rule_id, "LHT-CFG-001");
+        }
+        // RateLimit fallback/clamped options -> Partial
+        for warn in [
+            "RateLimit 0/60s\n",
+            "RateLimit 60/0s\n",
+            "RateLimit 60/60m\n",
+            "RateLimit 60/60s burst=-1\n",
+            "RateLimit 60/60s action=drop\n",
+            "RateLimit 60/60s unknown=1\n",
+            "RateLimit 2000000/90000s burst=2000000\n",
+        ] {
+            let rep = audit_content("rl/.htaccess", warn);
+            assert!(rep.partial >= 1, "warn={:?} rep={:?}", warn, rep);
+            assert_eq!(rep.unsupported, 0, "warn={:?} rep={:?}", warn, rep);
+            assert!(rep.findings.iter().all(|f| f.rule_id == "LHT-CFG-001"));
+        }
+
+        // AuthUserFile missing argument -> Unsupported LHT-CFG-001
+        let rep = audit_content("auth/.htaccess", "AuthUserFile\n");
+        assert_eq!(rep.unsupported, 1);
+        assert_eq!(rep.findings[0].rule_id, "LHT-CFG-001");
+    }
+
+    #[test]
+    fn emits_security_advisories_without_failing_strict_and_populates_sarif() {
+        let ht = concat!(
+            "Options +Indexes\n",
+            "Options All\n",
+            "Options All -Indexes\n",
+            "Options +Indexes None\n",
+            "AuthUserFile .htpasswd\n",
+            "AuthUserFile /var/www/html/.htpasswd\n",
+            "AuthUserFile /etc/litehttpd/../var/www/.htpasswd\n",
+            "AuthUserFile /home/site/public_html/.htpasswd\n",
+            "AuthUserFile /etc/litehttpd/.htpasswd\n"
+        );
+        let rep = audit_content("sec/.htaccess", ht);
+        assert_eq!(rep.unsupported, 0, "findings: {:?}", rep.findings);
+        assert_eq!(rep.partial, 6, "findings: {:?}", rep.findings);
+        assert_eq!(rep.supported, 3, "findings: {:?}", rep.findings);
+        assert!(rep.findings.iter().all(|f| f.rule_id == "LHT-SEC-001"));
+
+        // LHT-SEC-001 is Partial only -> --strict must NOT fail
+        let json = format_json(std::slice::from_ref(&rep), true);
+        assert!(json.contains("\"strict_failed\":false"));
+
+        // Combined SARIF check with all 3 v2.9.0 rules
+        let combined = audit_content(
+            "all/.htaccess",
+            "<IfModule mod_rewrite.c>\nBotChallengeTTL 9999999\nOptions +Indexes\n",
+        );
+        let sarif = format_sarif(&[combined]);
+        assert!(sarif.contains("\"id\":\"LHT-STRUCT-001\""));
+        assert!(sarif.contains("\"id\":\"LHT-CFG-001\""));
+        assert!(sarif.contains("\"id\":\"LHT-SEC-001\""));
+        assert!(sarif.contains("Unbalanced, mismatched, or orphaned Apache container block"));
+        assert!(
+            sarif.contains("Invalid or runtime-clamped LiteHTTPD configuration directive value")
+        );
+        assert!(sarif.contains("Security hardening advisory in .htaccess configuration"));
     }
 }

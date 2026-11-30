@@ -1,0 +1,6 @@
+Header set X-Frame-Options "SAMEORIGIN"
+Header append Cache-Control "max-age=60"
+Header merge Vary "Accept-Encoding"
+Header unset X-Powered-By
+Header add X-Multi "v1"
+Header add X-Multi "v2"
