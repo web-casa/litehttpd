@@ -42,8 +42,9 @@ jobs:
           test -x build/litehttpd-explain
           cargo build --release --manifest-path firewalld/Cargo.toml
           test -x firewalld/target/release/litehttpd-firewalld
-          cargo build --release --manifest-path rust/Cargo.toml -p litehttpd-audit
+          cargo build --release --manifest-path rust/Cargo.toml -p litehttpd-audit -p litehttpd-policy
           test -x rust/target/release/litehttpd-audit
+          test -x rust/target/release/litehttpd-policy
 
       - name: Setup Node.js (real JS PoW verification)
         uses: actions/setup-node@v4
@@ -70,11 +71,13 @@ jobs:
           docker cp build/litehttpd-explain "$CT":/usr/local/bin/litehttpd-explain
           docker cp firewalld/target/release/litehttpd-firewalld "$CT":/usr/local/bin/litehttpd-firewalld
           docker cp rust/target/release/litehttpd-audit "$CT":/usr/local/bin/litehttpd-audit
+          docker cp rust/target/release/litehttpd-policy "$CT":/usr/local/bin/litehttpd-policy
           docker exec "$CT" sh -c '
             chmod 755 /usr/local/lsws/modules/litehttpd_htaccess.so \
                       /usr/local/bin/litehttpd-explain \
                       /usr/local/bin/litehttpd-firewalld \
-                      /usr/local/bin/litehttpd-audit
+                      /usr/local/bin/litehttpd-audit \
+                      /usr/local/bin/litehttpd-policy
             # Reuse existing :443 SSL listener if shipped in the OLS image, otherwise add one
             if ! grep -q "address.*:443" /usr/local/lsws/conf/httpd_config.conf; then
               openssl req -x509 -newkey rsa:2048 -nodes \
@@ -785,6 +788,184 @@ jobs:
             '/usr/local/bin/litehttpd-audit explain --root /var/www/vhosts/localhost/html --uri "/v3/rdr/old/sub?a=1" --expect-status 301 --expect-location /v3/rdr/new/sub?a=1' \
             >/dev/null
           echo "E2E-13 passed: live v2.10.0 conformance directives + litehttpd-explain + audit explain passthrough OK"
+
+      # ── Check 14: v2.11.0 AIPolicy + Ed25519 Policy Integrity & LKG ──
+      - name: E2E-14 v2.11.0 per-directory AIPolicy + Ed25519 policy signing & LKG hot-reload
+        run: |
+          set -e
+          docker exec "$CT" sh -eu -c '
+            D=/var/www/vhosts/localhost/html/v211
+            mkdir -p "$D/ai/open" "$D/sig" /etc/litehttpd
+            echo ai-ok > "$D/ai/index.html"
+            echo open-ok > "$D/ai/open/index.html"
+            echo sig-ok > "$D/sig/index.html"
+            echo custom402 > "$D/ai/402.html"
+            printf "%s\n" \
+              "ErrorDocument 402 /v211/ai/402.html" \
+              "AIPolicy search=allow ai-train=payment ai-input=challenge" \
+              "AIPolicySignal On" \
+              "AIPolicyLicense /licenses/rsl.xml" > "$D/ai/.htaccess"
+            printf "%s\n" "AIPolicy Off" > "$D/ai/open/.htaccess"
+            chown -R nobody:nogroup "$D"
+            chmod 644 "$D/ai/.htaccess" "$D/ai/open/.htaccess"'
+
+          # 1. Human UA -> 200 + Content-Signal + RSL Link + Vary: User-Agent
+          H_RESP=$(curl -s -D- -o /dev/null -m 8 -A 'Mozilla/5.0' http://127.0.0.1:8080/v211/ai/index.html | tr -d '\r')
+          echo "$H_RESP" | head -n 1 | grep -q ' 200 '
+          echo "$H_RESP" | grep -qi '^content-signal: search=yes, ai-train=no, ai-input=no$'
+          echo "$H_RESP" | grep -qi '^link: .*</licenses/rsl.xml>; rel="license"; type="application/rsl+xml"'
+          echo "$H_RESP" | grep -qi '^vary: .*User-Agent'
+
+          # 2. GPTBot -> 402 Payment Required + JSON + RSL Link (immune to ErrorDocument 402!)
+          PAY_HDR=$(curl -s -D- -o /tmp/pay_body.json -m 8 -A 'Mozilla/5.0 (compatible; GPTBot/1.2)' http://127.0.0.1:8080/v211/ai/index.html | tr -d '\r')
+          echo "$PAY_HDR" | head -n 1 | grep -q ' 402 '
+          echo "$PAY_HDR" | grep -qi '^link: .*</licenses/rsl.xml>; rel="license"'
+          grep -q '"error":"payment_required"' /tmp/pay_body.json
+          grep -q '"bot":"GPTBot"' /tmp/pay_body.json
+
+          # 3. Claude-User -> isolated auto-armed builtin PoW HTML
+          curl -s -m 8 -A 'Claude-User/1.0' http://127.0.0.1:8080/v211/ai/index.html | grep -q '__lhc='
+
+          # 4. Googlebot -> 200 allow; child /open with AIPolicy Off -> GPTBot 200
+          [ "$(curl -s -m 8 -A 'Googlebot/2.1' -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/v211/ai/index.html)" = "200" ]
+          [ "$(curl -s -m 8 -A 'GPTBot/1.2' -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/v211/ai/open/index.html)" = "200" ]
+
+          # 5. Ed25519 litehttpd-policy keygen + sign + verify + CL7 metrics
+          docker exec "$CT" sh -eu -c '
+            /usr/local/bin/litehttpd-policy keygen --kid k2026 --private-out /etc/litehttpd/policy.key --public-out /etc/litehttpd/policy-pubkeys.txt
+            chmod 644 /etc/litehttpd/policy-pubkeys.txt
+            printf "%s\n" "Header set X-Signed-Policy v1" > /var/www/vhosts/localhost/html/v211/sig/.htaccess
+            /usr/local/bin/litehttpd-policy sign \
+              --key /etc/litehttpd/policy.key \
+              --domain e2e-prod \
+              --root /var/www/vhosts/localhost/html \
+              --version 1 \
+              --expires +1d \
+              /var/www/vhosts/localhost/html/v211/sig/.htaccess
+            /usr/local/bin/litehttpd-policy verify \
+              --keyring /etc/litehttpd/policy-pubkeys.txt \
+              --domain e2e-prod \
+              --root /var/www/vhosts/localhost/html \
+              /var/www/vhosts/localhost/html/v211/sig/.htaccess'
+          curl -fsS -m 5 http://127.0.0.1:9199/metrics | grep -q 'litehttpd_ai_policy_payment_total [1-9]'
+          echo "E2E-14 passed: live v2.11.0 AIPolicy + Ed25519 litehttpd-policy + CL7 metrics OK"
+
+      # ── Check 15: v2.12.0 RFC 9421 Web Bot Auth, Nonce Replay, BOT_SCORE & AIPolicyVerify ──
+      - name: E2E-15 v2.12.0 RFC 9421 Web Bot Auth + Nonce Replay + BOT_SCORE + AIPolicyVerify + CL8 metrics
+        run: |
+          set -e
+          docker cp tools/update-verified-bots.sh "$CT":/usr/local/bin/litehttpd-update-verified-bots
+          docker exec "$CT" sh -eu -c '
+            chmod 755 /usr/local/bin/litehttpd-update-verified-bots
+            install -d -m 0755 -o root -g root /etc/litehttpd
+            /usr/local/bin/litehttpd-policy bot-keygen \
+              --kid e2e-gpt-k1 \
+              --bot gptbot \
+              --private-out /etc/litehttpd/e2e-bot.key \
+              --public-out /etc/litehttpd/e2e-bot-pub.snippet \
+              --force
+            PUB_LINE=$(cat /etc/litehttpd/e2e-bot-pub.snippet)
+            printf "%s\n" \
+              "bot googlebot category=search ua=Googlebot" \
+              "cidr 66.249.64.0/19 bot=googlebot" \
+              "bot gptbot category=ai-train ua=GPTBot agent=\"https://openai.com/gptbot\"" \
+              "$PUB_LINE" > /etc/litehttpd/verified-bots.conf
+            chown root:root /etc/litehttpd/verified-bots.conf
+            chmod 0644 /etc/litehttpd/verified-bots.conf
+            /usr/local/bin/litehttpd-policy bot-verify-bundle /etc/litehttpd/verified-bots.conf
+
+            D=/var/www/vhosts/localhost/html/v212
+            mkdir -p "$D/bot"
+            echo verified-bot-ok > "$D/bot/index.html"
+            printf "%s\n" \
+              "VerifiedBot On" \
+              "VerifiedBotNonceReplay On" \
+              "AIPolicy search=allow ai-train=allow" \
+              "AIPolicyVerify spoof-deny" \
+              "<If \"%{ENV:VERIFIED_BOT} != '\'''\''\">" \
+              "  Header always set X-Verified-Bot %{VERIFIED_BOT}e" \
+              "</If>" \
+              "<If \"%{ENV:BOT_SCORE} -ge 15\">" \
+              "  Header always set X-Suspicious-Client 1" \
+              "</If>" > "$D/bot/.htaccess"
+            chown -R nobody:nogroup "$D"
+            chmod 644 "$D/bot/.htaccess"
+            /usr/local/bin/litehttpd-audit --strict "$D/bot/.htaccess"'
+
+          # 1. Spoofed Googlebot from loopback (127.0.0.1 != 66.249.64.0/19) -> 403 JSON spoofed_bot_denied
+          SPOOF_HDR=$(curl -s -D- -o /tmp/v212_spoof.json -m 8 -A 'Mozilla/5.0 (compatible; Googlebot/2.1)' http://127.0.0.1:8080/v212/bot/index.html | tr -d '\r')
+          echo "$SPOOF_HDR" | head -n 1 | grep -q ' 403 '
+          grep -q '"error":"spoofed_bot_denied"' /tmp/v212_spoof.json
+
+          # 2. Mint genuine RFC 9421 Web Bot Auth signature WITH query string (?op=allow)
+          SIG_LINES=$(docker exec "$CT" /usr/local/bin/litehttpd-policy bot-sign \
+            --key /etc/litehttpd/e2e-bot.key \
+            --authority 127.0.0.1:8080 \
+            --scheme http \
+            --method GET \
+            --uri '/v212/bot/index.html?op=allow' \
+            --signature-agent 'https://openai.com/gptbot' \
+            --nonce e2e-nonce-001 \
+            --expires +120s)
+          SA_HDR=$(printf '%s\n' "$SIG_LINES" | grep '^Signature-Agent:')
+          SI_HDR=$(printf '%s\n' "$SIG_LINES" | grep '^Signature-Input:')
+          SG_HDR=$(printf '%s\n' "$SIG_LINES" | grep '^Signature:')
+
+          # 2b. Cross-query substitution (/v212/bot/index.html?op=delete using ?op=allow signature)
+          #     MUST fail verification (403) BEFORE consuming nonce e2e-nonce-001!
+          WRONG_Q_CODE=$(curl -s -o /dev/null -w '%{http_code}' -m 8 \
+            -A 'Mozilla/5.0 (compatible; GPTBot/1.2)' \
+            -H "$SA_HDR" -H "$SI_HDR" -H "$SG_HDR" \
+            'http://127.0.0.1:8080/v212/bot/index.html?op=delete')
+          [ "$WRONG_Q_CODE" = "403" ]
+
+          # 3. Matching query (?op=allow) -> 200 + X-Verified-Bot: gptbot + Cache-Control: private, no-store + Vary
+          VB_HDR=$(curl -s -D- -o /tmp/v212_ok.body -m 8 \
+            -A 'Mozilla/5.0 (compatible; GPTBot/1.2)' \
+            -H "$SA_HDR" -H "$SI_HDR" -H "$SG_HDR" \
+            'http://127.0.0.1:8080/v212/bot/index.html?op=allow' | tr -d '\r')
+          echo "$VB_HDR" | head -n 1 | grep -q ' 200 '
+          grep -q 'verified-bot-ok' /tmp/v212_ok.body
+          echo "$VB_HDR" | grep -qi '^x-verified-bot: gptbot$'
+          echo "$VB_HDR" | grep -qi '^cache-control: private, no-store$'
+          echo "$VB_HDR" | grep -qi '^x-litespeed-cache-control: no-cache$'
+          echo "$VB_HDR" | grep -qi '^vary: .*Signature-Input'
+
+          # 4. Exact replay of same nonce on (?op=allow) -> 403 spoofed_bot_denied (LHTvb4 atomic replay!)
+          REPLAY_CODE=$(curl -s -o /tmp/v212_replay.json -w '%{http_code}' -m 8 \
+            -A 'Mozilla/5.0 (compatible; GPTBot/1.2)' \
+            -H "$SA_HDR" -H "$SI_HDR" -H "$SG_HDR" \
+            'http://127.0.0.1:8080/v212/bot/index.html?op=allow')
+          [ "$REPLAY_CODE" = "403" ]
+          grep -q '"error":"spoofed_bot_denied"' /tmp/v212_replay.json
+
+          # 4b. Empty-query '/v212/bot/index.html?' vs '/v212/bot/index.html' distinction on live OLS
+          SIG_EMPTY_Q=$(docker exec "$CT" /usr/local/bin/litehttpd-policy bot-sign \
+            --key /etc/litehttpd/e2e-bot.key \
+            --authority 127.0.0.1:8080 \
+            --scheme http \
+            --method GET \
+            --uri '/v212/bot/index.html?' \
+            --signature-agent 'https://openai.com/gptbot' \
+            --nonce e2e-nonce-emptyq \
+            --expires +120s)
+          EQ_SA=$(printf '%s\n' "$SIG_EMPTY_Q" | grep '^Signature-Agent:')
+          EQ_SI=$(printf '%s\n' "$SIG_EMPTY_Q" | grep '^Signature-Input:')
+          EQ_SG=$(printf '%s\n' "$SIG_EMPTY_Q" | grep '^Signature:')
+          [ "$(curl -s -o /dev/null -w '%{http_code}' -m 8 -A 'GPTBot/1.2' -H "$EQ_SA" -H "$EQ_SI" -H "$EQ_SG" 'http://127.0.0.1:8080/v212/bot/index.html')" = "403" ]
+          [ "$(curl -s -o /dev/null -w '%{http_code}' -m 8 --request-target '/v212/bot/index.html?' -A 'GPTBot/1.2' -H "$EQ_SA" -H "$EQ_SI" -H "$EQ_SG" 'http://127.0.0.1:8080/v212/bot/index.html')" = "200" ]
+
+          # 5. Unverified curl UA triggers BOT_SCORE >= 15 <If> rule -> 200 + X-Suspicious-Client: 1
+          CURL_HDR=$(curl -s -D- -o /dev/null -m 8 -A 'curl/8.5.0' http://127.0.0.1:8080/v212/bot/index.html | tr -d '\r')
+          echo "$CURL_HDR" | head -n 1 | grep -q ' 200 '
+          echo "$CURL_HDR" | grep -qi '^x-suspicious-client: 1$'
+
+          # 6. Verify Cacheline 8 Prometheus metrics via litehttpd-firewalld /metrics
+          METRICS_OUT=$(curl -fsS -m 5 http://127.0.0.1:9199/metrics)
+          echo "$METRICS_OUT" | grep -q 'litehttpd_verified_bot_rfc9421_total [1-9]'
+          echo "$METRICS_OUT" | grep -q 'litehttpd_verified_bot_spoofed_total [1-9]'
+          echo "$METRICS_OUT" | grep -q 'litehttpd_verified_bot_replay_blocked_total [1-9]'
+          echo "E2E-15 passed: live v2.12.0 RFC 9421 Web Bot Auth + LHTvb4 replay + BOT_SCORE + AIPolicyVerify + CL8 metrics OK"
 
       - name: Collect evidence on failure
         if: failure()

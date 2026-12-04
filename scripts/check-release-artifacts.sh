@@ -7,12 +7,19 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REQUIRE_FULL="${RELEASE_REQUIRE_FULL_ARTIFACTS:-0}"
+if [ -n "${RELEASE_EXPECT_DEB+x}" ]; then
+    EXPECT_DEB="$RELEASE_EXPECT_DEB"
+elif [ -f "$ROOT/private-packaging/debian/build-ols-deb.sh" ]; then
+    EXPECT_DEB=1
+else
+    EXPECT_DEB=0
+fi
 OLS_SPEC="$ROOT/packaging/openlitespeed-litehttpd.spec"
 MODULE_SPEC="$ROOT/packaging/litehttpd.spec"
 
 usage() {
     cat <<'USAGE'
-Usage: bash scripts/check-release-artifacts.sh [--require-full] [artifact-dir ...]
+Usage: bash scripts/check-release-artifacts.sh [--require-full] [--expect-deb|--no-deb] [artifact-dir ...]
 
 If no artifact directories are given, the script looks in:
   /tmp/ols-p2-x86-artifacts
@@ -22,6 +29,7 @@ If no artifact directories are given, the script looks in:
 
 Environment:
   RELEASE_REQUIRE_FULL_ARTIFACTS=1  Fail if any expected matrix slot is missing.
+  RELEASE_EXPECT_DEB=0|1            Override .deb matrix expectation (auto-detected from private-packaging/debian).
 USAGE
 }
 
@@ -29,6 +37,14 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --require-full)
             REQUIRE_FULL=1
+            shift
+            ;;
+        --expect-deb)
+            EXPECT_DEB=1
+            shift
+            ;;
+        --no-deb)
+            EXPECT_DEB=0
             shift
             ;;
         -h | --help)
@@ -70,7 +86,8 @@ collect_artifact_dirs() {
 collect_artifact_files() {
     while IFS= read -r artifact_dir; do
         [ -d "$artifact_dir" ] || continue
-        find "$artifact_dir" -maxdepth 1 -type f \( -name '*.so' -o -name '*.rpm' -o -name '*.tgz' \)
+        find "$artifact_dir" -maxdepth 1 -type f \
+            \( -name '*.so' -o -name '*.rpm' -o -name '*.tgz' -o -name '*.deb' \)
     done < <(collect_artifact_dirs "$@")
 }
 
@@ -86,6 +103,14 @@ spec_version() {
     local file="$1"
 
     awk '$1 == "Version:" { print $2; exit }' "$file"
+}
+
+spec_release_base() {
+    local file="$1"
+    local raw
+
+    raw="$(awk '$1 == "Release:" { print $2; exit }' "$file")"
+    printf '%s\n' "${raw%%\%\{?dist\}*}"
 }
 
 count_matches() {
@@ -157,24 +182,105 @@ validate_rpm_metadata() {
     fi
 }
 
+validate_elf_arch() {
+    local elf_file="$1"
+    local expected_arch="$2"
+    local label="$3"
+    local machine expected_pattern
+
+    if ! have_tool readelf; then
+        return 0
+    fi
+    case "$expected_arch" in
+        x86_64) expected_pattern='Advanced Micro Devices X86-64' ;;
+        aarch64) expected_pattern='AArch64' ;;
+        *) die "unsupported ELF arch assertion: $expected_arch" ;;
+    esac
+    machine="$(readelf -h "$elf_file" 2>/dev/null | awk -F: '/Machine:/ { gsub(/^[[:space:]]+/, "", $2); print $2; exit }')"
+    printf '%s\n' "$machine" | grep -Fq "$expected_pattern" || \
+        die "ELF architecture mismatch for $label: expected $expected_arch ($expected_pattern), got '${machine:-unknown}'"
+}
+
 validate_tgz() {
     local tgz_file="$1"
-    local base
+    local expected_arch="${2:-}"
+    local base tmp_extract elf_candidate
 
     base="$(basename "$tgz_file")"
     tar tzf "$tgz_file" >/dev/null
     if tar tzf "$tgz_file" | grep -Eq '(^|/)adminpasswd$|(^|/)phpbuild(/|$)'; then
         die "tarball contains build-time secret or phpbuild tree: $base"
     fi
+    if [ -n "$expected_arch" ] && have_tool readelf; then
+        elf_candidate="$(tar tzf "$tgz_file" | grep -E '(^|/)(lsws/bin/openlitespeed|openlitespeed|litehttpd_htaccess\.so)$' | head -1 || true)"
+        if [ -n "$elf_candidate" ]; then
+            tmp_extract="$(mktemp -d)"
+            tar xzf "$tgz_file" -C "$tmp_extract" "$elf_candidate"
+            validate_elf_arch "$tmp_extract/$elf_candidate" "$expected_arch" "$base ($elf_candidate)"
+            rm -rf "$tmp_extract"
+        fi
+    fi
+}
+
+validate_deb_metadata() {
+    local deb_file="$1"
+    local expected_name="$2"
+    local expected_version="$3"
+    local expected_arch="$4"
+    local base deb_name deb_version deb_arch deb_conflicts deb_provides deb_depends
+
+    base="$(basename "$deb_file")"
+    deb_name="$(dpkg-deb -f "$deb_file" Package)" || die "cannot read DEB Package: $base"
+    deb_version="$(dpkg-deb -f "$deb_file" Version)" || die "cannot read DEB Version: $base"
+    deb_arch="$(dpkg-deb -f "$deb_file" Architecture)" || die "cannot read DEB Architecture: $base"
+    deb_conflicts="$(dpkg-deb -f "$deb_file" Conflicts)"
+    deb_provides="$(dpkg-deb -f "$deb_file" Provides)"
+    deb_depends="$(dpkg-deb -f "$deb_file" Depends)"
+
+    [ "$deb_name" = "$expected_name" ] || \
+        die "DEB name mismatch: $base has $deb_name, expected $expected_name"
+    [ "$deb_version" = "$expected_version" ] || \
+        die "DEB version mismatch: $base has $deb_version, expected $expected_version"
+    [ "$deb_arch" = "$expected_arch" ] || \
+        die "DEB arch mismatch: $base has $deb_arch, expected $expected_arch"
+
+    if [ "$expected_name" = "openlitespeed-litehttpd" ]; then
+        printf '%s\n' "$deb_provides" | grep -Fq "openlitespeed" || \
+            die "DEB missing Provides: openlitespeed ($base)"
+        printf '%s\n' "$deb_conflicts" | grep -Fq "openlitespeed" || \
+            die "DEB missing Conflicts: openlitespeed ($base)"
+        printf '%s\n' "$deb_conflicts" | grep -Fq "litehttpd" || \
+            die "DEB missing Conflicts: litehttpd ($base)"
+        if [ "$expected_arch" = "arm64" ]; then
+            printf '%s\n' "$deb_depends" | grep -Fq "libatomic1" || \
+                die "arm64 OLS DEB missing libatomic1 dependency ($base)"
+        fi
+    elif [ "$expected_name" = "litehttpd" ]; then
+        printf '%s\n' "$deb_depends" | grep -Fq "openlitespeed" || \
+            die "module DEB missing Depends: openlitespeed ($base)"
+        printf '%s\n' "$deb_conflicts" | grep -Fq "openlitespeed-litehttpd" || \
+            die "module DEB missing Conflicts: openlitespeed-litehttpd ($base)"
+    fi
+
+    if dpkg-deb -c "$deb_file" | grep -Eq '(^|/)(adminpasswd|phpbuild(/|$)|admin/conf/(htpasswd|webadmin\.crt|webadmin\.key|jcryption_keypair)$)'; then
+        die "DEB contains build-time secret or phpbuild tree: $base"
+    fi
 }
 
 need_tool rpm
 need_tool tar
+if [ "$EXPECT_DEB" = "1" ]; then
+    need_tool dpkg-deb
+fi
 
 expected_ols_version="$(spec_global_value ols_version "$OLS_SPEC")"
+expected_ols_release="$(spec_release_base "$OLS_SPEC")"
 expected_module_version="$(spec_version "$MODULE_SPEC")"
+expected_module_release="$(spec_release_base "$MODULE_SPEC")"
 [ -n "$expected_ols_version" ] || die "could not read OLS version from $OLS_SPEC"
+[ -n "$expected_ols_release" ] || die "could not read OLS release from $OLS_SPEC"
 [ -n "$expected_module_version" ] || die "could not read module version from $MODULE_SPEC"
+[ -n "$expected_module_release" ] || die "could not read module release from $MODULE_SPEC"
 
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "$tmpdir"' EXIT
@@ -203,7 +309,7 @@ while IFS= read -r artifact_file; do
 done < "$artifact_list"
 
 MISSING_COUNT=0
-RELEASE_ARCHES=(x86_64)
+RELEASE_ARCHES=(x86_64 aarch64)
 
 echo "========================================"
 echo " Release Artifact Matrix Check"
@@ -215,8 +321,11 @@ echo "Strict:     $REQUIRE_FULL"
 echo "--- Module .so matrix ---"
 for platform in el8 el9 el10 ubuntu22; do
     for arch in "${RELEASE_ARCHES[@]}"; do
-        mark_present_or_missing "litehttpd_htaccess-${platform}-${arch}.so" \
-            "litehttpd_htaccess ${platform}/${arch}"
+        name="litehttpd_htaccess-${platform}-${arch}.so"
+        mark_present_or_missing "$name" "litehttpd_htaccess ${platform}/${arch}"
+        so_file="$(first_match "$name")"
+        [ -n "$so_file" ] || continue
+        validate_elf_arch "$so_file" "$arch" "$name"
     done
 done
 
@@ -232,12 +341,14 @@ for dist in el8 el9 el10; do
 done
 
 echo "--- Module RPM matrix ---"
-for arch in "${RELEASE_ARCHES[@]}"; do
-    pattern="litehttpd-${expected_module_version}-*.el9.${arch}.rpm"
-    mark_present_or_missing "$pattern" "litehttpd module RPM el9/${arch}"
-    rpm_file="$(first_match "$pattern")"
-    [ -n "$rpm_file" ] || continue
-    validate_rpm_metadata "$rpm_file" litehttpd "$expected_module_version" el9 "$arch"
+for dist in el8 el9 el10; do
+    for arch in "${RELEASE_ARCHES[@]}"; do
+        pattern="litehttpd-${expected_module_version}-*.${dist}.${arch}.rpm"
+        mark_present_or_missing "$pattern" "litehttpd module RPM ${dist}/${arch}"
+        rpm_file="$(first_match "$pattern")"
+        [ -n "$rpm_file" ] || continue
+        validate_rpm_metadata "$rpm_file" litehttpd "$expected_module_version" "$dist" "$arch"
+    done
 done
 
 echo "--- Binary tarball matrix ---"
@@ -250,9 +361,35 @@ for arch in "${RELEASE_ARCHES[@]}"; do
         mark_present_or_missing "$name" "$name"
         tgz_file="$(first_match "$name")"
         [ -n "$tgz_file" ] || continue
-        validate_tgz "$tgz_file"
+        validate_tgz "$tgz_file" "$arch"
     done
 done
+
+if [ "$EXPECT_DEB" = "1" ]; then
+    echo "--- OLS DEB matrix (deb13 / ubuntu2604, amd64 / arm64) ---"
+    for dist in deb13 ubuntu2604; do
+        for arch in amd64 arm64; do
+            expected_deb_ver="${expected_ols_version}-${expected_ols_release}+${dist}"
+            name="openlitespeed-litehttpd_${expected_deb_ver}_${arch}.deb"
+            mark_present_or_missing "$name" "openlitespeed-litehttpd DEB ${dist}/${arch}"
+            deb_file="$(first_match "$name")"
+            [ -n "$deb_file" ] || continue
+            validate_deb_metadata "$deb_file" openlitespeed-litehttpd "$expected_deb_ver" "$arch"
+        done
+    done
+
+    echo "--- Module DEB matrix (deb13 / ubuntu2604, amd64 / arm64) ---"
+    for dist in deb13 ubuntu2604; do
+        for arch in amd64 arm64; do
+            expected_deb_ver="${expected_module_version}-${expected_module_release}+${dist}"
+            name="litehttpd_${expected_deb_ver}_${arch}.deb"
+            mark_present_or_missing "$name" "litehttpd module DEB ${dist}/${arch}"
+            deb_file="$(first_match "$name")"
+            [ -n "$deb_file" ] || continue
+            validate_deb_metadata "$deb_file" litehttpd "$expected_deb_ver" "$arch"
+        done
+    done
+fi
 
 echo "--- Unexpected artifact scan ---"
 while IFS= read -r artifact_file; do
@@ -263,19 +400,46 @@ while IFS= read -r artifact_file; do
         litehttpd_htaccess-el9-x86_64.so | \
         litehttpd_htaccess-el10-x86_64.so | \
         litehttpd_htaccess-ubuntu22-x86_64.so | \
+        litehttpd_htaccess-el8-aarch64.so | \
+        litehttpd_htaccess-el9-aarch64.so | \
+        litehttpd_htaccess-el10-aarch64.so | \
+        litehttpd_htaccess-ubuntu22-aarch64.so | \
         openlitespeed-litehttpd-"${expected_ols_version}"-*.el8.x86_64.rpm | \
         openlitespeed-litehttpd-"${expected_ols_version}"-*.el9.x86_64.rpm | \
         openlitespeed-litehttpd-"${expected_ols_version}"-*.el10.x86_64.rpm | \
+        openlitespeed-litehttpd-"${expected_ols_version}"-*.el8.aarch64.rpm | \
+        openlitespeed-litehttpd-"${expected_ols_version}"-*.el9.aarch64.rpm | \
+        openlitespeed-litehttpd-"${expected_ols_version}"-*.el10.aarch64.rpm | \
+        litehttpd-"${expected_module_version}"-*.el8.x86_64.rpm | \
         litehttpd-"${expected_module_version}"-*.el9.x86_64.rpm | \
+        litehttpd-"${expected_module_version}"-*.el10.x86_64.rpm | \
+        litehttpd-"${expected_module_version}"-*.el8.aarch64.rpm | \
+        litehttpd-"${expected_module_version}"-*.el9.aarch64.rpm | \
+        litehttpd-"${expected_module_version}"-*.el10.aarch64.rpm | \
         openlitespeed-litehttpd-"${expected_ols_version}"-x86_64-linux.tgz | \
         litehttpd-ols-patch-"${expected_ols_version}"-x86_64-linux.tgz | \
-        litehttpd-module-"${expected_module_version}"-x86_64-linux.tgz)
+        litehttpd-module-"${expected_module_version}"-x86_64-linux.tgz | \
+        openlitespeed-litehttpd-"${expected_ols_version}"-aarch64-linux.tgz | \
+        litehttpd-ols-patch-"${expected_ols_version}"-aarch64-linux.tgz | \
+        litehttpd-module-"${expected_module_version}"-aarch64-linux.tgz)
+            ;;
+        openlitespeed-litehttpd_"${expected_ols_version}"-"${expected_ols_release}"+deb13_amd64.deb | \
+        openlitespeed-litehttpd_"${expected_ols_version}"-"${expected_ols_release}"+deb13_arm64.deb | \
+        openlitespeed-litehttpd_"${expected_ols_version}"-"${expected_ols_release}"+ubuntu2604_amd64.deb | \
+        openlitespeed-litehttpd_"${expected_ols_version}"-"${expected_ols_release}"+ubuntu2604_arm64.deb | \
+        litehttpd_"${expected_module_version}"-"${expected_module_release}"+deb13_amd64.deb | \
+        litehttpd_"${expected_module_version}"-"${expected_module_release}"+deb13_arm64.deb | \
+        litehttpd_"${expected_module_version}"-"${expected_module_release}"+ubuntu2604_amd64.deb | \
+        litehttpd_"${expected_module_version}"-"${expected_module_release}"+ubuntu2604_arm64.deb)
+            if [ "$EXPECT_DEB" != "1" ]; then
+                handle_unexpected_artifact "$base"
+            fi
             ;;
         *)
             handle_unexpected_artifact "$base"
             ;;
     esac
-done < <(find "$ARTIFACT_DIR" -maxdepth 1 -type f \( -name '*.so' -o -name '*.rpm' -o -name '*.tgz' \) | sort)
+done < <(find "$ARTIFACT_DIR" -maxdepth 1 -type f | sort)
 
 echo "Missing matrix slots: $MISSING_COUNT"
 if [ "$REQUIRE_FULL" = "1" ] && [ "$MISSING_COUNT" -gt 0 ]; then

@@ -27,9 +27,14 @@ add_library(htaccess_fuzz_core STATIC
     ../../src/htaccess_shm.c
     ../../src/ols_native_api.c
     ../../src/htaccess_req_ctx.c
+    ../../src/htaccess_policy_integrity.c
+    ../../src/htaccess_exec_verified_bot.c
+    ../../src/htaccess_exec_aipolicy.c
     ../../src/htaccess_exec_env.c
     ../../src/htaccess_exec_redirect.c
+    ../../src/htaccess_exec_dirindex.c
     ../../src/htaccess_rewrite_native.c
+    ../../src/htaccess_exec_cache.c
     ../../src/htaccess_exec_header.c
     ../mock_lsiapi.cpp
 )
@@ -71,3 +76,6 @@ add_fuzz_target(fuzz_rewrite_native seeds/rewrite_native "detect_leaks=1")
 add_fuzz_target(fuzz_header seeds/header "detect_leaks=1")
 # Rust std TLS/runtime allocations can trigger LSan false positives under libFuzzer.
 add_fuzz_target(fuzz_rust_ffi seeds/rust_ffi "detect_leaks=0")
+add_fuzz_target(fuzz_policysig seeds/policysig "detect_leaks=0")
+add_fuzz_target(fuzz_aipolicy seeds/aipolicy "detect_leaks=0")
+add_fuzz_target(fuzz_webbotauth seeds/webbotauth "detect_leaks=0")

@@ -1873,23 +1873,10 @@ fn main() {
         _ => None,
     };
 
-    let listener = match bind_secure_socket(sock_path, sock_gid) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("fatal: {}", e);
-            std::process::exit(1);
-        }
-    };
-
     let fw_backend: Arc<dyn backend::FirewallBackend + Send + Sync> = Arc::from(backend::detect());
-    eprintln!(
-        "litehttpd-firewalld listening on {} (backend: {}, min_cidr: v4=/{}, v6=/{}, protected={})",
-        sock_path.display(),
-        fw_backend.name(),
-        min_cidr_v4,
-        min_cidr_v6,
-        protected_targets.len()
-    );
+    if let Err(e) = fw_backend.init() {
+        eprintln!("warn: initial firewall layout setup deferred: {}", e);
+    }
 
     let now = SystemTime::now();
     let (restored, restored_dirty) = restore_entries(
@@ -1921,7 +1908,7 @@ fn main() {
         backend: fw_backend.clone(),
         allowed_gid: sock_gid,
         allowed_uid,
-        protected_targets,
+        protected_targets: protected_targets.clone(),
         min_cidr_v4,
         min_cidr_v6,
         db_path: Some(persist::db_path()),
@@ -1955,6 +1942,26 @@ fn main() {
         }
         None => None,
     };
+
+    // Bind UDS only AFTER backend layout pre-warm, persisted-ban restoration,
+    // and metrics HTTP listener setup complete so peers never queue behind
+    // cold-start subprocesses before the accept loop begins.
+    let listener = match bind_secure_socket(sock_path, sock_gid) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("fatal: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    eprintln!(
+        "litehttpd-firewalld listening on {} (backend: {}, min_cidr: v4=/{}, v6=/{}, protected={})",
+        sock_path.display(),
+        fw_backend.name(),
+        min_cidr_v4,
+        min_cidr_v6,
+        protected_targets.len()
+    );
 
     #[cfg(unix)]
     sys::install_shutdown_signals();

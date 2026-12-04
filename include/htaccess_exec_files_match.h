@@ -11,11 +11,34 @@
 #define HTACCESS_EXEC_FILES_MATCH_H
 
 #include "htaccess_directive.h"
+#include "htaccess_exec_cache.h"
 #include "ls.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+typedef enum {
+    HTACCESS_CACHE_WALK_STATE_ONLY = 0,
+    HTACCESS_CACHE_WALK_HDR_CACHE_CONTROL = 1,
+    HTACCESS_CACHE_WALK_HDR_LITESPEED = 2,
+} htaccess_cache_walk_mode_t;
+
+int htaccess_uri_matches_files_pattern(const char *pattern, const char *uri, int uri_len);
+const char *htaccess_extract_filename(const char *uri, int uri_len);
+void htaccess_collect_cache_state_active(lsi_session_t *session,
+                                         const htaccess_directive_t *directives,
+                                         cache_bridge_state_t *out_state);
+void htaccess_collect_cache_state_active_uri(lsi_session_t *session,
+                                             const htaccess_directive_t *directives,
+                                             const char *uri, int uri_len,
+                                             cache_bridge_state_t *out_state);
+void htaccess_apply_cache_headers_active(lsi_session_t *session,
+                                         const htaccess_directive_t *directives,
+                                         htaccess_cache_walk_mode_t mode);
+int htaccess_response_cache_control_is_private(lsi_session_t *session);
+int htaccess_response_cache_control_vetoes_store(lsi_session_t *session,
+                                                 const cache_bridge_state_t *active_state);
 
 /**
  * Execute a FilesMatch directive (DIR_FILES_MATCH).

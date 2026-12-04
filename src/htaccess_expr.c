@@ -22,6 +22,7 @@
 #endif
 #include "htaccess_expr.h"
 #include "htaccess_cidr.h"
+#include "htaccess_exec_dirindex.h"
 #include "litehttpd_rs.h"
 
 #include <ctype.h>
@@ -37,8 +38,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* Maximum expanded variable length */
-#define EXPR_VAR_BUF_SIZE 4096
+/* Maximum expanded variable length (matches EXPR_MAX_SUBJECT_LEN + NUL so
+ * single-variable subjects never silently truncate before regex/comparison). */
+#define EXPR_VAR_BUF_SIZE 8193
 
 /* Maximum nesting depth for recursive descent */
 #define EXPR_MAX_DEPTH 32
@@ -51,13 +53,64 @@
 /* Max length of untrusted subject text matched against a regex (ReDoS guard). */
 #define EXPR_MAX_SUBJECT_LEN 8192
 
+static __thread int g_expr_var_overflow = 0;
+
 /* ================================================================== */
 /*  Variable expansion: %{VAR} -> value                                */
 /* ================================================================== */
 
+/* Normalize a leading-'/' URI path (free of '\0') by rejecting any ".."
+ * traversal segment and collapsing duplicate '/' and '.' segments so
+ * '//admin.php/extra' and '/./admin.php/extra' resolve identically to
+ * '/admin.php/extra' while valid filenames containing '..' (e.g. a..b.php)
+ * remain intact. */
+static int normalize_expr_uri_path(const char *uri, int plain_len, char *out, size_t out_cap)
+{
+    if (!uri || plain_len <= 0 || uri[0] != '/' || !out || out_cap < 2)
+        return -1;
+    size_t pos = 0;
+    int i = 0;
+    int trailing_slash = (uri[plain_len - 1] == '/');
+    while (i < plain_len) {
+        while (i < plain_len && uri[i] == '/')
+            i++;
+        if (i >= plain_len)
+            break;
+        int seg = i;
+        while (i < plain_len && uri[i] != '/')
+            i++;
+        int slen = i - seg;
+        if (slen == 2 && uri[seg] == '.' && uri[seg + 1] == '.')
+            return -1;
+        if (slen == 1 && uri[seg] == '.') {
+            if (i == plain_len)
+                trailing_slash = 1;
+            continue;
+        }
+        if (pos + 1 + (size_t)slen + 1 >= out_cap)
+            return -1;
+        out[pos++] = '/';
+        memcpy(out + pos, uri + seg, (size_t)slen);
+        pos += (size_t)slen;
+    }
+    if (pos == 0) {
+        out[0] = '/';
+        out[1] = '\0';
+        return 1;
+    }
+    if (trailing_slash) {
+        if (pos + 2 > out_cap)
+            return -1;
+        out[pos++] = '/';
+    }
+    out[pos] = '\0';
+    return (int)pos;
+}
+
 const char *expr_expand_var(lsi_session_t *session, const char *var_ref)
 {
     static __thread char buf[EXPR_VAR_BUF_SIZE];
+    g_expr_var_overflow = 0;
 
     if (!var_ref || !session)
         return "";
@@ -81,14 +134,17 @@ const char *expr_expand_var(lsi_session_t *session, const char *var_ref)
 
     int val_len = 0;
 
-    /* Bounded copy helper */
+    /* Bounded copy helper: fail closed (flag overflow) instead of silently
+     * truncating attacker-controlled inputs past EXPR_VAR_BUF_SIZE - 1. */
 #define EXPR_COPY_VAL(v, vlen)                                                                     \
     do {                                                                                           \
         if ((v) && (vlen) > 0) {                                                                   \
-            int _n =                                                                               \
-                (vlen) < (int)(EXPR_VAR_BUF_SIZE - 1) ? (vlen) : (int)(EXPR_VAR_BUF_SIZE - 1);     \
-            memcpy(buf, (v), _n);                                                                  \
-            buf[_n] = '\0';                                                                        \
+            if ((vlen) >= (int)EXPR_VAR_BUF_SIZE) {                                                \
+                g_expr_var_overflow = 1;                                                           \
+                return "";                                                                         \
+            }                                                                                      \
+            memcpy(buf, (v), (size_t)(vlen));                                                      \
+            buf[(vlen)] = '\0';                                                                    \
             return buf;                                                                            \
         }                                                                                          \
         return "";                                                                                 \
@@ -185,23 +241,127 @@ const char *expr_expand_var(lsi_session_t *session, const char *var_ref)
             lsi_session_get_req_header_by_name(session, "X-Forwarded-For", 15, &val_len);
         EXPR_COPY_VAL(v, val_len);
     }
-    if (strcmp(name, "REQUEST_FILENAME") == 0) {
+    if (strcmp(name, "DOCUMENT_ROOT") == 0) {
+        const char *dr = lsi_session_get_doc_root(session, &val_len);
+        if (dr && val_len > 0) {
+            while (val_len > 1 && dr[val_len - 1] == '/')
+                val_len--;
+            EXPR_COPY_VAL(dr, val_len);
+        }
+        return "";
+    }
+    if (strcmp(name, "REQUEST_SCHEME") == 0) {
+        const char *https = lsi_session_get_env(session, "HTTPS", 5, &val_len);
+        if (https && val_len == 2 && strncasecmp(https, "on", 2) == 0)
+            return "https";
+        const char *ev = lsi_session_get_env(session, "REQUEST_SCHEME", 14, &val_len);
+        if (ev && val_len > 0)
+            EXPR_COPY_VAL(ev, val_len);
+        return "http";
+    }
+    if (strcmp(name, "HTTP_AUTHORIZATION") == 0) {
+        const char *v = lsi_session_get_auth_header(session, &val_len);
+        if (v && val_len > 0)
+            EXPR_COPY_VAL(v, val_len);
+        v = lsi_session_get_req_header_by_name(session, "Authorization", 13, &val_len);
+        EXPR_COPY_VAL(v, val_len);
+    }
+    if (strcmp(name, "THE_REQUEST") == 0) {
+        const char *ev = lsi_session_get_env(session, "THE_REQUEST", 11, &val_len);
+        if (ev && val_len > 0)
+            EXPR_COPY_VAL(ev, val_len);
+        int m_len = 0, u_len = 0, q_len = 0;
+        const char *m = lsi_session_get_method(session, &m_len);
+        if (!m || m_len <= 0) {
+            m = "GET";
+            m_len = 3;
+        }
+        char org_tmp[2048];
+        int org_n = lsi_session_get_org_uri(session, org_tmp, (int)sizeof(org_tmp) - 1);
+        const char *u = NULL;
+        if (org_n > 0) {
+            org_tmp[org_n] = '\0';
+            u = org_tmp;
+            u_len = org_n;
+        } else {
+            u = lsi_session_get_uri(session, &u_len);
+        }
+        if (!u || u_len <= 0) {
+            u = "/";
+            u_len = 1;
+        }
+        const char *qs = lsi_session_get_query_string(session, &q_len);
+        int has_q_in_u = (memchr(u, '?', (size_t)u_len) != NULL);
+        int n = (!has_q_in_u && qs && q_len > 0)
+                    ? snprintf(buf, EXPR_VAR_BUF_SIZE, "%.*s %.*s?%.*s HTTP/1.1", m_len, m, u_len,
+                               u, q_len, qs)
+                    : snprintf(buf, EXPR_VAR_BUF_SIZE, "%.*s %.*s HTTP/1.1", m_len, m, u_len, u);
+        if (n > 0 && n < (int)EXPR_VAR_BUF_SIZE)
+            return buf;
+        g_expr_var_overflow = 1;
+        return "";
+    }
+    if (strcmp(name, "REQUEST_FILENAME") == 0 || strcmp(name, "SCRIPT_FILENAME") == 0) {
         int dr_len = 0, uri_len = 0;
         const char *dr = lsi_session_get_doc_root(session, &dr_len);
         const char *uri = lsi_session_get_uri(session, &uri_len);
-        if (dr && dr_len > 0 && uri && uri_len >= 0) {
-            /* Strip query string if embedded in URI */
-            const char *q = (const char *)memchr(uri, '?', (size_t)uri_len);
-            if (q)
-                uri_len = (int)(q - uri);
-            /* Bounded check for path traversal ("..") inside uri[0..uri_len) */
-            for (int i = 0; i + 1 < uri_len; i++) {
-                if (uri[i] == '.' && uri[i + 1] == '.')
-                    return "";
+        if (!uri || uri_len <= 0)
+            return "";
+        /* Strip query string if embedded in URI */
+        int plain_len = uri_len;
+        const char *q = (const char *)memchr(uri, '?', (size_t)uri_len);
+        if (q)
+            plain_len = (int)(q - uri);
+        if (plain_len <= 0 || uri[0] != '/' || memchr(uri, '\0', (size_t)plain_len) != NULL)
+            return "";
+        if ((size_t)plain_len >= EXPR_VAR_BUF_SIZE) {
+            g_expr_var_overflow = 1;
+            return "";
+        }
+        static __thread char uri_tmp[EXPR_VAR_BUF_SIZE];
+        int norm_len = normalize_expr_uri_path(uri, plain_len, uri_tmp, sizeof(uri_tmp));
+        if (norm_len <= 0) {
+            g_expr_var_overflow = 1;
+            return "";
+        }
+        int is_script_fn = (strcmp(name, "SCRIPT_FILENAME") == 0);
+        if (is_script_fn && dr && dr_len > 0) {
+            int script_len = 0;
+            if (htaccess_uri_resolves_php_path_info(session, dr, dr_len, uri_tmp, norm_len,
+                                                    &script_len) &&
+                script_len > 0 && script_len <= norm_len) {
+                norm_len = script_len;
+                uri_tmp[norm_len] = '\0';
             }
-            int n = snprintf(buf, EXPR_VAR_BUF_SIZE, "%.*s%.*s", dr_len, dr, uri_len, uri);
+        }
+        int mlen = lsi_session_get_file_path_by_uri(session, uri_tmp, norm_len, buf,
+                                                    (int)EXPR_VAR_BUF_SIZE);
+        if (mlen == -2) {
+            if (is_script_fn) {
+                int sflen = lsi_session_get_script_filename(session, buf, (int)EXPR_VAR_BUF_SIZE);
+                if (sflen > 0)
+                    return buf;
+                const char *ev = lsi_session_get_env(session, "SCRIPT_FILENAME", 15, &val_len);
+                if (ev && val_len > 0)
+                    EXPR_COPY_VAL(ev, val_len);
+            }
+            return "";
+        }
+        if (mlen >= (int)EXPR_VAR_BUF_SIZE) {
+            g_expr_var_overflow = 1;
+            return "";
+        }
+        if (mlen > 0) {
+            buf[mlen] = '\0';
+            return buf;
+        }
+        if (dr && dr_len > 0) {
+            while (dr_len > 1 && dr[dr_len - 1] == '/')
+                dr_len--;
+            int n = snprintf(buf, EXPR_VAR_BUF_SIZE, "%.*s%s", dr_len, dr, uri_tmp);
             if (n > 0 && n < (int)EXPR_VAR_BUF_SIZE)
                 return buf;
+            g_expr_var_overflow = 1;
         }
         return "";
     }
@@ -210,6 +370,11 @@ const char *expr_expand_var(lsi_session_t *session, const char *var_ref)
     if (strncmp(name, "HTTP:", 5) == 0) {
         const char *hdr_name = name + 5;
         int hdr_len = (int)strlen(hdr_name);
+        if (hdr_len == 13 && strncasecmp(hdr_name, "Authorization", 13) == 0) {
+            const char *av = lsi_session_get_auth_header(session, &val_len);
+            if (av && val_len > 0)
+                EXPR_COPY_VAL(av, val_len);
+        }
         const char *v = lsi_session_get_req_header_by_name(session, hdr_name, hdr_len, &val_len);
         EXPR_COPY_VAL(v, val_len);
     }
@@ -406,8 +571,10 @@ static const char *eval_node_str(lsi_session_t *session, const expr_node_t *node
             return "";
         static __thread char func_buf[EXPR_VAR_BUF_SIZE];
         size_t slen = strlen(inner);
-        if (slen >= EXPR_VAR_BUF_SIZE)
-            slen = EXPR_VAR_BUF_SIZE - 1;
+        if (slen >= EXPR_VAR_BUF_SIZE) {
+            g_expr_var_overflow = 1;
+            return "";
+        }
         /* Safe whether inner == func_buf (in-place transform) or disjoint:
          * avoids allocating a 4KB stack buffer per recursive frame. */
         for (size_t i = 0; i < slen; i++) {
@@ -429,22 +596,21 @@ static const char *eval_node_str(lsi_session_t *session, const expr_node_t *node
 static int eval_regex_match(const char *subject, const char *pattern, int regex_flags, int negate)
 {
     if (!pattern || !pattern[0])
-        return 0;
+        return -1;
     if (strlen(pattern) > EXPR_MAX_REGEX_LEN)
-        return 0;
+        return -1;
 
-    if (subject && strlen(subject) > EXPR_MAX_SUBJECT_LEN) {
-        return negate ? 1 : 0;
-    }
+    if (subject && strlen(subject) > EXPR_MAX_SUBJECT_LEN)
+        return -1;
 
 #define EXPR_REGEX_TAG 3
     htre_regex_t *rep = htre_get_cached(EXPR_REGEX_TAG, pattern, regex_flags, NULL, 0);
     if (!rep)
-        return 0;
+        return -1;
 
     int rc = htre_exec(rep, subject, 0, NULL);
     if (rc == HTRE_HIT_LIMIT || rc == HTRE_ERROR)
-        return negate ? 1 : 0;
+        return -1;
     int match = (rc == HTRE_MATCH);
     return negate ? !match : match;
 }
@@ -484,7 +650,10 @@ static int eval_file_test(lsi_session_t *session, expr_node_type_t type, const e
     if (!session)
         return 0;
 
+    g_expr_var_overflow = 0;
     const char *path_raw = eval_node_str(session, operand);
+    if (g_expr_var_overflow)
+        return -1;
     if (!path_raw || !path_raw[0])
         return 0;
 
@@ -605,13 +774,26 @@ static int eval_ipmatch(lsi_session_t *session, const expr_node_t *node)
 
     if (node->right) {
         /* Binary form: left -ipmatch right */
+        g_expr_var_overflow = 0;
         const char *ip_raw = eval_node_str(session, node->left);
+        if (g_expr_var_overflow)
+            return -1;
         ip_dup = ip_raw ? strdup(ip_raw) : NULL;
+        if (ip_raw && !ip_dup)
+            return -1;
+        g_expr_var_overflow = 0;
         cidr_str = eval_node_str(session, node->right);
+        if (g_expr_var_overflow) {
+            free(ip_dup);
+            return -1;
+        }
         ip_str = ip_dup;
     } else {
         /* Unary form: -ipmatch cidr (use REMOTE_ADDR with bounded length) */
+        g_expr_var_overflow = 0;
         cidr_str = eval_node_str(session, node->left);
+        if (g_expr_var_overflow)
+            return -1;
         if (session) {
             int len = 0;
             const char *raw = lsi_session_get_client_ip(session, &len);
@@ -668,21 +850,35 @@ int expr_eval(lsi_session_t *session, const expr_node_t *node)
 
     switch (node->type) {
 
-    /* --- Boolean operators with short-circuit --- */
+    /* --- Boolean operators with short-circuit & error propagation --- */
     case NODE_AND: {
         int left = expr_eval(session, node->left);
+        if (left < 0)
+            return -1;
         if (!left)
             return 0; /* Short-circuit: left is false */
-        return expr_eval(session, node->right) ? 1 : 0;
+        int right = expr_eval(session, node->right);
+        if (right < 0)
+            return -1;
+        return right ? 1 : 0;
     }
     case NODE_OR: {
         int left = expr_eval(session, node->left);
-        if (left)
+        if (left < 0)
+            return -1;
+        if (left > 0)
             return 1; /* Short-circuit: left is true */
-        return expr_eval(session, node->right) ? 1 : 0;
+        int right = expr_eval(session, node->right);
+        if (right < 0)
+            return -1;
+        return right ? 1 : 0;
     }
-    case NODE_NOT:
-        return expr_eval(session, node->left) ? 0 : 1;
+    case NODE_NOT: {
+        int inner = expr_eval(session, node->left);
+        if (inner < 0)
+            return -1;
+        return inner ? 0 : 1;
+    }
 
     /* --- File tests --- */
     case NODE_FILE_F:
@@ -700,49 +896,109 @@ int expr_eval(lsi_session_t *session, const expr_node_t *node)
     /* Note: eval_node_str() may return a static TLS buffer, so we must
        strdup the left value before evaluating the right to avoid aliasing. */
     case NODE_CMP_EQ: {
+        g_expr_var_overflow = 0;
         const char *l_raw = eval_node_str(session, node->left);
+        if (g_expr_var_overflow)
+            return -1;
         char *l = l_raw ? strdup(l_raw) : NULL;
+        if (l_raw && !l)
+            return -1;
+        g_expr_var_overflow = 0;
         const char *r = eval_node_str(session, node->right);
+        if (g_expr_var_overflow) {
+            free(l);
+            return -1;
+        }
         int result = (l && r) ? (strcmp(l, r) == 0) : (l == NULL && (r == NULL || r[0] == '\0'));
         free(l);
         return result ? 1 : 0;
     }
     case NODE_CMP_NE: {
+        g_expr_var_overflow = 0;
         const char *l_raw = eval_node_str(session, node->left);
+        if (g_expr_var_overflow)
+            return -1;
         char *l = l_raw ? strdup(l_raw) : NULL;
+        if (l_raw && !l)
+            return -1;
+        g_expr_var_overflow = 0;
         const char *r = eval_node_str(session, node->right);
+        if (g_expr_var_overflow) {
+            free(l);
+            return -1;
+        }
         int result = (l && r) ? (strcmp(l, r) != 0) : !(l == NULL && (r == NULL || r[0] == '\0'));
         free(l);
         return result ? 1 : 0;
     }
     case NODE_CMP_LT: {
+        g_expr_var_overflow = 0;
         const char *l_raw = eval_node_str(session, node->left);
+        if (g_expr_var_overflow)
+            return -1;
         char *l = l_raw ? strdup(l_raw) : NULL;
+        if (l_raw && !l)
+            return -1;
+        g_expr_var_overflow = 0;
         const char *r = eval_node_str(session, node->right);
+        if (g_expr_var_overflow) {
+            free(l);
+            return -1;
+        }
         int result = (l && r) ? (strcmp(l, r) < 0) : 0;
         free(l);
         return result ? 1 : 0;
     }
     case NODE_CMP_GT: {
+        g_expr_var_overflow = 0;
         const char *l_raw = eval_node_str(session, node->left);
+        if (g_expr_var_overflow)
+            return -1;
         char *l = l_raw ? strdup(l_raw) : NULL;
+        if (l_raw && !l)
+            return -1;
+        g_expr_var_overflow = 0;
         const char *r = eval_node_str(session, node->right);
+        if (g_expr_var_overflow) {
+            free(l);
+            return -1;
+        }
         int result = (l && r) ? (strcmp(l, r) > 0) : 0;
         free(l);
         return result ? 1 : 0;
     }
     case NODE_CMP_LE: {
+        g_expr_var_overflow = 0;
         const char *l_raw = eval_node_str(session, node->left);
+        if (g_expr_var_overflow)
+            return -1;
         char *l = l_raw ? strdup(l_raw) : NULL;
+        if (l_raw && !l)
+            return -1;
+        g_expr_var_overflow = 0;
         const char *r = eval_node_str(session, node->right);
+        if (g_expr_var_overflow) {
+            free(l);
+            return -1;
+        }
         int result = (l && r) ? (strcmp(l, r) <= 0) : 0;
         free(l);
         return result ? 1 : 0;
     }
     case NODE_CMP_GE: {
+        g_expr_var_overflow = 0;
         const char *l_raw = eval_node_str(session, node->left);
+        if (g_expr_var_overflow)
+            return -1;
         char *l = l_raw ? strdup(l_raw) : NULL;
+        if (l_raw && !l)
+            return -1;
+        g_expr_var_overflow = 0;
         const char *r = eval_node_str(session, node->right);
+        if (g_expr_var_overflow) {
+            free(l);
+            return -1;
+        }
         int result = (l && r) ? (strcmp(l, r) >= 0) : 0;
         free(l);
         return result ? 1 : 0;
@@ -750,22 +1006,42 @@ int expr_eval(lsi_session_t *session, const expr_node_t *node)
 
     /* --- Regex comparisons --- */
     case NODE_REGEX_MATCH: {
+        g_expr_var_overflow = 0;
         const char *l_raw = eval_node_str(session, node->left);
+        if (g_expr_var_overflow)
+            return -1;
         char *l = l_raw ? strdup(l_raw) : NULL;
+        if (l_raw && !l)
+            return -1;
+        g_expr_var_overflow = 0;
         const char *r = eval_node_str(session, node->right);
+        if (g_expr_var_overflow) {
+            free(l);
+            return -1;
+        }
         int rflags =
             (node->right && node->right->type == NODE_REGEX) ? node->right->regex_flags : 0;
-        int result = (l && r) ? eval_regex_match(l, r, rflags, 0) : 0;
+        int result = (l && r) ? eval_regex_match(l, r, rflags, 0) : -1;
         free(l);
         return result;
     }
     case NODE_REGEX_NOMATCH: {
+        g_expr_var_overflow = 0;
         const char *l_raw = eval_node_str(session, node->left);
+        if (g_expr_var_overflow)
+            return -1;
         char *l = l_raw ? strdup(l_raw) : NULL;
+        if (l_raw && !l)
+            return -1;
+        g_expr_var_overflow = 0;
         const char *r = eval_node_str(session, node->right);
+        if (g_expr_var_overflow) {
+            free(l);
+            return -1;
+        }
         int rflags =
             (node->right && node->right->type == NODE_REGEX) ? node->right->regex_flags : 0;
-        int result = (l && r) ? eval_regex_match(l, r, rflags, 1) : 0;
+        int result = (l && r) ? eval_regex_match(l, r, rflags, 1) : -1;
         free(l);
         return result;
     }
@@ -777,9 +1053,19 @@ int expr_eval(lsi_session_t *session, const expr_node_t *node)
     case NODE_INT_LE:
     case NODE_INT_GT:
     case NODE_INT_GE: {
+        g_expr_var_overflow = 0;
         const char *l_raw = eval_node_str(session, node->left);
+        if (g_expr_var_overflow)
+            return -1;
         char *ls = l_raw ? strdup(l_raw) : NULL;
+        if (l_raw && !ls)
+            return -1;
+        g_expr_var_overflow = 0;
         const char *rs = eval_node_str(session, node->right);
+        if (g_expr_var_overflow) {
+            free(ls);
+            return -1;
+        }
         if (!ls || !ls[0] || !rs || !rs[0]) {
             free(ls);
             return 0;
@@ -825,14 +1111,20 @@ int expr_eval(lsi_session_t *session, const expr_node_t *node)
                    : 0;
 
     case NODE_VAR: {
+        g_expr_var_overflow = 0;
         const char *val = expr_expand_var(session, node->str_val);
+        if (g_expr_var_overflow)
+            return -1;
         return (val && val[0]) ? 1 : 0;
     }
 
     /* --- Function calls return truthiness of result --- */
     case NODE_FUNC_TOLOWER:
     case NODE_FUNC_TOUPPER: {
+        g_expr_var_overflow = 0;
         const char *val = eval_node_str(session, node);
+        if (g_expr_var_overflow)
+            return -1;
         return (val && val[0]) ? 1 : 0;
     }
 

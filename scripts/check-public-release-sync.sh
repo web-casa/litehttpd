@@ -100,6 +100,7 @@ for file in CMakeLists.txt CHANGELOG.md COMPATIBILITY.md COMPATIBILITY_SCOREBOAR
     fi
 done
 
+rm -rf "$tmpdir/after/private-packaging" "$tmpdir/after/packaging/debian"
 rm -f "$tmpdir/after/docs/rpm-build-lessons.md" "$tmpdir/after/.env"
 find "$tmpdir/after" -name .git -prune -o -type d \
     \( -name node_modules -o -name dist -o -name out -o -name build \
@@ -111,6 +112,22 @@ find "$tmpdir/after" -name .git -prune -o -type f \
        -o -name '*.gcda' -o -name '*.gcno' -o -name '*.gcov' -o -name '*.pyc' \
        -o -name '*.rpm' -o -name '*.deb' -o -name '*.tar.*' -o -name '.env' \) \
     -exec rm -f {} +
+
+# Direct private-leak scan on the existing public mirror tree (independent of
+# before->after diff so any previously leaked private-packaging files are caught).
+leaked_public="$(
+    find "$tmpdir/before" -name .git -prune -o \
+        \( -path "$tmpdir/before/private-packaging" -o -path "$tmpdir/before/private-packaging/*" \
+           -o -path "$tmpdir/before/packaging/debian" -o -path "$tmpdir/before/packaging/debian/*" \
+           -o -name 'build-*-deb.sh' -o -name 'verify-deb-in-container.sh' \
+           -o -name 'build-apt-repo.sh' -o -name 'verify-apt-repo-in-container.sh' \
+           -o -name '*.deb' -o -name '.env' \) \
+        -print
+)"
+if [ -n "$leaked_public" ]; then
+    printf 'FATAL: private-only paths present in public-repo/litehttpd:\n%s\n' "$leaked_public" >&2
+    exit 1
+fi
 
 diff_status=0
 diff -ruN "$tmpdir/before" "$tmpdir/after" >"$tmpdir/public-sync.patch" || diff_status="$?"

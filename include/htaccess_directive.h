@@ -195,6 +195,24 @@ typedef enum {
     DIR_REQUIRE_NONE_OPEN, /* 117 — <RequireNone> ... </RequireNone> */
     DIR_AUTH_GROUP_FILE,   /* 118 — AuthGroupFile <path> */
     DIR_REQUIRE_INVALID,   /* 119 — unrecognized/malformed Require (fail-closed) */
+
+    /* === v2.11.0: Per-directory AIPolicy (Content-Signal + RSL + runtime enforcement) === */
+    DIR_AI_POLICY,         /* 120 — AIPolicy Off | search=... ai-train=... ai-input=... */
+    DIR_AI_POLICY_SIGNAL,  /* 121 — AIPolicySignal On|Off */
+    DIR_AI_POLICY_LICENSE, /* 122 — AIPolicyLicense <url>|Off|None */
+    DIR_AI_POLICY_EXEMPT,  /* 123 — AIPolicyExempt <regex> */
+    DIR_AI_POLICY_BOT,     /* 124 — AIPolicyBot <none|search|ai-train|ai-input> <ua-token> */
+
+    /* === v2.12.0: Verified Bot Auth (RFC 9421 + CIDR), BOT_SCORE & AIPolicyVerify === */
+    DIR_VERIFIED_BOT,              /* 125 — VerifiedBot On|Off */
+    DIR_VERIFIED_BOT_NONCE_REPLAY, /* 126 — VerifiedBotNonceReplay On|Off */
+    DIR_VERIFIED_BOT_MAX_WINDOW,   /* 127 — VerifiedBotMaxWindow <1..3600> */
+    DIR_VERIFIED_BOT_SIG_POLICY,   /* 128 — VerifiedBotSigPolicy strict|compat */
+    DIR_AI_POLICY_VERIFY, /* 129 — AIPolicyVerify Off|spoof-deny|spoof-challenge|require-verified */
+
+    /* === LSCache & LiteMage .htaccess compatibility === */
+    DIR_CACHE_LOOKUP, /* 130 — CacheLookup [public|private] on|off (and CacheEngine on|off) */
+    DIR_LITEMAGE,     /* 131 — LiteMage on|off */
 } directive_type_t;
 
 /**
@@ -324,6 +342,8 @@ typedef struct htaccess_directive {
             char *pattern;                         /* Regex pattern */
             char *flags_raw;                       /* Raw flag string "[L,QSA,NC]" */
             struct htaccess_directive *conditions; /* Linked RewriteCond chain */
+            char *perdir_prefix; /* Implicit per-dir URI prefix (e.g. "/", "/wp-content/") */
+            char *rewrite_base;  /* Explicit RewriteBase from declaring .htaccess (or NULL) */
         } rewrite_rule;
 
         /** RewriteMap — passed through to OLS engine */
@@ -337,6 +357,7 @@ typedef struct htaccess_directive {
         struct {
             void *condition;                     /* htaccess_expr_t* (opaque) */
             struct htaccess_directive *children; /* Nested directive list */
+            signed char req_latched; /* 0=unlatched, 1=selected, -1=skipped (request phase) */
         } if_block;
 
         /** Require [not] expr — Apache 2.4 expression authorization leaf */
@@ -344,6 +365,26 @@ typedef struct htaccess_directive {
             struct expr_node *condition; /* Parsed ap_expr AST (owned) */
             int negated;                 /* 1 for "Require not expr", 0 for "Require expr" */
         } require_expr;
+
+        /** v2.11.0/v2.12.0 AIPolicy family — compact value-only payload (no extra heap ptrs) */
+        struct {
+            uint8_t is_off; /* 1 for "AIPolicy Off" (resets inherited actions) */
+            uint8_t
+                search_act;    /* LHT_AI_ACT_* (0=UNSET, 1=ALLOW, 2=DENY, 3=PAYMENT, 4=CHALLENGE) */
+            uint8_t train_act; /* LHT_AI_ACT_* */
+            uint8_t input_act; /* LHT_AI_ACT_* */
+            uint8_t bot_cat;   /* For DIR_AI_POLICY_BOT: LHT_AI_CAT_* */
+            uint8_t signal_on; /* For DIR_AI_POLICY_SIGNAL: 1=On, 0=Off */
+            uint8_t verify_mode; /* For DIR_AI_POLICY_VERIFY: 0=Off, 1=spoof-deny,
+                                    2=spoof-challenge, 3=require-verified */
+        } ai_policy;
+
+        /** v2.12.0 VerifiedBot family — compact value-only payload (no extra heap ptrs) */
+        struct {
+            uint8_t enabled;    /* For DIR_VERIFIED_BOT / DIR_VERIFIED_BOT_NONCE_REPLAY */
+            uint8_t sig_policy; /* For DIR_VERIFIED_BOT_SIG_POLICY: 0=strict, 1=compat */
+            int32_t max_window; /* For DIR_VERIFIED_BOT_MAX_WINDOW: 1..3600 */
+        } verified_bot;
     } data;
 
     struct htaccess_directive *next; /* Next node in linked list */

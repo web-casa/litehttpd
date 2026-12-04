@@ -2,12 +2,14 @@
  * htaccess_shm.h - Bounded isolated shared memory storage (v4)
  *
  * Dual-mode implementation (OLS native ls_shmhash cross-process + in-memory
- * fallback for unit tests) using 5 isolated tables inside a 4 MB pool:
+ * fallback for unit tests) using 6 isolated tables inside a 4 MB pool:
  *   - b: -> LHTbf4 (2048 slots) BruteForce per-IP counters
  *   - r: -> LHTrl4 (2048 slots) RateLimit per-IP counters
  *   - c: -> LHTbc4 (2048 slots) BotChallenge per-IP challenge/HTTP-fail/robot state
  *   - s: -> LHTsc4 (1024 slots) docroot scope __total inflight concurrency counters
  *   - a: -> LHTal4 (2048 slots) ALTCHA replay cache (expired-only eviction, fail-closed)
+ *   - v: -> LHTvb4 (2048 slots) RFC 9421 Web Bot Auth nonce replay cache (expired-only,
+ * fail-closed)
  */
 #ifndef HTACCESS_SHM_H
 #define HTACCESS_SHM_H
@@ -47,6 +49,12 @@ typedef struct {
 
 int shm_init(const char *shm_path, size_t max_records);
 brute_force_record_t *shm_get_record(const char *ip);
+/* 3-state status-returning lookup:
+ *   1  — record found and copied into *out
+ *   0  — SHM healthy, record absent
+ *  -1  — SHM uninitialized, lock error, or cross-worker SHM unavailable */
+int shm_lookup_record(const char *ip, brute_force_record_t *out);
+void shm_set_force_require_native_for_test(int require_native);
 int shm_update_record(const char *ip, const brute_force_record_t *record);
 int shm_atomic_increment(const char *ip, time_t now, brute_force_record_t *out);
 int shm_atomic_window_increment(const char *ip, time_t now, int window_secs,
@@ -77,6 +85,11 @@ int shm_atomic_robot_hit(const char *key, time_t now, int window_secs, int limit
  *   1  — duplicate unexpired entry already exists (replay rejected)
  *  -1  — all 4 ways hold unexpired entries (fail-closed) or SHM unavailable */
 int shm_atomic_replay_insert(const char *key, time_t now, time_t expires);
+
+/* Atomically insert an RFC 9421 Web Bot Auth nonce replay entry into isolated
+ * LHTvb4 (v: prefix). Same 0 / 1 / -1 expired-only fail-closed contract as
+ * shm_atomic_replay_insert, completely isolated from ALTCHA LHTal4. */
+int shm_atomic_vb_replay_insert(const char *key, time_t now, time_t expires);
 
 /* Atomically reset challenge failure/block/http_fail state on c: key after a
  * successful PoW or ALTCHA solve (preserves robot_hits). */

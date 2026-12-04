@@ -821,9 +821,9 @@ int ols_write_vhost(const ap_vhost_t *vhost, const char *filepath)
     fprintf(fp, "enableRewrite             %d\n", vhost->rewrite_enabled ? 1 : 0);
     if (vhost->allow_override) {
         fprintf(fp, "allowOverride             %d\n", ao);
-        fprintf(fp, "autoLoadHtaccess          1\n");
+        fprintf(fp, "autoLoadHtaccess          0\n");
     } else if (vhost->allow_override_list) {
-        fprintf(fp, "autoLoadHtaccess          1\n");
+        fprintf(fp, "autoLoadHtaccess          0\n");
     }
 
     if (vhost->dir_index && ols_is_safe_value(vhost->dir_index))

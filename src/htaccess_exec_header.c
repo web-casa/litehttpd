@@ -282,6 +282,8 @@ static int exec_header_edit(lsi_session_t *session, const htaccess_directive_t *
     const char *cur_val = shadow_get(session, dir->name, name_len, &cur_len);
     if (!cur_val || cur_len <= 0)
         cur_val = lsi_session_get_resp_header_by_name(session, dir->name, name_len, &cur_len);
+    if (cur_len < 0)
+        return LSI_ERROR;
 
     if (!cur_val || cur_len <= 0)
         return LSI_OK; /* Header not present — nothing to edit */
@@ -477,6 +479,8 @@ int exec_header(lsi_session_t *session, const htaccess_directive_t *dir)
         const char *cur = shadow_get(session, dir->name, name_len, &cur_len);
         if (!cur || cur_len <= 0)
             cur = lsi_session_get_resp_header_by_name(session, dir->name, name_len, &cur_len);
+        if (cur_len < 0)
+            return LSI_ERROR;
         if (cur && cur_len > 0) {
             char buf[4096];
             int blen = snprintf(buf, sizeof(buf), "%.*s, %.*s", cur_len, cur, val_len, value);
@@ -505,6 +509,8 @@ int exec_header(lsi_session_t *session, const htaccess_directive_t *dir)
         const char *cur_val = shadow_get(session, dir->name, name_len, &cur_len);
         if (!cur_val || cur_len <= 0)
             cur_val = lsi_session_get_resp_header_by_name(session, dir->name, name_len, &cur_len);
+        if (cur_len < 0)
+            return LSI_ERROR;
 
         if (cur_val && cur_len > 0) {
             if (value_exists_in_header(cur_val, cur_len, value, val_len))
@@ -582,6 +588,21 @@ int exec_request_header(lsi_session_t *session, const htaccess_directive_t *dir)
         return LSI_ERROR;
     }
 
+    /* Protect RFC 9421 Web Bot Auth cryptographic headers from .htaccess tampering
+     * whenever VerifiedBot or AIPolicyVerify is active on the request. */
+    {
+        htaccess_req_ctx_t *rctx = htaccess_req_ctx_get(session, 0);
+        if (rctx && rctx->vb_eval.active &&
+            (strcasecmp(dir->name, "Signature") == 0 ||
+             strcasecmp(dir->name, "Signature-Input") == 0 ||
+             strcasecmp(dir->name, "Signature-Agent") == 0)) {
+            lsi_log(session, LSI_LOG_WARN,
+                    "[htaccess] RequestHeader mutation of protected RFC 9421 header '%s' blocked",
+                    dir->name);
+            return LSI_ERROR;
+        }
+    }
+
     int name_len = (int)strlen(dir->name);
 
     switch (dir->type) {
@@ -600,5 +621,28 @@ int exec_request_header(lsi_session_t *session, const htaccess_directive_t *dir)
 
     default:
         return LSI_ERROR;
+    }
+}
+
+int htaccess_is_header_directive(directive_type_t type)
+{
+    switch (type) {
+    case DIR_HEADER_SET:
+    case DIR_HEADER_UNSET:
+    case DIR_HEADER_APPEND:
+    case DIR_HEADER_MERGE:
+    case DIR_HEADER_ADD:
+    case DIR_HEADER_ALWAYS_SET:
+    case DIR_HEADER_ALWAYS_UNSET:
+    case DIR_HEADER_ALWAYS_APPEND:
+    case DIR_HEADER_ALWAYS_MERGE:
+    case DIR_HEADER_ALWAYS_ADD:
+    case DIR_HEADER_EDIT:
+    case DIR_HEADER_EDIT_STAR:
+    case DIR_HEADER_ALWAYS_EDIT:
+    case DIR_HEADER_ALWAYS_EDIT_STAR:
+        return 1;
+    default:
+        return 0;
     }
 }

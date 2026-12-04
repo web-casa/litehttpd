@@ -26,7 +26,9 @@ pub const LHT_METRICS_MAGIC: u32 = 0x4C48_544D; // "LHTM"
 pub const LHT_METRICS_VERSION: u32 = 1;
 pub const LHT_METRICS_STRUCT_SIZE: usize = 4096;
 pub const LHT_METRICS_FEAT_CL6: u32 = 1 << 0;
-const SHM_COUNTER_COUNT: usize = 37;
+pub const LHT_METRICS_FEAT_CL7: u32 = 1 << 1;
+pub const LHT_METRICS_FEAT_CL8: u32 = 1 << 2;
+const SHM_COUNTER_COUNT: usize = 51;
 
 pub const MAX_METRICS_HTTP_CONNS: usize = 8;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_millis(500);
@@ -154,11 +156,37 @@ pub struct ShmMetrics {
     pub firewalld_notify_errors_total: u64,
     pub altcha_table_saturated_total: u64,
     pub esi_includes_chunked_total: u64,
+
+    // Cacheline 7 (448..512, valid iff feature_flags & LHT_METRICS_FEAT_CL7 != 0)
+    pub policy_sig_verified_total: u64,
+    pub policy_sig_failed_total: u64,
+    pub policy_parse_errors_total: u64,
+    pub policy_lkg_fallback_total: u64,
+    pub ai_policy_allowed_total: u64,
+    pub ai_policy_denied_total: u64,
+    pub ai_policy_payment_total: u64,
+    pub ai_policy_challenged_total: u64,
+
+    // Cacheline 8 (512..560, valid iff feature_flags & LHT_METRICS_FEAT_CL8 != 0)
+    pub verified_bot_rfc9421_total: u64,
+    pub verified_bot_cidr_total: u64,
+    pub verified_bot_spoofed_total: u64,
+    pub verified_bot_sig_failed_total: u64,
+    pub verified_bot_replay_blocked_total: u64,
+    pub bot_score_high_total: u64,
 }
 
 impl ShmMetrics {
     pub fn has_cl6(&self) -> bool {
         (self.feature_flags & LHT_METRICS_FEAT_CL6) != 0
+    }
+
+    pub fn has_cl7(&self) -> bool {
+        (self.feature_flags & LHT_METRICS_FEAT_CL7) != 0
+    }
+
+    pub fn has_cl8(&self) -> bool {
+        (self.feature_flags & LHT_METRICS_FEAT_CL8) != 0
     }
 
     fn as_counter_array(&self) -> [u64; SHM_COUNTER_COUNT] {
@@ -200,6 +228,20 @@ impl ShmMetrics {
             self.firewalld_notify_errors_total,
             self.altcha_table_saturated_total,
             self.esi_includes_chunked_total,
+            self.policy_sig_verified_total,
+            self.policy_sig_failed_total,
+            self.policy_parse_errors_total,
+            self.policy_lkg_fallback_total,
+            self.ai_policy_allowed_total,
+            self.ai_policy_denied_total,
+            self.ai_policy_payment_total,
+            self.ai_policy_challenged_total,
+            self.verified_bot_rfc9421_total,
+            self.verified_bot_cidr_total,
+            self.verified_bot_spoofed_total,
+            self.verified_bot_sig_failed_total,
+            self.verified_bot_replay_blocked_total,
+            self.bot_score_high_total,
         ]
     }
 
@@ -247,6 +289,20 @@ impl ShmMetrics {
         self.firewalld_notify_errors_total = c[34];
         self.altcha_table_saturated_total = c[35];
         self.esi_includes_chunked_total = c[36];
+        self.policy_sig_verified_total = c[37];
+        self.policy_sig_failed_total = c[38];
+        self.policy_parse_errors_total = c[39];
+        self.policy_lkg_fallback_total = c[40];
+        self.ai_policy_allowed_total = c[41];
+        self.ai_policy_denied_total = c[42];
+        self.ai_policy_payment_total = c[43];
+        self.ai_policy_challenged_total = c[44];
+        self.verified_bot_rfc9421_total = c[45];
+        self.verified_bot_cidr_total = c[46];
+        self.verified_bot_spoofed_total = c[47];
+        self.verified_bot_sig_failed_total = c[48];
+        self.verified_bot_replay_blocked_total = c[49];
+        self.bot_score_high_total = c[50];
     }
 }
 
@@ -297,6 +353,8 @@ pub fn parse_shm_bytes(buf: &[u8; LHT_METRICS_STRUCT_SIZE]) -> Option<ShmMetrics
 
     let feature_flags = read_u32_ne(buf, 24);
     let has_cl6 = (feature_flags & LHT_METRICS_FEAT_CL6) != 0;
+    let has_cl7 = (feature_flags & LHT_METRICS_FEAT_CL7) != 0;
+    let has_cl8 = (feature_flags & LHT_METRICS_FEAT_CL8) != 0;
 
     Some(ShmMetrics {
         generation,
@@ -345,6 +403,22 @@ pub fn parse_shm_bytes(buf: &[u8; LHT_METRICS_STRUCT_SIZE]) -> Option<ShmMetrics
         firewalld_notify_errors_total: if has_cl6 { read_u64_ne(buf, 400) } else { 0 },
         altcha_table_saturated_total: if has_cl6 { read_u64_ne(buf, 408) } else { 0 },
         esi_includes_chunked_total: if has_cl6 { read_u64_ne(buf, 416) } else { 0 },
+
+        policy_sig_verified_total: if has_cl7 { read_u64_ne(buf, 448) } else { 0 },
+        policy_sig_failed_total: if has_cl7 { read_u64_ne(buf, 456) } else { 0 },
+        policy_parse_errors_total: if has_cl7 { read_u64_ne(buf, 464) } else { 0 },
+        policy_lkg_fallback_total: if has_cl7 { read_u64_ne(buf, 472) } else { 0 },
+        ai_policy_allowed_total: if has_cl7 { read_u64_ne(buf, 480) } else { 0 },
+        ai_policy_denied_total: if has_cl7 { read_u64_ne(buf, 488) } else { 0 },
+        ai_policy_payment_total: if has_cl7 { read_u64_ne(buf, 496) } else { 0 },
+        ai_policy_challenged_total: if has_cl7 { read_u64_ne(buf, 504) } else { 0 },
+
+        verified_bot_rfc9421_total: if has_cl8 { read_u64_ne(buf, 512) } else { 0 },
+        verified_bot_cidr_total: if has_cl8 { read_u64_ne(buf, 520) } else { 0 },
+        verified_bot_spoofed_total: if has_cl8 { read_u64_ne(buf, 528) } else { 0 },
+        verified_bot_sig_failed_total: if has_cl8 { read_u64_ne(buf, 536) } else { 0 },
+        verified_bot_replay_blocked_total: if has_cl8 { read_u64_ne(buf, 544) } else { 0 },
+        bot_score_high_total: if has_cl8 { read_u64_ne(buf, 552) } else { 0 },
     })
 }
 
@@ -776,6 +850,94 @@ pub fn render_prometheus(shm: Option<&ShmMetrics>, fw: &FirewalldAggregateSnapsh
                 s.altcha_table_saturated_total,
             );
         }
+        if s.has_cl7() {
+            push_metric_counter(
+                &mut out,
+                "litehttpd_policy_sig_verified_total",
+                "Total .htaccess Ed25519 signature verifications succeeded.",
+                s.policy_sig_verified_total,
+            );
+            push_metric_counter(
+                &mut out,
+                "litehttpd_policy_sig_failed_total",
+                "Total .htaccess policy signature or manifest verifications failed.",
+                s.policy_sig_failed_total,
+            );
+            push_metric_counter(
+                &mut out,
+                "litehttpd_policy_parse_errors_total",
+                "Total .htaccess structural or directive syntax hard errors detected.",
+                s.policy_parse_errors_total,
+            );
+            push_metric_counter(
+                &mut out,
+                "litehttpd_policy_lkg_fallback_total",
+                "Total requests served via Last-Known-Good policy fallback.",
+                s.policy_lkg_fallback_total,
+            );
+            push_metric_counter(
+                &mut out,
+                "litehttpd_ai_policy_allowed_total",
+                "Total classified crawler requests allowed by AIPolicy.",
+                s.ai_policy_allowed_total,
+            );
+            push_metric_counter(
+                &mut out,
+                "litehttpd_ai_policy_denied_total",
+                "Total requests denied (HTTP 403) by AIPolicy.",
+                s.ai_policy_denied_total,
+            );
+            push_metric_counter(
+                &mut out,
+                "litehttpd_ai_policy_payment_total",
+                "Total requests answered with HTTP 402 Payment Required by AIPolicy.",
+                s.ai_policy_payment_total,
+            );
+            push_metric_counter(
+                &mut out,
+                "litehttpd_ai_policy_challenged_total",
+                "Total requests escalated to challenge gate by AIPolicy.",
+                s.ai_policy_challenged_total,
+            );
+        }
+        if s.has_cl8() {
+            push_metric_counter(
+                &mut out,
+                "litehttpd_verified_bot_rfc9421_total",
+                "Total crawler requests cryptographically verified via RFC 9421 Web Bot Auth.",
+                s.verified_bot_rfc9421_total,
+            );
+            push_metric_counter(
+                &mut out,
+                "litehttpd_verified_bot_cidr_total",
+                "Total crawler requests verified via official trusted CIDR ranges.",
+                s.verified_bot_cidr_total,
+            );
+            push_metric_counter(
+                &mut out,
+                "litehttpd_verified_bot_spoofed_total",
+                "Total requests claiming a known crawler User-Agent that failed identity verification.",
+                s.verified_bot_spoofed_total,
+            );
+            push_metric_counter(
+                &mut out,
+                "litehttpd_verified_bot_sig_failed_total",
+                "Total RFC 9421 Web Bot Auth signature verifications or trust bundle checks failed.",
+                s.verified_bot_sig_failed_total,
+            );
+            push_metric_counter(
+                &mut out,
+                "litehttpd_verified_bot_replay_blocked_total",
+                "Total RFC 9421 Web Bot Auth requests rejected due to duplicate nonce replay.",
+                s.verified_bot_replay_blocked_total,
+            );
+            push_metric_counter(
+                &mut out,
+                "litehttpd_bot_score_high_total",
+                "Total requests scoring BOT_SCORE >= 70.",
+                s.bot_score_high_total,
+            );
+        }
     }
 
     push_metric_gauge(
@@ -857,7 +1019,10 @@ pub fn render_json(shm: Option<&ShmMetrics>, fw: &FirewalldAggregateSnapshot) ->
              \"bruteforce\":{{\"failures\":{},\"blocked\":{},\"fw_escalations\":{}}},\
              \"auth\":{{\"passed\":{},\"denied\":{},\"cache_hits\":{},\"cache_misses\":{}}},\
              \"esi\":{{\"responses\":{},\"includes_static\":{},\"includes_dynamic\":{},\"includes_failed\":{},\"includes_chunked\":{}}},\
-             \"firewalld_notify_errors\":{}}}",
+             \"firewalld_notify_errors\":{},\
+             \"policy_integrity\":{{\"sig_verified\":{},\"sig_failed\":{},\"parse_errors\":{},\"lkg_fallback\":{}}},\
+             \"ai_policy\":{{\"allowed\":{},\"denied\":{},\"payment\":{},\"challenged\":{}}},\
+             \"verified_bot\":{{\"rfc9421\":{},\"cidr\":{},\"spoofed\":{},\"sig_failed\":{},\"replay_blocked\":{},\"bot_score_high\":{}}}}}",
             s.generation,
             s.started_at,
             s.feature_flags,
@@ -897,7 +1062,21 @@ pub fn render_json(shm: Option<&ShmMetrics>, fw: &FirewalldAggregateSnapshot) ->
             s.esi_includes_dynamic_total,
             s.esi_includes_failed_total,
             s.esi_includes_chunked_total,
-            s.firewalld_notify_errors_total
+            s.firewalld_notify_errors_total,
+            s.policy_sig_verified_total,
+            s.policy_sig_failed_total,
+            s.policy_parse_errors_total,
+            s.policy_lkg_fallback_total,
+            s.ai_policy_allowed_total,
+            s.ai_policy_denied_total,
+            s.ai_policy_payment_total,
+            s.ai_policy_challenged_total,
+            s.verified_bot_rfc9421_total,
+            s.verified_bot_cidr_total,
+            s.verified_bot_spoofed_total,
+            s.verified_bot_sig_failed_total,
+            s.verified_bot_replay_blocked_total,
+            s.bot_score_high_total
         ),
         None => "{\"available\":false,\"generation\":0,\"started_at\":0,\"feature_flags\":0}".to_string(),
     };
@@ -1571,5 +1750,106 @@ mod tests {
         let mut torn = m_new.clone();
         torn.esi_includes_chunked_total += TORN_READ_MAX_DELTA;
         assert!(!is_consistent_pair(&m_new, &torn));
+    }
+
+    #[test]
+    fn rolling_upgrade_feature_flags_gates_cacheline_7() {
+        let mut page = [0u8; LHT_METRICS_STRUCT_SIZE];
+        page[0..4].copy_from_slice(&LHT_METRICS_MAGIC.to_ne_bytes());
+        page[4..8].copy_from_slice(&LHT_METRICS_VERSION.to_ne_bytes());
+        page[8..12].copy_from_slice(&(LHT_METRICS_STRUCT_SIZE as u32).to_ne_bytes());
+        page[12..16].copy_from_slice(&3u32.to_ne_bytes());
+        page[16..24].copy_from_slice(&1700000100u64.to_ne_bytes());
+        page[24..28].copy_from_slice(&LHT_METRICS_FEAT_CL6.to_ne_bytes());
+        // Non-zero garbage in CL7 before CL7 bit is advertised must be ignored.
+        page[448..456].copy_from_slice(&0xCAFE_BABEu64.to_ne_bytes());
+
+        let m_v210 = parse_shm_bytes(&page).unwrap();
+        assert!(m_v210.has_cl6());
+        assert!(!m_v210.has_cl7());
+        assert_eq!(m_v210.policy_sig_verified_total, 0);
+        let prom_v210 = render_prometheus(Some(&m_v210), &FirewalldAggregateSnapshot::default());
+        assert!(!prom_v210.contains("litehttpd_policy_sig_verified_total"));
+
+        let feats = LHT_METRICS_FEAT_CL6 | LHT_METRICS_FEAT_CL7;
+        page[24..28].copy_from_slice(&feats.to_ne_bytes());
+        page[448..456].copy_from_slice(&11u64.to_ne_bytes());
+        page[456..464].copy_from_slice(&2u64.to_ne_bytes());
+        page[464..472].copy_from_slice(&3u64.to_ne_bytes());
+        page[472..480].copy_from_slice(&4u64.to_ne_bytes());
+        page[480..488].copy_from_slice(&5u64.to_ne_bytes());
+        page[488..496].copy_from_slice(&6u64.to_ne_bytes());
+        page[496..504].copy_from_slice(&7u64.to_ne_bytes());
+        page[504..512].copy_from_slice(&8u64.to_ne_bytes());
+
+        let m_v211 = parse_shm_bytes(&page).unwrap();
+        assert!(m_v211.has_cl7());
+        assert_eq!(m_v211.policy_sig_verified_total, 11);
+        assert_eq!(m_v211.policy_sig_failed_total, 2);
+        assert_eq!(m_v211.policy_parse_errors_total, 3);
+        assert_eq!(m_v211.policy_lkg_fallback_total, 4);
+        assert_eq!(m_v211.ai_policy_allowed_total, 5);
+        assert_eq!(m_v211.ai_policy_denied_total, 6);
+        assert_eq!(m_v211.ai_policy_payment_total, 7);
+        assert_eq!(m_v211.ai_policy_challenged_total, 8);
+
+        let prom_v211 = render_prometheus(Some(&m_v211), &FirewalldAggregateSnapshot::default());
+        assert!(prom_v211.contains("litehttpd_policy_sig_verified_total 11"));
+        assert!(prom_v211.contains("litehttpd_policy_lkg_fallback_total 4"));
+        assert!(prom_v211.contains("litehttpd_ai_policy_payment_total 7"));
+        assert!(prom_v211.contains("litehttpd_ai_policy_challenged_total 8"));
+
+        let json_v211 = render_json(Some(&m_v211), &FirewalldAggregateSnapshot::default());
+        assert!(json_v211.contains("\"policy_integrity\":{\"sig_verified\":11,\"sig_failed\":2,\"parse_errors\":3,\"lkg_fallback\":4}"));
+        assert!(json_v211
+            .contains("\"ai_policy\":{\"allowed\":5,\"denied\":6,\"payment\":7,\"challenged\":8}"));
+    }
+
+    #[test]
+    fn rolling_upgrade_feature_flags_gates_cacheline_8() {
+        let mut page = [0u8; LHT_METRICS_STRUCT_SIZE];
+        page[0..4].copy_from_slice(&LHT_METRICS_MAGIC.to_ne_bytes());
+        page[4..8].copy_from_slice(&LHT_METRICS_VERSION.to_ne_bytes());
+        page[8..12].copy_from_slice(&(LHT_METRICS_STRUCT_SIZE as u32).to_ne_bytes());
+        page[12..16].copy_from_slice(&4u32.to_ne_bytes());
+        page[16..24].copy_from_slice(&1700000200u64.to_ne_bytes());
+        let pre_cl8 = LHT_METRICS_FEAT_CL6 | LHT_METRICS_FEAT_CL7;
+        page[24..28].copy_from_slice(&pre_cl8.to_ne_bytes());
+        // Garbage in CL8 before CL8 bit is advertised must be ignored.
+        page[512..520].copy_from_slice(&0xDEAD_BEEF_CAFE_BABEu64.to_ne_bytes());
+
+        let m_v211 = parse_shm_bytes(&page).unwrap();
+        assert!(!m_v211.has_cl8());
+        assert_eq!(m_v211.verified_bot_rfc9421_total, 0);
+        let prom_v211 = render_prometheus(Some(&m_v211), &FirewalldAggregateSnapshot::default());
+        assert!(!prom_v211.contains("litehttpd_verified_bot_rfc9421_total"));
+
+        let feats = pre_cl8 | LHT_METRICS_FEAT_CL8;
+        page[24..28].copy_from_slice(&feats.to_ne_bytes());
+        page[512..520].copy_from_slice(&21u64.to_ne_bytes());
+        page[520..528].copy_from_slice(&34u64.to_ne_bytes());
+        page[528..536].copy_from_slice(&5u64.to_ne_bytes());
+        page[536..544].copy_from_slice(&3u64.to_ne_bytes());
+        page[544..552].copy_from_slice(&2u64.to_ne_bytes());
+        page[552..560].copy_from_slice(&13u64.to_ne_bytes());
+
+        let m_v212 = parse_shm_bytes(&page).unwrap();
+        assert!(m_v212.has_cl8());
+        assert_eq!(m_v212.verified_bot_rfc9421_total, 21);
+        assert_eq!(m_v212.verified_bot_cidr_total, 34);
+        assert_eq!(m_v212.verified_bot_spoofed_total, 5);
+        assert_eq!(m_v212.verified_bot_sig_failed_total, 3);
+        assert_eq!(m_v212.verified_bot_replay_blocked_total, 2);
+        assert_eq!(m_v212.bot_score_high_total, 13);
+
+        let prom_v212 = render_prometheus(Some(&m_v212), &FirewalldAggregateSnapshot::default());
+        assert!(prom_v212.contains("litehttpd_verified_bot_rfc9421_total 21"));
+        assert!(prom_v212.contains("litehttpd_verified_bot_cidr_total 34"));
+        assert!(prom_v212.contains("litehttpd_verified_bot_spoofed_total 5"));
+        assert!(prom_v212.contains("litehttpd_verified_bot_replay_blocked_total 2"));
+        assert!(prom_v212.contains("litehttpd_bot_score_high_total 13"));
+
+        let json_v212 = render_json(Some(&m_v212), &FirewalldAggregateSnapshot::default());
+        assert!(json_v212.contains("\"verified_bot\":{\"rfc9421\":21,\"cidr\":34,\"spoofed\":5,\"sig_failed\":3,\"replay_blocked\":2,\"bot_score_high\":13}"));
     }
 }

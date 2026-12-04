@@ -15,10 +15,12 @@
 #endif
 
 #include <string>
+#include <utility>
 #include <vector>
 #include <unordered_map>
 #include <cstdint>
 #include <cstddef>
+#include <sys/uio.h>
 
 /* ------------------------------------------------------------------ */
 /*  Forward-compatible LSIAPI type stubs                               */
@@ -116,6 +118,14 @@ struct lsi_reqhdlr_s {
 #define LSI_HOOK_END {0, NULL, 0, 0}
 #define LSI_FLAG_ENABLED 8
 
+#ifndef LSI_HOOK_FIRST
+#define LSI_HOOK_FIRST (-10)
+#define LSI_HOOK_EARLY (0)
+#define LSI_HOOK_NORMAL (10)
+#define LSI_HOOK_LATE (20)
+#define LSI_HOOK_LAST (30)
+#endif
+
 /* Hook-point constants matching OLS enum */
 #ifndef LSI_HKPT_RCVD_REQ_HEADER
 enum {
@@ -164,6 +174,8 @@ typedef struct lsi_module_s {
 /* Request info */
 const char *lsi_session_get_req_header_by_name(lsi_session_t *session, const char *name,
                                                int name_len, int *val_len);
+int lsi_session_get_req_headers_all(lsi_session_t *session, struct iovec *names, struct iovec *vals,
+                                    int max_count);
 int lsi_session_set_req_header(lsi_session_t *session, const char *name, int name_len,
                                const char *val, int val_len);
 int lsi_session_remove_req_header(lsi_session_t *session, const char *name, int name_len);
@@ -197,6 +209,7 @@ void lsi_session_end_resp(lsi_session_t *session);
 
 /* Request URI */
 const char *lsi_session_get_uri(lsi_session_t *session, int *uri_len);
+int lsi_session_get_org_uri(lsi_session_t *session, char *buf, int buf_size);
 
 /* Document root */
 const char *lsi_session_get_doc_root(lsi_session_t *session, int *len);
@@ -225,6 +238,7 @@ int lsi_session_set_php_ini(lsi_session_t *session, const char *name, const char
 
 /* Response body (for ErrorDocument text messages) */
 int lsi_session_set_resp_body(lsi_session_t *session, const char *buf, int len);
+int lsi_session_suppress_resp_body(lsi_session_t *session, const lsi_module_t *module);
 
 /* Hook registration */
 int lsi_register_hook(int hook_point, lsi_hook_cb cb, int priority);
@@ -258,6 +272,11 @@ void lsiapi_free_rewrite_rules(void *handle);
 
 /* File existence check (v2: DirectoryIndex) */
 int lsi_session_file_exists(lsi_session_t *session, const char *path);
+int lsi_session_probe_regular_file(lsi_session_t *session, const char *path);
+int lsi_session_get_file_path_by_uri(lsi_session_t *session, const char *uri, int uri_len,
+                                     char *out, int out_cap);
+int lsi_session_get_script_filename(lsi_session_t *session, char *out, int out_cap);
+int lsi_session_suffix_is_script(lsi_session_t *session, const char *suffix);
 
 /* Request method (v2: Limit/LimitExcept) */
 const char *lsi_session_get_method(lsi_session_t *session, int *len);
@@ -267,6 +286,9 @@ const char *lsi_session_get_auth_header(lsi_session_t *session, int *len);
 
 /* Query string (v2: SetEnvIf Query_String) */
 const char *lsi_session_get_query_string(lsi_session_t *session, int *len);
+
+/* Request handler type ("module", "proxy", "lsapi", "static", etc.) */
+const char *lsi_session_get_req_handler_type(lsi_session_t *session);
 
 /* WWW-Authenticate header (v2: AuthType Basic) */
 int lsi_session_set_www_authenticate(lsi_session_t *session, const char *realm, int realm_len);
@@ -325,11 +347,13 @@ class MockSession {
     /* ---- Setup helpers (called by test code) ---- */
 
     void set_request_uri(const std::string &uri);
+    void set_org_uri(const std::string &org_uri);
     void set_doc_root(const std::string &root);
     void set_client_ip(const std::string &ip);
     void set_status_code(int code);
 
     void add_request_header(const std::string &name, const std::string &value);
+    void append_request_header(const std::string &name, const std::string &value);
     void add_response_header(const std::string &name, const std::string &value);
     void add_env_var(const std::string &name, const std::string &value);
 
@@ -337,7 +361,17 @@ class MockSession {
     void set_method(const std::string &method);
     void set_auth_header(const std::string &value);
     void add_existing_file(const std::string &path);
+    void set_mapped_context(const std::string &uri_prefix, const std::string &fs_dir);
+    void set_suffix_mime(const std::string &suffix, const std::string &mime);
     void set_query_string(const std::string &qs);
+    void set_max_set_uri_qs_len(size_t cap);
+    void set_fail_resp_header_read(bool fail);
+    void set_fail_resp_header_write(bool fail);
+    void set_req_handler_type(const std::string &handler_type);
+    const std::string &get_req_handler_type() const
+    {
+        return req_handler_type_;
+    }
     int rewrite_calls() const
     {
         return rewrite_called_;
@@ -409,6 +443,8 @@ class MockSession {
   private:
     friend const char * ::lsi_session_get_req_header_by_name(lsi_session_t *, const char *, int,
                                                              int *);
+    friend int ::lsi_session_get_req_headers_all(lsi_session_t *, struct iovec *, struct iovec *,
+                                                 int);
     friend int ::lsi_session_set_req_header(lsi_session_t *, const char *, int, const char *, int);
     friend int ::lsi_session_remove_req_header(lsi_session_t *, const char *, int);
     friend const char * ::lsi_session_get_resp_header_by_name(lsi_session_t *, const char *, int,
@@ -424,6 +460,7 @@ class MockSession {
     friend int ::lsi_session_get_status(lsi_session_t *);
     friend int ::lsi_session_set_status(lsi_session_t *, int);
     friend const char * ::lsi_session_get_uri(lsi_session_t *, int *);
+    friend int ::lsi_session_get_org_uri(lsi_session_t *, char *, int);
     friend const char * ::lsi_session_get_doc_root(lsi_session_t *, int *);
     friend const char * ::lsi_session_get_client_ip(lsi_session_t *, int *);
     friend int ::lsi_session_redirect(lsi_session_t *, int, const char *, int);
@@ -439,6 +476,9 @@ class MockSession {
     friend int ::lsi_session_redirect_uri_qs(lsi_session_t *, const char *, int, const char *, int,
                                              int);
     friend int ::lsi_session_file_exists(lsi_session_t *, const char *);
+    friend int ::lsi_session_probe_regular_file(lsi_session_t *, const char *);
+    friend int ::lsi_session_get_file_path_by_uri(lsi_session_t *, const char *, int, char *, int);
+    friend int ::lsi_session_suffix_is_script(lsi_session_t *, const char *);
     friend const char * ::lsi_session_get_method(lsi_session_t *, int *);
     friend const char * ::lsi_session_get_auth_header(lsi_session_t *, int *);
     friend const char * ::lsi_session_get_query_string(lsi_session_t *, int *);
@@ -450,8 +490,9 @@ class MockSession {
 
     void release_all_module_data();
 
-    /* Request headers: name → value */
+    /* Request headers: name → value (plus ordered wire list for multi-header tests) */
     std::unordered_map<std::string, std::string> req_headers_;
+    std::vector<std::pair<std::string, std::string>> req_header_list_;
 
     /* Response headers: name → list of values (supports add/append) */
     std::unordered_map<std::string, std::vector<std::string>> resp_headers_;
@@ -461,6 +502,7 @@ class MockSession {
 
     /* Request metadata */
     std::string request_uri_;
+    std::string org_uri_;
     std::string doc_root_;
     std::string client_ip_;
     int status_code_;
@@ -491,6 +533,9 @@ class MockSession {
     /* v2: Query string */
     std::string query_string_;
 
+    /* OLS handler type ("module", "proxy", "lsapi", etc.) */
+    std::string req_handler_type_;
+
     /* v2: Authorization header value */
     std::string auth_header_;
 
@@ -499,6 +544,13 @@ class MockSession {
 
     /* v2: Set of files that "exist" for file_exists checks */
     std::unordered_map<std::string, bool> existing_files_;
+
+    /* OLS context prefix -> filesystem dir overrides & suffix MIME overrides */
+    std::vector<std::pair<std::string, std::string>> mapped_contexts_;
+    std::unordered_map<std::string, std::string> suffix_mimes_;
+    size_t max_set_uri_qs_len_ = 0;
+    bool fail_resp_header_read_ = false;
+    bool fail_resp_header_write_ = false;
 
     /* Per-session OLS module_data slots (LSI_DATA_HTTP, etc.) */
     void *module_data_[LSI_DATA_COUNT] = {nullptr};
@@ -516,6 +568,10 @@ const std::vector<LogRecord> &get_log_records();
 
 /* Clear global state (hooks + logs) — call in test SetUp */
 void reset_global_state();
+
+/* Configure patched rewrite-extension stubs for failure-injection unit tests */
+void set_rewrite_extensions_mode(int enabled, bool fail_parse, int exec_ret);
+int get_rewrite_parse_calls();
 
 } /* namespace mock_lsiapi */
 

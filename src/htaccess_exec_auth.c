@@ -28,7 +28,7 @@
 
 /** Maximum base64-encoded credential length we accept (user:pass). */
 #define MAX_AUTH_B64_LEN 1024
-_Static_assert(LHT_RS_ABI_VERSION == 3u, "litehttpd_rs ABI version mismatch");
+_Static_assert(LHT_RS_ABI_VERSION == 6u, "litehttpd_rs ABI version mismatch");
 _Static_assert(LHT_AUTH_MAX_B64_LEN == MAX_AUTH_B64_LEN, "auth b64 cap mismatch");
 
 /** Default and clamp bounds for bcrypt cost factor protection against CPU DoS. */

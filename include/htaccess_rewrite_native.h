@@ -53,6 +53,95 @@ extern "C" {
 int rewrite_native_exec(lsi_session_t *session, const htaccess_directive_t *directives,
                         const char *rewrite_base);
 
+typedef struct {
+    const char *uri_override;
+    int uri_override_len;
+    const char *qs_override;
+    int qs_override_len;
+    int apply_cache_keys;
+    char *out_path;
+    size_t out_path_cap;
+    char *out_qs;
+    size_t out_qs_cap;
+    int *out_rw_rc;
+} htaccess_rw_early_sim_t;
+
+/**
+ * Dry-run rewrite preview used before mod_cache::checkAssignHandler (-10) in
+ * on_uri_map_early(). Applies resolved cache-key envs (`cache-vary`,
+ * `cache-key-mod`, `cache-control:vary=...`) prior to lookup or returns 1 to
+ * bypass cache lookup and storage whenever a rewrite cache opt-out, unexpanded
+ * cache key, or indeterminate/overflowed simulation occurs.
+ */
+int rewrite_native_prepare_early_cache(lsi_session_t *session,
+                                       const htaccess_directive_t *directives,
+                                       const char *rewrite_base);
+
+/**
+ * Extended dry-run rewrite preview for on_uri_map_early() that also predicts
+ * internal rewrite destination paths across directory boundaries without
+ * mutating session URI, query string, or request headers.
+ */
+int rewrite_native_simulate_early(lsi_session_t *session, const htaccess_directive_t *directives,
+                                  const char *rewrite_base, htaccess_rw_early_sim_t *sim);
+
+/**
+ * Pure read-only dry-run evaluation returning 1 if a matching RewriteRule
+ * triggers an LSCache opt-out or leaves a cache-control/vary variable
+ * unexpanded. Does not mutate session headers, URI, env, or query string.
+ */
+int rewrite_native_inspect_cache_optout(lsi_session_t *session,
+                                        const htaccess_directive_t *directives,
+                                        const char *rewrite_base);
+
+/**
+ * Return 1 if a quote character at `pos` inside flag buffer `[start..)` opens
+ * a quoted flag/value argument (at token start or right after '='), so literal
+ * apostrophes inside unquoted values like `[E=LABEL:it's-ready,L]` stay literal.
+ */
+int htaccess_rw_quote_starts_here(const char *start, const char *pos);
+
+/**
+ * Return 1 if `directives` has RewriteEngine On and at least one RewriteRule
+ * touching a cache-* env variable.
+ */
+int htaccess_dirs_have_cache_rewrite_rules(const htaccess_directive_t *directives);
+
+/**
+ * Return 1 if `directives` has RewriteEngine On and at least one RewriteRule
+ * capable of performing an internal URI rewrite (or carrying flags requiring
+ * fail-closed inspection).
+ */
+int htaccess_dirs_have_internal_rewrite_rules(const htaccess_directive_t *directives);
+
+/**
+ * Return 1 if `directives` has RewriteEngine On and at least one RewriteRule
+ * (including `[F]`, `[G]`, and `[R]` rules as well as internal rewrites).
+ */
+int htaccess_dirs_have_active_rewrite_rules(const htaccess_directive_t *directives);
+
+/**
+ * Return 1 if `directives` uses rewrite flags or lookahead variables handled
+ * only by patched OLS (e.g. [C], [N], [S=], [CO=], [B], %{LA-U:...}).
+ */
+int htaccess_rw_directives_need_patched_engine(const htaccess_directive_t *directives);
+
+/**
+ * Split comma-delimited RewriteRule [flags] tokens without splitting inside
+ * single/double quotes or backslash escapes. Mutates buffer in place.
+ */
+char *htaccess_rw_next_flag_token(char **cursor);
+
+/**
+ * Strip a matching pair of outer single or double quotes in place.
+ */
+void htaccess_rw_strip_quotes_inplace(char *s);
+
+/**
+ * Return 1 if `s` has an unclosed single or double quote (respecting '\' escapes).
+ */
+int htaccess_rw_has_unclosed_quote(const char *s);
+
 #ifdef __cplusplus
 }
 #endif

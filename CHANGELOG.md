@@ -2,6 +2,195 @@
 
 All notable changes to litehttpd will be documented in this file.
 
+## [2.12.2] - 2026-12-05
+
+Unified multi-version RPM + APT package distribution platform and native dual-arch (`x86_64` + `aarch64`) release on OpenLiteSpeed `1.9.5`:
+
+### Added
+- **Unified RPM + APT Repository (`https://rpms.litehttpd.com/`)**:
+  - Single setup command `curl -fsSL https://rpms.litehttpd.com/setup.sh | sudo bash` now supports EL 8/9/10 (`x86_64` & `aarch64`) via `/etc/yum.repos.d/litehttpd.repo` (`repo_gpgcheck=1`) and Debian 13 (`trixie`) / Ubuntu 26.04 LTS (`resolute`) (`amd64` & `arm64`) via DEB822 `/etc/apt/sources.list.d/litehttpd.sources` + pre-dearmored `/usr/share/keyrings/litehttpd-archive-keyring.gpg` (zero client `gnupg` dependency).
+  - Append-only historical package pools for both RPM (`el{8,9,10}/{x86_64,aarch64}`) and APT (`apt/pool/main/{trixie,resolute}` indexed via `dpkg-scanpackages --multiversion`), signed with `--digest-algo SHA256` (`repomd.xml.asc`, `InRelease`, `Release.gpg`, and `SHA256SUMS.asc`).
+- **Native Dual-Arch (`x86_64` + `aarch64`) Release Matrix (Zero QEMU)**:
+  - Expanded `build-module` (8 `.so`), `build-rpm-module` (6 standalone RPMs across EL 8/9/10), `build-rpm-ols` (6 full OLS RPMs + 6 dual-arch `.tgz` tarballs) across native `ubuntu-22.04` and `ubuntu-24.04-arm` runners.
+  - `build-deb-ols-arm64` now reuses the native `aarch64` EL8 tarball from `build-rpm-ols` instead of compiling OLS a second time.
+
+### Security & Hardening
+- **Two-Phase Zero-404 Atomic R2 Publishing**: Uploads package payloads before metadata (`hashed repodata` → `repomd.xml.asc` → `repomd.xml`; `Packages*` → `Release.gpg` / `Release` → `InRelease`) without `--delete` on hashed metadata, and computes `SHA256SUMS` + `SHA256SUMS.asc` against the exact signed repository files.
+- **Release Gate Hardening**: Added ELF `e_machine` cross-checks on `.so` and `.tgz` artifacts, fail-closed `preflight` checks on the private release repository, `REPO_URL` allowlist validation, and interactive-safe `apt-get update` (`Dir::Etc::sourcelist=/dev/null`).
+
+## [2.12.1] - 2026-12-05
+
+Maintenance and packaging release on OpenLiteSpeed `1.9.5`:
+
+### Fixed
+- **`Options -Indexes` vs. Stock OLS 1.7/1.8 Autoindex (`src/mod_htaccess.c`)**:
+  - Blocked OLS 1.7/1.8 `HSPS_FILE_MAP` internal redirects to `/_autoindex/default.php`
+    (`LS_AI_PATH`) and custom `autoIndexURI` aliases outside `doc_root` in both
+    `on_http_auth()` and `on_uri_map()` re-entry when `Options -Indexes` is active on a
+    directory containing non-index files, while preserving legitimate custom vhost
+    `indexFiles` resolution.
+- **Ubuntu 26.04 LTS (`resolute`) & Debian 13 (`trixie`) Compatibility**:
+  - Statically linked `libxml2` and `libz` into locally built WebAdmin `admin_php`
+    (zero `libxml2.so.2` runtime dependency on Ubuntu 26.04 `libxml2-16` hosts, enforced
+    by `readelf -d` and live XML/Zlib smoke gates).
+- **Conformance Scoreboard**:
+  - Updated `COMPATIBILITY_SCOREBOARD.md` internal `DIR_*` count to `132`.
+
+## [2.12.0] - 2026-11-30
+
+Cryptographic RFC 9421 Web Bot Auth + official crawler CIDR verification,
+right-to-left multi-hop trusted proxy peeling (`LITEHTTPD_TRUSTED_PROXIES`),
+isolated SHM nonce replay cache (`LHTvb4`), programmable `BOT_SCORE` (`0..100`)
+with 7 write-protected security environment variables, `AIPolicyVerify`
+anti-spoofing enforcement (125 → 130 `DIR_*` directive types, zero consistency
+gaps, pure-`std` Rust `litehttpd-core` ABI v5), SHM Metrics Cacheline 8
+(`LHT_METRICS_FEAT_CL8`), and hardened supply-chain feed sync
+(`litehttpd-update-verified-bots`).
+
+### Added — Pure-`std` Rust RFC 9421 Web Bot Auth, Trusted CIDR Bundle & `BOT_SCORE` (ABI v5)
+- **RFC 8941 / RFC 9421 Ed25519 Verifier & Signer (`rust/litehttpd-core/src/webbotauth.rs`, `b64.rs`, `include/litehttpd_rs.h`)**:
+  - 100% pure-`std` Rust RFC 8941 Structured Field parser (`Signature-Input`
+    Inner List dictionary + `Signature` Byte Sequence dictionary, 8 KiB / 32-key
+    cap, duplicate-key/duplicate-param fail-closed rejection, strict component
+    parameter allowlist accepting `;key="<member>"` and rejecting `;sf`/`;bs`/`;req`/`;tr`)
+    paired with non-malleable RFC 8032 PureEd25519 verification (`tag="web-bot-auth"`).
+  - Enforces `GET`/`HEAD`-only crawler safety, raw `@method` case preservation,
+    exact `lsi_session_get_org_uri` raw URI / `/p` vs `/p?` empty-query binding,
+    duplicate-`Host` header smuggling rejection, RFC 9421 multi-header `, `
+    joining, mandatory `Signature-Agent` binding (both bare SF-String and
+    dictionary `;key="<label>"` forms), and dual signature policy (`VerifiedBotSigPolicy strict|compat`, default `strict`).
+- **Per-Bot Merged CIDR Index & Six-State Verification Machine**:
+  - Compiles `/etc/litehttpd/verified-bots.conf` (`O_NOFOLLOW` root-owned `0644`
+    verification, nanosecond hot-reload, zero LKG tolerance for corrupted root
+    trust anchors) into per-bot merged IPv4 `(u32, u32)` and IPv6 `(u128, u128)`
+    intervals and specificity-sorted UA claim rules.
+  - Enforces a strict 6-state machine where `LHT_VB_RES_SIG_INVALID` and
+    `LHT_VB_RES_SIG_REPLAYED` **never** fall back to IP/CIDR verification even
+    when the client IP belongs to an official crawler CIDR.
+- **Right-to-Left Multi-Hop `X-Forwarded-For` Peeling (`LITEHTTPD_TRUSTED_PROXIES`)**:
+  - Administrator-only `LITEHTTPD_TRUSTED_PROXIES` env boundary (never writable
+    from `.htaccess`); peels trusted right-hand proxy hops right-to-left across
+    multiple `X-Forwarded-For` headers and fails closed (`HTTP 500`) on
+    malformed hops or invalid proxy CIDRs.
+- **Isolated 6th SHM Table `LHTvb4` (`src/htaccess_shm.c`)**:
+  - Mounts `LHTvb4` (`v:` prefix, 2,048 4-way slots) inside the existing 4 MiB
+    `LHTbf4` SHM pool (`BF_RECORD_MAGIC` unchanged) for 100% lossless rolling
+    upgrades; inserts replay keys **only after** full Ed25519 + URI + UA
+    verification succeeds, preventing unauthenticated slot-exhaustion DoS.
+- **Programmable `BOT_SCORE` (`0..100`) & 7 Write-Protected Env Vars (`src/htaccess_exec_verified_bot.c`, `src/htaccess_exec_env.c`, `src/htaccess_exec_header.c`)**:
+  - Exports `VERIFIED_BOT`, `VERIFIED_BOT_METHOD`, `VERIFIED_BOT_ASSURANCE`,
+    `VERIFIED_BOT_CATEGORY`, `VERIFIED_BOT_SPOOFED`, `BOT_SCORE`, and
+    `BOT_SCORE_REASONS` at stage `(00)` of `on_uri_map`; blocks `SetEnv`,
+    `SetEnvIf`, `BrowserMatch`, and `RewriteRule [E=...]` from overwriting
+    `VERIFIED_BOT*` / `BOT_SCORE*` / `AI_BOT_*` / `AI_POLICY_ACTION`, and blocks
+    `RequestHeader` from mutating `Signature` / `Signature-Input` / `Signature-Agent`.
+  - `bc_peek_reputation_and_clearance()` feeds docroot-scoped SHM `http_fails`,
+    `challenge_fails`, and `lhttpd_bot` PoW clearance cookies into `BOT_SCORE`
+    while denying clearance discounts whenever `blocked_until > now`.
+
+### Added — 5 New Directives (125 → 130), `AIPolicyVerify`, Tooling & Cacheline 8
+- **5 Append-Only Directives (`125..129`, `ALLOW_OVERRIDE_LIMIT`)**:
+  - `VerifiedBot On|Off`, `VerifiedBotNonceReplay On|Off`,
+    `VerifiedBotMaxWindow <1..3600>`, `VerifiedBotSigPolicy strict|compat`, and
+    `AIPolicyVerify Off|spoof-deny|spoof-challenge|require-verified`.
+- **`AIPolicyVerify` & Anti-Cache-Poisoning (`src/htaccess_exec_aipolicy.c`, `src/mod_htaccess.c`)**:
+  - Deterministic 5-step pipeline: `AIPolicyExempt` never exempts
+    `VERIFIED_BOT_SPOOFED == 1`; `AIPolicy Off` resets inherited
+    `AIPolicyVerify`; missing/empty `verified-bots.conf` fails closed (`HTTP 500`)
+    when `AIPolicyVerify != Off`; active `VerifiedBot` / `AIPolicyVerify` forces
+    `X-LiteSpeed-Cache-Control: no-cache` (even after `CacheEnable public`) and
+    merges `Vary: User-Agent, Signature, Signature-Input`.
+- **CLI Tooling, SHM Metrics Cacheline 8, Supply-Chain Sync & Fuzzing**:
+  - Extended `litehttpd-policy` (`bot-keygen`, `bot-sign`, `bot-verify-bundle`),
+    `litehttpd-explain` (`--bot-bundle`, `--bot-now`, `--trusted-proxies`,
+    `--sim-http-fails`, `--sim-challenge-fails`, `--sim-pow-cleared`,
+    `--expect-verified-bot`, `--expect-bot-score-min/max`), `litehttpd-audit`
+    (130 directives + `LHT-BOT-001`), and `litehttpd-update-verified-bots`
+    (`tools/update-verified-bots.sh`, packaged in both RPM specs, `Release: 9.litehttpd`).
+  - Extended SHM Metrics v1 with rolling-upgrade safe **Cacheline 8**
+    (`LHT_METRICS_FEAT_CL8`, 6 counters: `verified_bot_rfc9421_total`,
+    `verified_bot_cidr_total`, `verified_bot_spoofed_total`,
+    `verified_bot_sig_failed_total`, `verified_bot_replay_blocked_total`,
+    `bot_score_high_total`) and added 9th Clang libFuzzer target `fuzz_webbotauth`
+    + live container `E2E-15`.
+
+## [2.11.0] - 2026-11-30
+
+Ed25519 `.htaccess` policy integrity & read-only manifest governance (pure-`std`
+Rust SHA-512 + RFC 8032 PureEd25519, zero OpenSSL/BoringSSL compile or runtime
+dependency, ABI v4), atomic Last-Known-Good (LKG) hot-reload with anti-DoS
+bad-snapshot caching, per-directory two-phase `AIPolicy` declaration + runtime
+enforcement (120 → 125 `DIR_*` directive types, zero consistency gaps), and SHM
+Metrics Cacheline 7 (`LHT_METRICS_FEAT_CL7`).
+
+### Added — Pure-`std` Rust Ed25519 Policy Integrity & Atomic LKG Hot-Reload
+- **Pure-`std` Rust SHA-512 + RFC 8032 PureEd25519 (`rust/litehttpd-core`, ABI v4)**:
+  - Implemented FIPS 180-4 SHA-512 (`sha512.rs`) and non-malleable RFC 8032
+    PureEd25519 (`ed25519.rs`) in 100% pure `std` Rust (MSRV 1.75.0, zero
+    external crates, zero OpenSSL/BoringSSL dependency), rejecting `S >= L`,
+    non-canonical `y >= p` / negative zero, and all 8 torsion/small-order &
+    mixed-order points; verified against RFC 8032 §7.1, Wycheproof boundary
+    vectors, and 1,000-iteration differential cross-tests against OpenSSL 3.5.5.
+- **`LHTSIG-V1` Domain/Scope/Version-Bound Policy Signatures (`policysig.rs`, `src/htaccess_policy_integrity.c`)**:
+  - Binds `(domain, canonical scope, monotonic version, kid, expires, sha256)`
+    so a valid `.htaccess` + `.htaccess.sig` pair cannot be copied across
+    directories or tenants to weaken stricter rules.
+  - Process/vhost-level trusted configuration (`LITEHTTPD_POLICY_SIGNING=off|verify|enforce-root`,
+    `LITEHTTPD_ON_POLICY_ERROR=fail-closed|last-known-good`,
+    `LITEHTTPD_POLICY_PUBKEY_FILE`, `LITEHTTPD_POLICY_MANIFEST_FILE`,
+    `LITEHTTPD_POLICY_DOMAIN`, `LITEHTTPD_POLICY_STRICT_UNKNOWN`,
+    `LITEHTTPD_POLICY_CLOCK_SKEW_SEC`) — never controllable from `.htaccess`.
+  - Optional read-only `LITEHTTPD_POLICY_MANIFEST_FILE` enforces `required=1`
+    and monotonic `min_version` across worker cold starts and cache evictions,
+    preventing both double-deletion (`.htaccess` + `.htaccess.sig`) and
+    signature rollback attacks.
+- **Structured Parser Diagnostics & Nanosecond LKG Cache (`htaccess_parse_ex`, `htaccess_cache.c`, `htaccess_dirwalker.c`)**:
+  - `htaccess_parse_ex()` distinguishes syntax hard errors, unknown directives,
+    and OOM (`HTACCESS_PARSE_OK | HTACCESS_PARSE_ERR_SYNTAX | HTACCESS_PARSE_ERR_OOM`)
+    while preserving 100% backward compatibility in `htaccess_parse()`.
+  - Dual-backend (`ls_hash` + `djb2`) nanosecond `(dev, ino, size, mtim, ctim)`
+    file-meta cache with per-request expiration/pubkey-fingerprint/manifest
+    `min_version` re-validation, atomic Last-Known-Good fallback on post-boot
+    tamper/parse errors, verified 0-byte empty `.htaccess` caching, and
+    60s-cooldown bad-snapshot negative cache against tamper/re-verify CPU DoS.
+- **Standalone CLI `litehttpd-policy` (`rust/litehttpd-policy`)**:
+  - Pure-`std` Rust CLI providing `keygen` (`O_CREAT|O_EXCL|O_NOFOLLOW` `0600`
+    atomic key creation), `sign`, `verify`, `manifest-gen`, and `inspect`;
+    packaged in both `litehttpd.spec` and `openlitespeed-litehttpd.spec`
+    (`Release: 8.litehttpd`).
+
+### Added — Per-Directory Two-Phase `AIPolicy` (120 → 125 Directives)
+- **5 Append-Only Directives (`120..124`)**:
+  - `AIPolicy` (`Off` or `<search|ai-train|ai-input>=<allow|deny|payment|challenge>`),
+    `AIPolicySignal On|Off`, `AIPolicyLicense <url>|Off|None`,
+    `AIPolicyExempt <regex>`, and `AIPolicyBot <none|search|ai-train|ai-input> <ua-token>`
+    (directory top-level / `<IfModule>` only; rejected inside runtime containers).
+- **Two-Phase Execution, BotChallenge Isolation & Cache Safety (`src/htaccess_exec_aipolicy.c`, `src/htaccess_exec_botchallenge.c`, `src/mod_htaccess.c`)**:
+  - **Stage 1 (`exec_ai_policy_classify`)**: O(N) specificity-ordered pure-`std`
+    Rust UA classifier (`Applebot-Extended` / `Google-Extended` before
+    `Applebot` / `Googlebot`) runs before `<If>` and `Require expr`, exporting
+    `AI_BOT_CATEGORY`, `AI_BOT_NAME`, and `AI_POLICY_ACTION`.
+  - **Stage 2 (`exec_ai_policy_enforce`)**: enforces `allow`, `deny` (`403` JSON),
+    `payment` (`402 Payment Required` + RFC 8288 RSL `Link: <url>; rel="license"; type="application/rsl+xml"` + RFC 8259 JSON),
+    and `challenge` (isolated 3-state `BotChallenge` handoff: auto-arms builtin
+    PoW when `BotChallenge` is unset, fails closed `403` when explicit
+    `BotChallenge Off`, and bypasses `BotChallengeIf` / `BotChallengeExempt` /
+    `BotChallengeRobotList` so generic allowlists cannot neutralize `AIPolicy`).
+  - **Response & Cache Hardening**: tri-state `Content-Signal` (never fabricates
+    `yes` for unset categories), lossless deduplicated `Link` append preserving
+    upstream `rel="preload"`, automatic `Vary: User-Agent` merge + `Cache-Control: private, no-store` / `X-LiteSpeed-Cache-Control: no-cache`, and `ErrorDocument 402/403` immunity (`rctx->ai_self_responded`).
+- **Observability, Simulator, Auditor & Fuzzing**:
+  - Extended SHM Metrics v1 with rolling-upgrade safe **Cacheline 7**
+    (`LHT_METRICS_FEAT_CL7`, 8 counters: `policy_sig_verified_total`,
+    `policy_sig_failed_total`, `policy_parse_errors_total`, `policy_lkg_fallback_total`,
+    `ai_policy_allowed_total`, `ai_policy_denied_total`,
+    `ai_policy_payment_total`, `ai_policy_challenged_total`) in C and
+    `litehttpd-firewalld metrics`.
+  - Upgraded `litehttpd-explain` (`--ua`, `--policy-signing`, `--policy-domain`,
+    `--policy-pubkey`, `--policy-manifest`, `--on-policy-error`, `walked[].sig_*`),
+    `litehttpd-audit` (125-directive table + `LHT-AI-001`), and Clang libFuzzer
+    (8 targets, adding `fuzz_policysig` and `fuzz_aipolicy`).
+
 ## [2.10.0] - 2026-11-30
 
 Apache 2.4 conformance closure (116 → 120 `DIR_*` directive types, zero

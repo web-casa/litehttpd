@@ -61,6 +61,11 @@ static const std::vector<std::string> kSystemSettings = {
     "soap.wsdl_cache_dir",
 };
 
+static bool is_confined_auto_file_setting(const std::string &name)
+{
+    return name == "auto_prepend_file" || name == "auto_append_file";
+}
+
 static bool is_system_setting(const std::string &name)
 {
     return std::find(kSystemSettings.begin(), kSystemSettings.end(), name) != kSystemSettings.end();
@@ -187,16 +192,19 @@ RC_GTEST_FIXTURE_PROP(PhpBlacklistPropertyFixture, PhpValueAcceptsIffNotInSystem
     auto *dir = make_php_dir(settingName, settingValue);
     int rc = exec_php_value(session_.handle(), dir);
 
-    /* exec_php_value always returns LSI_OK (even for blocked settings) */
-    RC_ASSERT(rc == LSI_OK);
-
     const auto &records = session_.get_php_ini_records();
 
-    if (is_system_setting(settingName)) {
-        /* System settings should be REJECTED — no PHP ini record created */
+    if (is_confined_auto_file_setting(settingName)) {
+        /* Unconfined / missing doc_root auto_prepend_file / auto_append_file MUST fail closed */
+        RC_ASSERT(rc == LSI_ERROR);
+        RC_ASSERT(records.empty());
+    } else if (is_system_setting(settingName)) {
+        /* System settings are ignored (LSI_OK) — no PHP ini record created */
+        RC_ASSERT(rc == LSI_OK);
         RC_ASSERT(records.empty());
     } else {
         /* Non-system settings should be ACCEPTED — PHP ini record created */
+        RC_ASSERT(rc == LSI_OK);
         RC_ASSERT(records.size() == 1u);
         RC_ASSERT(records[0].name == settingName);
         RC_ASSERT(records[0].value == settingValue);

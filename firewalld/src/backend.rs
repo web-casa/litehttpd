@@ -35,6 +35,9 @@ const BACKEND_CMD_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CMD_OUTPUT_BYTES: usize = 256 * 1024;
 
 pub trait FirewallBackend: Send + Sync {
+    fn init(&self) -> Result<(), String> {
+        Ok(())
+    }
     fn block(&self, target: &BanTarget, ttl_secs: Option<u64>) -> Result<(), String>;
     fn unblock(&self, target: &BanTarget) -> Result<(), String>;
     fn name(&self) -> &str;
@@ -77,6 +80,7 @@ pub(crate) fn run_cmd_bounded(
     });
 
     let deadline = Instant::now() + timeout;
+    let mut polls: u32 = 0;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -94,7 +98,9 @@ pub(crate) fn run_cmd_bounded(
                         timeout.as_millis()
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                let sleep_ms = if polls < 10 { 1 } else { 10 };
+                polls = polls.saturating_add(1);
+                std::thread::sleep(Duration::from_millis(sleep_ms));
             }
             Err(e) => {
                 let _ = child.kill();
@@ -442,6 +448,11 @@ fn lock_backend_op() -> std::sync::MutexGuard<'static, ()> {
 }
 
 impl FirewallBackend for NftablesBackend {
+    fn init(&self) -> Result<(), String> {
+        let _guard = lock_backend_op();
+        ensure_nft_layout()
+    }
+
     fn block(&self, target: &BanTarget, ttl_secs: Option<u64>) -> Result<(), String> {
         let _guard = lock_backend_op();
         if target.is_cidr() {

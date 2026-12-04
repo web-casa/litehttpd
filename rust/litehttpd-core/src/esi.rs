@@ -10,14 +10,13 @@ pub const ESI_PH_NONCE_LEN: usize = 8;
 pub const ESI_PH_LEN: usize = 16;
 
 pub const ESI_STATE_PASSTHROUGH: u32 = 0;
+pub const ESI_STATE_TAG_OPEN: u32 = 1;
 pub const ESI_STATE_STRIP: u32 = 2;
 pub const ESI_STATE_VARS: u32 = 3;
 
 const ESI_TAG_PREFIX: &[u8] = b"<esi:";
 const ESI_REMOVE_CLOSE: &[u8] = b"</esi:remove>";
 const ESI_COMMENT_CLOSE: &[u8] = b"</esi:comment>";
-const ESI_REMOVE_OPEN: &[u8] = b"<esi:remove";
-const ESI_COMMENT_OPEN: &[u8] = b"<esi:comment";
 const ESI_VARS_CLOSE: &[u8] = b"</esi:vars>";
 
 #[repr(C)]
@@ -295,6 +294,236 @@ pub fn dyn_strip_remaining_in_place(nonce: &[u8; ESI_PH_NONCE_LEN], buf: &mut [u
     o
 }
 
+/// Lazy, once-per-call dictionary indexer for `HTTP_COOKIE{key}` and `QUERY_STRING{key}`
+/// that guarantees O(M + N) total lookup work (preventing O(N * M) scans across repeated
+/// or missing dictionary keys) with zero heap allocation when dictionary syntax is unused.
+pub struct EsiVarResolver<'a> {
+    vars: Option<&'a LhtEsiVars>,
+    cookie_map: core::cell::RefCell<Option<std::collections::HashMap<&'a [u8], &'a [u8]>>>,
+    query_map: core::cell::RefCell<Option<std::collections::HashMap<&'a [u8], &'a [u8]>>>,
+}
+
+impl<'a> EsiVarResolver<'a> {
+    pub fn new(vars: Option<&'a LhtEsiVars>) -> Self {
+        Self {
+            vars,
+            cookie_map: core::cell::RefCell::new(None),
+            query_map: core::cell::RefCell::new(None),
+        }
+    }
+
+    fn build_cookie_map(cookie_hdr: &'a [u8]) -> std::collections::HashMap<&'a [u8], &'a [u8]> {
+        let mut map = std::collections::HashMap::new();
+        if cookie_hdr.is_empty() {
+            return map;
+        }
+        let mut start = 0usize;
+        while start < cookie_hdr.len() {
+            let mut end = start;
+            while end < cookie_hdr.len() && cookie_hdr[end] != b';' {
+                end += 1;
+            }
+            let seg = trim_ows(&cookie_hdr[start..end]);
+            if let Some(eq_rel) = find_bytes(seg, b"=") {
+                let k = trim_ows(&seg[..eq_rel]);
+                if !k.is_empty() {
+                    let mut v = trim_ows(&seg[eq_rel + 1..]);
+                    if v.len() >= 2 && v[0] == b'"' && v[v.len() - 1] == b'"' {
+                        v = &v[1..v.len() - 1];
+                    }
+                    map.entry(k).or_insert(v);
+                }
+            }
+            if end == cookie_hdr.len() {
+                break;
+            }
+            start = end + 1;
+        }
+        map
+    }
+
+    fn build_query_map(qs: &'a [u8]) -> std::collections::HashMap<&'a [u8], &'a [u8]> {
+        let mut map = std::collections::HashMap::new();
+        if qs.is_empty() {
+            return map;
+        }
+        let mut start = 0usize;
+        while start <= qs.len() {
+            let mut end = start;
+            while end < qs.len() && qs[end] != b'&' {
+                end += 1;
+            }
+            let seg = &qs[start..end];
+            if let Some(eq_rel) = find_bytes(seg, b"=") {
+                let k = &seg[..eq_rel];
+                if !k.is_empty() {
+                    map.entry(k).or_insert(&seg[eq_rel + 1..]);
+                }
+            } else if !seg.is_empty() {
+                map.entry(seg).or_insert(b"");
+            }
+            if end == qs.len() {
+                break;
+            }
+            start = end + 1;
+        }
+        map
+    }
+
+    /// # Safety
+    /// Non-null pointers inside `self.vars` must point to valid byte slices of their paired lengths.
+    pub unsafe fn resolve(&self, name: &[u8]) -> Option<&'a [u8]> {
+        let v = self.vars?;
+        let slice_opt = |ptr: *const u8, len: usize| -> Option<&'a [u8]> {
+            if ptr.is_null() {
+                None
+            } else {
+                Some(core::slice::from_raw_parts(ptr, len))
+            }
+        };
+        if name.eq_ignore_ascii_case(b"HTTP_USER_AGENT") {
+            slice_opt(v.user_agent, v.user_agent_len)
+        } else if name.eq_ignore_ascii_case(b"HTTP_COOKIE") {
+            slice_opt(v.cookie, v.cookie_len)
+        } else if name.len() > 13
+            && name[..12].eq_ignore_ascii_case(b"HTTP_COOKIE{")
+            && name[name.len() - 1] == b'}'
+        {
+            let subkey = &name[12..name.len() - 1];
+            if subkey.is_empty() {
+                return None;
+            }
+            let cookie_hdr = slice_opt(v.cookie, v.cookie_len)?;
+            let mut guard = self.cookie_map.borrow_mut();
+            let map = guard.get_or_insert_with(|| Self::build_cookie_map(cookie_hdr));
+            map.get(subkey).copied()
+        } else if name.eq_ignore_ascii_case(b"HTTP_REFERER") {
+            slice_opt(v.referer, v.referer_len)
+        } else if name.eq_ignore_ascii_case(b"HTTP_HOST") {
+            slice_opt(v.host, v.host_len)
+        } else if name.eq_ignore_ascii_case(b"QUERY_STRING") {
+            slice_opt(v.query_string, v.query_string_len)
+        } else if name.len() > 14
+            && name[..13].eq_ignore_ascii_case(b"QUERY_STRING{")
+            && name[name.len() - 1] == b'}'
+        {
+            let subkey = &name[13..name.len() - 1];
+            if subkey.is_empty() {
+                return None;
+            }
+            let qs = slice_opt(v.query_string, v.query_string_len)?;
+            let mut guard = self.query_map.borrow_mut();
+            let map = guard.get_or_insert_with(|| Self::build_query_map(qs));
+            map.get(subkey).copied()
+        } else if name.eq_ignore_ascii_case(b"REQUEST_METHOD") {
+            slice_opt(v.request_method, v.request_method_len)
+        } else if name.eq_ignore_ascii_case(b"REMOTE_ADDR") {
+            slice_opt(v.remote_addr, v.remote_addr_len)
+        } else {
+            None
+        }
+    }
+}
+
+/// Stream variable-substituted bytes directly into `emit` in strictly O(N) linear time,
+/// pausing cleanly at `max_emit` without losing any input or held bytes. Returns the number
+/// of bytes from `input` that were consumed.
+pub fn emit_substituted_step<'a>(
+    input: &[u8],
+    lookup: &impl Fn(&[u8]) -> Option<&'a [u8]>,
+    emit: &mut impl FnMut(&[u8]) -> Result<(), i32>,
+    emitted: &mut usize,
+    max_emit: usize,
+) -> Result<usize, i32> {
+    let mut lit_start = 0usize;
+    let mut ipos = 0usize;
+    while ipos < input.len() {
+        if input[ipos] == b'$' && ipos + 1 < input.len() && input[ipos + 1] == b'(' {
+            match find_bytes(&input[ipos + 2..], b")") {
+                Some(rel_close) => {
+                    let close = ipos + 2 + rel_close;
+                    if ipos > lit_start {
+                        let lit = &input[lit_start..ipos];
+                        let avail = max_emit.saturating_sub(*emitted);
+                        if avail == 0 {
+                            return Ok(lit_start);
+                        }
+                        let take = lit.len().min(avail);
+                        emit(&lit[..take])?;
+                        *emitted += take;
+                        if take < lit.len() {
+                            return Ok(lit_start + take);
+                        }
+                    }
+                    let name = &input[ipos + 2..close];
+                    if let Some(val) = lookup(name) {
+                        if !val.is_empty() {
+                            let avail = max_emit.saturating_sub(*emitted);
+                            if val.len() > avail {
+                                if *emitted > 0 {
+                                    return Ok(ipos);
+                                }
+                                return Err(crate::LHT_RS_ERR_BUF);
+                            } else {
+                                emit(val)?;
+                                *emitted += val.len();
+                            }
+                        }
+                    }
+                    ipos = close + 1;
+                    lit_start = ipos;
+                    continue;
+                }
+                None => {
+                    // No ')' anywhere in the remainder of `input`: all remaining "$(" are
+                    // unclosed literals — break immediately to guarantee O(N) linear time!
+                    break;
+                }
+            }
+        }
+        ipos += 1;
+    }
+    if lit_start < input.len() {
+        let lit = &input[lit_start..];
+        let avail = max_emit.saturating_sub(*emitted);
+        if avail == 0 {
+            return Ok(lit_start);
+        }
+        let take = lit.len().min(avail);
+        emit(&lit[..take])?;
+        *emitted += take;
+        return Ok(lit_start + take);
+    }
+    Ok(input.len())
+}
+
+/// Trailing hold length for an unclosed `$` or `$(...` token at the end of an oversized
+/// `<esi:vars>` chunk. Looks back up to `max_var_hold` bytes (`4128` in production, covering
+/// the full `4096`-byte `ESI_VAR_FIELD_MAX` header cap plus `$(HTTP_COOKIE{...})` wrapper,
+/// while staying strictly `< hold_cap` so every oversized chunk emits `> 0` bytes).
+fn trailing_unclosed_var_tail(chunk: &[u8], max_var_hold: usize) -> usize {
+    if chunk.is_empty() || max_var_hold == 0 {
+        return 0;
+    }
+    if chunk[chunk.len() - 1] == b'$' {
+        return 1;
+    }
+    let window = chunk.len().min(max_var_hold);
+    let base = chunk.len() - window;
+    let tail = &chunk[base..];
+    let mut i = tail.len();
+    while i >= 2 {
+        i -= 1;
+        if tail[i] == b')' {
+            return 0;
+        }
+        if tail[i - 1] == b'$' && tail[i] == b'(' {
+            return tail.len() - (i - 1);
+        }
+    }
+    0
+}
+
 /// Substitute `$(VAR)` references into `out` (reserving 1 byte for NUL terminator).
 pub fn substitute_vars<'a>(
     input: &[u8],
@@ -409,6 +638,61 @@ fn partial_prefix_tail_nocase(data: &[u8], pfx: &[u8]) -> usize {
         k -= 1;
     }
     0
+}
+
+const TAG_OPEN_NON_MATCHING: u8 = 0x08;
+
+/// Advance quote + trailing-slash tracking across one byte of an unclosed
+/// `<esi:...` opening tag (`st._pad` bitmask:
+/// bits 0..=1 = quote state `0`/`1`(`"`)/`2`(`'`), bit 2 = `prev_was_slash`,
+/// bit 3 = `TAG_OPEN_NON_MATCHING` when inside `ESI_STATE_STRIP`).
+/// Returns `(next_flags, Some(self_closing))` when an unquoted `>` is reached.
+#[inline]
+fn step_open_tag_byte(flags: u8, b: u8) -> (u8, Option<bool>) {
+    let q = flags & 0x03;
+    let prev_slash = (flags & 0x04) != 0;
+    let extra = flags & TAG_OPEN_NON_MATCHING;
+    match q {
+        1 => {
+            if b == b'"' {
+                (extra, None)
+            } else {
+                (1 | extra, None)
+            }
+        }
+        2 => {
+            if b == b'\'' {
+                (extra, None)
+            } else {
+                (2 | extra, None)
+            }
+        }
+        _ => {
+            if b == b'"' {
+                (1 | extra, None)
+            } else if b == b'\'' {
+                (2 | extra, None)
+            } else if b == b'>' {
+                (0, Some(prev_slash))
+            } else if b == b'/' {
+                (0x04 | extra, None)
+            } else {
+                (extra, None)
+            }
+        }
+    }
+}
+
+fn scan_unclosed_tag_flags(bytes: &[u8], init_flags: u8) -> u8 {
+    let mut flags = init_flags;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let (next, closed) = step_open_tag_byte(flags, bytes[i]);
+        debug_assert!(closed.is_none());
+        flags = next;
+        i += 1;
+    }
+    flags
 }
 
 /// Locate the closing `>` of an `<esi:...>` tag outside single/double quotes.
@@ -542,6 +826,7 @@ fn tag_name_matches(tag_rem: &[u8], expected: &[u8]) -> bool {
 ///   POSIX file I/O (`esi_include_read`) and dynamic placeholder registration.
 ///
 /// Returns `Ok(consumed_from_input)` or `Err(code)` on emit/callback error.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn process_chunk(
     st: &mut LhtEsiState,
@@ -549,8 +834,31 @@ pub fn process_chunk(
     hold_len: &mut usize,
     input: &[u8],
     max_emit: usize,
+    emit: impl FnMut(&[u8]) -> Result<(), i32>,
+    on_include: impl FnMut(&[u8], usize) -> Result<Option<usize>, i32>,
+) -> Result<usize, i32> {
+    process_chunk_with_vars(
+        st,
+        hold_buf,
+        hold_len,
+        input,
+        max_emit,
+        |_| None,
+        emit,
+        on_include,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn process_chunk_with_vars<'a>(
+    st: &mut LhtEsiState,
+    hold_buf: &mut [u8],
+    hold_len: &mut usize,
+    input: &[u8],
+    max_emit: usize,
+    lookup_var: impl Fn(&[u8]) -> Option<&'a [u8]>,
     mut emit: impl FnMut(&[u8]) -> Result<(), i32>,
-    mut on_include: impl FnMut(&[u8]) -> Result<(), i32>,
+    mut on_include: impl FnMut(&[u8], usize) -> Result<Option<usize>, i32>,
 ) -> Result<usize, i32> {
     let hold_cap = hold_buf.len().min(ESI_HOLD_MAX);
     let prev_hold = (*hold_len).min(hold_cap);
@@ -611,6 +919,18 @@ pub fn process_chunk(
                                 consumed = data.len();
                                 break;
                             } else {
+                                let open_rem = &tag_slice[ESI_TAG_PREFIX.len()..];
+                                let is_remove = tag_name_matches(open_rem, b"remove");
+                                let is_comment =
+                                    !is_remove && tag_name_matches(open_rem, b"comment");
+                                if is_remove || is_comment {
+                                    st.strip_is_comment = u8::from(is_comment);
+                                    st.strip_depth = 0;
+                                    st._pad = scan_unclosed_tag_flags(tag_slice, 0);
+                                    st.state = ESI_STATE_TAG_OPEN;
+                                    consumed = data.len();
+                                    break;
+                                }
                                 let rem_avail = max_emit.saturating_sub(emitted);
                                 let take = tail.min(rem_avail);
                                 if take > 0 {
@@ -649,7 +969,21 @@ pub fn process_chunk(
                         }
                     } else if tag_name_matches(tag_rem, b"include") {
                         if let Some(src) = extract_include_src(full_tag) {
-                            on_include(src)?;
+                            let rem_avail = max_emit.saturating_sub(emitted);
+                            match on_include(src, rem_avail)? {
+                                Some(inc_bytes) => {
+                                    if inc_bytes > rem_avail {
+                                        return Err(crate::LHT_RS_ERR_BUF);
+                                    }
+                                    emitted += inc_bytes;
+                                }
+                                None => {
+                                    if emitted == 0 {
+                                        return Err(crate::LHT_RS_ERR_BUF);
+                                    }
+                                    break;
+                                }
+                            }
                         }
                         consumed += full_tag_len;
                     } else if tag_name_matches(tag_rem, b"vars") {
@@ -687,14 +1021,46 @@ pub fn process_chunk(
                     consumed = data.len();
                 }
             }
-            ESI_STATE_STRIP => {
-                let (want_close, want_open) = if st.strip_is_comment != 0 {
-                    (ESI_COMMENT_CLOSE, ESI_COMMENT_OPEN)
+            ESI_STATE_TAG_OPEN => {
+                let mut flags = st._pad;
+                let mut idx = 0usize;
+                let mut closed: Option<bool> = None;
+                while idx < chunk.len() {
+                    let (next, hit) = step_open_tag_byte(flags, chunk[idx]);
+                    flags = next;
+                    if let Some(self_closing) = hit {
+                        closed = Some(self_closing);
+                        break;
+                    }
+                    idx += 1;
+                }
+                if let Some(self_closing) = closed {
+                    let non_matching = (st._pad & TAG_OPEN_NON_MATCHING) != 0;
+                    st._pad = 0;
+                    consumed += idx + 1;
+                    if non_matching || self_closing {
+                        st.state = if st.strip_depth > 0 {
+                            ESI_STATE_STRIP
+                        } else {
+                            ESI_STATE_PASSTHROUGH
+                        };
+                    } else {
+                        st.strip_depth = st.strip_depth.saturating_add(1);
+                        st.state = ESI_STATE_STRIP;
+                    }
                 } else {
-                    (ESI_REMOVE_CLOSE, ESI_REMOVE_OPEN)
+                    st._pad = flags;
+                    consumed = data.len();
+                }
+            }
+            ESI_STATE_STRIP => {
+                let (want_close, want_tag) = if st.strip_is_comment != 0 {
+                    (ESI_COMMENT_CLOSE, &b"comment"[..])
+                } else {
+                    (ESI_REMOVE_CLOSE, &b"remove"[..])
                 };
                 let close_pos = find_bytes_ascii_nocase(chunk, want_close);
-                let nested_pos = find_bytes_ascii_nocase(chunk, want_open);
+                let nested_pos = find_bytes_ascii_nocase(chunk, ESI_TAG_PREFIX);
 
                 if let Some(npos) = nested_pos {
                     let nested_first = match close_pos {
@@ -703,16 +1069,29 @@ pub fn process_chunk(
                     };
                     if nested_first {
                         let sub = &chunk[npos..];
+                        let after_pfx = &sub[ESI_TAG_PREFIX.len()..];
+                        if !after_pfx.is_empty() && !after_pfx[0].is_ascii_alphabetic() {
+                            consumed += npos + ESI_TAG_PREFIX.len();
+                            continue;
+                        }
                         if let Some(gt_rel) = find_tag_close_quote_aware(sub) {
+                            let is_matching = tag_name_matches(after_pfx, want_tag);
                             let self_closing = gt_rel > 0 && sub[gt_rel - 1] == b'/';
-                            if !self_closing {
+                            if is_matching && !self_closing {
                                 st.strip_depth = st.strip_depth.saturating_add(1);
                             }
                             consumed += npos + gt_rel + 1;
+                        } else if sub.len() <= hold_cap {
+                            save_hold(sub);
+                            consumed = data.len();
                         } else {
-                            if sub.len() <= hold_cap {
-                                save_hold(sub);
+                            let is_matching = tag_name_matches(after_pfx, want_tag);
+                            let mut flags = scan_unclosed_tag_flags(sub, 0);
+                            if !is_matching {
+                                flags |= TAG_OPEN_NON_MATCHING;
                             }
+                            st._pad = flags;
+                            st.state = ESI_STATE_TAG_OPEN;
                             consumed = data.len();
                         }
                         continue;
@@ -729,7 +1108,7 @@ pub fn process_chunk(
                     }
                 } else {
                     let k1 = partial_prefix_tail_nocase(chunk, want_close);
-                    let k2 = partial_prefix_tail_nocase(chunk, want_open);
+                    let k2 = partial_prefix_tail_nocase(chunk, ESI_TAG_PREFIX);
                     let k = k1.max(k2);
                     if k > 0 {
                         save_hold(&chunk[remaining - k..]);
@@ -739,34 +1118,43 @@ pub fn process_chunk(
             }
             ESI_STATE_VARS => {
                 if let Some(cpos) = find_bytes_ascii_nocase(chunk, ESI_VARS_CLOSE) {
-                    let avail = max_emit.saturating_sub(emitted);
-                    if cpos > avail {
-                        if avail > 0 {
-                            emit(&chunk[..avail])?;
-                        }
-                        consumed += avail;
-                        break;
-                    }
                     if cpos > 0 {
-                        emit(&chunk[..cpos])?;
-                        emitted += cpos;
+                        let step = emit_substituted_step(
+                            &chunk[..cpos],
+                            &lookup_var,
+                            &mut emit,
+                            &mut emitted,
+                            max_emit,
+                        )?;
+                        if step < cpos {
+                            consumed += step;
+                            break;
+                        }
                     }
                     consumed += cpos + ESI_VARS_CLOSE.len();
                     st.state = ESI_STATE_PASSTHROUGH;
+                } else if remaining <= hold_cap {
+                    save_hold(chunk);
+                    consumed = data.len();
+                    break;
                 } else {
-                    let k = partial_prefix_tail_nocase(chunk, ESI_VARS_CLOSE);
+                    let max_var_hold = 4128usize.min(hold_cap.saturating_sub(1));
+                    let k_close = partial_prefix_tail_nocase(chunk, ESI_VARS_CLOSE);
+                    let k_var = trailing_unclosed_var_tail(chunk, max_var_hold);
+                    let k = k_close.max(k_var).min(hold_cap.saturating_sub(1));
                     let emit_len = remaining - k;
-                    let avail = max_emit.saturating_sub(emitted);
-                    if emit_len > avail {
-                        if avail > 0 {
-                            emit(&chunk[..avail])?;
-                        }
-                        consumed += avail;
-                        break;
-                    }
                     if emit_len > 0 {
-                        emit(&chunk[..emit_len])?;
-                        emitted += emit_len;
+                        let step = emit_substituted_step(
+                            &chunk[..emit_len],
+                            &lookup_var,
+                            &mut emit,
+                            &mut emitted,
+                            max_emit,
+                        )?;
+                        if step < emit_len {
+                            consumed += step;
+                            break;
+                        }
                     }
                     if k > 0 {
                         save_hold(&chunk[emit_len..]);
@@ -885,7 +1273,7 @@ mod tests {
                     out.extend_from_slice(b);
                     Ok(())
                 },
-                |_| Ok(()),
+                |_, _| Ok(Some(0)),
             )
             .unwrap();
             assert_eq!(consumed, c.len());
@@ -960,7 +1348,7 @@ mod tests {
                     out.extend_from_slice(b);
                     Ok(())
                 },
-                |_| Ok(()),
+                |_, _| Ok(Some(0)),
             )
             .unwrap();
             assert_eq!(consumed, c.len());
@@ -979,5 +1367,244 @@ mod tests {
         assert!(!should_process(b"text/html", b"gzip"));
         assert!(!should_process(b"text/html", b"zstd"));
         assert!(!should_process(b"text/html-evil", b""));
+    }
+
+    #[test]
+    fn var_resolver_indexes_dictionaries_once_and_rejects_oversized_single_var() {
+        let ck = b" tier = \"pro\" ; tier=free; flag=1 ";
+        let qs = b"sort=asc&sort=desc&empty";
+        let vars = LhtEsiVars {
+            user_agent: core::ptr::null(),
+            user_agent_len: 0,
+            cookie: ck.as_ptr(),
+            cookie_len: ck.len(),
+            referer: core::ptr::null(),
+            referer_len: 0,
+            host: b"0123456789".as_ptr(),
+            host_len: 10,
+            query_string: qs.as_ptr(),
+            query_string_len: qs.len(),
+            request_method: core::ptr::null(),
+            request_method_len: 0,
+            remote_addr: core::ptr::null(),
+            remote_addr_len: 0,
+        };
+        let resolver = EsiVarResolver::new(Some(&vars));
+        unsafe {
+            assert_eq!(resolver.resolve(b"HTTP_COOKIE{tier}"), Some(&b"pro"[..]));
+            assert_eq!(resolver.resolve(b"HTTP_COOKIE{missing}"), None);
+            assert_eq!(resolver.resolve(b"QUERY_STRING{sort}"), Some(&b"asc"[..]));
+            assert_eq!(resolver.resolve(b"QUERY_STRING{empty}"), Some(&b""[..]));
+            assert_eq!(resolver.resolve(b"QUERY_STRING{none}"), None);
+        }
+
+        let mut emitted = 0usize;
+        let err = emit_substituted_step(
+            b"$(HTTP_HOST)",
+            &|n| unsafe { resolver.resolve(n) },
+            &mut |_| Ok(()),
+            &mut emitted,
+            4,
+        );
+        assert_eq!(err, Err(crate::LHT_RS_ERR_BUF));
+
+        // Include byte budget accounting pauses cleanly before overflowing into <esi:vars>
+        let mut st = mk_state();
+        let mut hold = [0u8; ESI_HOLD_MAX];
+        let mut hold_len = 0usize;
+        let mut out = Vec::new();
+        let src = b"<esi:remove>SECRET</esi:remove><esi:include src=\"/f\"/><esi:vars>$(HTTP_HOST)</esi:vars>";
+        let mut off = 0usize;
+        while off < src.len() {
+            let batch = core::cell::RefCell::new(Vec::new());
+            let c = process_chunk_with_vars(
+                &mut st,
+                &mut hold,
+                &mut hold_len,
+                &src[off..],
+                16,
+                |n| unsafe { resolver.resolve(n) },
+                |b| {
+                    let mut v = batch.borrow_mut();
+                    assert!(v.len() + b.len() <= 16);
+                    v.extend_from_slice(b);
+                    Ok(())
+                },
+                |_, avail| {
+                    if 12 > avail {
+                        Ok(None)
+                    } else {
+                        let mut v = batch.borrow_mut();
+                        assert!(v.len() + 12 <= 16);
+                        v.extend_from_slice(b"INCLUDED_12B");
+                        Ok(Some(12))
+                    }
+                },
+            )
+            .unwrap();
+            assert!(c > 0);
+            out.extend_from_slice(&batch.into_inner());
+            off += c;
+        }
+        assert_eq!(out, b"INCLUDED_12B0123456789");
+
+        // Oversized (> 8 KiB) split <esi:remove> and nested <esi:remove> opening tags
+        // still enter stripping state without leaking secret body bytes
+        let mut st_ov = mk_state();
+        let mut hold_ov = [0u8; ESI_HOLD_MAX];
+        let mut hold_ov_len = 0usize;
+        let mut out_ov = Vec::new();
+        let mut c1 = b"HEAD:<esi:remove attr=\"".to_vec();
+        c1.resize(c1.len() + ESI_HOLD_MAX + 512, b'x');
+        let mut c2 = b"\">SECRET_OUTER<esi:remove pad=\"".to_vec();
+        c2.resize(c2.len() + ESI_HOLD_MAX + 512, b'y');
+        let c3 = b"\">SECRET_INNER</esi:remove>STILL_SECRET</esi:remove>:TAIL";
+        for part in [&c1[..], &c2[..], &c3[..]] {
+            let mut off_p = 0usize;
+            while off_p < part.len() {
+                let step = process_chunk(
+                    &mut st_ov,
+                    &mut hold_ov,
+                    &mut hold_ov_len,
+                    &part[off_p..],
+                    ESI_MAX_BUFFER,
+                    |b| {
+                        out_ov.extend_from_slice(b);
+                        Ok(())
+                    },
+                    |_, _| Ok(Some(0)),
+                )
+                .unwrap();
+                assert!(step > 0);
+                off_p += step;
+            }
+        }
+        assert_eq!(out_ov, b"HEAD::TAIL");
+
+        // Long (> 128 B) $(HTTP_COOKIE{...}) subkey split across an > 8 KiB <esi:vars> chunk
+        // boundary substitutes identically to an unsplit chunk
+        let long_key = vec![b'k'; 300];
+        let mut long_ck = long_key.clone();
+        long_ck.extend_from_slice(b"=LONG_VAL_OK");
+        let long_vars = LhtEsiVars {
+            user_agent: core::ptr::null(),
+            user_agent_len: 0,
+            cookie: long_ck.as_ptr(),
+            cookie_len: long_ck.len(),
+            referer: core::ptr::null(),
+            referer_len: 0,
+            host: core::ptr::null(),
+            host_len: 0,
+            query_string: core::ptr::null(),
+            query_string_len: 0,
+            request_method: core::ptr::null(),
+            request_method_len: 0,
+            remote_addr: core::ptr::null(),
+            remote_addr_len: 0,
+        };
+        let long_res = EsiVarResolver::new(Some(&long_vars));
+        let mut st_lv = mk_state();
+        let mut hold_lv = [0u8; ESI_HOLD_MAX];
+        let mut hold_lv_len = 0usize;
+        let mut out_lv = Vec::new();
+        let mut lv1 = b"<esi:vars>".to_vec();
+        lv1.resize(lv1.len() + ESI_HOLD_MAX + 100, b'p');
+        lv1.extend_from_slice(b"$(HTTP_COOKIE{");
+        lv1.extend_from_slice(&long_key[..250]);
+        let mut lv2 = long_key[250..].to_vec();
+        lv2.extend_from_slice(b"}):END</esi:vars>");
+        for part in [&lv1[..], &lv2[..]] {
+            let step = process_chunk_with_vars(
+                &mut st_lv,
+                &mut hold_lv,
+                &mut hold_lv_len,
+                part,
+                ESI_MAX_BUFFER,
+                |n| unsafe { long_res.resolve(n) },
+                |b| {
+                    out_lv.extend_from_slice(b);
+                    Ok(())
+                },
+                |_, _| Ok(Some(0)),
+            )
+            .unwrap();
+            assert_eq!(step, part.len());
+        }
+        assert_eq!(&out_lv[ESI_HOLD_MAX + 100..], b"LONG_VAL_OK:END");
+    }
+
+    #[test]
+    fn quoted_closing_tag_inside_nonmatching_esi_element_stays_stripped() {
+        let doc = b"PRE<esi:remove><esi:removeX a=\"</esi:remove>\">SECRET</esi:remove><esi:comment><esi:commentX b='</esi:comment>'>HIDDEN</esi:comment>POST";
+
+        // 1. Single-chunk processing
+        let mut st = mk_state();
+        let mut hold = [0u8; ESI_HOLD_MAX];
+        let mut hold_len = 0usize;
+        let mut out = Vec::new();
+        let n = process_chunk(
+            &mut st,
+            &mut hold,
+            &mut hold_len,
+            doc,
+            ESI_MAX_BUFFER,
+            |b| {
+                out.extend_from_slice(b);
+                Ok(())
+            },
+            |_, _| Ok(Some(0)),
+        )
+        .unwrap();
+        assert_eq!(n, doc.len());
+        assert_eq!(out, b"PREPOST");
+
+        // 2. 1-byte split streaming
+        let mut st1 = mk_state();
+        let mut hold1 = [0u8; ESI_HOLD_MAX];
+        let mut hold1_len = 0usize;
+        let mut out1 = Vec::new();
+        for b in doc {
+            let step = process_chunk(
+                &mut st1,
+                &mut hold1,
+                &mut hold1_len,
+                core::slice::from_ref(b),
+                ESI_MAX_BUFFER,
+                |s| {
+                    out1.extend_from_slice(s);
+                    Ok(())
+                },
+                |_, _| Ok(Some(0)),
+            )
+            .unwrap();
+            assert_eq!(step, 1);
+        }
+        assert_eq!(out1, b"PREPOST");
+
+        // 3. >8 KiB unclosed non-matching `<esi:removeX ...` tag split across chunks
+        let mut big_p1 = b"A<esi:remove><esi:removeX a=\"".to_vec();
+        big_p1.resize(big_p1.len() + ESI_HOLD_MAX + 256, b'x');
+        let big_p2 = b"</esi:remove>\">SECRET2</esi:remove>B";
+        let mut st_big = mk_state();
+        let mut hold_big = [0u8; ESI_HOLD_MAX];
+        let mut hold_big_len = 0usize;
+        let mut out_big = Vec::new();
+        for p in [&big_p1[..], &big_p2[..]] {
+            let step = process_chunk(
+                &mut st_big,
+                &mut hold_big,
+                &mut hold_big_len,
+                p,
+                ESI_MAX_BUFFER,
+                |s| {
+                    out_big.extend_from_slice(s);
+                    Ok(())
+                },
+                |_, _| Ok(Some(0)),
+            )
+            .unwrap();
+            assert_eq!(step, p.len());
+        }
+        assert_eq!(out_big, b"AB");
     }
 }

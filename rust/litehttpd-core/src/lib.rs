@@ -4,22 +4,28 @@
 //! caller-provided buffers so no Rust panic or heap allocation crosses the FFI
 //! boundary into OLS.
 
+pub mod aipolicy;
 mod altcha;
 mod auth;
-mod b64;
+pub mod b64;
 mod botchallenge;
+pub mod ed25519;
 mod esi;
 mod esi_http;
 mod expr;
 #[cfg(test)]
 mod fuzz_tests;
 mod json;
-mod sha256;
+pub mod policysig;
+pub mod sha256;
+pub mod sha512;
+pub mod webbotauth;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
 pub const LHT_RS_OK: i32 = 0;
+pub const LHT_RS_AGAIN: i32 = 1;
 pub const LHT_RS_ERR_ARG: i32 = -1;
 pub const LHT_RS_ERR_BUF: i32 = -2;
 pub const LHT_RS_ERR_VERIFY: i32 = -3;
@@ -57,7 +63,7 @@ unsafe fn write_c_buf(src: &[u8], dst: *mut u8, cap: usize, out_len: *mut usize)
 
 #[no_mangle]
 pub extern "C" fn lht_rs_abi_version() -> u32 {
-    3
+    catch_unwind(|| 6u32).unwrap_or(0u32)
 }
 
 /// Validate an Apache `ap_expr` byte slice using the exact same parser used by
@@ -283,8 +289,9 @@ pub unsafe extern "C" fn lht_altcha_render_page(
 
 pub type LhtEsiEmitCb =
     Option<unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, usize) -> i32>;
-pub type LhtEsiIncludeCb =
-    Option<unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, usize) -> i32>;
+pub type LhtEsiIncludeCb = Option<
+    unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, usize, usize, *mut usize) -> i32,
+>;
 
 /// # Safety
 /// Caller must pass valid pointer/length pair.
@@ -405,37 +412,67 @@ pub unsafe extern "C" fn lht_esi_substitute_vars(
         } else {
             Some(&*vars_ptr)
         };
-        let written = esi::substitute_vars(
-            input,
-            |name| {
-                let v = vars_ref?;
-                let (ptr, len) = if name.eq_ignore_ascii_case(b"HTTP_USER_AGENT") {
-                    (v.user_agent, v.user_agent_len)
-                } else if name.eq_ignore_ascii_case(b"HTTP_COOKIE") {
-                    (v.cookie, v.cookie_len)
-                } else if name.eq_ignore_ascii_case(b"HTTP_REFERER") {
-                    (v.referer, v.referer_len)
-                } else if name.eq_ignore_ascii_case(b"HTTP_HOST") {
-                    (v.host, v.host_len)
-                } else if name.eq_ignore_ascii_case(b"QUERY_STRING") {
-                    (v.query_string, v.query_string_len)
-                } else if name.eq_ignore_ascii_case(b"REQUEST_METHOD") {
-                    (v.request_method, v.request_method_len)
-                } else if name.eq_ignore_ascii_case(b"REMOTE_ADDR") {
-                    (v.remote_addr, v.remote_addr_len)
-                } else {
-                    return None;
-                };
-                if ptr.is_null() {
-                    None
-                } else {
-                    Some(slice::from_raw_parts(ptr, len))
-                }
-            },
-            out,
-        );
+        let resolver = esi::EsiVarResolver::new(vars_ref);
+        let written = esi::substitute_vars(input, |name| resolver.resolve(name), out);
         *out_len = written;
         LHT_RS_OK
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
+/// # Safety
+/// Caller must pass valid input slice, optional vars struct, emit callback, and out_consumed.
+#[no_mangle]
+pub unsafe extern "C" fn lht_esi_flush_vars(
+    input_ptr: *const u8,
+    input_len: usize,
+    max_emit: usize,
+    vars_ptr: *const esi::LhtEsiVars,
+    emit_cb: LhtEsiEmitCb,
+    user: *mut core::ffi::c_void,
+    out_consumed: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if out_consumed.is_null() {
+            return LHT_RS_ERR_ARG;
+        }
+        *out_consumed = 0;
+        let emit_fn = match emit_cb {
+            Some(f) => f,
+            None => return LHT_RS_ERR_ARG,
+        };
+        let input = match slice_from_raw(input_ptr, input_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let vars_ref = if vars_ptr.is_null() {
+            None
+        } else {
+            Some(&*vars_ptr)
+        };
+        let resolver = esi::EsiVarResolver::new(vars_ref);
+        let mut emitted = 0usize;
+        let res = esi::emit_substituted_step(
+            input,
+            &|name| resolver.resolve(name),
+            &mut |bytes| {
+                let rc = emit_fn(user, bytes.as_ptr(), bytes.len());
+                if rc == LHT_RS_OK {
+                    Ok(())
+                } else {
+                    Err(rc)
+                }
+            },
+            &mut emitted,
+            max_emit,
+        );
+        match res {
+            Ok(step) => {
+                *out_consumed = step.min(input.len());
+                LHT_RS_OK
+            }
+            Err(code) => code,
+        }
     }))
     .unwrap_or(LHT_RS_ERR_PANIC)
 }
@@ -452,6 +489,40 @@ pub unsafe extern "C" fn lht_esi_process_chunk(
     input_ptr: *const u8,
     input_len: usize,
     max_emit: usize,
+    emit_cb: LhtEsiEmitCb,
+    include_cb: LhtEsiIncludeCb,
+    user: *mut core::ffi::c_void,
+    out_consumed: *mut usize,
+) -> i32 {
+    lht_esi_process_chunk_vars(
+        st_ptr,
+        hold_buf,
+        hold_cap,
+        hold_len_ptr,
+        input_ptr,
+        input_len,
+        max_emit,
+        core::ptr::null(),
+        emit_cb,
+        include_cb,
+        user,
+        out_consumed,
+    )
+}
+
+/// # Safety
+/// Caller must pass valid state, hold buffer, input slice, optional vars struct, callbacks, and output consumed pointer.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn lht_esi_process_chunk_vars(
+    st_ptr: *mut esi::LhtEsiState,
+    hold_buf: *mut u8,
+    hold_cap: usize,
+    hold_len_ptr: *mut usize,
+    input_ptr: *const u8,
+    input_len: usize,
+    max_emit: usize,
+    vars_ptr: *const esi::LhtEsiVars,
     emit_cb: LhtEsiEmitCb,
     include_cb: LhtEsiIncludeCb,
     user: *mut core::ffi::c_void,
@@ -476,13 +547,20 @@ pub unsafe extern "C" fn lht_esi_process_chunk(
         let st = &mut *st_ptr;
         let hold = slice::from_raw_parts_mut(hold_buf, hold_cap);
         let hold_len = &mut *hold_len_ptr;
+        let vars_ref = if vars_ptr.is_null() {
+            None
+        } else {
+            Some(&*vars_ptr)
+        };
 
-        let res = esi::process_chunk(
+        let resolver = esi::EsiVarResolver::new(vars_ref);
+        let res = esi::process_chunk_with_vars(
             st,
             hold,
             hold_len,
             input,
             max_emit,
+            |name| resolver.resolve(name),
             |bytes| {
                 let rc = emit_fn(user, bytes.as_ptr(), bytes.len());
                 if rc == LHT_RS_OK {
@@ -491,16 +569,29 @@ pub unsafe extern "C" fn lht_esi_process_chunk(
                     Err(rc)
                 }
             },
-            |src| {
+            |src, max_avail| {
                 if let Some(inc_fn) = include_cb {
-                    let rc = inc_fn(user, src.as_ptr(), src.len());
+                    let mut inc_emitted = 0usize;
+                    let rc = inc_fn(
+                        user,
+                        src.as_ptr(),
+                        src.len(),
+                        max_avail,
+                        &mut inc_emitted as *mut usize,
+                    );
                     if rc == LHT_RS_OK {
-                        Ok(())
+                        if inc_emitted > max_avail {
+                            Err(LHT_RS_ERR_BUF)
+                        } else {
+                            Ok(Some(inc_emitted))
+                        }
+                    } else if rc == LHT_RS_AGAIN {
+                        Ok(None)
                     } else {
                         Err(rc)
                     }
                 } else {
-                    Ok(())
+                    Ok(Some(0))
                 }
             },
         );
@@ -1413,13 +1504,743 @@ pub unsafe extern "C" fn lht_esi_http_finish(
     .unwrap_or(LHT_RS_ERR_PANIC)
 }
 
+/* ── Wave 4 (ABI v4): Ed25519, PolicySig / Keyring / Manifest, AIPolicy ── */
+
+/// # Safety
+/// `seed32` and `out_pk32` must each point to 32 valid bytes.
+#[no_mangle]
+pub unsafe extern "C" fn lht_ed25519_pubkey_from_seed(seed32: *const u8, out_pk32: *mut u8) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if seed32.is_null() || out_pk32.is_null() {
+            return LHT_RS_ERR_ARG;
+        }
+        let mut seed = [0u8; 32];
+        core::ptr::copy_nonoverlapping(seed32, seed.as_mut_ptr(), 32);
+        let pk = ed25519::pubkey_from_seed(&seed);
+        ed25519::zeroize_bytes(&mut seed);
+        core::ptr::copy_nonoverlapping(pk.as_ptr(), out_pk32, 32);
+        LHT_RS_OK
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
+/// # Safety
+/// `seed32` must point to 32 bytes, `msg` to `msg_len` bytes, and `out_sig64` to 64 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn lht_ed25519_sign(
+    seed32: *const u8,
+    msg: *const u8,
+    msg_len: usize,
+    out_sig64: *mut u8,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if seed32.is_null() || out_sig64.is_null() {
+            return LHT_RS_ERR_ARG;
+        }
+        let m = match slice_from_raw(msg, msg_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let mut seed = [0u8; 32];
+        core::ptr::copy_nonoverlapping(seed32, seed.as_mut_ptr(), 32);
+        let sig = ed25519::sign(&seed, m);
+        ed25519::zeroize_bytes(&mut seed);
+        core::ptr::copy_nonoverlapping(sig.as_ptr(), out_sig64, 64);
+        LHT_RS_OK
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
+/// Returns 1 if signature is strictly valid, 0 if invalid, or negative `LHT_RS_ERR_*`.
+///
+/// # Safety
+/// `pk32` must point to 32 bytes, `msg` to `msg_len` bytes, and `sig64` to 64 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn lht_ed25519_verify(
+    pk32: *const u8,
+    msg: *const u8,
+    msg_len: usize,
+    sig64: *const u8,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if pk32.is_null() || sig64.is_null() {
+            return LHT_RS_ERR_ARG;
+        }
+        let m = match slice_from_raw(msg, msg_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let mut pk = [0u8; 32];
+        let mut sig = [0u8; 64];
+        core::ptr::copy_nonoverlapping(pk32, pk.as_mut_ptr(), 32);
+        core::ptr::copy_nonoverlapping(sig64, sig.as_mut_ptr(), 64);
+        i32::from(ed25519::verify(&pk, m, &sig))
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
+/// # Safety
+/// All non-null pointers must be valid for their declared lengths/capacities.
+#[no_mangle]
+pub unsafe extern "C" fn lht_policysig_parse_keyring(
+    text: *const u8,
+    text_len: usize,
+    out_keys: *mut policysig::LhtPolicyPubkey,
+    max_keys: usize,
+    out_count: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if !out_count.is_null() {
+            *out_count = 0;
+        }
+        if out_keys.is_null() || out_count.is_null() || max_keys == 0 {
+            return LHT_RS_ERR_ARG;
+        }
+        let raw = match slice_from_raw(text, text_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let keys = match policysig::parse_keyring(raw) {
+            Ok(k) => k,
+            Err(_) => return LHT_RS_ERR_VERIFY,
+        };
+        if keys.len() > max_keys {
+            return LHT_RS_ERR_BUF;
+        }
+        let dst = slice::from_raw_parts_mut(out_keys, max_keys);
+        for (i, k) in keys.iter().enumerate() {
+            dst[i] = *k;
+        }
+        *out_count = keys.len();
+        LHT_RS_OK
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
+/// # Safety
+/// All non-null pointers must be valid for their declared lengths/capacities.
+#[no_mangle]
+pub unsafe extern "C" fn lht_policysig_parse_manifest(
+    text: *const u8,
+    text_len: usize,
+    out_entries: *mut policysig::LhtPolicyManifestEntry,
+    max_entries: usize,
+    out_count: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if !out_count.is_null() {
+            *out_count = 0;
+        }
+        if out_entries.is_null() || out_count.is_null() || max_entries == 0 {
+            return LHT_RS_ERR_ARG;
+        }
+        let raw = match slice_from_raw(text, text_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let entries = match policysig::parse_manifest(raw) {
+            Ok(v) => v,
+            Err(_) => return LHT_RS_ERR_VERIFY,
+        };
+        if entries.len() > max_entries {
+            return LHT_RS_ERR_BUF;
+        }
+        let dst = slice::from_raw_parts_mut(out_entries, max_entries);
+        for (i, e) in entries.iter().enumerate() {
+            dst[i] = *e;
+        }
+        *out_count = entries.len();
+        LHT_RS_OK
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
+/// # Safety
+/// All non-null pointers must be valid for their declared lengths; `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn lht_policysig_verify_bundle(
+    htaccess_bytes: *const u8,
+    htaccess_len: usize,
+    sig_bytes: *const u8,
+    sig_len: usize,
+    expected_domain: *const u8,
+    expected_domain_len: usize,
+    expected_scope: *const u8,
+    expected_scope_len: usize,
+    keys: *const policysig::LhtPolicyPubkey,
+    key_count: usize,
+    now_unix: i64,
+    clock_skew_sec: i64,
+    out: *mut policysig::LhtPolicyVerifyOut,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if out.is_null() {
+            return LHT_RS_ERR_ARG;
+        }
+        *out = policysig::LhtPolicyVerifyOut::ZERO;
+
+        let ht = match slice_from_raw(htaccess_bytes, htaccess_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let sig = match slice_from_raw(sig_bytes, sig_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let dom_b = match slice_from_raw(expected_domain, expected_domain_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let scp_b = match slice_from_raw(expected_scope, expected_scope_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let dom = match core::str::from_utf8(dom_b) {
+            Ok(s) => s,
+            Err(_) => return LHT_RS_ERR_ARG,
+        };
+        let scp = match core::str::from_utf8(scp_b) {
+            Ok(s) => s,
+            Err(_) => return LHT_RS_ERR_ARG,
+        };
+        if key_count > policysig::LHT_POLICY_MAX_KEYS || (key_count > 0 && keys.is_null()) {
+            return LHT_RS_ERR_ARG;
+        }
+        let key_slice = if key_count == 0 {
+            &[]
+        } else {
+            slice::from_raw_parts(keys, key_count)
+        };
+
+        let res = policysig::verify_bundle(ht, sig, dom, scp, key_slice, now_unix, clock_skew_sec);
+        *out = res;
+        if res.reason_code == policysig::LHT_PSIG_OK {
+            LHT_RS_OK
+        } else {
+            LHT_RS_ERR_VERIFY
+        }
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
+/// # Safety
+/// All non-null pointers must be valid for their declared lengths; `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn lht_ai_classify_ua(
+    ua: *const u8,
+    ua_len: usize,
+    custom_rules: *const aipolicy::LhtAiCustomRule,
+    custom_count: usize,
+    out: *mut aipolicy::LhtAiClassifyOut,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if out.is_null() {
+            return LHT_RS_ERR_ARG;
+        }
+        *out = aipolicy::LhtAiClassifyOut::ZERO;
+        let ua_slice = match slice_from_raw(ua, ua_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        if custom_count > 1024 || (custom_count > 0 && custom_rules.is_null()) {
+            return LHT_RS_ERR_ARG;
+        }
+        let mut rules: Vec<(u8, &[u8])> = Vec::with_capacity(custom_count);
+        if custom_count > 0 {
+            let raw_rules = slice::from_raw_parts(custom_rules, custom_count);
+            for r in raw_rules {
+                let tok = match slice_from_raw(r.token_ptr, r.token_len) {
+                    Ok(s) => s,
+                    Err(e) => return e,
+                };
+                rules.push((r.category, tok));
+            }
+        }
+        *out = aipolicy::classify_ua(ua_slice, &rules);
+        LHT_RS_OK
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
+/// # Safety
+/// `out_buf` must be writable for `out_cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn lht_ai_format_content_signal(
+    search_act: u8,
+    train_act: u8,
+    input_act: u8,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if !out_len.is_null() {
+            *out_len = 0;
+        }
+        match aipolicy::format_content_signal(search_act, train_act, input_act) {
+            Ok(s) => write_c_buf(s.as_bytes(), out_buf, out_cap, out_len),
+            Err(_) => LHT_RS_ERR_ARG,
+        }
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
+/// # Safety
+/// `url` must point to `url_len` bytes; `out_buf` must be writable for `out_cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn lht_ai_format_rsl_link(
+    url: *const u8,
+    url_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if !out_len.is_null() {
+            *out_len = 0;
+        }
+        let u_b = match slice_from_raw(url, url_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let u = match core::str::from_utf8(u_b) {
+            Ok(s) => s,
+            Err(_) => return LHT_RS_ERR_ARG,
+        };
+        match aipolicy::format_rsl_link(u) {
+            Ok(s) => write_c_buf(s.as_bytes(), out_buf, out_cap, out_len),
+            Err(_) => LHT_RS_ERR_VERIFY,
+        }
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
+/// # Safety
+/// All non-null pointers must be valid for their declared lengths/capacities.
+#[no_mangle]
+pub unsafe extern "C" fn lht_ai_format_json_response(
+    status_code: u16,
+    category: u8,
+    bot_name: *const u8,
+    bot_name_len: usize,
+    license_url: *const u8,
+    license_url_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if !out_len.is_null() {
+            *out_len = 0;
+        }
+        let bot_b = match slice_from_raw(bot_name, bot_name_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let bot = match core::str::from_utf8(bot_b) {
+            Ok(s) => s,
+            Err(_) => return LHT_RS_ERR_ARG,
+        };
+        let lic = if license_url_len == 0 {
+            None
+        } else {
+            let lb = match slice_from_raw(license_url, license_url_len) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            match core::str::from_utf8(lb) {
+                Ok(s) => Some(s),
+                Err(_) => return LHT_RS_ERR_ARG,
+            }
+        };
+        let json = aipolicy::format_json_response(status_code, category, bot, lic);
+        write_c_buf(json.as_bytes(), out_buf, out_cap, out_len)
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
+/* ── Wave 5 (ABI v5): RFC 9421 Web Bot Auth, CIDR Bundle, BOT_SCORE ─── */
+
+#[repr(C)]
+pub struct LhtVbBundleOpaque {
+    inner: webbotauth::VerifiedBotBundle,
+}
+
+/// # Safety
+/// Caller must pass valid `text_ptr`/`text_len`, non-null `out_bundle`, and optional `err_buf`.
+/// Ownership of `*out_bundle` on `LHT_RS_OK` must be released via `lht_vb_bundle_free`.
+#[no_mangle]
+pub unsafe extern "C" fn lht_vb_bundle_parse(
+    text_ptr: *const u8,
+    text_len: usize,
+    out_bundle: *mut *mut LhtVbBundleOpaque,
+    err_buf: *mut u8,
+    err_cap: usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if out_bundle.is_null() {
+            return LHT_RS_ERR_ARG;
+        }
+        *out_bundle = core::ptr::null_mut();
+        if !err_buf.is_null() && err_cap > 0 {
+            *err_buf = 0;
+        }
+        let bytes = match slice_from_raw(text_ptr, text_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        match webbotauth::VerifiedBotBundle::parse(bytes) {
+            Ok(bundle) => {
+                let boxed = Box::new(LhtVbBundleOpaque { inner: bundle });
+                *out_bundle = Box::into_raw(boxed);
+                LHT_RS_OK
+            }
+            Err(msg) => {
+                if !err_buf.is_null() && err_cap > 1 {
+                    let b = msg.as_bytes();
+                    let n = b.len().min(err_cap - 1);
+                    core::ptr::copy_nonoverlapping(b.as_ptr(), err_buf, n);
+                    *err_buf.add(n) = 0;
+                }
+                LHT_RS_ERR_VERIFY
+            }
+        }
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
+/// # Safety
+/// `bundle` must be either null or a pointer previously returned by `lht_vb_bundle_parse`.
+#[no_mangle]
+pub unsafe extern "C" fn lht_vb_bundle_free(bundle: *mut LhtVbBundleOpaque) {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        if !bundle.is_null() {
+            drop(Box::from_raw(bundle));
+        }
+    }));
+}
+
+/// # Safety
+/// `bundle` must be null or a valid `LhtVbBundleOpaque` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn lht_vb_bundle_has_material(bundle: *const LhtVbBundleOpaque) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if bundle.is_null() {
+            0
+        } else {
+            i32::from((*bundle).inner.has_verification_material())
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// # Safety
+/// `bundle` must be null or a valid `LhtVbBundleOpaque` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn lht_vb_bundle_has_active_material(
+    bundle: *const LhtVbBundleOpaque,
+    now_unix: i64,
+    clock_skew_sec: i64,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if bundle.is_null() {
+            0
+        } else {
+            i32::from(
+                (*bundle)
+                    .inner
+                    .has_active_material(now_unix, clock_skew_sec),
+            )
+        }
+    }))
+    .unwrap_or(0)
+}
+
+/// # Safety
+/// Caller must pass valid pointers and flat output buffers.
+#[no_mangle]
+pub unsafe extern "C" fn lht_vb_extract_client_ip(
+    peer_ip: *const u8,
+    peer_ip_len: usize,
+    headers: *const webbotauth::LhtVbHeader,
+    headers_count: usize,
+    trusted_proxies_csv: *const u8,
+    trusted_proxies_len: usize,
+    out_ip: *mut u8,
+    out_ip_cap: usize,
+    out_ip_len: *mut usize,
+    out_peer_trusted: *mut u8,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if !out_ip_len.is_null() {
+            *out_ip_len = 0;
+        }
+        if !out_peer_trusted.is_null() {
+            *out_peer_trusted = 0;
+        }
+        let peer_b = match slice_from_raw(peer_ip, peer_ip_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let peer_str = match core::str::from_utf8(peer_b) {
+            Ok(s) => s,
+            Err(_) => return LHT_RS_ERR_ARG,
+        };
+        let proxies_b = match slice_from_raw(trusted_proxies_csv, trusted_proxies_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let proxies_str = match core::str::from_utf8(proxies_b) {
+            Ok(s) => s,
+            Err(_) => return LHT_RS_ERR_ARG,
+        };
+        let proxies = match webbotauth::TrustedProxyList::parse_csv(proxies_str) {
+            Ok(p) => p,
+            Err(_) => return LHT_RS_ERR_VERIFY,
+        };
+
+        if headers_count > 256 || (headers_count > 0 && headers.is_null()) {
+            return LHT_RS_ERR_ARG;
+        }
+        let raw_hdrs = if headers_count == 0 {
+            &[]
+        } else {
+            slice::from_raw_parts(headers, headers_count)
+        };
+        let mut xff_vals: Vec<&str> = Vec::new();
+        for h in raw_hdrs {
+            let nb = match slice_from_raw(h.name_ptr, h.name_len) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            if nb.eq_ignore_ascii_case(b"x-forwarded-for") {
+                let vb = match slice_from_raw(h.val_ptr, h.val_len) {
+                    Ok(s) => s,
+                    Err(e) => return e,
+                };
+                match core::str::from_utf8(vb) {
+                    Ok(s) => xff_vals.push(s),
+                    Err(_) => return LHT_RS_ERR_VERIFY,
+                }
+            }
+        }
+
+        match webbotauth::extract_trusted_client_ip(peer_str, &xff_vals, &proxies) {
+            Ok((ip_s, trusted)) => {
+                if !out_peer_trusted.is_null() {
+                    *out_peer_trusted = u8::from(trusted);
+                }
+                write_c_buf(ip_s.as_bytes(), out_ip, out_ip_cap, out_ip_len)
+            }
+            Err(_) => LHT_RS_ERR_VERIFY,
+        }
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
+/// # Safety
+/// `bundle` may be null (empty heuristic-only bundle) or a valid `LhtVbBundleOpaque` pointer;
+/// `req` and `out` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn lht_vb_evaluate(
+    bundle: *const LhtVbBundleOpaque,
+    req: *const webbotauth::LhtVbReqIn,
+    out: *mut webbotauth::LhtVbEvalOut,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if req.is_null() || out.is_null() {
+            return LHT_RS_ERR_ARG;
+        }
+        *out = webbotauth::LhtVbEvalOut::ZERO;
+        let r = &*req;
+
+        if r.headers_count > 256 || (r.headers_count > 0 && r.headers_ptr.is_null()) {
+            return LHT_RS_ERR_ARG;
+        }
+        let method_b = match slice_from_raw(r.method_ptr, r.method_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let scheme_b = match slice_from_raw(r.scheme_ptr, r.scheme_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let uri_b = match slice_from_raw(r.org_uri_ptr, r.org_uri_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let ip_b = match slice_from_raw(r.client_ip_ptr, r.client_ip_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let (Ok(method), Ok(scheme), Ok(org_uri), Ok(client_ip)) = (
+            core::str::from_utf8(method_b),
+            core::str::from_utf8(scheme_b),
+            core::str::from_utf8(uri_b),
+            core::str::from_utf8(ip_b),
+        ) else {
+            return LHT_RS_ERR_ARG;
+        };
+
+        let raw_hdrs = if r.headers_count == 0 {
+            &[]
+        } else {
+            slice::from_raw_parts(r.headers_ptr, r.headers_count)
+        };
+        let mut wire_hdrs: Vec<webbotauth::WireHeader<'_>> = Vec::with_capacity(raw_hdrs.len());
+        for h in raw_hdrs {
+            let nb = match slice_from_raw(h.name_ptr, h.name_len) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            let vb = match slice_from_raw(h.val_ptr, h.val_len) {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            wire_hdrs.push(webbotauth::WireHeader {
+                name: nb,
+                value: vb,
+            });
+        }
+
+        let empty_bundle = webbotauth::VerifiedBotBundle::empty();
+        let active_bundle = if bundle.is_null() {
+            &empty_bundle
+        } else {
+            &(*bundle).inner
+        };
+
+        let res = webbotauth::evaluate_request(
+            active_bundle,
+            &webbotauth::EvalParams {
+                method,
+                scheme,
+                org_uri,
+                client_ip,
+                headers: &wire_hdrs,
+                now_unix: r.now_unix,
+                clock_skew_sec: r.clock_skew_sec,
+                max_window_sec: r.max_window_sec,
+                sig_policy: r.sig_policy,
+                nonce_replay_on: r.nonce_replay_on != 0,
+                pow_or_altcha_cleared: r.pow_or_altcha_cleared != 0,
+                ip_currently_blocked: r.ip_currently_blocked != 0,
+                shm_http_fails: r.shm_http_fails,
+                shm_challenge_fails: r.shm_challenge_fails,
+            },
+        );
+        *out = res;
+        LHT_RS_OK
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn ffi_abi_version() {
-        assert_eq!(lht_rs_abi_version(), 3);
+        assert_eq!(lht_rs_abi_version(), 6);
+    }
+
+    #[test]
+    fn ffi_ed25519_policysig_and_aipolicy_roundtrip() {
+        let seed = [0x33u8; 32];
+        let mut pk = [0u8; 32];
+        let mut sig = [0u8; 64];
+        assert_eq!(
+            unsafe { lht_ed25519_pubkey_from_seed(seed.as_ptr(), pk.as_mut_ptr()) },
+            LHT_RS_OK
+        );
+        assert_eq!(
+            unsafe { lht_ed25519_sign(seed.as_ptr(), b"hello".as_ptr(), 5, sig.as_mut_ptr()) },
+            LHT_RS_OK
+        );
+        assert_eq!(
+            unsafe { lht_ed25519_verify(pk.as_ptr(), b"hello".as_ptr(), 5, sig.as_ptr()) },
+            1
+        );
+        assert_eq!(
+            unsafe { lht_ed25519_verify(pk.as_ptr(), b"world".as_ptr(), 5, sig.as_ptr()) },
+            0
+        );
+
+        let ring_txt = format!("k1=ed25519:{}\n", b64::encode_standard(&pk));
+        let mut keys = [policysig::LhtPolicyPubkey::ZERO; policysig::LHT_POLICY_MAX_KEYS];
+        let mut kcnt = 0usize;
+        assert_eq!(
+            unsafe {
+                lht_policysig_parse_keyring(
+                    ring_txt.as_ptr(),
+                    ring_txt.len(),
+                    keys.as_mut_ptr(),
+                    keys.len(),
+                    &mut kcnt,
+                )
+            },
+            LHT_RS_OK
+        );
+        assert_eq!(kcnt, 1);
+
+        let ht = b"AIPolicy ai-train=payment\n";
+        let sig_bundle =
+            policysig::sign_bundle(&seed, "default", "/.htaccess", 2, "k1", 0, ht).unwrap();
+        let mut vout = policysig::LhtPolicyVerifyOut::ZERO;
+        assert_eq!(
+            unsafe {
+                lht_policysig_verify_bundle(
+                    ht.as_ptr(),
+                    ht.len(),
+                    sig_bundle.as_ptr(),
+                    sig_bundle.len(),
+                    b"default".as_ptr(),
+                    7,
+                    b"/.htaccess".as_ptr(),
+                    10,
+                    keys.as_ptr(),
+                    kcnt,
+                    1_700_000_000,
+                    0,
+                    &mut vout,
+                )
+            },
+            LHT_RS_OK
+        );
+        assert_eq!(vout.version, 2);
+        assert_eq!(vout.pubkey_fp, keys[0].pubkey_fp);
+
+        let mut ai_out = aipolicy::LhtAiClassifyOut::ZERO;
+        assert_eq!(
+            unsafe {
+                lht_ai_classify_ua(
+                    b"GPTBot/1.0".as_ptr(),
+                    10,
+                    core::ptr::null(),
+                    0,
+                    &mut ai_out,
+                )
+            },
+            LHT_RS_OK
+        );
+        assert_eq!(ai_out.category, aipolicy::LHT_AI_CAT_AI_TRAIN);
+
+        let mut sig_hdr = [0u8; 128];
+        let mut sig_hdr_len = 0usize;
+        assert_eq!(
+            unsafe {
+                lht_ai_format_content_signal(
+                    aipolicy::LHT_AI_ACT_ALLOW,
+                    aipolicy::LHT_AI_ACT_PAYMENT,
+                    aipolicy::LHT_AI_ACT_UNSET,
+                    sig_hdr.as_mut_ptr(),
+                    sig_hdr.len(),
+                    &mut sig_hdr_len,
+                )
+            },
+            LHT_RS_OK
+        );
+        assert_eq!(&sig_hdr[..sig_hdr_len], b"search=yes, ai-train=no");
     }
 
     #[test]

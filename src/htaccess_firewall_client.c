@@ -6,10 +6,11 @@
  * "u,<ip>\n" to unblock; the daemon answers "ok\n" or "err,<reason>\n".
  *
  * Design constraints:
- *  - This runs on the request path (brute-force threshold escalation), so a
- *    wedged daemon must never wedge the server: every command opens a fresh
- *    connection with a 100ms send/receive timeout. On any failure the caller
- *    falls back to the ordinary application-level block.
+ *  - This runs on the request path (brute-force/rate-limit threshold
+ *    escalation), so a wedged daemon must never wedge the server: every
+ *    command opens a fresh connection with a 100ms connect/send timeout and a
+ *    200ms reply timeout. On any failure the caller falls back to the ordinary
+ *    application-level block.
  *  - A fresh connection per command also survives daemon restarts without
  *    stale-fd bookkeeping; UDS connect cost is negligible for an event that
  *    fires once per blocked attacker, not per request.
@@ -70,7 +71,8 @@ static int fw_ip_is_valid_target(const char *ip, int reject_reserved)
     return 0;
 }
 
-#define FW_IO_TIMEOUT_MS 100
+#define FW_CONNECT_TIMEOUT_MS 100
+#define FW_REPLY_TIMEOUT_MS 200
 
 static const char *fw_sock_path(void)
 {
@@ -114,7 +116,7 @@ static int fw_connect_once(void)
         pfd.fd = fd;
         pfd.events = POLLOUT;
         pfd.revents = 0;
-        if (poll(&pfd, 1, FW_IO_TIMEOUT_MS) != 1) {
+        if (poll(&pfd, 1, FW_CONNECT_TIMEOUT_MS) != 1) {
             close(fd);
             return -1;
         }
@@ -131,12 +133,16 @@ static int fw_connect_once(void)
         return -1;
     }
 
-    struct timeval tv = {
-        .tv_sec = FW_IO_TIMEOUT_MS / 1000,
-        .tv_usec = (FW_IO_TIMEOUT_MS % 1000) * 1000,
+    struct timeval snd_tv = {
+        .tv_sec = FW_CONNECT_TIMEOUT_MS / 1000,
+        .tv_usec = (FW_CONNECT_TIMEOUT_MS % 1000) * 1000,
     };
-    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct timeval rcv_tv = {
+        .tv_sec = FW_REPLY_TIMEOUT_MS / 1000,
+        .tv_usec = (FW_REPLY_TIMEOUT_MS % 1000) * 1000,
+    };
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
     return fd;
 }
 
@@ -158,6 +164,7 @@ int fw_client_is_available(void)
     return fw_client_init() == 0;
 }
 
+/* Returns 0 on "ok", -2 on legacy 3-arg syntax rejection, -1 on runtime/transport failure. */
 static int fw_send(const char *cmd, size_t cmd_len)
 {
     int fd = fw_connect_once();
@@ -171,11 +178,15 @@ static int fw_send(const char *cmd, size_t cmd_len)
     ssize_t sent = write(fd, cmd, cmd_len);
 #endif
     if (sent == (ssize_t)cmd_len) {
-        char resp[64];
+        char resp[128];
         ssize_t r = read(fd, resp, sizeof(resp) - 1);
         if (r > 0) {
             resp[r] = '\0';
-            rc = (strncmp(resp, "ok", 2) == 0) ? 0 : -1;
+            if (strncmp(resp, "ok", 2) == 0)
+                rc = 0;
+            else if (strncmp(resp, "err unknown:", 12) == 0 ||
+                     strstr(resp, "too many arguments") != NULL)
+                rc = -2;
         }
     }
     close(fd);
@@ -206,9 +217,11 @@ int fw_client_block(const char *ip, int ttl_seconds)
         return -1;
 
     int rc = fw_send(cmd, (size_t)n);
-    if (rc != 0)
+    if (rc != 0) {
         LHT_METRICS_INC(firewalld_notify_errors_total);
-    return rc;
+        return -1;
+    }
+    return 0;
 }
 
 int fw_client_block_with_source(const char *ip, int ttl_seconds, const char *source)
@@ -223,10 +236,19 @@ int fw_client_block_with_source(const char *ip, int ttl_seconds, const char *sou
             n = snprintf(cmd, sizeof(cmd), "b,%s,%d,%s\n", ip, ttl_seconds, source);
         else
             n = snprintf(cmd, sizeof(cmd), "b,%s,0,%s\n", ip, source);
-        if (n > 0 && n < (int)sizeof(cmd) && fw_send(cmd, (size_t)n) == 0)
-            return 0;
+        if (n > 0 && n < (int)sizeof(cmd)) {
+            int rc = fw_send(cmd, (size_t)n);
+            if (rc == 0)
+                return 0;
+            if (rc == -1) {
+                /* Runtime rejection ("err busy", "err b ...: protected", etc.) or
+                 * transport/timeout failure — do not double-send a 3-arg command. */
+                LHT_METRICS_INC(firewalld_notify_errors_total);
+                return -1;
+            }
+        }
     }
-    /* Graceful fallback to 3-arg protocol for older daemons (single error count on final fail) */
+    /* Graceful fallback to 3-arg protocol only when legacy daemon rejected 4-arg syntax (-2) */
     return fw_client_block(ip, ttl_seconds);
 }
 
@@ -241,9 +263,11 @@ int fw_client_unblock(const char *ip)
         return -1;
 
     int rc = fw_send(cmd, (size_t)n);
-    if (rc != 0)
+    if (rc != 0) {
         LHT_METRICS_INC(firewalld_notify_errors_total);
-    return rc;
+        return -1;
+    }
+    return 0;
 }
 
 void fw_client_shutdown(void)

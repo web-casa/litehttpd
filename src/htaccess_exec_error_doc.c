@@ -104,12 +104,13 @@ int exec_error_document(lsi_session_t *session, const htaccess_directive_t *dir)
     }
 
     /* Mode 2: Quoted text message → response body */
-    if (value[0] == '"') {
+    if (value[0] == '"' || value[0] == '\'') {
+        char q = value[0];
         const char *text_start = value + 1;
         int text_len = value_len - 1;
 
         /* Strip trailing quote if present */
-        if (text_len > 0 && text_start[text_len - 1] == '"')
+        if (text_len > 0 && text_start[text_len - 1] == q)
             text_len--;
 
         lsi_session_set_resp_body(session, text_start, text_len);

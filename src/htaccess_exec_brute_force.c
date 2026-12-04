@@ -9,6 +9,7 @@
 #include "htaccess_cidr.h"
 #include "htaccess_firewall_client.h"
 #include "htaccess_metrics.h"
+#include "htaccess_req_ctx.h"
 #include "htaccess_shm.h"
 
 #include <arpa/inet.h>
@@ -322,11 +323,29 @@ int exec_brute_force(lsi_session_t *session, const htaccess_directive_t *directi
     int over_limit = 0;
     int first_crossing = 0;
 
+    htaccess_req_ctx_t *rctx_bf = htaccess_req_ctx_get(session, 0);
+    if (should_count && count_attempt == BF_COUNT_POST && rctx_bf) {
+        for (uint8_t i = 0; i < rctx_bf->bf_counted_count; i++) {
+            if (strcmp(rctx_bf->bf_counted_keys[i], bf_key) == 0) {
+                /* Already counted this exact (doc_root, effective_ip) bucket on an earlier
+                 * hop of the same URI_MAP pass; still run the read-only active-block check. */
+                should_count = 0;
+                break;
+            }
+        }
+    }
+
     if (should_count) {
         if (shm_atomic_window_increment(bf_key, now, window_sec, &cur) != 0) {
             /* SHM unavailable — degrade gracefully without crashing */
             free(xff_ip);
             return LSI_OK;
+        }
+        if (count_attempt == BF_COUNT_POST && rctx_bf &&
+            rctx_bf->bf_counted_count < HTACCESS_BF_COUNTED_SLOTS) {
+            snprintf(rctx_bf->bf_counted_keys[rctx_bf->bf_counted_count],
+                     sizeof(rctx_bf->bf_counted_keys[0]), "%s", bf_key);
+            rctx_bf->bf_counted_count++;
         }
         LHT_METRICS_INC(bruteforce_failures_total);
         if ((cur.blocked_until > now) || cur.attempt_count > allowed_attempts) {

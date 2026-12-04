@@ -156,7 +156,7 @@ TEST_F(IntegrationTest, ModuleInitRegistersHooks)
     lsi_serverhook_t *hooks = MNAME.serverhook;
     ASSERT_NE(hooks, nullptr);
 
-    bool has_req = false, has_resp = false;
+    bool has_req = false, has_resp = false, has_worker_atexit = false, has_main_atexit = false;
     for (int i = 0; hooks[i].cb != NULL; i++) {
         if (hooks[i].index == LSI_HKPT_URI_MAP) {
             has_req = true;
@@ -168,17 +168,32 @@ TEST_F(IntegrationTest, ModuleInitRegistersHooks)
             EXPECT_NE(hooks[i].cb, nullptr);
             EXPECT_EQ(hooks[i].flag & LSI_FLAG_ENABLED, LSI_FLAG_ENABLED);
         }
+        if (hooks[i].index == LSI_HKPT_WORKER_ATEXIT) {
+            has_worker_atexit = true;
+            EXPECT_NE(hooks[i].cb, nullptr);
+            EXPECT_EQ(hooks[i].flag & LSI_FLAG_ENABLED, LSI_FLAG_ENABLED);
+        }
+        if (hooks[i].index == LSI_HKPT_MAIN_ATEXIT) {
+            has_main_atexit = true;
+            EXPECT_NE(hooks[i].cb, nullptr);
+            EXPECT_EQ(hooks[i].flag & LSI_FLAG_ENABLED, LSI_FLAG_ENABLED);
+        }
     }
     EXPECT_TRUE(has_req);
     EXPECT_TRUE(has_resp);
+    EXPECT_TRUE(has_worker_atexit);
+    EXPECT_TRUE(has_main_atexit);
 }
 
 TEST_F(IntegrationTest, ModuleCleanupSucceeds)
 {
-    /* Init first so there's state to clean up */
+    /* Init first so there's state to clean up; double cleanup (MAIN_ATEXIT + WORKER_ATEXIT)
+     * must also be idempotent. */
     MNAME.init_pf(&MNAME);
-    int rc = mod_htaccess_cleanup(&MNAME);
-    EXPECT_EQ(rc, LSI_OK);
+    int rc1 = mod_htaccess_cleanup(&MNAME);
+    int rc2 = mod_htaccess_cleanup(&MNAME);
+    EXPECT_EQ(rc1, LSI_OK);
+    EXPECT_EQ(rc2, LSI_OK);
 }
 
 TEST_F(IntegrationTest, ModuleInitLogsSuccess)

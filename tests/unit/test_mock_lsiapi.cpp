@@ -368,6 +368,15 @@ TEST_F(MockSessionTest, FileExistsNullParams)
     EXPECT_EQ(lsi_session_file_exists(session_.handle(), nullptr), 0);
 }
 
+TEST_F(MockSessionTest, ProbeRegularFileStates)
+{
+    session_.add_existing_file("/var/www/sub/app.php");
+    EXPECT_EQ(lsi_session_probe_regular_file(session_.handle(), "/var/www/sub/app.php"), 1);
+    EXPECT_EQ(lsi_session_probe_regular_file(session_.handle(), "/var/www/sub"), 0);
+    EXPECT_EQ(lsi_session_probe_regular_file(session_.handle(), "/var/www/missing.php"), -1);
+    EXPECT_EQ(lsi_session_probe_regular_file(nullptr, "/x"), -1);
+}
+
 /* ---- Request method (Limit/LimitExcept) ---- */
 
 TEST_F(MockSessionTest, SetAndGetMethod)

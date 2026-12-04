@@ -11,6 +11,10 @@ on:
   push:
     tags: ['v*']
 
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -19,6 +23,7 @@ jobs:
     runs-on: ubuntu-22.04
     outputs:
       can_publish: ${{ steps.gate.outputs.can_publish }}
+      has_deb_packaging: ${{ steps.deb_gate.outputs.has_deb_packaging }}
     steps:
       - name: Publishing gate
         id: gate
@@ -26,11 +31,49 @@ jobs:
         # export the verdict as a job output consumers can gate on
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-        run: '[ -n "${GPG_PRIVATE_KEY:-}" ] && echo can_publish=true >> "$GITHUB_OUTPUT" || echo can_publish=false >> "$GITHUB_OUTPUT"'
+          IS_PRIVATE_REPO: ${{ github.repository == 'web-casa/litehttpd-private' && 'true' || 'false' }}
+        run: |
+          if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
+            echo "can_publish=true" >> "$GITHUB_OUTPUT"
+          elif [ "$IS_PRIVATE_REPO" = "true" ]; then
+            echo "::error::GPG_PRIVATE_KEY secret missing on authoritative private repository"
+            exit 1
+          else
+            echo "INFO: GPG_PRIVATE_KEY absent on mirror repo (${GITHUB_REPOSITORY}); skipping R2 publish"
+            echo "can_publish=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+
+      - name: Private Debian packaging gate
+        id: deb_gate
+        env:
+          IS_PRIVATE_REPO: ${{ github.repository == 'web-casa/litehttpd-private' && 'true' || 'false' }}
+        run: |
+          missing=0
+          for script in \
+            private-packaging/debian/build-ols-deb.sh \
+            private-packaging/debian/build-module-deb.sh \
+            private-packaging/debian/verify-deb-in-container.sh \
+            private-packaging/debian/build-apt-repo.sh \
+            private-packaging/debian/verify-apt-repo-in-container.sh
+          do
+            if [ ! -f "$script" ]; then
+              echo "Missing private packaging script: $script"
+              missing=$((missing + 1))
+            fi
+          done
+          if [ "$missing" -eq 0 ]; then
+            echo "has_deb_packaging=true" >> "$GITHUB_OUTPUT"
+          elif [ "$IS_PRIVATE_REPO" = "true" ]; then
+            echo "::error::Private Debian/APT packaging scripts incomplete ($missing missing) on authoritative private repository"
+            exit 1
+          else
+            echo "INFO: private-packaging/debian absent on public mirror (${GITHUB_REPOSITORY}); skipping DEB/APT jobs"
+            echo "has_deb_packaging=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Validate release source isolation
         run: |
@@ -66,64 +109,94 @@ jobs:
     steps:
       - name: Create (or reset) draft release
         run: |
-          VERSION=${GITHUB_REF_NAME#v}
+          VERSION="${GITHUB_REF_NAME#v}"
+          if ! printf '%s\n' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$'; then
+            echo "FATAL: invalid release tag version: $VERSION" >&2
+            exit 1
+          fi
           # Notes use a placeholder for the version; $(uname -m) and backticks
           # are intentionally left literal for the user to copy/run.
           cat > /tmp/notes.md <<'NOTES'
           ## litehttpd v__VERSION__
 
-          Apache .htaccess compatibility module for OpenLiteSpeed (120 directive types, full CI/release-gate coverage).
+          Apache .htaccess compatibility module for OpenLiteSpeed (132 directive types, full CI/release-gate coverage).
 
-          ### RPM Packages (x86_64)
+          ### Quick Install (Unified RPM + APT Repository)
+
+          ```bash
+          curl -fsSL https://rpms.litehttpd.com/setup.sh | sudo bash
+          # EL 8/9/10 (x86_64 & aarch64):
+          sudo dnf install openlitespeed-litehttpd
+          # Debian 13 / Ubuntu 26.04 (amd64 & arm64):
+          sudo apt install openlitespeed-litehttpd
+          ```
+
+          ### RPM Packages (x86_64 & aarch64)
 
           | Package | Description |
           |---------|-------------|
-          | `openlitespeed-litehttpd-*.el8.x86_64.rpm` | Patched OLS + bundled module (EL 8) |
-          | `openlitespeed-litehttpd-*.el9.x86_64.rpm` | Patched OLS + bundled module (EL 9) |
-          | `openlitespeed-litehttpd-*.el10.x86_64.rpm` | Patched OLS + bundled module (EL 10) |
-          | `litehttpd-*.el9.x86_64.rpm` | Standalone module RPM (EL 9) |
+          | `openlitespeed-litehttpd-*.el8.{x86_64,aarch64}.rpm` | Patched OLS + bundled module (EL 8) |
+          | `openlitespeed-litehttpd-*.el9.{x86_64,aarch64}.rpm` | Patched OLS + bundled module (EL 9) |
+          | `openlitespeed-litehttpd-*.el10.{x86_64,aarch64}.rpm` | Patched OLS + bundled module (EL 10) |
+          | `litehttpd-*.el{8,9,10}.{x86_64,aarch64}.rpm` | Standalone module RPM (EL 8 / 9 / 10) |
 
           ```bash
-          # Install both (replaces stock OLS, enables php_value + RewriteRule)
+          # Full install (replaces stock OLS, enables php_value + RewriteRule)
           dnf install ./openlitespeed-litehttpd-*.$(uname -m).rpm
-          dnf install ./litehttpd-*.$(uname -m).rpm
 
           # Or just the module (stock OLS, php_value/RewriteRule won't execute)
           dnf install ./litehttpd-*.$(uname -m).rpm
           ```
 
-          ### Binary tarballs (distro-independent, glibc >= 2.28)
+          ### DEB Packages (Debian 13 / Ubuntu 26.04, amd64 & arm64)
+
+          | Package | Description |
+          |---------|-------------|
+          | `openlitespeed-litehttpd_*+deb13_{amd64,arm64}.deb` | Patched OLS + bundled module + CLIs (Debian 13 Trixie) |
+          | `openlitespeed-litehttpd_*+ubuntu2604_{amd64,arm64}.deb` | Patched OLS + bundled module + CLIs (Ubuntu 26.04 LTS Resolute) |
+          | `litehttpd_*+deb13_{amd64,arm64}.deb` | Standalone module + CLIs for stock OLS (Debian 13 Trixie) |
+          | `litehttpd_*+ubuntu2604_{amd64,arm64}.deb` | Standalone module + CLIs for stock OLS (Ubuntu 26.04 LTS Resolute) |
+
+          ```bash
+          # Full install (replaces stock openlitespeed, zero external APT repos required)
+          sudo apt install ./openlitespeed-litehttpd_*_$(dpkg --print-architecture).deb
+
+          # Or standalone module only (for existing stock OpenLiteSpeed)
+          sudo apt install ./litehttpd_*_$(dpkg --print-architecture).deb
+          ```
+
+          ### Binary tarballs (distro-independent, glibc >= 2.28, x86_64 & aarch64)
 
           Extract and run the bundled `install.sh` — like the official OLS tarball.
 
           | Tarball | Use when | Effect |
           |---------|----------|--------|
-          | `openlitespeed-litehttpd-*-x86_64-linux.tgz` | Fresh install / no OLS yet | Installs the **complete patched OLS + module** to `/usr/local/lsws` |
-          | `litehttpd-ols-patch-*-x86_64-linux.tgz` | You already run **official OLS (same version)** | Overlay: backs up & **replaces the binary** + adds module (full features) |
-          | `litehttpd-module-*-x86_64-linux.tgz` | You already run **official OLS (any version)** | Overlay: **module only**, no binary change (RewriteRule/php_value not executed) |
+          | `openlitespeed-litehttpd-*-{x86_64,aarch64}-linux.tgz` | Fresh install / no OLS yet | Installs the **complete patched OLS + module** to `/usr/local/lsws` |
+          | `litehttpd-ols-patch-*-{x86_64,aarch64}-linux.tgz` | You already run **official OLS (same version)** | Overlay: backs up & **replaces the binary** + adds module (full features) |
+          | `litehttpd-module-*-{x86_64,aarch64}-linux.tgz` | You already run **official OLS (any version)** | Overlay: **module only**, no binary change (RewriteRule/php_value not executed) |
 
           ```bash
           # Full install (no OLS yet)
-          tar xzf openlitespeed-litehttpd-*-x86_64-linux.tgz
+          tar xzf openlitespeed-litehttpd-*-$(uname -m)-linux.tgz
           cd openlitespeed-litehttpd-* && sudo ./install.sh
 
           # Already have official OLS — add full features (binary must match version)
-          tar xzf litehttpd-ols-patch-*-x86_64-linux.tgz
+          tar xzf litehttpd-ols-patch-*-$(uname -m)-linux.tgz
           cd litehttpd-ols-patch-* && sudo ./install.sh
 
           # Already have official OLS — module only (any version)
-          tar xzf litehttpd-module-*-x86_64-linux.tgz
+          tar xzf litehttpd-module-*-$(uname -m)-linux.tgz
           cd litehttpd-module-* && sudo ./install.sh
           ```
 
-          ### .so Files (Ubuntu/Debian/Docker)
+          ### .so Files (Ubuntu/Debian/EL/Docker, x86_64 & aarch64)
 
           | File | Platform |
           |------|----------|
-          | `litehttpd_htaccess-el8-x86_64.so` | EL 8 x86_64 (also for OLS RPM) |
-          | `litehttpd_htaccess-el9-x86_64.so` | EL 9 x86_64 |
-          | `litehttpd_htaccess-el10-x86_64.so` | EL 10 x86_64 |
-          | `litehttpd_htaccess-ubuntu22-x86_64.so` | Ubuntu 22.04+, Debian 12+ x86_64 |
+          | `litehttpd_htaccess-el8-{x86_64,aarch64}.so` | EL 8 (also for OLS RPM) |
+          | `litehttpd_htaccess-el9-{x86_64,aarch64}.so` | EL 9 |
+          | `litehttpd_htaccess-el10-{x86_64,aarch64}.so` | EL 10 |
+          | `litehttpd_htaccess-ubuntu22-{x86_64,aarch64}.so` | Ubuntu 22.04+, Debian 12+ |
 
           ### OLS Patches
 
@@ -140,7 +213,8 @@ jobs:
           - Full OLS RPMs/tarballs are built on EL8 and require glibc >= 2.28
           - For `php_value`/`php_flag` + `RewriteRule`: install `openlitespeed-litehttpd` RPM or apply both patches
           NOTES
-          sed -i "s/__VERSION__/${VERSION}/g" /tmp/notes.md
+          awk -v v="$VERSION" '{ gsub(/__VERSION__/, v); print }' /tmp/notes.md > /tmp/notes.rendered.md
+          mv /tmp/notes.rendered.md /tmp/notes.md
 
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release edit "$GITHUB_REF_NAME" --draft=true \
@@ -155,31 +229,47 @@ jobs:
               --title "litehttpd v${VERSION}" --notes-file /tmp/notes.md
           fi
 
-  # ── Build litehttpd .so for each platform ──────────────────────────
+  # ── Build litehttpd .so for each platform (native x86_64 + aarch64) ──
   build-module:
     needs: [create-release]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - container: almalinux:8
+          - runner: ubuntu-22.04
+            container: almalinux:8
             suffix: el8-x86_64
-            platform: linux/amd64
             pkg_cmd: "yum -y install cmake3 gcc gcc-c++ git cargo rust libxcrypt-devel pcre2-devel && (command -v cmake >/dev/null 2>&1 || ln -sf /usr/bin/cmake3 /usr/bin/cmake)"
-          - container: almalinux:9
+          - runner: ubuntu-22.04
+            container: almalinux:9
             suffix: el9-x86_64
-            platform: linux/amd64
             pkg_cmd: "dnf -y install cmake gcc gcc-c++ git-core cargo rust libxcrypt-devel pcre2-devel"
-          - container: almalinux:10
+          - runner: ubuntu-22.04
+            container: almalinux:10
             suffix: el10-x86_64
-            platform: linux/amd64
             pkg_cmd: "dnf -y install cmake gcc gcc-c++ git-core cargo rust libxcrypt-devel pcre2-devel"
-          - container: ubuntu:22.04
+          - runner: ubuntu-22.04
+            container: ubuntu:22.04
             suffix: ubuntu22-x86_64
-            platform: linux/amd64
+            pkg_cmd: "apt-get update && apt-get install -y cmake gcc g++ git cargo rustc libcrypt-dev libpcre2-dev"
+          - runner: ubuntu-24.04-arm
+            container: almalinux:8
+            suffix: el8-aarch64
+            pkg_cmd: "yum -y install cmake3 gcc gcc-c++ git cargo rust libxcrypt-devel pcre2-devel && (command -v cmake >/dev/null 2>&1 || ln -sf /usr/bin/cmake3 /usr/bin/cmake)"
+          - runner: ubuntu-24.04-arm
+            container: almalinux:9
+            suffix: el9-aarch64
+            pkg_cmd: "dnf -y install cmake gcc gcc-c++ git-core cargo rust libxcrypt-devel pcre2-devel"
+          - runner: ubuntu-24.04-arm
+            container: almalinux:10
+            suffix: el10-aarch64
+            pkg_cmd: "dnf -y install cmake gcc gcc-c++ git-core cargo rust libxcrypt-devel pcre2-devel"
+          - runner: ubuntu-24.04-arm
+            container: ubuntu:22.04
+            suffix: ubuntu22-aarch64
             pkg_cmd: "apt-get update && apt-get install -y cmake gcc g++ git cargo rustc libcrypt-dev libpcre2-dev"
 
-    runs-on: ubuntu-22.04
+    runs-on: ${{ matrix.runner }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -189,10 +279,9 @@ jobs:
         run: |
           mkdir -p output
           docker run --rm \
-            --platform ${{ matrix.platform }} \
-            -v ${{ github.workspace }}:/src:ro \
-            -v ${{ github.workspace }}/output:/output \
-            ${{ matrix.container }} \
+            -v "${{ github.workspace }}:/src:ro" \
+            -v "${{ github.workspace }}/output:/output" \
+            "${{ matrix.container }}" \
             bash -c '
               set -e
               ${{ matrix.pkg_cmd }} 2>&1 | tail -2
@@ -202,6 +291,10 @@ jobs:
               cmake --build build --target litehttpd_htaccess -j$(nproc)
               strip build/litehttpd_htaccess.so
               cp build/litehttpd_htaccess.so /output/litehttpd_htaccess-${{ matrix.suffix }}.so
+              case "${{ matrix.suffix }}" in
+                *-x86_64) readelf -h /output/litehttpd_htaccess-${{ matrix.suffix }}.so | grep -Fq "Advanced Micro Devices X86-64" ;;
+                *-aarch64) readelf -h /output/litehttpd_htaccess-${{ matrix.suffix }}.so | grep -Fq "AArch64" ;;
+              esac
             '
 
       - name: Attach .so to release
@@ -217,17 +310,39 @@ jobs:
           done
           [ "$uploaded" -eq 1 ]
 
-  # ── Build litehttpd RPM (EL9, x86_64) ──────────────────────────────
+  # ── Build litehttpd standalone module RPM (EL8/9/10, native x86_64 + aarch64) ──
   build-rpm-module:
     needs: [create-release]
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - container: almalinux:9
-            platform: linux/amd64
+          - runner: ubuntu-22.04
+            container: almalinux:8
             arch_suffix: x86_64
+            pkg_cmd: "yum -y install rpm-build cmake3 gcc gcc-c++ git-core cargo rust systemd-rpm-macros libxcrypt-devel pcre2-devel && (command -v cmake >/dev/null 2>&1 || ln -sf /usr/bin/cmake3 /usr/bin/cmake)"
+          - runner: ubuntu-22.04
+            container: almalinux:9
+            arch_suffix: x86_64
+            pkg_cmd: "dnf -y install rpm-build cmake gcc gcc-c++ git-core cargo rust systemd-rpm-macros libxcrypt-devel pcre2-devel"
+          - runner: ubuntu-22.04
+            container: almalinux:10
+            arch_suffix: x86_64
+            pkg_cmd: "dnf -y install rpm-build cmake gcc gcc-c++ git-core cargo rust systemd-rpm-macros libxcrypt-devel pcre2-devel"
+          - runner: ubuntu-24.04-arm
+            container: almalinux:8
+            arch_suffix: aarch64
+            pkg_cmd: "yum -y install rpm-build cmake3 gcc gcc-c++ git-core cargo rust systemd-rpm-macros libxcrypt-devel pcre2-devel && (command -v cmake >/dev/null 2>&1 || ln -sf /usr/bin/cmake3 /usr/bin/cmake)"
+          - runner: ubuntu-24.04-arm
+            container: almalinux:9
+            arch_suffix: aarch64
+            pkg_cmd: "dnf -y install rpm-build cmake gcc gcc-c++ git-core cargo rust systemd-rpm-macros libxcrypt-devel pcre2-devel"
+          - runner: ubuntu-24.04-arm
+            container: almalinux:10
+            arch_suffix: aarch64
+            pkg_cmd: "dnf -y install rpm-build cmake gcc gcc-c++ git-core cargo rust systemd-rpm-macros libxcrypt-devel pcre2-devel"
 
-    runs-on: ubuntu-22.04
+    runs-on: ${{ matrix.runner }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -246,7 +361,6 @@ jobs:
           git archive --format=tar.gz --prefix="litehttpd-${VERSION}/" HEAD -o "/tmp/litehttpd-${VERSION}.tar.gz"
 
           docker run --rm \
-            --platform ${{ matrix.platform }} \
             -v ${{ github.workspace }}:/src:ro \
             -v "/tmp/litehttpd-${VERSION}.tar.gz:/tmp/litehttpd-${VERSION}.tar.gz:ro" \
             -v ${{ github.workspace }}/output:/output \
@@ -254,7 +368,7 @@ jobs:
             ${{ matrix.container }} \
             bash -c '
               set -e
-              dnf -y install rpm-build cmake gcc gcc-c++ git-core cargo rust systemd-rpm-macros libxcrypt-devel pcre2-devel 2>&1 | tail -2
+              ${{ matrix.pkg_cmd }} 2>&1 | tail -2
               mkdir -p /root/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
               cp /tmp/litehttpd-${VERSION}.tar.gz /root/rpmbuild/SOURCES/
               rpmbuild -bb --define "_topdir /root/rpmbuild" /src/packaging/litehttpd.spec
@@ -282,34 +396,48 @@ jobs:
           done
           [ "$uploaded" -eq 1 ]
 
-  # ── Build openlitespeed-litehttpd RPM (EL8/9/10, x86_64) ───────────
+  # ── Build openlitespeed-litehttpd RPM (EL8/9/10, native x86_64 + aarch64) ──
   build-rpm-ols:
     needs: [create-release]
     strategy:
       fail-fast: false
       matrix:
         include:
-          # All three built on EL8 (glibc 2.28) — matching official LiteSpeed.
-          # This ensures the binary works on EL8/9/10 (only needs GLIBC_2.28).
-          # Official LiteSpeed uses RHEL8 build host for all distros.
-          - container: almalinux:8
+          # All legs built on EL8 (glibc 2.28) on native x86_64 / ARM64 runners —
+          # matching official LiteSpeed with zero QEMU emulation.
+          - runner: ubuntu-22.04
+            container: almalinux:8
             dist_tag: el8
             pkg_cmd: yum
-            platform: linux/amd64
             asset_arch: x86_64
-          - container: almalinux:8
+          - runner: ubuntu-22.04
+            container: almalinux:8
             dist_tag: el9
             pkg_cmd: yum
-            platform: linux/amd64
             asset_arch: x86_64
-          - container: almalinux:8
+          - runner: ubuntu-22.04
+            container: almalinux:8
             dist_tag: el10
             pkg_cmd: yum
-            platform: linux/amd64
             asset_arch: x86_64
+          - runner: ubuntu-24.04-arm
+            container: almalinux:8
+            dist_tag: el8
+            pkg_cmd: yum
+            asset_arch: aarch64
+          - runner: ubuntu-24.04-arm
+            container: almalinux:8
+            dist_tag: el9
+            pkg_cmd: yum
+            asset_arch: aarch64
+          - runner: ubuntu-24.04-arm
+            container: almalinux:8
+            dist_tag: el10
+            pkg_cmd: yum
+            asset_arch: aarch64
 
-    runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -346,7 +474,6 @@ jobs:
           rc=0
           mkdir -p output
           docker run --rm \
-            --platform ${{ matrix.platform }} \
             -v ${{ github.workspace }}:/src:ro \
             -v /tmp/v1.9.5.tar.gz:/tmp/v1.9.5.tar.gz:ro \
             -v /tmp/litehttpd-module-src.tar.gz:/tmp/litehttpd-module-src.tar.gz:ro \
@@ -460,6 +587,13 @@ jobs:
                 readelf -V "$ADMINPHP" | grep -o "GLIBC_[0-9]\\+\\.[0-9]\\+" | sort -uV
                 exit 1
               fi
+              for phpbin in "$ADMINPHP" "$LSPHP5"; do
+                if readelf -d "$phpbin" 2>/dev/null | grep -F "(NEEDED)" | grep -Eq "lib(xml2|z|nsl)\\.so"; then
+                  echo "FATAL: $phpbin dynamically links libxml2/libz/libnsl!"
+                  readelf -d "$phpbin" | grep -F "(NEEDED)"
+                  exit 1
+                fi
+              done
               [ ! -e "$LSWS/adminpasswd" ] || \
                 { echo "FATAL: build-time WebAdmin password is included in BUILDROOT"; exit 1; }
               [ ! -e "$LSWS/phpbuild" ] || \
@@ -551,33 +685,39 @@ jobs:
           cmake --build build --parallel "$jobs"
           ctest --test-dir build --output-on-failure --parallel "$jobs"
 
-  # ── Publish RPM Repository to Cloudflare R2 ─────────────────────────
-  # Pulls the (unsigned) RPMs straight from the release assets, signs them,
-  # builds the yum metadata and syncs to R2. Independent of the GitHub
-  # Release being finalized; gated on the RPM builds + tests passing.
+  # ── Publish Unified RPM + APT Repository to Cloudflare R2 ───────────
+  # Pulls signed-ready RPMs, DEBs, and tarballs from the draft release,
+  # merges them with historical versions already on R2 (append-only pool),
+  # signs repodata / APT Release / SHA256SUMS, verifies the generated APT
+  # repo inside clean Debian 13 & Ubuntu 26.04 containers, and performs a
+  # two-phase zero-404 atomic upload to R2.
   publish-rpm-repo:
-    needs: [preflight, build-rpm-module, build-rpm-ols, test]
+    needs: [preflight, build-rpm-module, build-rpm-ols, build-deb-ols-amd64, build-deb-ols-arm64, build-deb-module, test]
     # GPG/AWS publish secrets live only on the private repo's runners;
     # on the public mirror this job has nothing to sign with — skip it
     # there (the private pipeline performs the real repository publish,
     # verified live on rpms.litehttpd.com) instead of failing red.
-    if: needs.preflight.outputs.can_publish == 'true'
+    if: ${{ always() && !cancelled() && needs.preflight.outputs.can_publish == 'true' && needs.build-rpm-module.result == 'success' && needs.build-rpm-ols.result == 'success' && needs.test.result == 'success' && (needs.build-deb-ols-amd64.result == 'success' || needs.build-deb-ols-amd64.result == 'skipped') && (needs.build-deb-ols-arm64.result == 'success' || needs.build-deb-ols-arm64.result == 'skipped') && (needs.build-deb-module.result == 'success' || needs.build-deb-module.result == 'skipped') }}
     runs-on: ubuntu-22.04
     env:
       GH_TOKEN: ${{ github.token }}
+      HAS_DEB_PACKAGING: ${{ needs.preflight.outputs.has_deb_packaging }}
     steps:
       - uses: actions/checkout@v5
 
-      - name: Download RPMs + tarballs from release
+      - name: Download RPMs, DEBs, and tarballs from release
         run: |
           mkdir -p artifacts
           gh release download "$GITHUB_REF_NAME" --dir artifacts --pattern '*.rpm'
           gh release download "$GITHUB_REF_NAME" --dir artifacts --pattern '*.tgz' || true
+          if [ "$HAS_DEB_PACKAGING" = "true" ]; then
+            gh release download "$GITHUB_REF_NAME" --dir artifacts --pattern '*.deb'
+          fi
           ls -lh artifacts/
 
       - name: Install tools
         run: |
-          sudo apt-get update && sudo apt-get install -y createrepo-c rpm gnupg2
+          sudo apt-get update && sudo apt-get install -y createrepo-c rpm gnupg2 dpkg-dev apt-utils
           pip install awscli
 
       - name: Validate RPM repository inputs
@@ -607,10 +747,33 @@ jobs:
           # RPM signing macros
           cat > ~/.rpmmacros << MACROS
           %_gpg_name WebCasaRPM
-          %__gpg_sign_cmd %{__gpg} gpg --batch --yes --no-armor --pinentry-mode loopback --passphrase-file $GNUPGHOME/passphrase -u '%{_gpg_name}' -sbo %{__signature_filename} %{__plaintext_filename}
+          %__gpg_sign_cmd %{__gpg} gpg --batch --yes --no-armor --digest-algo SHA256 --pinentry-mode loopback --passphrase-file $GNUPGHOME/passphrase -u '%{_gpg_name}' -sbo %{__signature_filename} %{__plaintext_filename}
           MACROS
 
-      - name: Build repository structure
+      - name: Pull existing R2 package pools (retain all historical versions)
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+        run: |
+          set -euo pipefail
+          mkdir -p repo-prev
+          aws s3 sync "s3://${R2_BUCKET}/" "repo-prev/" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --exclude "*" \
+            --include "el8/*/RPMS/*.rpm" \
+            --include "el9/*/RPMS/*.rpm" \
+            --include "el10/*/RPMS/*.rpm" \
+            --include "apt/pool/*" \
+            --include "litehttpd-module-*-linux.tgz"
+          echo "=== Pulled historical artifacts from R2 ==="
+          find repo-prev -type f | sort || true
+          prev_rpm_count="$(find repo-prev -type f -name '*.rpm' | wc -l | tr -d ' ')"
+          prev_deb_count="$(find repo-prev -type f -name '*.deb' | wc -l | tr -d ' ')"
+          echo "Historical R2 pool: ${prev_rpm_count} RPM(s), ${prev_deb_count} DEB(s)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Build multi-version RPM + APT repository structure
         env:
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
@@ -619,50 +782,96 @@ jobs:
           # Feed passphrase to gpg-agent (once, not per-file)
           printf '%s\n' "$GPG_PASSPHRASE" | gpg --batch --pinentry-mode loopback --passphrase-fd 0 --sign --detach-sign /dev/null 2>/dev/null || true
 
-          # Collect all RPMs
-          mkdir -p repo-staging
-          find artifacts -name "*.rpm" -exec cp {} repo-staging/ \;
+          # Collect and sign all new RPMs
+          mkdir -p repo-staging repo
+          find artifacts -maxdepth 1 -name "*.rpm" -exec cp {} repo-staging/ \;
           ls -lh repo-staging/
 
-          # Sign all RPMs
           echo "=== Signing RPMs ==="
           for rpm_file in repo-staging/*.rpm; do
             echo "Signing: $(basename "$rpm_file")"
             rpmsign --addsign "$rpm_file"
           done
 
-          # Create per-EL-version and per-architecture directories.
+          # Merge historical RPMs (preserving timestamps) + new signed RPMs per EL version and arch.
           for dist in el8 el9 el10; do
-            for arch in x86_64; do
+            for arch in x86_64 aarch64; do
               mkdir -p "repo/$dist/$arch/RPMS"
-              cp repo-staging/openlitespeed-litehttpd-*.$dist.$arch.rpm \
-                "repo/$dist/$arch/RPMS/" 2>/dev/null || true
-              # Module RPM is built for el9 only.
-              if [ "$dist" = "el9" ]; then
-                cp repo-staging/litehttpd-*.el9.$arch.rpm \
-                  "repo/$dist/$arch/RPMS/" 2>/dev/null || true
+              if [ -d "repo-prev/$dist/$arch/RPMS" ]; then
+                find "repo-prev/$dist/$arch/RPMS" -maxdepth 1 -type f -name '*.rpm' \
+                  -exec cp -af {} "repo/$dist/$arch/RPMS/" \;
               fi
-              # Generate repodata
+              find repo-staging -maxdepth 1 -type f -name "openlitespeed-litehttpd-*.$dist.$arch.rpm" \
+                -exec cp -f {} "repo/$dist/$arch/RPMS/" \;
+              find repo-staging -maxdepth 1 -type f -name "litehttpd-*.$dist.$arch.rpm" \
+                -exec cp -f {} "repo/$dist/$arch/RPMS/" \;
+
+              # Fail closed if any historical or newly staged RPM is corrupt.
+              while IFS= read -r pooled_rpm; do
+                [ -n "$pooled_rpm" ] || continue
+                rpm -qp "$pooled_rpm" >/dev/null
+              done < <(find "repo/$dist/$arch/RPMS" -maxdepth 1 -type f -name '*.rpm' | sort)
+
+              # Generate multi-version repodata
               createrepo_c "repo/$dist/$arch/"
 
               # Sign repomd.xml (enables repo_gpgcheck=1 on client)
-              gpg --batch --yes --pinentry-mode loopback \
+              gpg --batch --yes --digest-algo SHA256 --pinentry-mode loopback \
                 --passphrase-file "$GNUPGHOME/passphrase" \
                 --detach-sign --armor \
                 "repo/$dist/$arch/repodata/repomd.xml"
 
               rpm_count="$(find "repo/$dist/$arch/RPMS" -maxdepth 1 -name '*.rpm' -type f | wc -l)"
-              echo "Created repo: $dist/$arch ($rpm_count RPMs)"
+              echo "Created RPM repo: $dist/$arch ($rpm_count RPMs total)"
             done
           done
 
-          # Copy GPG public key and setup script to root
+          # Copy GPG public key and unified setup script to root
           cp packaging/RPM-GPG-KEY-litehttpd repo/
           cp packaging/setup-repo.sh repo/setup.sh
 
-          # Publish the binary tarballs at the repo root so they get stable
-          # URLs (https://rpms.litehttpd.com/<name>-x86_64-linux.tgz).
-          find artifacts -maxdepth 1 -name '*.tgz' -type f -exec cp {} repo/ \;
+          # Merge historical versioned module tarballs + current release tarballs at root
+          if [ -d repo-prev ]; then
+            find repo-prev -maxdepth 1 -type f -name 'litehttpd-module-*-linux.tgz' \
+              -exec cp -af {} repo/ \;
+          fi
+          find artifacts -maxdepth 1 -name '*.tgz' -type f -exec cp -f {} repo/ \;
+
+          # Build signed multi-version APT repository (Debian 13 trixie + Ubuntu 26.04 resolute)
+          if [ "$HAS_DEB_PACKAGING" = "true" ] && [ -f private-packaging/debian/build-apt-repo.sh ]; then
+            if [ -d repo-prev/apt/pool ]; then
+              mkdir -p repo/apt/pool
+              cp -a repo-prev/apt/pool/. repo/apt/pool/
+            fi
+            bash private-packaging/debian/build-apt-repo.sh \
+              --repo-root repo \
+              --deb-dir artifacts \
+              --gpg-key-asc packaging/RPM-GPG-KEY-litehttpd \
+              --gpg-uid WebCasaRPM \
+              --gpg-passphrase-file "$GNUPGHOME/passphrase"
+            for suite in trixie resolute; do
+              for arch in amd64 arm64; do
+                test -s "repo/apt/dists/$suite/main/binary-$arch/Packages.gz"
+              done
+              test -s "repo/apt/dists/$suite/InRelease"
+              test -s "repo/apt/dists/$suite/Release.gpg"
+            done
+          fi
+
+          # Generate signed SHA256SUMS over the actual signed files published in repo/
+          # (matches the exact bytes served on rpms.litehttpd.com, including rpmsign headers).
+          (
+            cd repo
+            find . -type f \( -path './el*/RPMS/*.rpm' -o -path './apt/pool/*.deb' -o -maxdepth 1 -name '*.tgz' \) \
+              -printf '%P\0' |
+              sort -z |
+              xargs -0 sha256sum > "$GITHUB_WORKSPACE/repo/SHA256SUMS"
+          )
+          test -s repo/SHA256SUMS
+          gpg --batch --yes --digest-algo SHA256 --pinentry-mode loopback \
+            --passphrase-file "$GNUPGHOME/passphrase" \
+            --detach-sign --armor \
+            -o repo/SHA256SUMS.asc repo/SHA256SUMS
 
           # Generate static index.html directory listings
           bash packaging/generate-index.sh repo
@@ -670,36 +879,287 @@ jobs:
           echo "=== Repository structure ==="
           find repo -type f | sort
 
-          # Cleanup GNUPGHOME
+          # Cleanup GNUPGHOME after all signing operations complete
           rm -rf "$GNUPGHOME"
 
-      - name: Upload to Cloudflare R2
+      - name: Verify APT repository in clean Debian 13 & Ubuntu 26.04 containers
+        if: needs.preflight.outputs.has_deb_packaging == 'true'
+        run: |
+          set -euo pipefail
+          expect_trixie="$(find repo/apt/pool/main/trixie -maxdepth 1 -type f -name 'openlitespeed-litehttpd_*_amd64.deb' | wc -l | tr -d ' ')"
+          expect_resolute="$(find repo/apt/pool/main/resolute -maxdepth 1 -type f -name 'openlitespeed-litehttpd_*_amd64.deb' | wc -l | tr -d ' ')"
+          [ "$expect_trixie" -ge 1 ] && [ "$expect_resolute" -ge 1 ]
+          bash private-packaging/debian/verify-apt-repo-in-container.sh \
+            --repo-root repo --image debian:13 --expect-min-versions "$expect_trixie" --install-test
+          bash private-packaging/debian/verify-apt-repo-in-container.sh \
+            --repo-root repo --image ubuntu:26.04 --expect-min-versions "$expect_resolute"
+
+      - name: Upload to Cloudflare R2 (two-phase zero-404 atomic publish)
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
         run: |
-          # Sync to R2 (S3-compatible API)
+          set -euo pipefail
+
+          # Phase 1A: Upload versioned packages first (NO --delete; 1h CDN cache + must-revalidate
+          # keeps high edge hit ratio while remaining self-healing if a tag is ever republished).
           aws s3 sync repo/ "s3://${R2_BUCKET}/" \
             --endpoint-url "${R2_ENDPOINT}" \
-            --delete
+            --exclude "*" \
+            --include "el8/*/RPMS/*.rpm" \
+            --include "el9/*/RPMS/*.rpm" \
+            --include "el10/*/RPMS/*.rpm" \
+            --include "apt/pool/*" \
+            --include "litehttpd-module-*-linux.tgz" \
+            --cache-control "public, max-age=3600, must-revalidate"
+
+          # Phase 1B: Upload mutable latest tarballs and GPG public keys (NO --delete)
+          aws s3 sync repo/ "s3://${R2_BUCKET}/" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --exclude "*" \
+            --include "openlitespeed-litehttpd-*-linux.tgz" \
+            --include "litehttpd-ols-patch-*-linux.tgz" \
+            --include "RPM-GPG-KEY-litehttpd" \
+            --include "litehttpd-archive-keyring.gpg" \
+            --cache-control "public, max-age=300, must-revalidate"
+
+          # Phase 2A: Publish RPM repodata WITHOUT --delete so older hashed xml.gz files
+          # referenced by CDN-cached repomd.xml never 404. Upload order: hashed xml -> .asc -> repomd.xml.
+          for dist in el8 el9 el10; do
+            for arch in x86_64 aarch64; do
+              aws s3 sync "repo/$dist/$arch/repodata/" "s3://${R2_BUCKET}/$dist/$arch/repodata/" \
+                --endpoint-url "${R2_ENDPOINT}" \
+                --exclude "repomd.xml*" \
+                --cache-control "public, max-age=60, must-revalidate"
+              aws s3 cp "repo/$dist/$arch/repodata/repomd.xml.asc" \
+                "s3://${R2_BUCKET}/$dist/$arch/repodata/repomd.xml.asc" \
+                --endpoint-url "${R2_ENDPOINT}" \
+                --cache-control "public, max-age=60, must-revalidate"
+              aws s3 cp "repo/$dist/$arch/repodata/repomd.xml" \
+                "s3://${R2_BUCKET}/$dist/$arch/repodata/repomd.xml" \
+                --endpoint-url "${R2_ENDPOINT}" \
+                --cache-control "public, max-age=60, must-revalidate"
+            done
+          done
+
+          # Phase 2B: Publish APT dists metadata (Packages first, then Release.gpg/Release, finally InRelease; NO --delete)
+          if [ -d repo/apt/dists ]; then
+            aws s3 sync repo/apt/dists/ "s3://${R2_BUCKET}/apt/dists/" \
+              --endpoint-url "${R2_ENDPOINT}" \
+              --exclude "*/InRelease" \
+              --exclude "*/Release" \
+              --exclude "*/Release.gpg" \
+              --cache-control "public, max-age=60, must-revalidate"
+            for suite in trixie resolute; do
+              aws s3 cp "repo/apt/dists/$suite/Release.gpg" \
+                "s3://${R2_BUCKET}/apt/dists/$suite/Release.gpg" \
+                --endpoint-url "${R2_ENDPOINT}" \
+                --cache-control "public, max-age=60, must-revalidate"
+              aws s3 cp "repo/apt/dists/$suite/Release" \
+                "s3://${R2_BUCKET}/apt/dists/$suite/Release" \
+                --endpoint-url "${R2_ENDPOINT}" \
+                --cache-control "public, max-age=60, must-revalidate"
+              aws s3 cp "repo/apt/dists/$suite/InRelease" \
+                "s3://${R2_BUCKET}/apt/dists/$suite/InRelease" \
+                --endpoint-url "${R2_ENDPOINT}" \
+                --cache-control "public, max-age=60, must-revalidate"
+            done
+          fi
+
+          # Phase 2C: Publish static directory listings, setup.sh, and signed SHA256SUMS
+          aws s3 sync repo/ "s3://${R2_BUCKET}/" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --exclude "*" \
+            --include "index.html" \
+            --include "*/index.html" \
+            --include "setup.sh" \
+            --include "SHA256SUMS" \
+            --include "SHA256SUMS.asc" \
+            --cache-control "public, max-age=60, must-revalidate"
 
           echo "=== Published to https://rpms.litehttpd.com/ ==="
-          echo "Users can now run: curl -s https://rpms.litehttpd.com/setup.sh | bash"
+          echo "Users can now run: curl -fsSL https://rpms.litehttpd.com/setup.sh | sudo bash"
 
-  # ── Attach patches + checksums, then publish the release ───────────
-  finalize-release:
-    needs: [build-module, build-rpm-module, build-rpm-ols, publish-rpm-repo, test]
-    if: ${{ always() && !cancelled() && needs.build-module.result == 'success' && needs.build-rpm-module.result == 'success' && needs.build-rpm-ols.result == 'success' && needs.test.result == 'success' && (needs.publish-rpm-repo.result == 'success' || needs.publish-rpm-repo.result == 'skipped') }}
+  # ── Build openlitespeed-litehttpd DEB (Debian 13 / Ubuntu 26.04, amd64) ──
+  build-deb-ols-amd64:
+    needs: [preflight, build-rpm-ols]
+    if: needs.preflight.outputs.has_deb_packaging == 'true'
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v5
 
+      - name: Download x86_64 OLS full tarball
+        run: |
+          mkdir -p /tmp/ols-tgz output
+          gh release download "$GITHUB_REF_NAME" --dir /tmp/ols-tgz \
+            --pattern 'openlitespeed-litehttpd-*-x86_64-linux.tgz'
+          ls -lh /tmp/ols-tgz/
+
+      - name: Build and verify amd64 OLS DEBs
+        run: |
+          set -euo pipefail
+          TGZ="$(find /tmp/ols-tgz -maxdepth 1 -name 'openlitespeed-litehttpd-*-x86_64-linux.tgz' -print -quit)"
+          [ -f "$TGZ" ] || { echo "FATAL: x86_64 OLS tarball not found"; exit 1; }
+          bash private-packaging/debian/build-ols-deb.sh \
+            --tarball "$TGZ" --dist deb13 --arch amd64 --out-dir output
+          bash private-packaging/debian/build-ols-deb.sh \
+            --tarball "$TGZ" --dist ubuntu2604 --arch amd64 --out-dir output
+          bash private-packaging/debian/verify-deb-in-container.sh \
+            --image debian:13 \
+            --ols-deb "$(find output -maxdepth 1 -name 'openlitespeed-litehttpd_*+deb13_amd64.deb' -print -quit)"
+          bash private-packaging/debian/verify-deb-in-container.sh \
+            --image ubuntu:26.04 \
+            --ols-deb "$(find output -maxdepth 1 -name 'openlitespeed-litehttpd_*+ubuntu2604_amd64.deb' -print -quit)"
+          ls -lh output/
+
+      - name: Attach amd64 OLS DEBs to release
+        run: |
+          uploaded=0
+          for i in 1 2 3; do
+            if gh release upload "$GITHUB_REF_NAME" output/openlitespeed-litehttpd_*_amd64.deb --clobber; then
+              uploaded=1
+              break
+            fi
+            echo "upload retry $i"; sleep $((i*5))
+          done
+          [ "$uploaded" -eq 1 ]
+
+  # ── Build openlitespeed-litehttpd DEB (Debian 13 / Ubuntu 26.04, arm64) ──
+  # Reuses the native aarch64 EL8 tarball produced by build-rpm-ols (zero duplicate
+  # OLS compilation, matching build-deb-ols-amd64).
+  build-deb-ols-arm64:
+    needs: [preflight, build-rpm-ols]
+    if: needs.preflight.outputs.has_deb_packaging == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download aarch64 OLS full tarball
+        run: |
+          mkdir -p /tmp/ols-tgz output
+          gh release download "$GITHUB_REF_NAME" --dir /tmp/ols-tgz \
+            --pattern 'openlitespeed-litehttpd-*-aarch64-linux.tgz'
+          ls -lh /tmp/ols-tgz/
+
+      - name: Build and verify arm64 OLS DEBs
+        run: |
+          set -euo pipefail
+          TGZ="$(find /tmp/ols-tgz -maxdepth 1 -name 'openlitespeed-litehttpd-*-aarch64-linux.tgz' -print -quit)"
+          [ -f "$TGZ" ] || { echo "FATAL: aarch64 OLS tarball not found"; exit 1; }
+          bash private-packaging/debian/build-ols-deb.sh \
+            --tarball "$TGZ" --dist deb13 --arch arm64 --out-dir output
+          bash private-packaging/debian/build-ols-deb.sh \
+            --tarball "$TGZ" --dist ubuntu2604 --arch arm64 --out-dir output
+          bash private-packaging/debian/verify-deb-in-container.sh \
+            --image debian:13 \
+            --ols-deb "$(find output -maxdepth 1 -name 'openlitespeed-litehttpd_*+deb13_arm64.deb' -print -quit)"
+          bash private-packaging/debian/verify-deb-in-container.sh \
+            --image ubuntu:26.04 \
+            --ols-deb "$(find output -maxdepth 1 -name 'openlitespeed-litehttpd_*+ubuntu2604_arm64.deb' -print -quit)"
+          ls -lh output/
+
+      - name: Attach arm64 OLS DEBs to release
+        run: |
+          uploaded=0
+          for i in 1 2 3; do
+            if gh release upload "$GITHUB_REF_NAME" output/openlitespeed-litehttpd_*_arm64.deb --clobber; then
+              uploaded=1
+              break
+            fi
+            echo "upload retry $i"; sleep $((i*5))
+          done
+          [ "$uploaded" -eq 1 ]
+
+  # ── Build standalone litehttpd module DEB (Debian 13 / Ubuntu 26.04, amd64 & arm64) ──
+  build-deb-module:
+    needs: [preflight, create-release]
+    if: needs.preflight.outputs.has_deb_packaging == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            container: debian:13
+            dist: deb13
+            arch: amd64
+          - runner: ubuntu-22.04
+            container: ubuntu:26.04
+            dist: ubuntu2604
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            container: debian:13
+            dist: deb13
+            arch: arm64
+          - runner: ubuntu-24.04-arm
+            container: ubuntu:26.04
+            dist: ubuntu2604
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build and verify standalone module DEB
+        run: |
+          set -euo pipefail
+          mkdir -p output
+          docker run --rm \
+            -v "${{ github.workspace }}:/src:ro" \
+            -v "${{ github.workspace }}/output:/output" \
+            -e DEBIAN_FRONTEND=noninteractive \
+            "${{ matrix.container }}" \
+            bash -c '
+              set -euo pipefail
+              apt-get update -qq >/dev/null
+              apt-get install -y -qq cmake gcc g++ cargo rustc libcrypt-dev libpcre2-dev binutils dpkg-dev >/dev/null
+              bash /src/private-packaging/debian/build-module-deb.sh \
+                --src-dir /src \
+                --dist "${{ matrix.dist }}" \
+                --arch "${{ matrix.arch }}" \
+                --out-dir /output
+            '
+          MOD_DEB="$(find output -maxdepth 1 -name 'litehttpd_*+${{ matrix.dist }}_${{ matrix.arch }}.deb' -print -quit)"
+          [ -f "$MOD_DEB" ] || { echo "FATAL: module .deb not produced"; exit 1; }
+          bash private-packaging/debian/verify-deb-in-container.sh \
+            --image "${{ matrix.container }}" \
+            --module-deb "$MOD_DEB"
+          ls -lh output/
+
+      - name: Attach module DEB to release
+        run: |
+          uploaded=0
+          for i in 1 2 3; do
+            if gh release upload "$GITHUB_REF_NAME" output/litehttpd_*.deb --clobber; then
+              uploaded=1
+              break
+            fi
+            echo "upload retry $i"; sleep $((i*5))
+          done
+          [ "$uploaded" -eq 1 ]
+
+  # ── Attach patches + checksums, then publish the release ───────────
+  finalize-release:
+    needs: [preflight, build-module, build-rpm-module, build-rpm-ols, publish-rpm-repo, build-deb-ols-amd64, build-deb-ols-arm64, build-deb-module, test]
+    if: ${{ always() && !cancelled() && needs.build-module.result == 'success' && needs.build-rpm-module.result == 'success' && needs.build-rpm-ols.result == 'success' && needs.test.result == 'success' && (needs.publish-rpm-repo.result == 'success' || needs.publish-rpm-repo.result == 'skipped') && (needs.build-deb-ols-amd64.result == 'success' || needs.build-deb-ols-amd64.result == 'skipped') && (needs.build-deb-ols-arm64.result == 'success' || needs.build-deb-ols-arm64.result == 'skipped') && (needs.build-deb-module.result == 'success' || needs.build-deb-module.result == 'skipped') }}
+    runs-on: ubuntu-22.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EXPECT_DEB: ${{ needs.preflight.outputs.has_deb_packaging == 'true' && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@v5
+
       - name: Install validation tools
-        run: sudo apt-get update && sudo apt-get install -y rpm
+        run: sudo apt-get update && sudo apt-get install -y rpm dpkg
 
       - name: Attach patches, generate SHA256SUMS, publish
         run: |
@@ -720,7 +1180,8 @@ jobs:
           # Pull every asset back down and compute checksums over the full set
           mkdir -p rel
           gh release download "$GITHUB_REF_NAME" --dir rel
-          RELEASE_REQUIRE_FULL_ARTIFACTS=1 bash scripts/check-release-artifacts.sh rel
+          RELEASE_REQUIRE_FULL_ARTIFACTS=1 RELEASE_EXPECT_DEB="$EXPECT_DEB" \
+            bash scripts/check-release-artifacts.sh rel
           (
             cd rel
             rm -f SHA256SUMS

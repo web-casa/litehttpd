@@ -9,6 +9,7 @@
 #include "htaccess_printer.h"
 #include "htaccess_expr.h"
 
+#include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,17 +55,81 @@ static int strbuf_ensure(strbuf_t *sb, size_t extra)
     return 0;
 }
 
+static int strbuf_append_n(strbuf_t *sb, const char *s, size_t n)
+{
+    if (!s || n == 0)
+        return 0;
+    if (strbuf_ensure(sb, n) != 0)
+        return -1;
+    memcpy(sb->buf + sb->len, s, n);
+    sb->len += n;
+    sb->buf[sb->len] = '\0';
+    return 0;
+}
+
 static int strbuf_append(strbuf_t *sb, const char *s)
 {
     if (!s)
         return 0;
-    size_t slen = strlen(s);
-    if (strbuf_ensure(sb, slen) != 0)
+    return strbuf_append_n(sb, s, strlen(s));
+}
+
+static int strbuf_append_rw_token(strbuf_t *sb, const char *s)
+{
+    if (!s)
+        return 0;
+    if (s[0] == '\0')
+        return strbuf_append(sb, "\"\"");
+
+    int need_quote = (s[0] == '"' || s[0] == '\'');
+    int has_unesc_dq = 0;
+    int has_unesc_sq = 0;
+    int trailing_bs = 0;
+
+    for (const char *p = s; *p; p++) {
+        if (*p == '\\') {
+            if (p[1] == '\0') {
+                need_quote = 1;
+                trailing_bs = 1;
+                break;
+            }
+            p++;
+            continue;
+        }
+        if (isspace((unsigned char)*p))
+            need_quote = 1;
+        else if (*p == '"')
+            has_unesc_dq = 1;
+        else if (*p == '\'')
+            has_unesc_sq = 1;
+    }
+
+    if (!need_quote)
+        return strbuf_append(sb, s);
+
+    char q = (has_unesc_dq && !has_unesc_sq && !trailing_bs) ? '\'' : '"';
+    if (strbuf_append_n(sb, &q, 1) != 0)
         return -1;
-    memcpy(sb->buf + sb->len, s, slen);
-    sb->len += slen;
-    sb->buf[sb->len] = '\0';
-    return 0;
+    for (const char *p = s; *p; p++) {
+        if (*p == '\\') {
+            if (p[1] == '\0') {
+                if (strbuf_append(sb, "\\\\") != 0)
+                    return -1;
+                break;
+            }
+            if (strbuf_append_n(sb, p, 2) != 0)
+                return -1;
+            p++;
+            continue;
+        }
+        if (*p == q) {
+            if (strbuf_append_n(sb, "\\", 1) != 0 || strbuf_append_n(sb, &q, 1) != 0)
+                return -1;
+        } else if (strbuf_append_n(sb, p, 1) != 0) {
+            return -1;
+        }
+    }
+    return strbuf_append_n(sb, &q, 1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -852,11 +917,16 @@ static int print_directive(strbuf_t *sb, const htaccess_directive_t *d)
             return -1;
         if (strbuf_append(sb, d->name) != 0)
             return -1;
-        /* Only output =value if value is non-empty (preserve bare-name syntax) */
+        /* Only output =value when value is non-empty (omit '=' for unset !var) */
         if (d->value && d->value[0] != '\0') {
+            int vq = (strchr(d->value, ' ') != NULL || strchr(d->value, '\t') != NULL);
             if (strbuf_append(sb, "=") != 0)
                 return -1;
+            if (vq && strbuf_append(sb, "\"") != 0)
+                return -1;
             if (strbuf_append(sb, d->value) != 0)
+                return -1;
+            if (vq && strbuf_append(sb, "\"") != 0)
                 return -1;
         }
         break;
@@ -878,9 +948,14 @@ static int print_directive(strbuf_t *sb, const htaccess_directive_t *d)
         if (strbuf_append(sb, d->name) != 0)
             return -1;
         if (d->value && d->value[0] != '\0') {
+            int vq = (strchr(d->value, ' ') != NULL || strchr(d->value, '\t') != NULL);
             if (strbuf_append(sb, "=") != 0)
                 return -1;
+            if (vq && strbuf_append(sb, "\"") != 0)
+                return -1;
             if (strbuf_append(sb, d->value) != 0)
+                return -1;
+            if (vq && strbuf_append(sb, "\"") != 0)
                 return -1;
         }
         break;
@@ -1301,12 +1376,12 @@ static int print_directive(strbuf_t *sb, const htaccess_directive_t *d)
     case DIR_REWRITE_COND:
         if (strbuf_append(sb, "RewriteCond ") != 0)
             return -1;
-        if (d->name && strbuf_append(sb, d->name) != 0)
+        if (d->name && strbuf_append_rw_token(sb, d->name) != 0)
             return -1;
         if (strbuf_append(sb, " ") != 0)
             return -1;
         if (d->data.rewrite_cond.cond_pattern &&
-            strbuf_append(sb, d->data.rewrite_cond.cond_pattern) != 0)
+            strbuf_append_rw_token(sb, d->data.rewrite_cond.cond_pattern) != 0)
             return -1;
         /* Use stored raw flags for lossless round-trip; fallback to
          * reconstructing from parsed booleans if flags_raw is NULL */
@@ -1346,11 +1421,12 @@ static int print_directive(strbuf_t *sb, const htaccess_directive_t *d)
         }
         if (strbuf_append(sb, "RewriteRule ") != 0)
             return -1;
-        if (d->data.rewrite_rule.pattern && strbuf_append(sb, d->data.rewrite_rule.pattern) != 0)
+        if (d->data.rewrite_rule.pattern &&
+            strbuf_append_rw_token(sb, d->data.rewrite_rule.pattern) != 0)
             return -1;
         if (strbuf_append(sb, " ") != 0)
             return -1;
-        if (d->value && strbuf_append(sb, d->value) != 0)
+        if (d->value && strbuf_append_rw_token(sb, d->value) != 0)
             return -1;
         if (d->data.rewrite_rule.flags_raw) {
             if (strbuf_append(sb, " ") != 0)
@@ -1492,6 +1568,116 @@ static int print_directive(strbuf_t *sb, const htaccess_directive_t *d)
                 return -1;
         }
         if (strbuf_append(sb, "</Else>") != 0)
+            return -1;
+        break;
+
+    case DIR_AI_POLICY: {
+        static const char *const act_names[] = {"", "allow", "deny", "payment", "challenge"};
+        if (strbuf_append(sb, "AIPolicy") != 0)
+            return -1;
+        if (d->data.ai_policy.is_off) {
+            if (strbuf_append(sb, " Off") != 0)
+                return -1;
+        } else {
+            if (d->data.ai_policy.search_act >= 1 && d->data.ai_policy.search_act <= 4) {
+                if (strbuf_append(sb, " search=") != 0 ||
+                    strbuf_append(sb, act_names[d->data.ai_policy.search_act]) != 0)
+                    return -1;
+            }
+            if (d->data.ai_policy.train_act >= 1 && d->data.ai_policy.train_act <= 4) {
+                if (strbuf_append(sb, " ai-train=") != 0 ||
+                    strbuf_append(sb, act_names[d->data.ai_policy.train_act]) != 0)
+                    return -1;
+            }
+            if (d->data.ai_policy.input_act >= 1 && d->data.ai_policy.input_act <= 4) {
+                if (strbuf_append(sb, " ai-input=") != 0 ||
+                    strbuf_append(sb, act_names[d->data.ai_policy.input_act]) != 0)
+                    return -1;
+            }
+        }
+        break;
+    }
+
+    case DIR_AI_POLICY_SIGNAL:
+        if (strbuf_append(sb, d->data.ai_policy.signal_on ? "AIPolicySignal On"
+                                                          : "AIPolicySignal Off") != 0)
+            return -1;
+        break;
+
+    case DIR_AI_POLICY_LICENSE:
+        if (strbuf_append(sb, "AIPolicyLicense ") != 0)
+            return -1;
+        if (strbuf_append(sb, d->value ? d->value : "Off") != 0)
+            return -1;
+        break;
+
+    case DIR_AI_POLICY_EXEMPT:
+        if (strbuf_append(sb, "AIPolicyExempt ") != 0)
+            return -1;
+        if (d->value && strbuf_append(sb, d->value) != 0)
+            return -1;
+        break;
+
+    case DIR_AI_POLICY_BOT: {
+        static const char *const cat_names[] = {"none", "search", "ai-train", "ai-input"};
+        const char *cat =
+            (d->data.ai_policy.bot_cat <= 3) ? cat_names[d->data.ai_policy.bot_cat] : "none";
+        if (strbuf_append(sb, "AIPolicyBot ") != 0 || strbuf_append(sb, cat) != 0 ||
+            strbuf_append(sb, " ") != 0)
+            return -1;
+        if (d->value && strbuf_append(sb, d->value) != 0)
+            return -1;
+        break;
+    }
+
+    case DIR_VERIFIED_BOT:
+        if (strbuf_append(sb,
+                          d->data.verified_bot.enabled ? "VerifiedBot On" : "VerifiedBot Off") != 0)
+            return -1;
+        break;
+
+    case DIR_VERIFIED_BOT_NONCE_REPLAY:
+        if (strbuf_append(sb, d->data.verified_bot.enabled ? "VerifiedBotNonceReplay On"
+                                                           : "VerifiedBotNonceReplay Off") != 0)
+            return -1;
+        break;
+
+    case DIR_VERIFIED_BOT_MAX_WINDOW: {
+        int32_t win = d->data.verified_bot.max_window > 0 ? d->data.verified_bot.max_window : 300;
+        snprintf(tmp, sizeof(tmp), "VerifiedBotMaxWindow %d", (int)win);
+        if (strbuf_append(sb, tmp) != 0)
+            return -1;
+        break;
+    }
+
+    case DIR_VERIFIED_BOT_SIG_POLICY:
+        if (strbuf_append(sb, d->data.verified_bot.sig_policy ? "VerifiedBotSigPolicy compat"
+                                                              : "VerifiedBotSigPolicy strict") != 0)
+            return -1;
+        break;
+
+    case DIR_AI_POLICY_VERIFY: {
+        static const char *const vmodes[] = {"Off", "spoof-deny", "spoof-challenge",
+                                             "require-verified"};
+        const char *vm =
+            (d->data.ai_policy.verify_mode <= 3) ? vmodes[d->data.ai_policy.verify_mode] : "Off";
+        if (strbuf_append(sb, "AIPolicyVerify ") != 0 || strbuf_append(sb, vm) != 0)
+            return -1;
+        break;
+    }
+
+    case DIR_CACHE_LOOKUP: {
+        const char *kw = (d->directive_name && strcasecmp(d->directive_name, "CacheEngine") == 0)
+                             ? "CacheEngine "
+                             : "CacheLookup ";
+        if (strbuf_append(sb, kw) != 0 || strbuf_append(sb, d->value ? d->value : "on") != 0)
+            return -1;
+        break;
+    }
+
+    case DIR_LITEMAGE:
+        if (strbuf_append(sb, "LiteMage ") != 0 ||
+            strbuf_append(sb, d->value ? d->value : "on") != 0)
             return -1;
         break;
 

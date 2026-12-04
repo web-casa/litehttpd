@@ -449,6 +449,16 @@ TEST_F(ParserTest, SetEnv)
     htaccess_directives_free(d);
 }
 
+TEST_F(ParserTest, SetEnvSingleArg)
+{
+    auto *d = parse("SetEnv ap_trust_cgilike_cl\n");
+    ASSERT_NE(d, nullptr);
+    EXPECT_EQ(d->type, DIR_SETENV);
+    EXPECT_STREQ(d->name, "ap_trust_cgilike_cl");
+    EXPECT_EQ(d->value, nullptr);
+    htaccess_directives_free(d);
+}
+
 TEST_F(ParserTest, SetEnvIf)
 {
     auto *d = parse("SetEnvIf Remote_Addr ^192\\.168 local=1\n");
@@ -1275,6 +1285,69 @@ TEST_F(ParserTest, RewriteCondInvalid)
     /* RewriteCond with no pattern */
     auto *d = parse("RewriteCond %{HOST}\n");
     EXPECT_EQ(d, nullptr);
+}
+
+TEST_F(ParserTest, RewriteBackslashEscapedWhitespaceAndRoundTrip)
+{
+    /* Canonical LSCWP .htaccess unquoted `\ `-escaped spaces + quoted spaces + `\"` */
+    const char *input = "RewriteEngine On\n"
+                        "RewriteCond %{HTTP_USER_AGENT} "
+                        "Mobile|Android|Silk/|Kindle|BlackBerry|Opera\\ Mini|Opera\\ Mobi [NC]\n"
+                        "RewriteRule .* - [E=Cache-Control:vary=ismobile]\n"
+                        "RewriteCond %{HTTP_USER_AGENT} \"Opera \\\"Mini\\\" Browser\" [NC]\n"
+                        "RewriteRule ^my\\ page$ \"/dest page.html\" [L]\n";
+    auto *d = parse(input);
+    ASSERT_NE(d, nullptr);
+    ASSERT_EQ(d->type, DIR_REWRITE_ENGINE);
+
+    auto *r1 = d->next;
+    ASSERT_NE(r1, nullptr);
+    ASSERT_EQ(r1->type, DIR_REWRITE_RULE);
+    ASSERT_NE(r1->data.rewrite_rule.conditions, nullptr);
+    EXPECT_STREQ(r1->data.rewrite_rule.conditions->data.rewrite_cond.cond_pattern,
+                 "Mobile|Android|Silk/|Kindle|BlackBerry|Opera\\ Mini|Opera\\ Mobi");
+    EXPECT_EQ(r1->data.rewrite_rule.conditions->data.rewrite_cond.nocase, 1);
+    EXPECT_STREQ(r1->data.rewrite_rule.conditions->data.rewrite_cond.flags_raw, "[NC]");
+
+    auto *r2 = r1->next;
+    ASSERT_NE(r2, nullptr);
+    ASSERT_EQ(r2->type, DIR_REWRITE_RULE);
+    EXPECT_STREQ(r2->data.rewrite_rule.pattern, "^my\\ page$");
+    EXPECT_STREQ(r2->value, "/dest page.html");
+    ASSERT_NE(r2->data.rewrite_rule.conditions, nullptr);
+    EXPECT_STREQ(r2->data.rewrite_rule.conditions->data.rewrite_cond.cond_pattern,
+                 "Opera \\\"Mini\\\" Browser");
+    EXPECT_EQ(r2->data.rewrite_rule.conditions->data.rewrite_cond.nocase, 1);
+
+    char *printed = htaccess_print(d);
+    ASSERT_NE(printed, nullptr);
+    auto *d2 = parse(printed);
+    ASSERT_NE(d2, nullptr);
+    auto *r2_rt = d2->next->next;
+    ASSERT_NE(r2_rt, nullptr);
+    EXPECT_STREQ(r2_rt->data.rewrite_rule.pattern, "^my\\ page$");
+    EXPECT_STREQ(r2_rt->value, "/dest page.html");
+    EXPECT_STREQ(r2_rt->data.rewrite_rule.conditions->data.rewrite_cond.cond_pattern,
+                 "Opera \\\"Mini\\\" Browser");
+
+    free(printed);
+    htaccess_directives_free(d2);
+    htaccess_directives_free(d);
+
+    /* Dangling trailing backslash in RewriteCond discards its attached RewriteRule
+     * (never leaving the rule unconditional), while subsequent rules still parse. */
+    auto *bad_cond = parse("RewriteCond %{HTTP_USER_AGENT} Opera\\\n"
+                           "RewriteRule ^guarded$ /secret [L]\n"
+                           "RewriteRule ^after$ /public [L]\n");
+    ASSERT_NE(bad_cond, nullptr);
+    EXPECT_STREQ(bad_cond->data.rewrite_rule.pattern, "^after$");
+    EXPECT_EQ(bad_cond->next, nullptr);
+    htaccess_directives_free(bad_cond);
+
+    auto *bad_rule = parse("RewriteRule ^foo\\$ /x\nRewriteRule ^bar\\ \n");
+    ASSERT_NE(bad_rule, nullptr);
+    EXPECT_EQ(bad_rule->next, nullptr);
+    htaccess_directives_free(bad_rule);
 }
 
 /* ================================================================== */

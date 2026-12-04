@@ -620,3 +620,43 @@ TEST_F(ContainerSemanticsTest, RedirectInChildDir)
     EXPECT_EQ(session_.get_status_code(), 301);
     EXPECT_TRUE(session_.has_response_header("Location"));
 }
+
+/* --- IfVersion (Apache 2.4.62 emulation — Magento 2.4.8 app/var/pub .htaccess) --- */
+
+TEST_F(ContainerSemanticsTest, IfVersionMagentoDualBranchAndAltRegexExpr)
+{
+    /* Mirrors Magento 2.4.8 app/.htaccess + Nextcloud 31.0.2 m#...# ap_expr */
+    setup_htaccess("/var/www/.htaccess", "<IfVersion < 2.4>\n"
+                                         "Header set X-Legacy-Branch 1\n"
+                                         "</IfVersion> # legacy\n"
+                                         "<IfVersion = /^2\\.4/>\n"
+                                         "Header set X-Modern-Branch 1\n"
+                                         "</IfVersion>\n"
+                                         "<If \"%{REQUEST_URI} =~ m#/login$#\">\n"
+                                         "Header always set Referrer-Policy \"same-origin\"\n"
+                                         "</If>\n");
+    setup_htaccess("/var/www/app/.htaccess", "<IfVersion < 2.4>\n"
+                                             "Order allow,deny\n"
+                                             "Allow from all\n"
+                                             "</IfVersion>\n"
+                                             "<IfVersion >= 2.4>\n"
+                                             "Require all denied\n"
+                                             "</IfVersion>\n");
+
+    session_.set_doc_root("/var/www");
+    session_.set_request_uri("/login");
+    session_.set_client_ip("10.0.0.1");
+    EXPECT_EQ(call_req_hook(), LSI_OK);
+    call_resp_hook();
+    EXPECT_EQ(session_.get_response_header("X-Legacy-Branch"), "");
+    EXPECT_EQ(session_.get_response_header("X-Modern-Branch"), "1");
+    EXPECT_EQ(session_.get_response_header("Referrer-Policy"), "same-origin");
+
+    /* Accessing /app/etc/env.php must hit the >= 2.4 Require all denied branch (403) */
+    session_.reset();
+    session_.set_doc_root("/var/www");
+    session_.set_request_uri("/app/etc/env.php");
+    session_.set_client_ip("10.0.0.1");
+    call_req_hook();
+    EXPECT_EQ(session_.get_status_code(), 403);
+}

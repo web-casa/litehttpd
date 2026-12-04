@@ -30,7 +30,10 @@ namespace {
 
 class StubDaemon {
   public:
-    explicit StubDaemon(std::string reply) : reply_(std::move(reply)) {}
+    explicit StubDaemon(std::string reply, int delay_ms = 0)
+        : reply_(std::move(reply)), delay_ms_(delay_ms)
+    {
+    }
 
     ~StubDaemon()
     {
@@ -77,6 +80,11 @@ class StubDaemon {
         return last_cmd_;
     }
 
+    int accepts() const
+    {
+        return accepts_.load();
+    }
+
   private:
     void accept_loop()
     {
@@ -84,6 +92,7 @@ class StubDaemon {
             int c = ::accept(listen_fd_, nullptr, nullptr);
             if (c < 0)
                 break;
+            accepts_.fetch_add(1);
             char buf[256];
             ssize_t n = ::read(c, buf, sizeof(buf) - 1);
             if (n > 0) {
@@ -96,15 +105,20 @@ class StubDaemon {
                 ssize_t m = ::read(c, buf, sizeof(buf) - 1);
                 (void)m;
             }
-            (void)::write(c, reply_.c_str(), reply_.size());
+            if (delay_ms_ > 0)
+                usleep((useconds_t)delay_ms_ * 1000u);
+            if (!reply_.empty())
+                (void)::write(c, reply_.c_str(), reply_.size());
             ::close(c);
         }
     }
 
     std::string reply_;
+    int delay_ms_ = 0;
     std::string path_;
     int listen_fd_ = -1;
     std::atomic<bool> running_{false};
+    std::atomic<int> accepts_{0};
     std::thread accept_thread_;
     mutable std::mutex mtx_;
     std::string last_cmd_;
@@ -225,4 +239,44 @@ TEST_F(FirewallClientTest, RejectsLoopbackReservedAndInjectionLocally)
     EXPECT_EQ(fw_client_block("224.0.0.1", 60), -1);
     EXPECT_EQ(fw_client_block("203.0.113.1\nb,1.2.3.4", 60), -1);
     EXPECT_TRUE(daemon.last_command().empty());
+}
+
+TEST_F(FirewallClientTest, ReplyUnder200msSucceedsAndRuntimeOrTransportErrorsDoNotDoubleSend)
+{
+    /* 130ms reply (>100ms connect cap, <200ms reply cap) must succeed */
+    {
+        StubDaemon slow_ok("ok b 203.0.113.42\n", 130);
+        ASSERT_TRUE(slow_ok.start(sock_path_));
+        EXPECT_EQ(fw_client_block_with_source("203.0.113.42", 300, "rate-limit"), 0);
+        EXPECT_EQ(slow_ok.last_command(), "b,203.0.113.42,300,rate-limit\n");
+        EXPECT_EQ(slow_ok.accepts(), 1);
+    }
+    /* Silent EOF (transport failure) fails in 1 attempt with +1 error metric */
+    {
+        StubDaemon eof_daemon("", 0);
+        ASSERT_TRUE(eof_daemon.start(sock_path_));
+        uint64_t before = LHT_METRICS_LOAD(firewalld_notify_errors_total);
+        EXPECT_EQ(fw_client_block_with_source("203.0.113.42", 300, "rate-limit"), -1);
+        EXPECT_EQ(eof_daemon.accepts(), 1);
+        EXPECT_EQ(LHT_METRICS_LOAD(firewalld_notify_errors_total), before + 1u);
+    }
+    /* Policy/runtime daemon error ("err b ...: protected" / "err busy") must NOT trigger 3-arg
+     * retry */
+    {
+        StubDaemon policy_err(
+            "err b 203.0.113.42: protected IP address (overlaps 203.0.113.0/24)\n", 0);
+        ASSERT_TRUE(policy_err.start(sock_path_));
+        uint64_t before = LHT_METRICS_LOAD(firewalld_notify_errors_total);
+        EXPECT_EQ(fw_client_block_with_source("203.0.113.42", 300, "rate-limit"), -1);
+        EXPECT_EQ(policy_err.accepts(), 1);
+        EXPECT_EQ(LHT_METRICS_LOAD(firewalld_notify_errors_total), before + 1u);
+    }
+    /* Legacy 3-arg daemon replying "err unknown: ..." DOES fall back to 3-arg protocol */
+    {
+        StubDaemon legacy_err("err unknown: b,203.0.113.42,300,rate-limit\n", 0);
+        ASSERT_TRUE(legacy_err.start(sock_path_));
+        EXPECT_EQ(fw_client_block_with_source("203.0.113.42", 300, "rate-limit"), -1);
+        EXPECT_EQ(legacy_err.accepts(), 2);
+        EXPECT_EQ(legacy_err.last_command(), "b,203.0.113.42,300\n");
+    }
 }

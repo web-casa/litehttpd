@@ -191,3 +191,106 @@ TEST_F(PhpBlacklistFixTest, AdminValueBlockedFromHtaccess)
     EXPECT_TRUE(session_.get_php_ini_records().empty());
     free_dir(dir);
 }
+
+#include <fstream>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+TEST_F(PhpBlacklistFixTest, AutoPrependConfinedPhpSandbox)
+{
+    char tmpl[] = "/tmp/lht_php_waf_XXXXXX";
+    char *root_c = mkdtemp(tmpl);
+    ASSERT_NE(root_c, nullptr);
+    std::string root(root_c);
+    ASSERT_EQ(chmod(root.c_str(), 0755), 0);
+
+    std::string waf_php = root + "/wordfence-waf.php";
+    {
+        std::ofstream f(waf_php);
+        f << "<?php // waf\n";
+    }
+    ASSERT_EQ(chmod(waf_php.c_str(), 0644), 0);
+
+    std::string upload_jpg = root + "/avatar.jpg";
+    {
+        std::ofstream f(upload_jpg);
+        f << "<?php echo 'polyglot';\n";
+    }
+    std::string sym_poly = root + "/poly_link.php";
+    ASSERT_EQ(symlink(upload_jpg.c_str(), sym_poly.c_str()), 0);
+
+    std::string outside_php = std::string("/tmp/lht_outside_") + std::to_string(getpid()) + ".php";
+    {
+        std::ofstream f(outside_php);
+        f << "<?php // outside\n";
+    }
+    ASSERT_EQ(chmod(outside_php.c_str(), 0644), 0);
+    std::string sym_escape = root + "/escape_link.php";
+    ASSERT_EQ(symlink(outside_php.c_str(), sym_escape.c_str()), 0);
+
+    std::string world_php = root + "/world_writable.php";
+    {
+        std::ofstream f(world_php);
+        f << "<?php // writable\n";
+    }
+    ASSERT_EQ(chmod(world_php.c_str(), 0666), 0);
+
+    /* 1. Wordfence single-quoted absolute path inside doc_root -> ACCEPTED (unquoted!) */
+    {
+        session_.reset();
+        session_.set_doc_root(root);
+        std::string sq_val = "'" + waf_php + "'";
+        auto *dir = make_php_dir(DIR_PHP_VALUE, "auto_prepend_file", sq_val.c_str());
+        EXPECT_EQ(exec_php_value(session_.handle(), dir), LSI_OK);
+        ASSERT_EQ(session_.get_php_ini_records().size(), 1u);
+        char real_waf[4096];
+        ASSERT_NE(realpath(waf_php.c_str(), real_waf), nullptr);
+        EXPECT_EQ(session_.get_php_ini_records()[0].name, "auto_prepend_file");
+        EXPECT_EQ(session_.get_php_ini_records()[0].value, std::string(real_waf));
+        free_dir(dir);
+    }
+
+    /* 2. Relative .php inside doc_root & "none" clear -> ACCEPTED */
+    {
+        session_.reset();
+        session_.set_doc_root(root);
+        auto *d1 = make_php_dir(DIR_PHP_VALUE, "auto_append_file", "wordfence-waf.php");
+        EXPECT_EQ(exec_php_value(session_.handle(), d1), LSI_OK);
+        ASSERT_EQ(session_.get_php_ini_records().size(), 1u);
+        free_dir(d1);
+
+        session_.reset();
+        session_.set_doc_root(root);
+        auto *d2 = make_php_dir(DIR_PHP_VALUE, "auto_prepend_file", "none");
+        EXPECT_EQ(exec_php_value(session_.handle(), d2), LSI_OK);
+        ASSERT_EQ(session_.get_php_ini_records().size(), 1u);
+        EXPECT_EQ(session_.get_php_ini_records()[0].value, "none");
+        free_dir(d2);
+    }
+
+    /* 3. Outside path, symlink escape, symlink to .jpg polyglot, world-writable, stream wrapper ->
+     * REJECTED */
+    const std::vector<std::string> bad_vals = {
+        outside_php,
+        sym_escape,
+        sym_poly,
+        upload_jpg,
+        world_php,
+        "php://filter/convert.base64-encode/resource=wordfence-waf.php",
+        "phar://" + waf_php,
+        "../" + waf_php,
+    };
+    for (const auto &bad : bad_vals) {
+        session_.reset();
+        session_.set_doc_root(root);
+        auto *dir = make_php_dir(DIR_PHP_VALUE, "auto_prepend_file", bad.c_str());
+        EXPECT_EQ(exec_php_value(session_.handle(), dir), LSI_ERROR);
+        EXPECT_TRUE(session_.get_php_ini_records().empty()) << "Should reject: " << bad;
+        free_dir(dir);
+    }
+
+    unlink(outside_php.c_str());
+    std::string rm_cmd = "rm -rf '" + root + "'";
+    (void)system(rm_cmd.c_str());
+}

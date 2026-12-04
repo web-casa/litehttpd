@@ -1,0 +1,12 @@
+[package]
+name = "litehttpd-policy"
+version = "2.12.2"
+edition = "2021"
+description = "Offline Ed25519 keygen, .htaccess signer, verifier, and manifest generator for LiteHTTPD"
+
+[[bin]]
+name = "litehttpd-policy"
+path = "src/main.rs"
+
+[dependencies]
+litehttpd-core = { path = "../litehttpd-core" }

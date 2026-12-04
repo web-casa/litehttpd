@@ -54,9 +54,11 @@ typedef struct {
     char *buf; /* accumulation buffer */
     size_t buf_len;
     size_t buf_cap;
-    int strip_depth;      /* nesting depth for remove/comment */
-    int strip_is_comment; /* 1 = waiting for </esi:comment>, 0 = </esi:remove> */
-    int bypassed;         /* 1 if no ESI detected in first window */
+    int strip_depth;        /* nesting depth for remove/comment */
+    int strip_is_comment;   /* 1 = waiting for </esi:comment>, 0 = </esi:remove> */
+    uint8_t open_tag_flags; /* quote & slash state across >8KB <esi:remove/comment> tag headers */
+    int bypassed;           /* 1 if no ESI detected in first window */
+    int error;              /* 1 if processing failed closed (never emit raw <esi:remove>) */
     /* Owned copy of document root that <esi:include> resolves against.
      * NULL/0 = static includes are REFUSED (fail closed). Owned copy prevents
      * cross-request corruption when lsiapi_shim's doc_root TLS buffer rotates. */
@@ -78,11 +80,40 @@ typedef struct {
     char *dyn_hold;   /* held output (malloc'd, <= ESI_MAX_BUFFER) */
     size_t dyn_hold_len, dyn_hold_cap;
     int subrequest; /* loop guard: this request IS a fragment */
+
+    /* Owned request-variable copies for streaming <esi:vars> (isolated from TLS buffers) */
+    char *var_user_agent;
+    size_t var_user_agent_len;
+    char *var_cookie;
+    size_t var_cookie_len;
+    char *var_referer;
+    size_t var_referer_len;
+    char *var_host;
+    size_t var_host_len;
+    char *var_query_string;
+    size_t var_query_string_len;
+    char *var_request_method;
+    size_t var_request_method_len;
+    char *var_remote_addr;
+    size_t var_remote_addr_len;
 } esi_ctx_t;
+
+/* Variable substitution context (P8 v2) */
+typedef struct {
+    const char *user_agent;
+    const char *cookie;
+    const char *referer;
+    const char *host;
+    const char *query_string;
+    const char *request_method;
+    const char *remote_addr;
+} esi_vars_t;
 
 /* Initialize/reset context. Call once per response.
  * docroot (may be NULL) bounds <esi:include> resolution (copied into ctx). */
 void esi_ctx_init(esi_ctx_t *ctx, const char *docroot, size_t docroot_len);
+void esi_ctx_set_vars(esi_ctx_t *ctx, const esi_vars_t *vars);
+void esi_ctx_set_var_slice(char **dst, size_t *dst_len, const char *src, int len);
 void esi_ctx_free(esi_ctx_t *ctx);
 
 /**
@@ -105,17 +136,6 @@ void esi_finish(esi_ctx_t *ctx, char **out_buf, size_t *out_len);
  * Returns 1 if "<esi:" found in first scan_len bytes.
  */
 int esi_content_has_tags(const char *content, size_t len);
-
-/* Variable substitution context (P8 v2) */
-typedef struct {
-    const char *user_agent;
-    const char *cookie;
-    const char *referer;
-    const char *host;
-    const char *query_string;
-    const char *request_method;
-    const char *remote_addr;
-} esi_vars_t;
 
 /**
  * Substitute $(VARIABLE) references in content using the provided values.
@@ -143,6 +163,9 @@ int esi_dyn_uri_valid(const char *uri);
 /* Final fail-open pass: drop any unresolved placeholders left in the
  * hold buffer after the join deadline. */
 void esi_dyn_strip_remaining(esi_ctx_t *ctx);
+
+/* Strip any internal dynamic placeholders in-place from an arbitrary caller buffer. */
+size_t esi_dyn_strip_buf(const esi_ctx_t *ctx, char *buf, size_t len);
 
 /* Helper for tests: check whether `at` (at least ESI_PH_LEN bytes) is a valid
  * placeholder for `ctx`; returns slot index (>=0) or -1. */

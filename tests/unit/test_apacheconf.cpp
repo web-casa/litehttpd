@@ -554,6 +554,8 @@ TEST(OLSConfigWriter, WriteVhost)
     EXPECT_NE(content.find("/var/www/writer"), std::string::npos);
     EXPECT_NE(content.find("enableRewrite             1"), std::string::npos);
     EXPECT_NE(content.find("allowOverride             255"), std::string::npos);
+    EXPECT_NE(content.find("autoLoadHtaccess          0"), std::string::npos);
+    EXPECT_EQ(content.find("autoLoadHtaccess          1"), std::string::npos);
     EXPECT_NE(content.find("RewriteCond"), std::string::npos);
     EXPECT_NE(content.find("RewriteRule"), std::string::npos);
     EXPECT_NE(content.find("END_RULES"), std::string::npos);

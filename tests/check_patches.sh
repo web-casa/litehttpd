@@ -77,13 +77,17 @@ fi
 
 if [ "$HAS_RELEASE_PACKAGING" = "1" ]; then
     if grep -q 'platform: linux/arm64' "$RELEASE_YML" ||
-    grep -q 'asset_arch: aarch64' "$RELEASE_YML" ||
-    grep -q 'aarch64' "$ROOT/packaging/setup-repo.sh"; then
-        fail "release workflow or repo setup still contains aarch64 publishing support"
+    grep -q 'qemu: true' "$RELEASE_YML" ||
+    grep -q 'docker/setup-qemu-action' "$RELEASE_YML"; then
+        fail "release workflow still contains QEMU ARM64 emulation (must use native ubuntu-24.04-arm)"
+    elif ! grep -q 'asset_arch: x86_64' "$RELEASE_YML" ||
+    ! grep -q 'asset_arch: aarch64' "$RELEASE_YML" ||
+    ! grep -q 'aarch64' "$ROOT/packaging/setup-repo.sh"; then
+        fail "release workflow or repo setup is missing native dual-arch (x86_64 + aarch64) support"
     elif ! grep -Fq "$ASSET_ARCH_TGZ_LITERAL" "$RELEASE_YML"; then
         fail "release workflow no longer names tarballs from the selected asset architecture"
     else
-        echo "OK: release workflow publishes x86_64-only artifacts"
+        echo "OK: release workflow publishes native dual-arch (x86_64 + aarch64) artifacts with zero QEMU"
     fi
 
     if ! grep -Fq 'rm -f %{buildroot}%{install_dir}/adminpasswd' "$SPEC" ||

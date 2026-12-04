@@ -23,6 +23,7 @@
 
 struct explain_session {
     char *uri;
+    char *org_uri;
     char *query_string;
     char *method;
     char *client_ip;
@@ -31,6 +32,8 @@ struct explain_session {
     char *www_authenticate;
     char *content_type;
     char *resp_body;
+    char *req_hdr_join_buf;
+    char *resp_hdr_join_buf;
     int status_code;
     int ended;
     int rewritten;
@@ -268,6 +271,7 @@ void explain_session_destroy(explain_session_t *es)
     if (g_active_explain_session == es)
         g_active_explain_session = NULL;
     free(es->uri);
+    free(es->org_uri);
     free(es->query_string);
     free(es->method);
     free(es->client_ip);
@@ -276,6 +280,8 @@ void explain_session_destroy(explain_session_t *es)
     free(es->www_authenticate);
     free(es->content_type);
     free(es->resp_body);
+    free(es->req_hdr_join_buf);
+    free(es->resp_hdr_join_buf);
     kv_list_free(es->req_headers);
     kv_list_free(es->resp_headers);
     kv_list_free(es->env_vars);
@@ -284,6 +290,7 @@ void explain_session_destroy(explain_session_t *es)
     log_list_free(es->logs_head);
     if (es->req_ctx) {
         htaccess_hdr_shadow_reset(&es->req_ctx->hdr_shadow);
+        htaccess_env_snap_free_list(&es->req_ctx->setenvif_snaps);
         free(es->req_ctx);
         es->req_ctx = NULL;
     }
@@ -323,6 +330,11 @@ lsi_session_t *explain_session_handle(explain_session_t *es)
 int explain_session_set_uri(explain_session_t *es, const char *uri)
 {
     return es ? replace_str(&es->uri, uri) : -1;
+}
+
+int explain_session_set_org_uri(explain_session_t *es, const char *org_uri)
+{
+    return es ? replace_str(&es->org_uri, org_uri) : -1;
 }
 
 int explain_session_set_query_string(explain_session_t *es, const char *qs)
@@ -377,6 +389,17 @@ int explain_session_add_req_header(explain_session_t *es, const char *name, cons
             return -1;
     }
     return kv_set_replace(&es->req_headers, name, val, 0, 1);
+}
+
+int explain_session_append_req_header(explain_session_t *es, const char *name, const char *val)
+{
+    if (!es || !name)
+        return -1;
+    if (strcasecmp(name, "Authorization") == 0) {
+        if (replace_str(&es->auth_header, val) != 0)
+            return -1;
+    }
+    return kv_add_node(&es->req_headers, name, val, 0);
 }
 
 int explain_session_set_env_var(explain_session_t *es, const char *name, const char *val)
@@ -481,12 +504,75 @@ const char *lsi_session_get_req_header_by_name(lsi_session_t *session, const cha
     explain_session_t *es = as_es(session);
     if (!es || !name || name_len <= 0)
         return NULL;
-    explain_kv_t *kv = kv_find(es->req_headers, name, name_len, 1);
-    if (!kv)
+
+    explain_kv_t *first = NULL;
+    int match_count = 0;
+    size_t total_len = 0;
+    for (explain_kv_t *cur = es->req_headers; cur; cur = cur->next) {
+        size_t clen = strlen(cur->name);
+        if (clen == (size_t)name_len && strncasecmp(cur->name, name, clen) == 0) {
+            if (!first)
+                first = cur;
+            if (match_count > 0)
+                total_len += 2;
+            total_len += strlen(cur->value);
+            match_count++;
+        }
+    }
+    if (!first)
         return NULL;
+    if (match_count == 1) {
+        if (val_len)
+            *val_len = (int)strlen(first->value);
+        return first->value;
+    }
+
+    char *joined = (char *)malloc(total_len + 1);
+    if (!joined) {
+        if (val_len)
+            *val_len = (int)strlen(first->value);
+        return first->value;
+    }
+    size_t pos = 0;
+    int idx = 0;
+    for (explain_kv_t *cur = es->req_headers; cur; cur = cur->next) {
+        size_t clen = strlen(cur->name);
+        if (clen == (size_t)name_len && strncasecmp(cur->name, name, clen) == 0) {
+            if (idx > 0) {
+                joined[pos++] = ',';
+                joined[pos++] = ' ';
+            }
+            size_t vlen = strlen(cur->value);
+            memcpy(joined + pos, cur->value, vlen);
+            pos += vlen;
+            idx++;
+        }
+    }
+    joined[pos] = '\0';
+    free(es->req_hdr_join_buf);
+    es->req_hdr_join_buf = joined;
     if (val_len)
-        *val_len = (int)strlen(kv->value);
-    return kv->value;
+        *val_len = (int)pos;
+    return es->req_hdr_join_buf;
+}
+
+int lsi_session_get_req_headers_all(lsi_session_t *session, struct iovec *names, struct iovec *vals,
+                                    int max_count)
+{
+    explain_session_t *es = as_es(session);
+    if (!es || !names || !vals || max_count <= 0)
+        return -1;
+    int n = 0;
+    for (explain_kv_t *cur = es->req_headers; cur; cur = cur->next) {
+        if (n >= max_count)
+            return -2;
+        names[n].iov_base = cur->name;
+        names[n].iov_len = strlen(cur->name);
+        vals[n].iov_base = cur->value;
+        vals[n].iov_len = strlen(cur->value);
+        n++;
+    }
+    return n;
 }
 
 int lsi_session_set_req_header(lsi_session_t *session, const char *name, int name_len,
@@ -529,12 +615,60 @@ const char *lsi_session_get_resp_header_by_name(lsi_session_t *session, const ch
     explain_session_t *es = as_es(session);
     if (!es || !name || name_len <= 0)
         return NULL;
-    explain_kv_t *kv = kv_find(es->resp_headers, name, name_len, 1);
-    if (!kv)
+    explain_kv_t *first = NULL;
+    int match_count = 0;
+    size_t total_len = 0;
+    for (explain_kv_t *cur = es->resp_headers; cur; cur = cur->next) {
+        size_t clen = strlen(cur->name);
+        if (clen == (size_t)name_len && strncasecmp(cur->name, name, clen) == 0) {
+            if (!first)
+                first = cur;
+            size_t vlen = strlen(cur->value);
+            size_t sep = (match_count > 0) ? 2U : 0U;
+            if (vlen > 1024U * 1024U || total_len + sep + vlen > 1024U * 1024U) {
+                if (val_len)
+                    *val_len = -1;
+                return NULL;
+            }
+            total_len += sep + vlen;
+            match_count++;
+        }
+    }
+    if (!first)
         return NULL;
+    if (match_count == 1) {
+        if (val_len)
+            *val_len = (int)strlen(first->value);
+        return first->value;
+    }
+
+    char *joined = (char *)malloc(total_len + 1);
+    if (!joined) {
+        if (val_len)
+            *val_len = -1;
+        return NULL;
+    }
+    size_t pos = 0;
+    int idx = 0;
+    for (explain_kv_t *cur = es->resp_headers; cur; cur = cur->next) {
+        size_t clen = strlen(cur->name);
+        if (clen == (size_t)name_len && strncasecmp(cur->name, name, clen) == 0) {
+            if (idx > 0) {
+                joined[pos++] = ',';
+                joined[pos++] = ' ';
+            }
+            size_t vlen = strlen(cur->value);
+            memcpy(joined + pos, cur->value, vlen);
+            pos += vlen;
+            idx++;
+        }
+    }
+    joined[pos] = '\0';
+    free(es->resp_hdr_join_buf);
+    es->resp_hdr_join_buf = joined;
     if (val_len)
-        *val_len = (int)strlen(kv->value);
-    return kv->value;
+        *val_len = (int)pos;
+    return es->resp_hdr_join_buf;
 }
 
 int lsi_session_set_resp_header(lsi_session_t *session, const char *name, int name_len,
@@ -682,6 +816,14 @@ int lsi_session_set_env(lsi_session_t *session, const char *name, int name_len, 
     explain_session_t *es = as_es(session);
     if (!es || !name || name_len <= 0)
         return LSI_ERROR;
+    if (name[0] == '!' && name_len > 1) {
+        char *nk = dup_slice(name + 1, name_len - 1);
+        if (!nk)
+            return LSI_ERROR;
+        kv_remove_all(&es->env_vars, nk, 0);
+        free(nk);
+        return LSI_OK;
+    }
     char *nk = dup_slice(name, name_len);
     char *nv = dup_slice(val ? val : "", val ? val_len : 0);
     if (!nk || !nv) {
@@ -728,6 +870,39 @@ const char *lsi_session_get_uri(lsi_session_t *session, int *uri_len)
     if (uri_len)
         *uri_len = (int)strlen(es->uri);
     return es->uri;
+}
+
+int lsi_session_get_org_uri(lsi_session_t *session, char *buf, int buf_size)
+{
+    explain_session_t *es = as_es(session);
+    if (!es || !buf || buf_size <= 1)
+        return -1;
+    if (es->org_uri && es->org_uri[0]) {
+        size_t l = strlen(es->org_uri);
+        if ((int)l >= buf_size) {
+            memcpy(buf, es->org_uri, (size_t)(buf_size - 1));
+            buf[buf_size - 1] = '\0';
+            return -2;
+        }
+        memcpy(buf, es->org_uri, l + 1);
+        return (int)l;
+    }
+    if (!es->uri || !es->uri[0])
+        return -1;
+    size_t ulen = strlen(es->uri);
+    size_t qlen = (es->query_string && es->query_string[0]) ? strlen(es->query_string) : 0;
+    size_t need = ulen + (qlen > 0 ? 1 + qlen : 0);
+    if ((int)need >= buf_size) {
+        buf[0] = '\0';
+        return -2;
+    }
+    memcpy(buf, es->uri, ulen);
+    if (qlen > 0) {
+        buf[ulen] = '?';
+        memcpy(buf + ulen + 1, es->query_string, qlen);
+    }
+    buf[need] = '\0';
+    return (int)need;
 }
 
 const char *lsi_session_get_doc_root(lsi_session_t *session, int *len)
@@ -886,6 +1061,15 @@ int lsi_session_set_uri_internal(lsi_session_t *session, const char *uri, int ur
     explain_session_t *es = as_es(session);
     if (!es || !uri || uri_len <= 0)
         return LSI_ERROR;
+    const char *q = (const char *)memchr(uri, '?', (size_t)uri_len);
+    if (q) {
+        int plen = (int)(q - uri);
+        if (plen <= 0)
+            return LSI_ERROR;
+        int qlen = uri_len - plen - 1;
+        return lsi_session_set_uri_internal_qs(session, uri, plen, qlen > 0 ? (q + 1) : NULL, qlen,
+                                               qlen == 0 ? 1 : 0);
+    }
     if (replace_str_n(&es->uri, uri, uri_len) != 0)
         return LSI_ERROR;
     es->rewritten = 1;
@@ -947,6 +1131,51 @@ int lsi_session_file_exists(lsi_session_t *session, const char *path)
         return 0;
     struct stat st;
     return (stat(path, &st) == 0) ? 1 : 0;
+}
+
+int lsi_session_probe_regular_file(lsi_session_t *session, const char *path)
+{
+    (void)session;
+    if (!path || !path[0])
+        return -1;
+    struct stat st;
+    if (stat(path, &st) != 0)
+        return -1;
+    return S_ISREG(st.st_mode) ? 1 : 0;
+}
+
+int lsi_session_get_file_path_by_uri(lsi_session_t *session, const char *uri, int uri_len,
+                                     char *out, int out_cap)
+{
+    (void)session;
+    (void)uri;
+    (void)uri_len;
+    (void)out;
+    (void)out_cap;
+    return -1;
+}
+
+int lsi_session_get_script_filename(lsi_session_t *session, char *out, int out_cap)
+{
+    (void)session;
+    if (!out || out_cap <= 1)
+        return -1;
+    out[0] = '\0';
+    return 0;
+}
+
+int lsi_session_suffix_is_script(lsi_session_t *session, const char *suffix)
+{
+    (void)session;
+    if (!suffix || !suffix[0])
+        return 0;
+    return (strcasecmp(suffix, "php") == 0 || strcasecmp(suffix, "phtml") == 0 ||
+            strcasecmp(suffix, "php7") == 0 || strcasecmp(suffix, "php8") == 0 ||
+            strcasecmp(suffix, "cgi") == 0 || strcasecmp(suffix, "fcgi") == 0 ||
+            strcasecmp(suffix, "pl") == 0 || strcasecmp(suffix, "py") == 0 ||
+            strcasecmp(suffix, "rb") == 0)
+               ? 1
+               : 0;
 }
 
 const char *lsi_session_get_method(lsi_session_t *session, int *len)
@@ -1019,4 +1248,15 @@ int lsi_session_set_www_authenticate(lsi_session_t *session, const char *realm, 
     free(es->www_authenticate);
     es->www_authenticate = hdr;
     return lsi_session_set_resp_header(session, "WWW-Authenticate", 16, hdr, n);
+}
+
+const char *lsi_session_get_req_handler_type(lsi_session_t *session)
+{
+    (void)session;
+    return NULL;
+}
+
+int lsiapi_has_rewrite_extensions(void)
+{
+    return 0;
 }

@@ -66,6 +66,10 @@ fn rule_short_description(rule_id: &str) -> &'static str {
         "LHT-CACHE-001" => "Unsupported LSWS-specific cache directive",
         "LHT-PROXY-001" => "Reverse proxy directive not supported in .htaccess",
         "LHT-SCOPE-001" => "Server-scope directive not executed in .htaccess",
+        "LHT-AI-001" => "Invalid or conflicting AIPolicy configuration in .htaccess",
+        "LHT-BOT-001" => {
+            "Invalid or incomplete VerifiedBot / AIPolicyVerify configuration in .htaccess"
+        }
         _ => "Unsupported or unknown .htaccess directive",
     }
 }
@@ -283,6 +287,8 @@ fn is_supported_container(tag_lower: &str) -> bool {
     matches!(
         tag_lower,
         "ifmodule"
+            | "ifversion"
+            | "litespeed"
             | "files"
             | "filesmatch"
             | "requireany"
@@ -294,6 +300,180 @@ fn is_supported_container(tag_lower: &str) -> bool {
             | "elseif"
             | "else"
     )
+}
+
+fn parse_ifversion_triplet_rs(s: &str) -> Option<(u32, u32, u32)> {
+    if s.is_empty() || !s.as_bytes()[0].is_ascii_digit() {
+        return None;
+    }
+    let parts: Vec<&str> = s.split('.').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let maj = parts[0].parse::<u32>().ok()?;
+    let min_v = if parts.len() >= 2 {
+        if parts[1].is_empty() || !parts[1].bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts[1].parse::<u32>().ok()?
+    } else {
+        0
+    };
+    let pat = if parts.len() == 3 {
+        if parts[2].is_empty() || !parts[2].bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts[2].parse::<u32>().ok()?
+    } else {
+        0
+    };
+    Some((maj, min_v, pat))
+}
+
+/// Evaluate `<IfVersion [[!]op] version>` against emulated Apache 2.4.62.
+fn eval_ifversion_tag(trimmed: &str) -> Result<bool, &'static str> {
+    let s = trimmed.trim();
+    let after_lt = s.strip_prefix('<').ok_or("missing '<'")?.trim_start();
+    if after_lt.len() < 9 || !after_lt[..9].eq_ignore_ascii_case("ifversion") {
+        return Err("not IfVersion");
+    }
+    let rest = &after_lt[9..];
+    if !rest.is_empty() && !rest.as_bytes()[0].is_ascii_whitespace() {
+        return Err("invalid IfVersion tag");
+    }
+    let gt_pos = rest.rfind('>').ok_or("missing closing '>'")?;
+    let trail = rest[gt_pos + 1..].trim_start();
+    if !trail.is_empty() && !trail.starts_with('#') {
+        return Err("unexpected tokens after '>'");
+    }
+    let mut cur = rest[..gt_pos].trim();
+    if cur.is_empty() {
+        return Err("missing version argument");
+    }
+    let mut neg = false;
+    if let Some(after_bang) = cur.strip_prefix('!') {
+        if after_bang.starts_with('=') {
+            // handled in operator check below (`!=`)
+        } else {
+            neg = true;
+            cur = after_bang.trim_start();
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Op {
+        Eq,
+        Lt,
+        Le,
+        Gt,
+        Ge,
+        Regex,
+    }
+    let (mut op, explicit_op, rem) = if let Some(r) = cur.strip_prefix("==") {
+        (Op::Eq, true, r)
+    } else if let Some(r) = cur.strip_prefix("!=") {
+        neg = !neg;
+        (Op::Eq, true, r)
+    } else if let Some(r) = cur.strip_prefix("<=") {
+        (Op::Le, true, r)
+    } else if let Some(r) = cur.strip_prefix(">=") {
+        (Op::Ge, true, r)
+    } else if let Some(r) = cur.strip_prefix('=') {
+        (Op::Eq, true, r)
+    } else if let Some(r) = cur.strip_prefix('<') {
+        (Op::Lt, true, r)
+    } else if let Some(r) = cur.strip_prefix('>') {
+        (Op::Gt, true, r)
+    } else if let Some(r) = cur.strip_prefix('~') {
+        (Op::Regex, true, r)
+    } else {
+        (Op::Eq, false, cur)
+    };
+
+    let mut ver = rem.trim();
+    if ver.is_empty() {
+        return Err("missing version operand");
+    }
+    if ver.len() >= 2
+        && ((ver.starts_with('"') && ver.ends_with('"'))
+            || (ver.starts_with('\'') && ver.ends_with('\'')))
+    {
+        ver = &ver[1..ver.len() - 1];
+    }
+    if (!explicit_op || matches!(op, Op::Eq))
+        && ver.len() >= 2
+        && ver.starts_with('/')
+        && ver.ends_with('/')
+    {
+        op = Op::Regex;
+    }
+
+    match op {
+        Op::Regex => {
+            let pat = if ver.len() >= 2 && ver.starts_with('/') && ver.ends_with('/') {
+                &ver[1..ver.len() - 1]
+            } else {
+                ver
+            };
+            if pat.is_empty() {
+                return Err("empty regex in <IfVersion>");
+            }
+            // Conservative pure-std rule: always audit regex <IfVersion> bodies (including
+            // negated regex conditions) so `--strict` never misses unsupported directives.
+            Ok(true)
+        }
+        _ => {
+            let target = parse_ifversion_triplet_rs(ver).ok_or("invalid version number")?;
+            let srv = (2u32, 4u32, 62u32);
+            let active = match op {
+                Op::Eq => srv == target,
+                Op::Lt => srv < target,
+                Op::Le => srv <= target,
+                Op::Gt => srv > target,
+                Op::Ge => srv >= target,
+                Op::Regex => unreachable!(),
+            };
+            Ok(if neg { !active } else { active })
+        }
+    }
+}
+
+fn is_valid_litespeed_tag_rs(trimmed: &str, expect_close: bool) -> bool {
+    let mut s = if expect_close {
+        match trimmed.strip_prefix("</") {
+            Some(rest) => rest.trim_start(),
+            None => return false,
+        }
+    } else {
+        match trimmed.strip_prefix('<') {
+            Some(rest) => rest.trim_start(),
+            None => return false,
+        }
+    };
+    if s.len() < 9 || !s[..9].eq_ignore_ascii_case("litespeed") {
+        return false;
+    }
+    s = s[9..].trim_start();
+    let rest = match s.strip_prefix('>') {
+        Some(r) => r.trim_start(),
+        None => return false,
+    };
+    rest.is_empty() || rest.starts_with('#')
+}
+
+fn parse_xml_tag_head_rs(trimmed: &str) -> Option<(bool, String)> {
+    let after_lt = trimmed.strip_prefix('<')?.trim_start();
+    let gt_pos = after_lt.rfind('>')?;
+    let inner = after_lt[..gt_pos].trim();
+    let is_close = inner.starts_with('/');
+    let tag_body = inner.trim_start_matches('/').trim_start();
+    let end = tag_body
+        .find(|c: char| c.is_ascii_whitespace() || c == '>')
+        .unwrap_or(tag_body.len());
+    if end == 0 {
+        return None;
+    }
+    Some((is_close, tag_body[..end].to_string()))
 }
 
 /// Extract the raw expression argument after `Require [not] expr`.
@@ -393,10 +573,175 @@ fn is_supported_simple_directive(name_lower: &str) -> bool {
     )
 }
 
-fn extract_bracket_flags(raw: &str) -> Option<&str> {
-    let end = raw.rfind(']')?;
-    let start = raw[..end].rfind('[')?;
-    Some(&raw[start + 1..end])
+fn skip_conf_token(bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+        *i += 1;
+    }
+    if *i >= bytes.len() {
+        return;
+    }
+    if bytes[*i] == b'"' || bytes[*i] == b'\'' {
+        let q = bytes[*i];
+        *i += 1;
+        while *i < bytes.len() {
+            if bytes[*i] == b'\\' {
+                *i = (*i + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[*i] == q {
+                *i += 1;
+                break;
+            }
+            *i += 1;
+        }
+        return;
+    }
+    while *i < bytes.len() && !bytes[*i].is_ascii_whitespace() {
+        if bytes[*i] == b'\\' {
+            *i = (*i + 2).min(bytes.len());
+            continue;
+        }
+        *i += 1;
+    }
+}
+
+enum RewriteFlags<'a> {
+    Absent,
+    Valid(&'a str),
+    Malformed,
+}
+
+fn rw_quote_starts_here(bytes: &[u8], start: usize, pos: usize) -> bool {
+    if pos == start {
+        return true;
+    }
+    matches!(bytes[pos - 1], b',' | b' ' | b'\t' | b'=')
+}
+
+fn extract_bracket_flags(raw: &str) -> RewriteFlags<'_> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    skip_conf_token(bytes, &mut i);
+    skip_conf_token(bytes, &mut i);
+    skip_conf_token(bytes, &mut i);
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return RewriteFlags::Absent;
+    }
+    if bytes[i] != b'[' {
+        return RewriteFlags::Absent;
+    }
+    let start = i + 1;
+    i = start;
+    let mut in_q: u8 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if in_q != 0 {
+            if b == in_q {
+                in_q = 0;
+            }
+        } else if (b == b'"' || b == b'\'') && rw_quote_starts_here(bytes, start, i) {
+            in_q = b;
+        } else if b == b']' {
+            return RewriteFlags::Valid(&raw[start..i]);
+        }
+        i += 1;
+    }
+    RewriteFlags::Malformed
+}
+
+fn split_rewrite_flags(flags: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = flags.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_q: u8 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if in_q != 0 {
+            if b == in_q {
+                in_q = 0;
+            }
+        } else if (b == b'"' || b == b'\'') && rw_quote_starts_here(bytes, 0, i) {
+            in_q = b;
+        } else if b == b',' {
+            let mut tok = flags[start..i].trim();
+            if tok.len() >= 2
+                && ((tok.starts_with('"') && tok.ends_with('"'))
+                    || (tok.starts_with('\'') && tok.ends_with('\'')))
+            {
+                tok = &tok[1..tok.len() - 1];
+            }
+            out.push(tok.to_string());
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let mut tok = flags[start..].trim();
+    if tok.len() >= 2
+        && ((tok.starts_with('"') && tok.ends_with('"'))
+            || (tok.starts_with('\'') && tok.ends_with('\'')))
+    {
+        tok = &tok[1..tok.len() - 1];
+    }
+    if !tok.is_empty() || !out.is_empty() {
+        out.push(tok.to_string());
+    }
+    out
+}
+
+fn cache_value_has_esi_on(val: &str) -> bool {
+    val.split(',').any(|raw| {
+        let token = raw.trim_matches(|c: char| c == ' ' || c == '\t' || c == '"' || c == '\'');
+        if let Some((lhs, rhs)) = token.split_once('=') {
+            let k = lhs.trim_matches(|c: char| c == ' ' || c == '\t' || c == '"' || c == '\'');
+            let v = rhs.trim_matches(|c: char| c == ' ' || c == '\t' || c == '"' || c == '\'');
+            k.eq_ignore_ascii_case("esi") && v.eq_ignore_ascii_case("on")
+        } else {
+            false
+        }
+    })
+}
+
+fn rewrite_flags_has_cache_control_esi_on(flags: &str) -> bool {
+    for raw_flag in split_rewrite_flags(flags) {
+        let trimmed = raw_flag.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let spec_raw = if lower.starts_with("e=") {
+            &trimmed[2..]
+        } else if lower.starts_with("env=") {
+            &trimmed[4..]
+        } else {
+            continue;
+        };
+        let mut spec = spec_raw.trim();
+        if spec.len() >= 2
+            && ((spec.starts_with('"') && spec.ends_with('"'))
+                || (spec.starts_with('\'') && spec.ends_with('\'')))
+        {
+            spec = &spec[1..spec.len() - 1];
+        }
+        if let Some((name, val)) = spec.split_once(':') {
+            let name = name.trim();
+            if (name.eq_ignore_ascii_case("cache-control")
+                || name.eq_ignore_ascii_case("cache-ctrl"))
+                && cache_value_has_esi_on(val)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 const MAX_CONTAINER_DEPTH: usize = 16;
@@ -417,6 +762,7 @@ struct ContainerFrame {
     orphaned: bool,
     had_error: bool,
     skipped: bool,
+    inactive_ifver: bool,
 }
 
 fn is_if_family_tag(tag_lower: &str) -> bool {
@@ -675,7 +1021,16 @@ fn audit_ratelimit_directive(line_no: usize, trimmed: &str, tokens: &[String]) -
     findings
 }
 
+#[cfg(test)]
 fn audit_content(path_display: &str, content: &str) -> FileReport {
+    audit_content_with_inherited(path_display, content, 0).0
+}
+
+fn audit_content_with_inherited(
+    path_display: &str,
+    content: &str,
+    inherited_ai_bots: usize,
+) -> (FileReport, usize) {
     let mut report = FileReport {
         path: path_display.to_string(),
         supported: 0,
@@ -686,7 +1041,16 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
 
     let logical_lines = split_logical_lines(content);
     let mut has_bot_challenge_on = false;
+    let mut has_bot_challenge_off = false;
     let mut verifycaptcha_lines: Vec<(usize, String)> = Vec::new();
+    let mut ai_cats_set = [false; 3]; // search, ai-train, ai-input
+    let mut ai_cat_payment: Option<(usize, String)> = None;
+    let mut ai_cat_challenge: Option<(usize, String)> = None;
+    let mut ai_signal_on: Option<(usize, String)> = None;
+    let mut ai_has_license = false;
+    let mut ai_bot_count: usize = 0;
+    let mut vb_active = false;
+    let mut vb_sub_directives: Vec<(usize, String, String)> = Vec::new();
     let mut container_stack: Vec<ContainerFrame> = Vec::new();
     let mut top_last_sibling = SiblingKind::Other;
 
@@ -696,11 +1060,14 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
             continue;
         }
         let tokens = tokenize_line(trimmed);
-        if tokens.len() >= 2
-            && tokens[0].eq_ignore_ascii_case("BotChallenge")
-            && tokens[1].eq_ignore_ascii_case("On")
-        {
-            has_bot_challenge_on = true;
+        if tokens.len() >= 2 && tokens[0].eq_ignore_ascii_case("BotChallenge") {
+            if tokens[1].eq_ignore_ascii_case("On") {
+                has_bot_challenge_on = true;
+                has_bot_challenge_off = false;
+            } else if tokens[1].eq_ignore_ascii_case("Off") {
+                has_bot_challenge_off = true;
+                has_bot_challenge_on = false;
+            }
         }
     }
 
@@ -710,16 +1077,60 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
             continue;
         }
 
+        if container_stack.iter().any(|f| f.inactive_ifver) {
+            if let Some((is_close, tag_name)) = parse_xml_tag_head_rs(trimmed) {
+                if tag_name.eq_ignore_ascii_case("ifversion") {
+                    if is_close {
+                        if let Some(popped) = container_stack.pop() {
+                            if !popped.had_error && !popped.skipped {
+                                report.supported += 1;
+                            }
+                        }
+                    } else if container_stack.len() < MAX_CONTAINER_DEPTH {
+                        container_stack.push(ContainerFrame {
+                            tag_lower: "ifversion".to_string(),
+                            tag_display: tag_name,
+                            open_line: l.line_no,
+                            last_sibling: SiblingKind::Other,
+                            orphaned: false,
+                            had_error: false,
+                            skipped: false,
+                            inactive_ifver: true,
+                        });
+                        report.supported += 1;
+                    }
+                }
+            }
+            continue;
+        }
+
         // Container tags: <Tag ...> or </Tag>
         if trimmed.starts_with('<') {
-            let inner = trimmed.trim_start_matches('<').trim_end_matches('>').trim();
-            let is_close = inner.starts_with('/');
-            let tag_body = inner.trim_start_matches('/').trim();
-            let tag_name = tag_body.split_whitespace().next().unwrap_or("").to_string();
+            let (is_close, tag_name) = parse_xml_tag_head_rs(trimmed).unwrap_or_else(|| {
+                let inner = trimmed.trim_start_matches('<').trim_end_matches('>').trim();
+                let ic = inner.starts_with('/');
+                let tb = inner.trim_start_matches('/').trim();
+                (ic, tb.split_whitespace().next().unwrap_or("").to_string())
+            });
             let tag_lower = tag_name.to_ascii_lowercase();
 
             if is_supported_container(&tag_lower) {
                 if is_close {
+                    if tag_lower == "litespeed" && !is_valid_litespeed_tag_rs(trimmed, true) {
+                        report.unsupported += 1;
+                        report.findings.push(Finding {
+                            line: l.line_no,
+                            status: FindingStatus::Unsupported,
+                            rule_id: "LHT-CONT-002",
+                            directive: format!("</{}>", tag_name),
+                            raw: trimmed.to_string(),
+                            message: "Malformed closing </LiteSpeed> container tag (runtime skips malformed tag)."
+                                .to_string(),
+                            suggestion: "Use argument-free </LiteSpeed>."
+                                .to_string(),
+                        });
+                        continue;
+                    }
                     // Exact mirror of src/htaccess_parser.c:3623-3666
                     let match_idx = container_stack
                         .iter()
@@ -794,7 +1205,12 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                                 });
                             }
                             let matched = container_stack.pop().unwrap();
-                            if !matched.orphaned && !matched.skipped {
+                            if !matched.orphaned
+                                && !matched.skipped
+                                && !matched.inactive_ifver
+                                && matched.tag_lower != "ifversion"
+                                && matched.tag_lower != "litespeed"
+                            {
                                 let sib = match matched.tag_lower.as_str() {
                                     "if" => SiblingKind::If,
                                     "elseif" => SiblingKind::ElseIf,
@@ -818,6 +1234,50 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                     let mut orphaned = false;
                     let mut had_error = false;
                     let mut skipped = parent_skipped;
+                    let mut inactive_ifver = false;
+                    if !parent_skipped
+                        && tag_lower == "litespeed"
+                        && !is_valid_litespeed_tag_rs(trimmed, false)
+                    {
+                        had_error = true;
+                        skipped = true;
+                        report.unsupported += 1;
+                        report.findings.push(Finding {
+                            line: l.line_no,
+                            status: FindingStatus::Unsupported,
+                            rule_id: "LHT-CONT-002",
+                            directive: format!("<{}>", tag_name),
+                            raw: trimmed.to_string(),
+                            message: "Invalid <LiteSpeed> tag arguments; LiteHTTPD only accepts argument-free <LiteSpeed> and skips this block.".to_string(),
+                            suggestion: "Use argument-free '<LiteSpeed>' ... '</LiteSpeed>'.".to_string(),
+                        });
+                    }
+                    if !parent_skipped && tag_lower == "ifversion" {
+                        match eval_ifversion_tag(trimmed) {
+                            Ok(active) => {
+                                inactive_ifver = !active;
+                            }
+                            Err(reason) => {
+                                had_error = true;
+                                skipped = true;
+                                report.unsupported += 1;
+                                report.findings.push(Finding {
+                                    line: l.line_no,
+                                    status: FindingStatus::Unsupported,
+                                    rule_id: "LHT-CONT-002",
+                                    directive: format!("<{}>", tag_name),
+                                    raw: trimmed.to_string(),
+                                    message: format!(
+                                        "Invalid <{}> condition ({}); LiteHTTPD skips this block.",
+                                        tag_name, reason
+                                    ),
+                                    suggestion:
+                                        "Use valid Apache mod_version syntax, e.g. <IfVersion >= 2.4> or <IfVersion < 2.4>."
+                                            .to_string(),
+                                });
+                            }
+                        }
+                    }
                     if !parent_skipped && (tag_lower == "elseif" || tag_lower == "else") {
                         let prev = current_last_sibling(&container_stack, top_last_sibling);
                         if prev != SiblingKind::If && prev != SiblingKind::ElseIf {
@@ -886,6 +1346,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                         orphaned,
                         had_error,
                         skipped,
+                        inactive_ifver,
                     });
 
                     if !had_error && !skipped {
@@ -918,7 +1379,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                                 .to_string(),
                     });
                 }
-            } else if matches!(tag_lower.as_str(), "litespeed" | "ifdefine" | "ifversion") {
+            } else if tag_lower == "ifdefine" {
                 report.unsupported += 1;
                 if !is_close {
                     set_current_last_sibling(
@@ -1336,8 +1797,24 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                     }
                 }
             }
-            "rewriterule" => {
-                if let Some(flags) = extract_bracket_flags(trimmed) {
+            "rewriterule" => match extract_bracket_flags(trimmed) {
+                RewriteFlags::Malformed => {
+                    report.unsupported += 1;
+                    report.findings.push(Finding {
+                        line: l.line_no,
+                        status: FindingStatus::Unsupported,
+                        rule_id: "LHT-REWRITE-004",
+                        directive: "RewriteRule [flags]".to_string(),
+                        raw: trimmed.to_string(),
+                        message: "Malformed or unclosed RewriteRule [flags] bracket (rejected fail-closed at runtime).".to_string(),
+                        suggestion: "Close matching quotes and trailing ']' in RewriteRule flags."
+                            .to_string(),
+                    });
+                }
+                RewriteFlags::Absent => {
+                    report.supported += 1;
+                }
+                RewriteFlags::Valid(flags) => {
                     let flags_lower = flags.to_ascii_lowercase();
                     if flags_lower.contains("verifycaptcha:")
                         && (flags_lower.contains("verifycaptcha: ")
@@ -1357,7 +1834,10 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                                 "Remove spaces inside flags: use [E=verifycaptcha:deny] or [E=verifycaptcha]."
                                     .to_string(),
                         });
-                    } else if flags.split(',').any(|f| f.trim().eq_ignore_ascii_case("P")) {
+                    } else if split_rewrite_flags(flags)
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case("P") || f.eq_ignore_ascii_case("proxy"))
+                    {
                         report.unsupported += 1;
                         report.findings.push(Finding {
                             line: l.line_no,
@@ -1372,19 +1852,19 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                                 "Configure an OLS Web Server External App and Proxy Context in vhost config."
                                     .to_string(),
                         });
-                    } else if flags_lower.contains("cache-control:") {
-                        report.unsupported += 1;
+                    } else if rewrite_flags_has_cache_control_esi_on(flags) {
+                        report.partial += 1;
                         report.findings.push(Finding {
                             line: l.line_no,
-                            status: FindingStatus::Unsupported,
-                            rule_id: "LHT-REWRITE-001",
-                            directive: "RewriteRule [E=Cache-Control:...]".to_string(),
+                            status: FindingStatus::Partial,
+                            rule_id: "LHT-REWRITE-003",
+                            directive: "RewriteRule [E=Cache-Control:...esi=on...]".to_string(),
                             raw: trimmed.to_string(),
                             message:
-                                "LSWS-specific Cache-Control rewrite env flag is not executed by LiteHTTPD."
+                                "Open-source OLS mod_cache ignores esi=on; LiteHTTPD downgrades esi=on responses to no-cache to prevent cross-user bleed."
                                     .to_string(),
                             suggestion:
-                                "Use LiteHTTPD CacheEnable/CacheDisable/CacheMaxExpire/CacheDefaultExpire or OLS native LSCache config."
+                                "Use EsiEnable On for dynamic fragments without public LSCache, or omit esi=on on public-cached pages."
                                     .to_string(),
                         });
                     } else {
@@ -1393,10 +1873,8 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                             verifycaptcha_lines.push((l.line_no, trimmed.to_string()));
                         }
                     }
-                } else {
-                    report.supported += 1;
                 }
-            }
+            },
             "rewritemap" => {
                 report.partial += 1;
                 report.findings.push(Finding {
@@ -1499,7 +1977,68 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                             .to_string(),
                 });
             }
-            "cachelookup" | "cacheengine" | "lscache" => {
+            "cachelookup" | "cacheengine" => {
+                let eff_args: Vec<&str> = tokens.iter().skip(1).map(String::as_str).collect();
+                let valid = if name_lower == "cachelookup" {
+                    (eff_args.len() == 1
+                        && (eff_args[0].eq_ignore_ascii_case("on")
+                            || eff_args[0].eq_ignore_ascii_case("off")))
+                        || (eff_args.len() == 2
+                            && (eff_args[0].eq_ignore_ascii_case("public")
+                                || eff_args[0].eq_ignore_ascii_case("private"))
+                            && (eff_args[1].eq_ignore_ascii_case("on")
+                                || eff_args[1].eq_ignore_ascii_case("off")))
+                } else {
+                    eff_args.len() == 1
+                        && (eff_args[0].eq_ignore_ascii_case("on")
+                            || eff_args[0].eq_ignore_ascii_case("off"))
+                };
+                if valid {
+                    report.supported += 1;
+                } else {
+                    report.unsupported += 1;
+                    report.findings.push(Finding {
+                        line: l.line_no,
+                        status: FindingStatus::Unsupported,
+                        rule_id: "LHT-CACHE-001",
+                        directive: name.clone(),
+                        raw: trimmed.to_string(),
+                        message: format!("Invalid {} arguments", name),
+                        suggestion:
+                            "Use 'CacheLookup [public|private] on|off' or 'CacheEngine on|off'."
+                                .to_string(),
+                    });
+                }
+            }
+            "litemage" => {
+                let eff_args: Vec<&str> = tokens.iter().skip(1).map(String::as_str).collect();
+                if eff_args.len() == 1 && eff_args[0].eq_ignore_ascii_case("off") {
+                    report.supported += 1;
+                } else if eff_args.len() == 1 && eff_args[0].eq_ignore_ascii_case("on") {
+                    report.partial += 1;
+                    report.findings.push(Finding {
+                        line: l.line_no,
+                        status: FindingStatus::Partial,
+                        rule_id: "LHT-CACHE-002",
+                        directive: name.clone(),
+                        raw: trimmed.to_string(),
+                        message: "LiteMage directive is accepted safely, but server-side LiteMage ESI hole-punching requires LSWS Enterprise.".to_string(),
+                        suggestion: "OpenLiteSpeed safely ignores LiteMage on; full LiteMage caching requires LSWS Enterprise.".to_string(),
+                    });
+                } else {
+                    report.unsupported += 1;
+                    report.findings.push(Finding {
+                        line: l.line_no,
+                        status: FindingStatus::Unsupported,
+                        rule_id: "LHT-CACHE-002",
+                        directive: name.clone(),
+                        raw: trimmed.to_string(),
+                        message: "Invalid LiteMage syntax (expected 'LiteMage on|off')".to_string(),
+                        suggestion: "Use 'LiteMage on' or 'LiteMage off'.".to_string(),
+                    });
+                }
+            }
+            "lscache" => {
                 report.unsupported += 1;
                 report.findings.push(Finding {
                     line: l.line_no,
@@ -1509,7 +2048,7 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                     raw: trimmed.to_string(),
                     message: format!("LSWS-specific cache directive '{}' is not supported", name),
                     suggestion:
-                        "Use LiteHTTPD CacheEnable / CacheDisable / CacheMaxExpire / CacheDefaultExpire directives."
+                        "Use CacheLookup on|off or CacheEnable / CacheDisable / CacheMaxExpire / CacheDefaultExpire directives."
                             .to_string(),
                 });
             }
@@ -1560,6 +2099,403 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
                         "Configure equivalent limits/overrides in OLS server/vhost configuration or php.ini."
                             .to_string(),
                 });
+            }
+            "aipolicy" | "aipolicysignal" | "aipolicylicense" | "aipolicyexempt"
+            | "aipolicybot" => {
+                let eff_tokens: Vec<&str> = tokens
+                    .iter()
+                    .skip(1)
+                    .map(String::as_str)
+                    .take_while(|t| !t.starts_with('#'))
+                    .collect();
+                let in_runtime_container = container_stack.iter().any(|f| {
+                    f.tag_lower != "ifmodule"
+                        && f.tag_lower != "ifversion"
+                        && f.tag_lower != "litespeed"
+                });
+                if in_runtime_container {
+                    report.unsupported += 1;
+                    report.findings.push(Finding {
+                        line: l.line_no,
+                        status: FindingStatus::Unsupported,
+                        rule_id: "LHT-AI-001",
+                        directive: name.clone(),
+                        raw: trimmed.to_string(),
+                        message: format!(
+                            "'{}' is permitted only at directory top-level (or inside <IfModule>), not inside runtime containers.",
+                            name
+                        ),
+                        suggestion:
+                            "Move AIPolicy* directives to the top level of .htaccess (use AI_BOT_CATEGORY / AI_BOT_NAME / AI_POLICY_ACTION inside <If> or Require expr)."
+                                .to_string(),
+                    });
+                } else {
+                    match name_lower.as_str() {
+                        "aipolicy" => {
+                            if eff_tokens.is_empty() {
+                                report.unsupported += 1;
+                                report.findings.push(Finding {
+                                    line: l.line_no,
+                                    status: FindingStatus::Unsupported,
+                                    rule_id: "LHT-AI-001",
+                                    directive: "AIPolicy".to_string(),
+                                    raw: trimmed.to_string(),
+                                    message: "AIPolicy requires 'Off' or one or more '<category>=<action>' pairs.".to_string(),
+                                    suggestion: "Use 'AIPolicy search=allow ai-train=payment ai-input=challenge' or 'AIPolicy Off'.".to_string(),
+                                });
+                            } else if eff_tokens.len() == 1
+                                && eff_tokens[0].eq_ignore_ascii_case("Off")
+                            {
+                                ai_cats_set = [false; 3];
+                                ai_cat_payment = None;
+                                ai_cat_challenge = None;
+                                report.supported += 1;
+                            } else {
+                                let mut bad = false;
+                                let mut local_cats = ai_cats_set;
+                                let mut local_pay = ai_cat_payment.clone();
+                                let mut local_chal = ai_cat_challenge.clone();
+                                for kv in &eff_tokens {
+                                    let Some((k, v)) = kv.split_once('=') else {
+                                        bad = true;
+                                        break;
+                                    };
+                                    let cat_idx = if k.eq_ignore_ascii_case("search") {
+                                        0usize
+                                    } else if k.eq_ignore_ascii_case("ai-train") {
+                                        1usize
+                                    } else if k.eq_ignore_ascii_case("ai-input") {
+                                        2usize
+                                    } else {
+                                        bad = true;
+                                        break;
+                                    };
+                                    let act_lower = v.to_ascii_lowercase();
+                                    match act_lower.as_str() {
+                                        "allow" | "deny" => {
+                                            local_cats[cat_idx] = true;
+                                        }
+                                        "payment" => {
+                                            local_cats[cat_idx] = true;
+                                            local_pay = Some((l.line_no, trimmed.to_string()));
+                                        }
+                                        "challenge" => {
+                                            local_cats[cat_idx] = true;
+                                            local_chal = Some((l.line_no, trimmed.to_string()));
+                                        }
+                                        _ => {
+                                            bad = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if bad {
+                                    report.unsupported += 1;
+                                    report.findings.push(Finding {
+                                        line: l.line_no,
+                                        status: FindingStatus::Unsupported,
+                                        rule_id: "LHT-AI-001",
+                                        directive: "AIPolicy".to_string(),
+                                        raw: trimmed.to_string(),
+                                        message: "Invalid AIPolicy token (categories: search, ai-train, ai-input; actions: allow, deny, challenge, payment; or standalone Off).".to_string(),
+                                        suggestion: "Example: 'AIPolicy search=allow ai-train=deny ai-input=challenge'.".to_string(),
+                                    });
+                                } else {
+                                    ai_cats_set = local_cats;
+                                    ai_cat_payment = local_pay;
+                                    ai_cat_challenge = local_chal;
+                                    report.supported += 1;
+                                }
+                            }
+                        }
+                        "aipolicysignal" => {
+                            if eff_tokens.len() == 1
+                                && (eff_tokens[0].eq_ignore_ascii_case("On")
+                                    || eff_tokens[0].eq_ignore_ascii_case("Off"))
+                            {
+                                if eff_tokens[0].eq_ignore_ascii_case("On") {
+                                    ai_signal_on = Some((l.line_no, trimmed.to_string()));
+                                } else {
+                                    ai_signal_on = None;
+                                }
+                                report.supported += 1;
+                            } else {
+                                report.unsupported += 1;
+                                report.findings.push(Finding {
+                                    line: l.line_no,
+                                    status: FindingStatus::Unsupported,
+                                    rule_id: "LHT-AI-001",
+                                    directive: "AIPolicySignal".to_string(),
+                                    raw: trimmed.to_string(),
+                                    message: "AIPolicySignal requires exactly 'On' or 'Off'."
+                                        .to_string(),
+                                    suggestion: "Use 'AIPolicySignal On' or 'AIPolicySignal Off'."
+                                        .to_string(),
+                                });
+                            }
+                        }
+                        "aipolicylicense" => {
+                            if eff_tokens.len() == 1 && eff_tokens[0].eq_ignore_ascii_case("Off") {
+                                ai_has_license = false;
+                                report.supported += 1;
+                            } else if eff_tokens.len() == 1
+                                && litehttpd_core::aipolicy::validate_license_url(eff_tokens[0])
+                            {
+                                ai_has_license = true;
+                                report.supported += 1;
+                            } else {
+                                report.unsupported += 1;
+                                report.findings.push(Finding {
+                                    line: l.line_no,
+                                    status: FindingStatus::Unsupported,
+                                    rule_id: "LHT-AI-001",
+                                    directive: "AIPolicyLicense".to_string(),
+                                    raw: trimmed.to_string(),
+                                    message: "Invalid AIPolicyLicense URL (must be 'Off', a safe root-relative '/...' path without '//' or '..', or 'http(s)://<host>...').".to_string(),
+                                    suggestion: "Use 'AIPolicyLicense /licenses/rsl.xml' or 'AIPolicyLicense https://example.com/rsl.xml'.".to_string(),
+                                });
+                            }
+                        }
+                        "aipolicyexempt" => {
+                            if eff_tokens.len() == 1
+                                && !eff_tokens[0].is_empty()
+                                && eff_tokens[0].len() <= 512
+                            {
+                                report.supported += 1;
+                            } else {
+                                report.unsupported += 1;
+                                report.findings.push(Finding {
+                                    line: l.line_no,
+                                    status: FindingStatus::Unsupported,
+                                    rule_id: "LHT-AI-001",
+                                    directive: "AIPolicyExempt".to_string(),
+                                    raw: trimmed.to_string(),
+                                    message: "AIPolicyExempt requires a single PCRE2 regex pattern (1..=512 bytes).".to_string(),
+                                    suggestion: "Use e.g. 'AIPolicyExempt \"^PartnerBot/1\\.0\"'.".to_string(),
+                                });
+                            }
+                        }
+                        "aipolicybot" => {
+                            let valid_cat = eff_tokens.first().map(|c| {
+                                c.eq_ignore_ascii_case("none")
+                                    || c.eq_ignore_ascii_case("search")
+                                    || c.eq_ignore_ascii_case("ai-train")
+                                    || c.eq_ignore_ascii_case("ai-input")
+                            });
+                            let valid_tok = eff_tokens.get(1).map(|t| {
+                                !t.is_empty()
+                                    && t.len() <= 63
+                                    && t.bytes().all(|b| (0x21..0x7f).contains(&b))
+                            });
+                            if eff_tokens.len() == 2
+                                && valid_cat == Some(true)
+                                && valid_tok == Some(true)
+                            {
+                                ai_bot_count += 1;
+                                let total_ai_bots = inherited_ai_bots.saturating_add(ai_bot_count);
+                                if total_ai_bots > 1024 {
+                                    report.unsupported += 1;
+                                    report.findings.push(Finding {
+                                        line: l.line_no,
+                                        status: FindingStatus::Unsupported,
+                                        rule_id: "LHT-AI-001",
+                                        directive: "AIPolicyBot".to_string(),
+                                        raw: trimmed.to_string(),
+                                        message: format!(
+                                            "Effective AIPolicyBot rule count ({total_ai_bots} = {inherited_ai_bots} inherited + {ai_bot_count} local) exceeds limit (1024); LiteHTTPD fails closed (HTTP 500) rather than silently dropping rules."
+                                        ),
+                                        suggestion: "Consolidate custom User-Agent rules to <= 1024 entries across the directory chain.".to_string(),
+                                    });
+                                } else {
+                                    report.supported += 1;
+                                }
+                            } else {
+                                report.unsupported += 1;
+                                report.findings.push(Finding {
+                                    line: l.line_no,
+                                    status: FindingStatus::Unsupported,
+                                    rule_id: "LHT-AI-001",
+                                    directive: "AIPolicyBot".to_string(),
+                                    raw: trimmed.to_string(),
+                                    message: "AIPolicyBot requires '<none|search|ai-train|ai-input> <ua-substring>'.".to_string(),
+                                    suggestion: "Use e.g. 'AIPolicyBot ai-train MyResearchCrawler'.".to_string(),
+                                });
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            "verifiedbot"
+            | "verifiedbotnoncereplay"
+            | "verifiedbotmaxwindow"
+            | "verifiedbotsigpolicy"
+            | "aipolicyverify" => {
+                let eff_tokens: Vec<&str> = tokens
+                    .iter()
+                    .skip(1)
+                    .map(String::as_str)
+                    .take_while(|t| !t.starts_with('#'))
+                    .collect();
+                let in_runtime_container = container_stack.iter().any(|f| {
+                    f.tag_lower != "ifmodule"
+                        && f.tag_lower != "ifversion"
+                        && f.tag_lower != "litespeed"
+                });
+                if in_runtime_container {
+                    report.unsupported += 1;
+                    report.findings.push(Finding {
+                        line: l.line_no,
+                        status: FindingStatus::Unsupported,
+                        rule_id: "LHT-BOT-001",
+                        directive: name.clone(),
+                        raw: trimmed.to_string(),
+                        message: format!(
+                            "'{}' is permitted only at directory top-level (or inside <IfModule>), not inside runtime containers.",
+                            name
+                        ),
+                        suggestion:
+                            "Move VerifiedBot* / AIPolicyVerify to the top level of .htaccess (consume VERIFIED_BOT / BOT_SCORE inside <If> or Require expr)."
+                                .to_string(),
+                    });
+                } else {
+                    match name_lower.as_str() {
+                        "verifiedbot" => {
+                            if eff_tokens.len() == 1
+                                && (eff_tokens[0].eq_ignore_ascii_case("On")
+                                    || eff_tokens[0].eq_ignore_ascii_case("Off"))
+                            {
+                                vb_active = eff_tokens[0].eq_ignore_ascii_case("On");
+                                report.supported += 1;
+                            } else {
+                                report.unsupported += 1;
+                                report.findings.push(Finding {
+                                    line: l.line_no,
+                                    status: FindingStatus::Unsupported,
+                                    rule_id: "LHT-BOT-001",
+                                    directive: "VerifiedBot".to_string(),
+                                    raw: trimmed.to_string(),
+                                    message: "VerifiedBot requires exactly 'On' or 'Off'."
+                                        .to_string(),
+                                    suggestion: "Use 'VerifiedBot On' or 'VerifiedBot Off'."
+                                        .to_string(),
+                                });
+                            }
+                        }
+                        "verifiedbotnoncereplay" => {
+                            if eff_tokens.len() == 1
+                                && (eff_tokens[0].eq_ignore_ascii_case("On")
+                                    || eff_tokens[0].eq_ignore_ascii_case("Off"))
+                            {
+                                if eff_tokens[0].eq_ignore_ascii_case("On") {
+                                    vb_sub_directives.push((
+                                        l.line_no,
+                                        "VerifiedBotNonceReplay".to_string(),
+                                        trimmed.to_string(),
+                                    ));
+                                }
+                                report.supported += 1;
+                            } else {
+                                report.unsupported += 1;
+                                report.findings.push(Finding {
+                                    line: l.line_no,
+                                    status: FindingStatus::Unsupported,
+                                    rule_id: "LHT-BOT-001",
+                                    directive: "VerifiedBotNonceReplay".to_string(),
+                                    raw: trimmed.to_string(),
+                                    message:
+                                        "VerifiedBotNonceReplay requires exactly 'On' or 'Off'."
+                                            .to_string(),
+                                    suggestion:
+                                        "Use 'VerifiedBotNonceReplay On' or 'VerifiedBotNonceReplay Off'."
+                                            .to_string(),
+                                });
+                            }
+                        }
+                        "verifiedbotmaxwindow" => {
+                            let ok_win = if eff_tokens.len() == 1 {
+                                parse_c_nonneg_i32(eff_tokens[0])
+                                    .filter(|&v| (1..=3600).contains(&v))
+                            } else {
+                                None
+                            };
+                            if ok_win.is_some() {
+                                vb_sub_directives.push((
+                                    l.line_no,
+                                    "VerifiedBotMaxWindow".to_string(),
+                                    trimmed.to_string(),
+                                ));
+                                report.supported += 1;
+                            } else {
+                                report.unsupported += 1;
+                                report.findings.push(Finding {
+                                    line: l.line_no,
+                                    status: FindingStatus::Unsupported,
+                                    rule_id: "LHT-BOT-001",
+                                    directive: "VerifiedBotMaxWindow".to_string(),
+                                    raw: trimmed.to_string(),
+                                    message:
+                                        "VerifiedBotMaxWindow requires a single integer in 1..=3600 (seconds)."
+                                            .to_string(),
+                                    suggestion: "Use e.g. 'VerifiedBotMaxWindow 300'.".to_string(),
+                                });
+                            }
+                        }
+                        "verifiedbotsigpolicy" => {
+                            if eff_tokens.len() == 1
+                                && (eff_tokens[0].eq_ignore_ascii_case("strict")
+                                    || eff_tokens[0].eq_ignore_ascii_case("compat"))
+                            {
+                                vb_sub_directives.push((
+                                    l.line_no,
+                                    "VerifiedBotSigPolicy".to_string(),
+                                    trimmed.to_string(),
+                                ));
+                                report.supported += 1;
+                            } else {
+                                report.unsupported += 1;
+                                report.findings.push(Finding {
+                                    line: l.line_no,
+                                    status: FindingStatus::Unsupported,
+                                    rule_id: "LHT-BOT-001",
+                                    directive: "VerifiedBotSigPolicy".to_string(),
+                                    raw: trimmed.to_string(),
+                                    message:
+                                        "VerifiedBotSigPolicy requires 'strict' or 'compat'."
+                                            .to_string(),
+                                    suggestion:
+                                        "Use 'VerifiedBotSigPolicy strict' (default) or 'VerifiedBotSigPolicy compat'."
+                                            .to_string(),
+                                });
+                            }
+                        }
+                        "aipolicyverify" => {
+                            if eff_tokens.len() == 1
+                                && (eff_tokens[0].eq_ignore_ascii_case("Off")
+                                    || eff_tokens[0].eq_ignore_ascii_case("spoof-deny")
+                                    || eff_tokens[0].eq_ignore_ascii_case("spoof-challenge")
+                                    || eff_tokens[0].eq_ignore_ascii_case("require-verified"))
+                            {
+                                if !eff_tokens[0].eq_ignore_ascii_case("Off") {
+                                    vb_active = true;
+                                }
+                                report.supported += 1;
+                            } else {
+                                report.unsupported += 1;
+                                report.findings.push(Finding {
+                                    line: l.line_no,
+                                    status: FindingStatus::Unsupported,
+                                    rule_id: "LHT-BOT-001",
+                                    directive: "AIPolicyVerify".to_string(),
+                                    raw: trimmed.to_string(),
+                                    message: "AIPolicyVerify requires 'Off', 'spoof-deny', 'spoof-challenge', or 'require-verified'.".to_string(),
+                                    suggestion: "Use e.g. 'AIPolicyVerify spoof-deny'.".to_string(),
+                                });
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                }
             }
             _ if is_supported_simple_directive(&name_lower) => {
                 report.supported += 1;
@@ -1617,7 +2553,82 @@ fn audit_content(path_display: &str, content: &str) -> FileReport {
         }
     }
 
-    report
+    if let Some((line_no, raw)) = ai_signal_on {
+        if !ai_cats_set.iter().any(|&c| c) {
+            report.partial += 1;
+            report.findings.push(Finding {
+                line: line_no,
+                status: FindingStatus::Partial,
+                rule_id: "LHT-AI-001",
+                directive: "AIPolicySignal On".to_string(),
+                raw,
+                message:
+                    "AIPolicySignal On has no AIPolicy categories declared in this file; Content-Signal header is omitted unless categories are inherited from a parent .htaccess."
+                        .to_string(),
+                suggestion:
+                    "Declare at least one category via 'AIPolicy search=allow ai-train=deny ...'."
+                        .to_string(),
+            });
+        }
+    }
+
+    if let Some((line_no, raw)) = ai_cat_payment {
+        if !ai_has_license {
+            report.partial += 1;
+            report.findings.push(Finding {
+                line: line_no,
+                status: FindingStatus::Partial,
+                rule_id: "LHT-AI-001",
+                directive: "AIPolicy payment".to_string(),
+                raw,
+                message:
+                    "AIPolicy uses '=payment' (HTTP 402) without 'AIPolicyLicense <url>' in the same .htaccess."
+                        .to_string(),
+                suggestion:
+                    "Add 'AIPolicyLicense /licenses/rsl.xml' (or ensure a parent .htaccess defines it) so 402 responses advertise an RSL license Link header."
+                        .to_string(),
+            });
+        }
+    }
+
+    if let Some((line_no, raw)) = ai_cat_challenge {
+        if has_bot_challenge_off {
+            report.partial += 1;
+            report.findings.push(Finding {
+                line: line_no,
+                status: FindingStatus::Partial,
+                rule_id: "LHT-AI-001",
+                directive: "AIPolicy challenge".to_string(),
+                raw,
+                message:
+                    "AIPolicy '=challenge' conflicts with explicit 'BotChallenge Off' in the same .htaccess; runtime fails closed with HTTP 403."
+                        .to_string(),
+                suggestion:
+                    "Remove 'BotChallenge Off' (AIPolicy challenge auto-arms builtin PoW when BotChallenge is unset) or set 'BotChallenge On'."
+                        .to_string(),
+            });
+        }
+    }
+
+    if !vb_active {
+        for (line_no, dir_label, raw) in vb_sub_directives {
+            report.partial += 1;
+            report.findings.push(Finding {
+                line: line_no,
+                status: FindingStatus::Partial,
+                rule_id: "LHT-BOT-001",
+                directive: dir_label.clone(),
+                raw,
+                message: format!(
+                    "{dir_label} is configured without 'VerifiedBot On' or active 'AIPolicyVerify' in the same .htaccess (inactive unless inherited from a parent .htaccess)."
+                ),
+                suggestion: "Add 'VerifiedBot On' (or 'AIPolicyVerify spoof-deny') so Verified Bot Auth runs in this directory."
+                    .to_string(),
+            });
+        }
+    }
+
+    (report, ai_bot_count)
 }
 
 fn collect_targets(inputs: &[String]) -> Result<Vec<PathBuf>, String> {
@@ -1946,6 +2957,82 @@ fn run_explain_passthrough(extra_args: &[String]) -> i32 {
     }
 }
 
+fn audit_files(files: &[PathBuf]) -> Result<Vec<FileReport>, String> {
+    struct LoadedFile {
+        display: String,
+        canon_dir: PathBuf,
+        is_htaccess: bool,
+        content: String,
+    }
+
+    let mut loaded = Vec::with_capacity(files.len());
+    for file in files {
+        let meta = match fs::symlink_metadata(file) {
+            Ok(m) if !m.file_type().is_symlink() && m.is_file() => m,
+            Ok(_) => {
+                return Err(format!(
+                    "refusing non-regular/symlink file '{}'",
+                    file.display()
+                ));
+            }
+            Err(e) => {
+                return Err(format!("cannot stat '{}': {}", file.display(), e));
+            }
+        };
+        if meta.len() > MAX_FILE_BYTES {
+            return Err(format!(
+                "'{}' exceeds maximum supported size ({} bytes)",
+                file.display(),
+                MAX_FILE_BYTES
+            ));
+        }
+        let content = fs::read_to_string(file)
+            .map_err(|e| format!("cannot read '{}': {}", file.display(), e))?;
+        let parent = file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let canon_dir = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        let is_htaccess = file.file_name().and_then(|n| n.to_str()) == Some(".htaccess");
+        loaded.push(LoadedFile {
+            display: file.display().to_string(),
+            canon_dir,
+            is_htaccess,
+            content,
+        });
+    }
+
+    // Evaluate shallower directories before deeper subdirectories so ancestor
+    // AIPolicyBot rule counts accumulate accurately regardless of directory names.
+    let mut order: Vec<usize> = (0..loaded.len()).collect();
+    order.sort_by_key(|&idx| loaded[idx].canon_dir.components().count());
+
+    let mut dir_local_bots: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    let mut out: Vec<Option<FileReport>> = vec![None; loaded.len()];
+
+    for idx in order {
+        let item = &loaded[idx];
+        let mut inherited_ai_bots: usize = 0;
+        for anc in item.canon_dir.ancestors().skip(1) {
+            if let Some(&cnt) = dir_local_bots.get(anc) {
+                inherited_ai_bots = inherited_ai_bots.saturating_add(cnt);
+            }
+        }
+        let (rep, local_bots) =
+            audit_content_with_inherited(&item.display, &item.content, inherited_ai_bots);
+        // Only accumulate ancestors within the explicitly audited target set (never probe
+        // above the user's selected root into unrelated parent directories like /tmp or $HOME),
+        // and store idempotently per canonical directory so duplicate relative/absolute CLI
+        // path spellings never double-count an ancestor .htaccess.
+        if item.is_htaccess {
+            dir_local_bots.insert(item.canon_dir.clone(), local_bots);
+        }
+        out[idx] = Some(rep);
+    }
+
+    Ok(out.into_iter().map(|r| r.unwrap()).collect())
+}
+
 fn main() {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let (format, strict_mode, inputs) = match parse_cli_args(&raw_args) {
@@ -1981,39 +3068,13 @@ fn main() {
         }
     };
 
-    let mut reports = Vec::with_capacity(files.len());
-    for file in files {
-        let meta = match fs::symlink_metadata(&file) {
-            Ok(m) if !m.file_type().is_symlink() && m.is_file() => m,
-            Ok(_) => {
-                eprintln!(
-                    "error: refusing non-regular/symlink file '{}'",
-                    file.display()
-                );
-                process::exit(1);
-            }
-            Err(e) => {
-                eprintln!("error: cannot stat '{}': {}", file.display(), e);
-                process::exit(1);
-            }
-        };
-        if meta.len() > MAX_FILE_BYTES {
-            eprintln!(
-                "error: '{}' exceeds maximum supported size ({} bytes)",
-                file.display(),
-                MAX_FILE_BYTES
-            );
+    let reports = match audit_files(&files) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {}", e);
             process::exit(1);
         }
-        let content = match fs::read_to_string(&file) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("error: cannot read '{}': {}", file.display(), e);
-                process::exit(1);
-            }
-        };
-        reports.push(audit_content(&file.display().to_string(), &content));
-    }
+    };
 
     match format {
         OutputFormat::Text => print!("{}", format_text(&reports)),
@@ -2070,7 +3131,7 @@ SecRuleEngine Off
 SecRuleEngine DetectionOnly
 SecRuleRemoveById 942100
 BotChallengeSensitivity 50
-CacheLookup on
+LSCache on
 AddOutputFilterByType DEFLATE text/html
 Require ldap-group admins
 RewriteRule ^secret$ - [E=verifycaptcha: deny]
@@ -2106,6 +3167,69 @@ RewriteRule ^api/(.*)$ http://127.0.0.1:8080/$1 [P,L]
         let text = format_text(&[rep]);
         assert!(text.contains("[WARN]"));
         assert!(text.contains("[UNSUPPORTED]"));
+    }
+
+    #[test]
+    fn supports_lscache_plugins_cachelookup_litespeed_block_and_litemage() {
+        let lscache_ht = r#"
+<IfModule LiteSpeed>
+    CacheLookup on
+    CacheLookup public on
+    RewriteEngine On
+    RewriteRule .* - [E=Cache-Control:no-autoflush]
+    RewriteRule .* - [E=Cache-Control:max-age=360,E="cache-vary:xf_style_id,xf_language_id,P"]
+    RewriteRule .* - [E=Cache-Control:vary=%{ENV:LSCACHE_VARY_VALUE}+ismobile]
+</IfModule>
+<LiteSpeed>
+    CacheEngine on
+</LiteSpeed>
+"#;
+        let rep = audit_content("lscache/.htaccess", lscache_ht);
+        assert_eq!(rep.unsupported, 0, "findings: {:?}", rep.findings);
+        assert_eq!(rep.partial, 0, "findings: {:?}", rep.findings);
+        assert!(rep.supported >= 8);
+
+        let litemage_ht = "<IfModule LiteSpeed>\nLiteMage on\n</IfModule>\n";
+        let lm_rep = audit_content("litemage/.htaccess", litemage_ht);
+        assert_eq!(lm_rep.unsupported, 0, "findings: {:?}", lm_rep.findings);
+        assert_eq!(lm_rep.partial, 1, "findings: {:?}", lm_rep.findings);
+        assert_eq!(lm_rep.findings[0].rule_id, "LHT-CACHE-002");
+
+        /* Trailing '#' tokens match runtime parser rejection; apostrophe in substitution
+         * does not hide trailing [E=...esi=on] warning. */
+        let comment_ht = "CacheLookup off # trailing\nLiteMage off # trailing\n";
+        let c_rep = audit_content("comment/.htaccess", comment_ht);
+        assert_eq!(c_rep.unsupported, 2, "findings: {:?}", c_rep.findings);
+
+        let apos_ht = "RewriteEngine On\n\
+            RewriteRule ^page$ /it's-there [E=\"cache-control:public,esi=on\"]\n\
+            RewriteRule ^p2$ /b [E=\"cache-control:public, esi = 'on'\"]\n\
+            RewriteRule ^p3$ /c [E=cache-ctrl:\"esi = on\"]\n\
+            RewriteRule ^p4$ /d [E=\"cache-control:esi=off\"]\n";
+        let a_rep = audit_content("apos/.htaccess", apos_ht);
+        assert_eq!(a_rep.partial, 3, "findings: {:?}", a_rep.findings);
+        assert_eq!(a_rep.supported, 2, "findings: {:?}", a_rep.findings);
+        assert_eq!(a_rep.findings[0].rule_id, "LHT-REWRITE-003");
+        assert_eq!(a_rep.findings[1].rule_id, "LHT-REWRITE-003");
+        assert_eq!(a_rep.findings[2].rule_id, "LHT-REWRITE-003");
+
+        let mal_ht = "RewriteEngine On\n\
+            RewriteRule ^ / [E=\"FOO:bar,P]\n\
+            RewriteRule ^ / [E=FOO:\"bar,P]\n\
+            RewriteRule ^ / [L\n\
+            RewriteRule ^item$ - [E=LABEL:it's-ready,L]\n\
+            <LiteSpeed bogus>\n\
+            CacheEngine on\n\
+            </LiteSpeed bogus>\n";
+        let m_rep = audit_content("malformed/.htaccess", mal_ht);
+        assert_eq!(m_rep.unsupported, 6, "findings: {:?}", m_rep.findings);
+        assert_eq!(m_rep.supported, 2, "findings: {:?}", m_rep.findings);
+        assert_eq!(m_rep.findings[0].rule_id, "LHT-REWRITE-004");
+        assert_eq!(m_rep.findings[1].rule_id, "LHT-REWRITE-001");
+        assert_eq!(m_rep.findings[2].rule_id, "LHT-REWRITE-004");
+        assert_eq!(m_rep.findings[3].rule_id, "LHT-CONT-002");
+        assert_eq!(m_rep.findings[4].rule_id, "LHT-CONT-002");
+        assert_eq!(m_rep.findings[5].rule_id, "LHT-STRUCT-001");
     }
 
     #[test]
@@ -2244,8 +3368,8 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
         }
         assert_eq!(
             enum_names.len(),
-            120,
-            "expected 120 DIR_* items in htaccess_directive.h; update classification table if new directives were added"
+            132,
+            "expected 132 DIR_* items in htaccess_directive.h; update classification table if new directives were added"
         );
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2465,6 +3589,45 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
                     Expected::Supported,
                 ),
                 "DIR_REQUIRE_INVALID" => ("Require ldap-group admins", Expected::Unsupported),
+                "DIR_AI_POLICY" => (
+                    "AIPolicy search=allow ai-train=deny ai-input=challenge",
+                    Expected::Supported,
+                ),
+                "DIR_AI_POLICY_SIGNAL" => (
+                    "AIPolicy search=allow\nAIPolicySignal On",
+                    Expected::Supported,
+                ),
+                "DIR_AI_POLICY_LICENSE" => (
+                    "AIPolicyLicense /licenses/rsl.xml",
+                    Expected::Supported,
+                ),
+                "DIR_AI_POLICY_EXEMPT" => (
+                    "AIPolicyExempt \"^PartnerBot/1\\.0\"",
+                    Expected::Supported,
+                ),
+                "DIR_AI_POLICY_BOT" => (
+                    "AIPolicyBot ai-train MyResearchCrawler",
+                    Expected::Supported,
+                ),
+                "DIR_VERIFIED_BOT" => ("VerifiedBot On", Expected::Supported),
+                "DIR_VERIFIED_BOT_NONCE_REPLAY" => (
+                    "VerifiedBot On\nVerifiedBotNonceReplay On",
+                    Expected::Supported,
+                ),
+                "DIR_VERIFIED_BOT_MAX_WINDOW" => (
+                    "VerifiedBot On\nVerifiedBotMaxWindow 300",
+                    Expected::Supported,
+                ),
+                "DIR_VERIFIED_BOT_SIG_POLICY" => (
+                    "VerifiedBot On\nVerifiedBotSigPolicy strict",
+                    Expected::Supported,
+                ),
+                "DIR_AI_POLICY_VERIFY" => (
+                    "AIPolicy search=allow\nAIPolicyVerify spoof-deny",
+                    Expected::Supported,
+                ),
+                "DIR_CACHE_LOOKUP" => ("CacheLookup public on", Expected::Supported),
+                "DIR_LITEMAGE" => ("LiteMage on", Expected::Partial),
                 other => panic!("Unclassified C directive enum '{}'", other),
             }
         };
@@ -2820,5 +3983,173 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
             parse_cli_args(&args).unwrap(),
             CliAction::Explain(args[1..].to_vec())
         );
+    }
+
+    #[test]
+    fn audits_aipolicy_directives_and_lht_ai_001_diagnostics() {
+        let valid = concat!(
+            "<IfModule mod_aipolicy.c>\n",
+            "  AIPolicy search=allow ai-train=payment ai-input=challenge\n",
+            "  AIPolicySignal On\n",
+            "  AIPolicyLicense /licenses/rsl.xml\n",
+            "  AIPolicyExempt \"^PartnerBot/1\\.0\"\n",
+            "  AIPolicyBot ai-train InternalScraper\n",
+            "  AIPolicyBot none GPTBot\n",
+            "</IfModule>\n"
+        );
+        let rep = audit_content("ai-ok/.htaccess", valid);
+        assert_eq!(rep.unsupported, 0, "findings: {:?}", rep.findings);
+        assert_eq!(rep.partial, 0, "findings: {:?}", rep.findings);
+        assert!(rep.supported >= 6);
+
+        // Runtime container nesting (<If>, <Files>) is rejected with LHT-AI-001
+        let nested = "<If \"%{REQUEST_URI} =~ m#^/api#\">\n  AIPolicy ai-train=deny\n</If>\n";
+        let nrep = audit_content("ai-nested/.htaccess", nested);
+        assert_eq!(nrep.unsupported, 1, "findings: {:?}", nrep.findings);
+        assert_eq!(nrep.findings[0].rule_id, "LHT-AI-001");
+
+        // Invalid syntax / unsafe URLs -> Unsupported LHT-AI-001
+        for bad in [
+            "AIPolicy\n",
+            "AIPolicy unknown=deny\n",
+            "AIPolicy search=block\n",
+            "AIPolicySignal Maybe\n",
+            "AIPolicyLicense //evil.example/rsl.xml\n",
+            "AIPolicyLicense javascript:alert(1)\n",
+            "AIPolicyLicense /../secret.xml\n",
+            "AIPolicyExempt\n",
+            "AIPolicyBot OnlyOneArg\n",
+            "AIPolicyBot invalid-cat BadBot\n",
+        ] {
+            let brep = audit_content("ai-bad/.htaccess", bad);
+            assert_eq!(
+                brep.unsupported, 1,
+                "bad={:?} findings={:?}",
+                bad, brep.findings
+            );
+            assert_eq!(brep.findings[0].rule_id, "LHT-AI-001");
+        }
+
+        // Semantic advisories (Partial LHT-AI-001): Signal On without categories, payment without License, challenge + BotChallenge Off
+        let warn_ht = concat!(
+            "BotChallenge Off\n",
+            "AIPolicy ai-train=payment ai-input=challenge\n"
+        );
+        let wrep = audit_content("ai-warn/.htaccess", warn_ht);
+        assert_eq!(wrep.unsupported, 0, "findings: {:?}", wrep.findings);
+        assert_eq!(wrep.partial, 2, "findings: {:?}", wrep.findings);
+        assert!(wrep.findings.iter().all(|f| f.rule_id == "LHT-AI-001"));
+
+        let sig_only = audit_content("ai-sig/.htaccess", "AIPolicySignal On\n");
+        assert_eq!(sig_only.partial, 1);
+        assert_eq!(sig_only.findings[0].rule_id, "LHT-AI-001");
+
+        // Inherited directory-chain AIPolicyBot rule cap (>1024 across parent + child)
+        let dir = env::temp_dir().join(format!("lht_audit_ai_chain_{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("-child")).unwrap();
+        let mut parent_ht = String::from("AIPolicy search=allow ai-train=deny\n");
+        for i in 0..600 {
+            parent_ht.push_str(&format!("AIPolicyBot search ParentBot{i}\n"));
+        }
+        let mut child_ht = String::new();
+        for i in 0..600 {
+            child_ht.push_str(&format!("AIPolicyBot ai-train ChildBot{i}\n"));
+        }
+        fs::write(dir.join(".htaccess"), parent_ht).unwrap();
+        fs::write(dir.join("-child/.htaccess"), child_ht).unwrap();
+        let targets = collect_targets(&[dir.to_string_lossy().into()]).unwrap();
+        let reps = audit_files(&targets).unwrap();
+        let total_unsup: usize = reps.iter().map(|r| r.unsupported).sum();
+        assert_eq!(total_unsup, 176); // 600 + 600 - 1024 = 176 overflow rules
+        assert!(reps
+            .iter()
+            .flat_map(|r| r.findings.iter())
+            .any(|f| f.rule_id == "LHT-AI-001" && f.message.contains("600 inherited")));
+
+        // Passing duplicate path spellings (e.g. dir + dir/./) MUST NOT double-count parent
+        let mut child_ok = String::new();
+        for i in 0..400 {
+            child_ok.push_str(&format!("AIPolicyBot ai-train ChildOk{i}\n"));
+        }
+        fs::write(dir.join("-child/.htaccess"), child_ok).unwrap();
+        let dup_targets = vec![
+            dir.join(".htaccess"),
+            dir.join("./.htaccess"),
+            dir.join("-child/.htaccess"),
+        ];
+        let dup_reps = audit_files(&dup_targets).unwrap();
+        assert_eq!(dup_reps.iter().map(|r| r.unsupported).sum::<usize>(), 0);
+        let _ = fs::remove_dir_all(&dir);
+
+        // VerifiedBot & AIPolicyVerify LHT-BOT-001 diagnostics
+        let vb_ok = "VerifiedBot On\nVerifiedBotNonceReplay On\nVerifiedBotMaxWindow 300\nVerifiedBotSigPolicy strict\nAIPolicyVerify spoof-deny\n";
+        let vrep = audit_content("vb-ok/.htaccess", vb_ok);
+        assert_eq!(vrep.unsupported, 0);
+        assert_eq!(vrep.partial, 0);
+
+        let vb_warn = "VerifiedBotNonceReplay On\n";
+        let vwrep = audit_content("vb-warn/.htaccess", vb_warn);
+        assert_eq!(vwrep.unsupported, 0);
+        assert_eq!(vwrep.partial, 1);
+        assert_eq!(vwrep.findings[0].rule_id, "LHT-BOT-001");
+
+        for bad_vb in [
+            "VerifiedBot Maybe\n",
+            "VerifiedBotMaxWindow 0\n",
+            "VerifiedBotMaxWindow 3601\n",
+            "VerifiedBotSigPolicy loose\n",
+            "AIPolicyVerify invalid\n",
+            "<Files x.php>\n  VerifiedBot On\n</Files>\n",
+        ] {
+            let brep = audit_content("vb-bad/.htaccess", bad_vb);
+            assert_eq!(brep.unsupported, 1, "bad_vb={bad_vb:?}");
+            assert_eq!(brep.findings[0].rule_id, "LHT-BOT-001");
+        }
+    }
+
+    #[test]
+    fn closing_litespeed_tag_rejects_space_before_slash() {
+        let rep = audit_content(
+            "ls-close/.htaccess",
+            "<LiteSpeed>\nCacheEngine off\n< /LiteSpeed>\n",
+        );
+        assert!(
+            rep.unsupported >= 2,
+            "expected LHT-CONT-002 + LHT-STRUCT-001, got {:?}",
+            rep
+        );
+        assert!(
+            rep.findings.iter().any(|f| f.rule_id == "LHT-CONT-002"),
+            "findings: {:?}",
+            rep.findings
+        );
+        assert!(
+            rep.findings.iter().any(|f| f.rule_id == "LHT-STRUCT-001"),
+            "findings: {:?}",
+            rep.findings
+        );
+    }
+
+    #[test]
+    fn rewrite_escaped_spaces_and_quotes_preserve_flag_detection() {
+        let lscwp = "<IfModule LiteSpeed>\n\
+            CacheLookup on\n\
+            RewriteEngine on\n\
+            RewriteCond %{HTTP_USER_AGENT} Mobile|Android|Opera\\ Mini|Opera\\ Mobi [NC]\n\
+            RewriteRule .* - [E=Cache-Control:vary=%{ENV:LSCACHE_VARY_VALUE}+ismobile]\n\
+            </IfModule>\n";
+        let ok_rep = audit_content("lscwp/.htaccess", lscwp);
+        assert_eq!(ok_rep.unsupported, 0, "findings: {:?}", ok_rep.findings);
+
+        let esc_proxy = "RewriteEngine On\n\
+            RewriteRule ^my\\ page$ /dest\\ path [P]\n\
+            RewriteRule \"^a\\\"b c$\" \"/x y\" [P]\n";
+        let bad_rep = audit_content("esc-proxy/.htaccess", esc_proxy);
+        assert_eq!(bad_rep.unsupported, 2, "findings: {:?}", bad_rep.findings);
+        assert!(bad_rep
+            .findings
+            .iter()
+            .all(|f| f.rule_id == "LHT-REWRITE-001"));
     }
 }

@@ -24,6 +24,7 @@
  */
 #include "htaccess_cache.h"
 #include "htaccess_metrics.h"
+#include "htaccess_policy_integrity.h"
 #include "ols_native_api.h"
 #include <stdlib.h>
 #include <string.h>
@@ -158,18 +159,23 @@ static int native_cache_init(size_t initial_buckets)
     return g_native_cache ? 0 : -1;
 }
 
+static cache_entry_t *native_find_entry(const char *filepath)
+{
+    const ols_native_api_t *api = ols_native_api_get();
+    if (!g_native_cache || !api || !filepath)
+        return NULL;
+    ls_hashentry_t entry = api->hash_find(g_native_cache, filepath);
+    if (!entry)
+        return NULL;
+    return (cache_entry_t *)api->hash_getdata(entry);
+}
+
 static int native_cache_get(const char *filepath, time_t current_mtime, off_t current_size,
                             ino_t current_inode, htaccess_directive_t **out_directives)
 {
-    const ols_native_api_t *api = ols_native_api_get();
-    if (!g_native_cache || !api || !filepath || !out_directives)
+    if (!out_directives)
         return -1;
-
-    ls_hashentry_t entry = api->hash_find(g_native_cache, filepath);
-    if (!entry)
-        return -1;
-
-    cache_entry_t *ce = (cache_entry_t *)api->hash_getdata(entry);
+    cache_entry_t *ce = native_find_entry(filepath);
     if (!ce)
         return -1;
 
@@ -304,28 +310,35 @@ static int builtin_cache_init(size_t initial_buckets)
     return 0;
 }
 
+static cache_entry_t *builtin_find_entry(const char *filepath)
+{
+    if (!g_cache || !filepath)
+        return NULL;
+    size_t idx = hash_string(filepath, g_cache->num_buckets);
+    cache_entry_t *entry = g_cache->buckets[idx];
+    while (entry) {
+        if (strcmp(entry->filepath, filepath) == 0)
+            return entry;
+        entry = entry->chain_next;
+    }
+    return NULL;
+}
+
 static int builtin_cache_get(const char *filepath, time_t current_mtime, off_t current_size,
                              ino_t current_inode, htaccess_directive_t **out_directives)
 {
-    if (!g_cache || !filepath || !out_directives)
+    if (!out_directives)
         return -1;
-
-    size_t idx = hash_string(filepath, g_cache->num_buckets);
-    cache_entry_t *entry = g_cache->buckets[idx];
-
-    while (entry) {
-        if (strcmp(entry->filepath, filepath) == 0) {
-            if (entry->mtime == current_mtime && entry->file_size == current_size &&
-                entry->inode == current_inode) {
-                *out_directives = entry->directives;
-                return 0;
-            }
-            /* Stale: return miss. Eviction is deferred to cache_put
-             * which safely replaces the entry under single ownership. */
-            return -1;
-        }
-        entry = entry->chain_next;
+    cache_entry_t *entry = builtin_find_entry(filepath);
+    if (!entry)
+        return -1;
+    if (entry->mtime == current_mtime && entry->file_size == current_size &&
+        entry->inode == current_inode) {
+        *out_directives = entry->directives;
+        return 0;
     }
+    /* Stale: return miss. Eviction is deferred to cache_put
+     * which safely replaces the entry under single ownership. */
     return -1;
 }
 
@@ -465,12 +478,151 @@ int htaccess_cache_get(const char *filepath, time_t current_mtime, off_t current
     return rc;
 }
 
+static cache_entry_t *cache_find_active_entry(const char *filepath)
+{
+    return g_use_native ? native_find_entry(filepath) : builtin_find_entry(filepath);
+}
+
 int htaccess_cache_put(const char *filepath, time_t mtime, off_t file_size, ino_t inode,
                        htaccess_directive_t *directives)
 {
     if (g_use_native)
         return native_cache_put(filepath, mtime, file_size, inode, directives);
     return builtin_cache_put(filepath, mtime, file_size, inode, directives);
+}
+
+int htaccess_cache_lookup_ex(const char *filepath, const htaccess_file_meta_t *meta,
+                             const htaccess_file_meta_t *sig_meta, int require_sig_meta,
+                             uint64_t trust_ctx_hash, htaccess_directive_t **out_directives,
+                             htaccess_cache_policy_meta_t *out_pol)
+{
+    if (!filepath || !meta || !out_directives) {
+        LHT_METRICS_INC(htaccess_cache_misses_total);
+        return -1;
+    }
+    cache_entry_t *ce = cache_find_active_entry(filepath);
+    if (!ce || (ce->pol.policy_flags & HTACCESS_CACHE_FLAG_HAS_FULL_META) == 0u) {
+        LHT_METRICS_INC(htaccess_cache_misses_total);
+        return -1;
+    }
+    if (ce->pol.trust_ctx_hash != trust_ctx_hash || !policy_meta_equal(&ce->full_meta, meta)) {
+        LHT_METRICS_INC(htaccess_cache_misses_total);
+        return -1;
+    }
+    if (require_sig_meta) {
+        if (!sig_meta || (ce->pol.policy_flags & HTACCESS_CACHE_FLAG_HAS_SIG_META) == 0u ||
+            !policy_meta_equal(&ce->pol.sig_meta, sig_meta)) {
+            LHT_METRICS_INC(htaccess_cache_misses_total);
+            return -1;
+        }
+    }
+    *out_directives = ce->directives;
+    if (out_pol)
+        *out_pol = ce->pol;
+    LHT_METRICS_INC(htaccess_cache_hits_total);
+    return 0;
+}
+
+int htaccess_cache_put_ex(const char *filepath, const htaccess_file_meta_t *meta,
+                          const htaccess_cache_policy_meta_t *pol, htaccess_directive_t *directives)
+{
+    if (!filepath || !meta || !pol)
+        return -1;
+    int rc = htaccess_cache_put(filepath, meta->mtime_sec, meta->size, meta->ino, directives);
+    if (rc != 0)
+        return -1;
+    cache_entry_t *ce = cache_find_active_entry(filepath);
+    if (!ce)
+        return -1;
+    ce->full_meta = *meta;
+    ce->pol = *pol;
+    ce->pol.policy_flags |= HTACCESS_CACHE_FLAG_HAS_FULL_META;
+    ce->pol.policy_flags &= ~HTACCESS_CACHE_FLAG_HAS_BAD_SNAPSHOT;
+    memset(&ce->bad_meta, 0, sizeof(ce->bad_meta));
+    memset(&ce->bad_sig_meta, 0, sizeof(ce->bad_sig_meta));
+    ce->bad_has_sig_meta = 0;
+    ce->bad_keyring_gen = 0;
+    ce->bad_manifest_gen = 0;
+    ce->bad_trust_ctx_hash = 0;
+    ce->bad_last_warn_mono_sec = 0;
+    ce->bad_reason = 0;
+    return 0;
+}
+
+int htaccess_cache_peek_lkg(const char *filepath, uint64_t trust_ctx_hash,
+                            htaccess_directive_t **out_directives,
+                            htaccess_cache_policy_meta_t *out_pol)
+{
+    if (!filepath || !out_directives)
+        return -1;
+    cache_entry_t *ce = cache_find_active_entry(filepath);
+    if (!ce || (ce->pol.policy_flags & HTACCESS_CACHE_FLAG_HAS_FULL_META) == 0u)
+        return -1;
+    if (ce->pol.trust_ctx_hash != trust_ctx_hash)
+        return -1;
+    *out_directives = ce->directives;
+    if (out_pol)
+        *out_pol = ce->pol;
+    return 0;
+}
+
+int htaccess_cache_match_bad_snapshot(const char *filepath, uint64_t trust_ctx_hash,
+                                      const htaccess_file_meta_t *bad_meta,
+                                      const htaccess_file_meta_t *bad_sig_meta, int has_sig_meta,
+                                      uint64_t keyring_gen, uint64_t manifest_gen,
+                                      int64_t now_mono_sec, int64_t warn_cooldown_sec,
+                                      int *out_should_warn)
+{
+    if (out_should_warn)
+        *out_should_warn = 0;
+    if (!filepath || !bad_meta)
+        return 0;
+    cache_entry_t *ce = cache_find_active_entry(filepath);
+    if (!ce || (ce->pol.policy_flags & HTACCESS_CACHE_FLAG_HAS_BAD_SNAPSHOT) == 0u)
+        return 0;
+    if (ce->bad_trust_ctx_hash != trust_ctx_hash || ce->bad_keyring_gen != keyring_gen ||
+        ce->bad_manifest_gen != manifest_gen)
+        return 0;
+    if (!policy_meta_equal(&ce->bad_meta, bad_meta))
+        return 0;
+    if (ce->bad_has_sig_meta != (has_sig_meta ? 1 : 0))
+        return 0;
+    if (has_sig_meta && (!bad_sig_meta || !policy_meta_equal(&ce->bad_sig_meta, bad_sig_meta)))
+        return 0;
+
+    if (out_should_warn && (now_mono_sec <= 0 || ce->bad_last_warn_mono_sec <= 0 ||
+                            now_mono_sec - ce->bad_last_warn_mono_sec >= warn_cooldown_sec)) {
+        ce->bad_last_warn_mono_sec = now_mono_sec;
+        *out_should_warn = 1;
+    }
+    return 1;
+}
+
+void htaccess_cache_record_bad_snapshot(const char *filepath, uint64_t trust_ctx_hash,
+                                        const htaccess_file_meta_t *bad_meta,
+                                        const htaccess_file_meta_t *bad_sig_meta, int has_sig_meta,
+                                        uint64_t keyring_gen, uint64_t manifest_gen,
+                                        int64_t now_mono_sec, int bad_reason)
+{
+    if (!filepath || !bad_meta)
+        return;
+    cache_entry_t *ce = cache_find_active_entry(filepath);
+    if (!ce || ce->pol.trust_ctx_hash != trust_ctx_hash)
+        return;
+    ce->bad_meta = *bad_meta;
+    if (has_sig_meta && bad_sig_meta) {
+        ce->bad_sig_meta = *bad_sig_meta;
+        ce->bad_has_sig_meta = 1;
+    } else {
+        memset(&ce->bad_sig_meta, 0, sizeof(ce->bad_sig_meta));
+        ce->bad_has_sig_meta = 0;
+    }
+    ce->bad_keyring_gen = keyring_gen;
+    ce->bad_manifest_gen = manifest_gen;
+    ce->bad_trust_ctx_hash = trust_ctx_hash;
+    ce->bad_last_warn_mono_sec = now_mono_sec;
+    ce->bad_reason = bad_reason;
+    ce->pol.policy_flags |= HTACCESS_CACHE_FLAG_HAS_BAD_SNAPSHOT;
 }
 
 void htaccess_cache_destroy(void)

@@ -15,9 +15,10 @@
 extern "C" {
 #endif
 
-#define LHT_RS_ABI_VERSION 3u
+#define LHT_RS_ABI_VERSION 6u
 
 #define LHT_RS_OK 0
+#define LHT_RS_AGAIN 1
 #define LHT_RS_ERR_ARG (-1)
 #define LHT_RS_ERR_BUF (-2)
 #define LHT_RS_ERR_VERIFY (-3)
@@ -90,7 +91,8 @@ typedef struct {
 } lht_esi_vars_t;
 
 typedef int (*lht_esi_emit_cb)(void *user, const uint8_t *data, size_t len);
-typedef int (*lht_esi_include_cb)(void *user, const uint8_t *src, size_t src_len);
+typedef int (*lht_esi_include_cb)(void *user, const uint8_t *src, size_t src_len, size_t max_avail,
+                                  size_t *out_emitted);
 
 int lht_esi_content_has_tags(const uint8_t *data, size_t len);
 int lht_esi_should_process(const uint8_t *ct, size_t ct_len, const uint8_t *ce, size_t ce_len);
@@ -105,6 +107,13 @@ int lht_esi_process_chunk(lht_esi_state_t *st, uint8_t *hold_buf, size_t hold_ca
                           const uint8_t *input, size_t input_len, size_t max_emit,
                           lht_esi_emit_cb emit_cb, lht_esi_include_cb include_cb, void *user,
                           size_t *out_consumed);
+int lht_esi_process_chunk_vars(lht_esi_state_t *st, uint8_t *hold_buf, size_t hold_cap,
+                               size_t *hold_len, const uint8_t *input, size_t input_len,
+                               size_t max_emit, const lht_esi_vars_t *vars, lht_esi_emit_cb emit_cb,
+                               lht_esi_include_cb include_cb, void *user, size_t *out_consumed);
+int lht_esi_flush_vars(const uint8_t *input, size_t input_len, size_t max_emit,
+                       const lht_esi_vars_t *vars, lht_esi_emit_cb emit_cb, void *user,
+                       size_t *out_consumed);
 int lht_esi_dyn_splice_calc(const uint8_t nonce[LHT_ESI_PH_NONCE_LEN], int32_t idx,
                             const uint8_t *hold, size_t hold_len, size_t body_len,
                             size_t *out_matches, size_t *out_cap);
@@ -243,6 +252,199 @@ int lht_esi_http_feed(lht_esi_http_state_t *st, uint8_t *scratch, size_t scratch
                       char *err_buf, size_t err_cap);
 /* Finalize at EOF (saw_eof != 0) or timeout (saw_eof == 0). Returns LHT_RS_OK or negative error. */
 int lht_esi_http_finish(lht_esi_http_state_t *st, int saw_eof, char *err_buf, size_t err_cap);
+
+/* ── Wave 4 (ABI v4): Ed25519, PolicySig / Keyring / Manifest, AIPolicy ── */
+#define LHT_POLICY_MAX_KEYS 16u
+#define LHT_POLICY_MAX_MANIFEST_ENTRIES 512u
+#define LHT_POLICY_MAX_SIG_BYTES 4096u
+#define LHT_POLICY_MAX_KEYRING_BYTES 16384u
+#define LHT_POLICY_MAX_MANIFEST_BYTES 65536u
+#define LHT_POLICY_KID_MAX 32u
+#define LHT_POLICY_DOMAIN_MAX 64u
+#define LHT_POLICY_SCOPE_MAX 256u
+#define LHT_POLICY_MAX_CLOCK_SKEW_SEC 300
+
+#define LHT_PSIG_OK 0
+#define LHT_PSIG_ERR_FORMAT 1
+#define LHT_PSIG_ERR_DOMAIN_MISMATCH 2
+#define LHT_PSIG_ERR_SCOPE_MISMATCH 3
+#define LHT_PSIG_ERR_HASH_MISMATCH 4
+#define LHT_PSIG_ERR_EXPIRED 5
+#define LHT_PSIG_ERR_UNKNOWN_KID 6
+#define LHT_PSIG_ERR_BAD_SIGNATURE 7
+#define LHT_PSIG_ERR_CLOCK_INVALID 8
+
+typedef struct {
+    char kid[33];          /* NUL-terminated 1..=32 ASCII */
+    uint8_t pubkey[32];    /* canonical non-small-order Ed25519 public key */
+    uint8_t pubkey_fp[32]; /* SHA-256(pubkey) for exact fingerprint revocation */
+    uint8_t _pad[7];
+} lht_policy_pubkey_t;
+
+typedef struct {
+    char domain[65]; /* NUL-terminated 1..=64 */
+    char scope[257]; /* NUL-terminated normalized path 1..=256 */
+    uint8_t required;
+    uint8_t _pad[5];
+    uint64_t min_version;
+} lht_policy_manifest_entry_t;
+
+typedef struct {
+    int32_t reason_code;
+    uint32_t _pad0;
+    uint64_t version;
+    int64_t expires;
+    char kid[33];
+    uint8_t pubkey_fp[32];
+    uint8_t _pad1[7];
+} lht_policy_verify_out_t;
+
+int lht_ed25519_pubkey_from_seed(const uint8_t seed32[32], uint8_t out_pk32[32]);
+int lht_ed25519_sign(const uint8_t seed32[32], const uint8_t *msg, size_t msg_len,
+                     uint8_t out_sig64[64]);
+int lht_ed25519_verify(const uint8_t pk32[32], const uint8_t *msg, size_t msg_len,
+                       const uint8_t sig64[64]);
+
+int lht_policysig_parse_keyring(const uint8_t *text, size_t text_len, lht_policy_pubkey_t *out_keys,
+                                size_t max_keys, size_t *out_count);
+int lht_policysig_parse_manifest(const uint8_t *text, size_t text_len,
+                                 lht_policy_manifest_entry_t *out_entries, size_t max_entries,
+                                 size_t *out_count);
+int lht_policysig_verify_bundle(const uint8_t *htaccess_bytes, size_t htaccess_len,
+                                const uint8_t *sig_bytes, size_t sig_len,
+                                const char *expected_domain, size_t expected_domain_len,
+                                const char *expected_scope, size_t expected_scope_len,
+                                const lht_policy_pubkey_t *keys, size_t key_count, int64_t now_unix,
+                                int64_t clock_skew_sec, lht_policy_verify_out_t *out);
+
+#define LHT_AI_CAT_NONE 0u
+#define LHT_AI_CAT_SEARCH 1u
+#define LHT_AI_CAT_AI_TRAIN 2u
+#define LHT_AI_CAT_AI_INPUT 3u
+
+#define LHT_AI_ACT_UNSET 0u
+#define LHT_AI_ACT_ALLOW 1u
+#define LHT_AI_ACT_DENY 2u
+#define LHT_AI_ACT_PAYMENT 3u
+#define LHT_AI_ACT_CHALLENGE 4u
+
+#define LHT_AI_MAX_LICENSE_URL 512u
+#define LHT_AI_BOT_NAME_CAP 64u
+
+typedef struct {
+    uint8_t category;
+    uint8_t _pad[7];
+    const uint8_t *token_ptr;
+    size_t token_len;
+} lht_ai_custom_rule_t;
+
+typedef struct {
+    uint8_t category;
+    uint8_t matched_custom;
+    uint8_t _pad[6];
+    char bot_name[LHT_AI_BOT_NAME_CAP];
+} lht_ai_classify_out_t;
+
+int lht_ai_classify_ua(const uint8_t *ua, size_t ua_len, const lht_ai_custom_rule_t *custom_rules,
+                       size_t custom_count, lht_ai_classify_out_t *out);
+int lht_ai_format_content_signal(uint8_t search_act, uint8_t train_act, uint8_t input_act,
+                                 char *out_buf, size_t out_cap, size_t *out_len);
+int lht_ai_format_rsl_link(const char *url, size_t url_len, char *out_buf, size_t out_cap,
+                           size_t *out_len);
+int lht_ai_format_json_response(uint16_t status_code, uint8_t category, const char *bot_name,
+                                size_t bot_name_len, const char *license_url,
+                                size_t license_url_len, char *out_buf, size_t out_cap,
+                                size_t *out_len);
+
+/* ── Wave 5 (ABI v5): RFC 9421 Web Bot Auth, Trusted CIDR Bundle, BOT_SCORE ── */
+#define LHT_VB_CAT_NONE 0u
+#define LHT_VB_CAT_SEARCH 1u
+#define LHT_VB_CAT_AI_TRAIN 2u
+#define LHT_VB_CAT_AI_INPUT 3u
+#define LHT_VB_CAT_OTHER 4u
+
+#define LHT_VB_SIG_STRICT 0u
+#define LHT_VB_SIG_COMPAT 1u
+
+#define LHT_VB_RES_NO_SIG 0
+#define LHT_VB_RES_VERIFIED_RFC9421 1
+#define LHT_VB_RES_VERIFIED_CIDR 2
+#define LHT_VB_RES_SIG_REPLAYED 3
+#define LHT_VB_RES_SIG_INVALID 4
+#define LHT_VB_RES_INTERNAL_ERR 5
+
+#define LHT_VB_ASSURANCE_NONE 0u
+#define LHT_VB_ASSURANCE_REQUEST 1u
+#define LHT_VB_ASSURANCE_AUTHORITY 2u
+#define LHT_VB_ASSURANCE_CIDR 3u
+
+#define LHT_VB_MAX_BUNDLE_BYTES (512u * 1024u)
+#define LHT_VB_BOT_ID_CAP 64u
+#define LHT_VB_REASONS_CAP 192u
+#define LHT_VB_REPLAY_KEY_CAP 56u
+
+typedef struct lht_vb_bundle_s lht_vb_bundle_t;
+
+typedef struct {
+    const uint8_t *name_ptr;
+    size_t name_len;
+    const uint8_t *val_ptr;
+    size_t val_len;
+} lht_vb_header_t;
+
+typedef struct {
+    const uint8_t *method_ptr;
+    size_t method_len;
+    const uint8_t *scheme_ptr;
+    size_t scheme_len;
+    const uint8_t *org_uri_ptr;
+    size_t org_uri_len;
+    const uint8_t *client_ip_ptr;
+    size_t client_ip_len;
+    const lht_vb_header_t *headers_ptr;
+    size_t headers_count;
+    int64_t now_unix;
+    int64_t clock_skew_sec;
+    int64_t max_window_sec;
+    uint8_t sig_policy;
+    uint8_t nonce_replay_on;
+    uint8_t pow_or_altcha_cleared;
+    uint8_t ip_currently_blocked;
+    uint32_t shm_http_fails;
+    uint32_t shm_challenge_fails;
+    uint8_t _pad[4];
+} lht_vb_req_in_t;
+
+typedef struct {
+    int32_t result_code;
+    uint8_t verified;
+    uint8_t spoofed;
+    uint8_t category;
+    uint8_t assurance;
+    uint8_t bot_score;
+    uint8_t replayed_bot_score;
+    uint8_t replay_check_needed;
+    uint8_t _pad0[5];
+    int64_t replay_expires;
+    char bot_id[LHT_VB_BOT_ID_CAP];
+    char replay_key[LHT_VB_REPLAY_KEY_CAP];
+    char reasons[LHT_VB_REASONS_CAP];
+    char replayed_reasons[LHT_VB_REASONS_CAP];
+} lht_vb_eval_out_t;
+
+int lht_vb_bundle_parse(const uint8_t *text, size_t text_len, lht_vb_bundle_t **out_bundle,
+                        char *err_buf, size_t err_cap);
+void lht_vb_bundle_free(lht_vb_bundle_t *bundle);
+int lht_vb_bundle_has_material(const lht_vb_bundle_t *bundle);
+int lht_vb_bundle_has_active_material(const lht_vb_bundle_t *bundle, int64_t now_unix,
+                                      int64_t clock_skew_sec);
+int lht_vb_extract_client_ip(const uint8_t *peer_ip, size_t peer_ip_len,
+                             const lht_vb_header_t *headers, size_t headers_count,
+                             const uint8_t *trusted_proxies_csv, size_t trusted_proxies_len,
+                             char *out_ip, size_t out_ip_cap, size_t *out_ip_len,
+                             uint8_t *out_peer_trusted);
+int lht_vb_evaluate(const lht_vb_bundle_t *bundle, const lht_vb_req_in_t *req,
+                    lht_vb_eval_out_t *out);
 
 #ifdef __cplusplus
 }

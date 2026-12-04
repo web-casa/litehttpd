@@ -47,6 +47,11 @@ void exec_header_reset_shadow_session(lsi_session_t *session);
  */
 void exec_header_reset_shadow(void);
 
+/**
+ * Return 1 if `type` is any Header / Header always response directive.
+ */
+int htaccess_is_header_directive(directive_type_t type);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

@@ -29,11 +29,19 @@ static int dummy_emit_cb(void *user, const uint8_t * /*data*/, size_t len)
     return (*total > 65536) ? -1 : 0;
 }
 
-static int dummy_include_cb(void *user, const uint8_t * /*src*/, size_t /*src_len*/)
+static int dummy_include_cb(void *user, const uint8_t * /*src*/, size_t /*src_len*/,
+                            size_t max_avail, size_t *out_emitted)
 {
     size_t *total = (size_t *)user;
+    if (max_avail == 0) {
+        if (out_emitted)
+            *out_emitted = 0;
+        return (*total > 0) ? LHT_RS_AGAIN : LHT_RS_ERR_BUF;
+    }
     *total += 1;
-    return 0;
+    if (out_emitted)
+        *out_emitted = 1;
+    return (*total > 65536) ? -1 : 0;
 }
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)

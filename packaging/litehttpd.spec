@@ -5,7 +5,7 @@
 %global _lto_cflags %{nil}
 
 Name:           litehttpd
-Version:        2.10.0
+Version:        2.12.2
 Release:        1%{?dist}
 Summary:        Apache .htaccess compatibility module for OpenLiteSpeed
 
@@ -24,10 +24,13 @@ BuildRequires:  rust
 BuildRequires:  systemd-rpm-macros
 
 Requires:       (openlitespeed >= 1.7.0 or openlitespeed-litehttpd >= 1.7.0)
+Requires:       bash
+Requires:       curl
+Requires:       python3
 
 %description
 Apache .htaccess compatibility module for OpenLiteSpeed.
-Supports 120 directive types including Header, Redirect, RedirectPermanent,
+Supports 130 directive types including Header, Redirect, RedirectPermanent,
 RedirectTemp, SetEnv, Expires, php_value/php_flag,
 RewriteRule/RewriteCond/RewriteBase/RewriteOptions (RewriteMap is intentionally
 disabled in .htaccess for security; use native OLS vhost configuration for
@@ -37,10 +40,16 @@ Satisfy, Options, Require (ip/env/all/valid-user/user/group/expr/not expr) and
 (bcrypt cost cap + HMAC-keyed positive cache + confined auth file loading),
 DirectoryIndex, FilesMatch, RemoveType, RemoveHandler, Action, AllowOverride
 union AllowOverrideList filtering, ESI, native 5D BotChallenge with pure-std
-Rust ALTCHA v1, RateLimit (action=challenge|ban), and brute-force protection.
+Rust ALTCHA v1, RateLimit (action=challenge|ban), brute-force protection,
+per-directory AIPolicy + AIPolicyVerify (Content-Signal + RSL Link + 402/403/
+BotChallenge), RFC 9421 Web Bot Auth + trusted crawler CIDR verification +
+programmable BOT_SCORE, and pure-std Rust Ed25519 .htaccess policy integrity +
+atomic LKG hot-reload.
 Includes litehttpd-confconv, litehttpd-explain (offline .htaccess policy
-simulator & CI assertion CLI), litehttpd-firewalld (with systemd unit, disabled
-by default), and litehttpd-audit (.htaccess compatibility auditor CLI).
+simulator & CI assertion CLI), litehttpd-policy (Ed25519 policy + RFC 9421
+bot-keygen/bot-sign/bot-verify-bundle CLI), litehttpd-update-verified-bots,
+litehttpd-firewalld (with systemd unit, disabled by default), and
+litehttpd-audit (.htaccess compatibility auditor CLI).
 
 Works with stock OpenLiteSpeed. For php_value/php_flag and native OLS RewriteRule
 execution, use with openlitespeed-litehttpd (PHPConfig + Rewrite patches).
@@ -58,7 +67,7 @@ cmake -B build \
 cmake --build build %{?_smp_mflags}
 
 # Build pure-std Rust operational CLIs (zero external crates -> --offline safe)
-cargo build --release --offline --manifest-path rust/Cargo.toml -p litehttpd-audit
+cargo build --release --offline --manifest-path rust/Cargo.toml -p litehttpd-audit -p litehttpd-policy
 cargo build --release --offline --manifest-path firewalld/Cargo.toml
 
 # Verify litehttpd_htaccess.so and litehttpd-explain carry zero unexpected DT_NEEDED libraries
@@ -85,12 +94,18 @@ install -D -m 755 firewalld/target/release/litehttpd-firewalld \
     %{buildroot}%{install_dir}/bin/litehttpd-firewalld
 install -D -m 755 rust/target/release/litehttpd-audit \
     %{buildroot}%{install_dir}/bin/litehttpd-audit
+install -D -m 755 rust/target/release/litehttpd-policy \
+    %{buildroot}%{install_dir}/bin/litehttpd-policy
+install -D -m 755 tools/update-verified-bots.sh \
+    %{buildroot}%{install_dir}/bin/litehttpd-update-verified-bots
 
 install -d -m 755 %{buildroot}%{_bindir}
 ln -sf %{install_dir}/bin/litehttpd-confconv %{buildroot}%{_bindir}/litehttpd-confconv
 ln -sf %{install_dir}/bin/litehttpd-explain %{buildroot}%{_bindir}/litehttpd-explain
 ln -sf %{install_dir}/bin/litehttpd-firewalld %{buildroot}%{_bindir}/litehttpd-firewalld
 ln -sf %{install_dir}/bin/litehttpd-audit %{buildroot}%{_bindir}/litehttpd-audit
+ln -sf %{install_dir}/bin/litehttpd-policy %{buildroot}%{_bindir}/litehttpd-policy
+ln -sf %{install_dir}/bin/litehttpd-update-verified-bots %{buildroot}%{_bindir}/litehttpd-update-verified-bots
 
 # Install firewalld systemd unit (NOT auto-enabled; operator opts in via systemctl)
 install -D -m 644 firewalld/litehttpd-firewalld.service \
@@ -171,15 +186,67 @@ fi
 %{install_dir}/bin/litehttpd-explain
 %{install_dir}/bin/litehttpd-firewalld
 %{install_dir}/bin/litehttpd-audit
+%{install_dir}/bin/litehttpd-policy
+%{install_dir}/bin/litehttpd-update-verified-bots
 %{_bindir}/litehttpd-confconv
 %{_bindir}/litehttpd-explain
 %{_bindir}/litehttpd-firewalld
 %{_bindir}/litehttpd-audit
+%{_bindir}/litehttpd-policy
+%{_bindir}/litehttpd-update-verified-bots
 %{_unitdir}/litehttpd-firewalld.service
 %{_tmpfilesdir}/litehttpd.conf
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Sat Dec 05 2026 LiteHTTPD <noreply@litehttpd.com> - 2.12.2-1
+- Release LiteHTTPD 2.12.2:
+  - Expanded standalone module RPM builds to native EL 8/9/10 x86_64 and aarch64
+  - Unified multi-version RPM + GPG-signed APT repository setup and hardened
+    two-phase zero-404 publishing
+
+* Sat Dec 05 2026 LiteHTTPD <noreply@litehttpd.com> - 2.12.1-1
+- Maintenance release LiteHTTPD 2.12.1:
+  - Fixed Options -Indexes bypass on stock OLS 1.7/1.8 autoindex redirects
+    (/_autoindex/default.php / LS_AI_PATH and custom autoIndexURI aliases)
+    while preserving custom vhost indexFiles resolution
+  - Synced COMPATIBILITY_SCOREBOARD.md (132 DIR_* directive types)
+
+* Mon Nov 30 2026 LiteHTTPD <noreply@litehttpd.com> - 2.12.0-1
+- Release LiteHTTPD 2.12.0 (RFC 9421 Web Bot Auth, Trusted Crawler CIDRs, BOT_SCORE & AIPolicyVerify):
+  - Added pure-std Rust RFC 8941/9421 Ed25519 Web Bot Auth verifier & signer,
+    per-bot merged IPv4/IPv6 CIDR trust bundle (/etc/litehttpd/verified-bots.conf),
+    right-to-left multi-hop X-Forwarded-For peeling (LITEHTTPD_TRUSTED_PROXIES),
+    and deterministic BOT_SCORE (0..100) in litehttpd-core (ABI v5, zero external crates)
+  - Added 5 append-only directives (125 -> 130 DIR_* types, 0 consistency gaps):
+    VerifiedBot, VerifiedBotNonceReplay, VerifiedBotMaxWindow, VerifiedBotSigPolicy,
+    and AIPolicyVerify (spoof-deny | spoof-challenge | require-verified)
+  - Added 6th isolated SHM table LHTvb4 (v: prefix, 2048 slots inside existing
+    LHTbf4 pool for rolling-upgrade continuity), 7 write-protected session env vars
+    (VERIFIED_BOT*, BOT_SCORE*), RFC 9421 header tamper protection, and LSCache
+    anti-cache-poisoning (X-LiteSpeed-Cache-Control: no-cache + Vary merge)
+  - Extended SHM Metrics v1 with Cacheline 8 (LHT_METRICS_FEAT_CL8, 6 counters),
+    upgraded litehttpd-policy (bot-keygen, bot-sign, bot-verify-bundle),
+    litehttpd-explain, litehttpd-audit (LHT-BOT-001), and shipped
+    litehttpd-update-verified-bots
+
+* Mon Nov 30 2026 LiteHTTPD <noreply@litehttpd.com> - 2.11.0-1
+- Release LiteHTTPD 2.11.0 (Ed25519 Policy Integrity, Atomic LKG Hot-Reload & Per-Directory AIPolicy):
+  - Added pure-std Rust SHA-512 + RFC 8032 PureEd25519 .htaccess policy integrity
+    (LHTSIG-V1 domain/scope/version/expires/sha256 binding, zero OpenSSL/BoringSSL
+    dependency, ABI v4) and optional read-only manifest anti-deletion/anti-rollback
+  - Added structured parser diagnostics (htaccess_parse_ex), nanosecond file-meta
+    cache, and atomic Last-Known-Good (LKG) hot-reload with anti-DoS bad-snapshot cache
+  - Shipped pure-std Rust CLI litehttpd-policy (keygen, sign, verify, manifest-gen, inspect)
+  - Added 5 per-directory AIPolicy directives (120 -> 125 DIR_* types, 0 consistency gaps):
+    AIPolicy, AIPolicySignal, AIPolicyLicense, AIPolicyExempt, AIPolicyBot with two-phase
+    runtime classification/enforcement (402 Payment Required + RSL Link, 403, isolated
+    3-state BotChallenge handoff, tri-state Content-Signal, Vary: User-Agent merge,
+    and ErrorDocument 402/403 immunity)
+  - Extended SHM Metrics v1 with rolling-upgrade safe Cacheline 7 (LHT_METRICS_FEAT_CL7,
+    8 policy/AIPolicy counters) and integrated AIPolicy/signing into litehttpd-explain
+    and litehttpd-audit (LHT-AI-001)
+
 * Mon Nov 30 2026 LiteHTTPD <noreply@litehttpd.com> - 2.10.0-1
 - Release LiteHTTPD 2.10.0 (Apache 2.4 Conformance, Differential Scoreboard & litehttpd-explain):
   - Closed 5 Apache 2.4 conformance gaps (116 -> 120 DIR_* types, 0 consistency gaps):

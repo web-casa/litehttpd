@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 extern "C" {
 #include "htaccess_esi.h"
+#include "litehttpd_rs.h"
 }
 #include <string.h>
 #include <stdlib.h>
@@ -511,6 +512,51 @@ TEST(EsiVarsTest, ZeroOutputBufferNoUnderflow)
     EXPECT_EQ(sentinel, 'Z');
 }
 
+TEST_F(EsiTest, StreamingEsiVarsCookieSubkeyAndSplitChunks)
+{
+    esi_vars_t vars = {};
+    vars.host = "lscache.lab.internal";
+    vars.cookie = "sid=abc; tier=enterprise; lang=\"zh-CN\"";
+    vars.query_string = "page=2&sort=asc";
+    esi_ctx_set_vars(&ctx, &vars);
+
+    /* 1-byte streaming across <esi:vars> with $(HTTP_COOKIE{key}) & $(QUERY_STRING{key}) */
+    const char *src = "<div><esi:vars>VARS=[$(HTTP_COOKIE{tier})|$(HTTP_COOKIE{lang})|$(HTTP_"
+                      "COOKIE{missing})|$(HTTP_HOST)|$(QUERY_STRING{sort})]</esi:vars></div>";
+    std::string acc;
+    for (size_t i = 0; src[i] != '\0'; i++) {
+        acc += process(std::string(1, src[i]).c_str());
+    }
+    esi_finish(&ctx, &out, &out_len);
+    if (out_len)
+        acc.append(out, out_len);
+    EXPECT_EQ(acc, "<div>VARS=[enterprise|zh-CN||lscache.lab.internal|asc]</div>");
+
+    /* Self-aliasing setter + many unclosed "$(" + unclosed <esi:vars> with >4KB multi-var EOF */
+    esi_ctx_set_var_slice(&ctx.var_host, &ctx.var_host_len, ctx.var_host, (int)ctx.var_host_len);
+    EXPECT_EQ(std::string(ctx.var_host, ctx.var_host_len), "lscache.lab.internal");
+
+    std::string big_ua(3000, 'U');
+    std::string big_ref(3000, 'R');
+    esi_vars_t big_vars = {};
+    big_vars.user_agent = big_ua.c_str();
+    big_vars.referer = big_ref.c_str();
+    esi_ctx_free(&ctx);
+    esi_ctx_init(&ctx, NULL, 0);
+    esi_ctx_set_vars(&ctx, &big_vars);
+
+    std::string unclosed_many;
+    for (int i = 0; i < 500; i++) {
+        unclosed_many += "$(";
+    }
+    std::string eof_in = "<esi:vars>$(HTTP_USER_AGENT)|$(HTTP_REFERER)|" + unclosed_many;
+    std::string eof_out = process(eof_in.c_str());
+    esi_finish(&ctx, &out, &out_len);
+    if (out_len)
+        eof_out.append(out, out_len);
+    EXPECT_EQ(eof_out, big_ua + "|" + big_ref + "|" + unclosed_many);
+}
+
 TEST_F(EsiTest, Include_HiddenDotfilesRefused)
 {
     mkdir("/tmp/esi-hidden-doc", 0755);
@@ -594,4 +640,193 @@ TEST_F(EsiTest, QuoteAwareIncludeIgnoresDataSrcAndLateTagsDetected)
     std::string late(6000, 'a');
     late += "<esi:remove>secret</esi:remove>";
     EXPECT_EQ(esi_content_has_tags(late.data(), late.size()), 1);
+}
+
+TEST_F(EsiTest, UnclosedEsiVarsExceedingMaxBufferFlushesWithoutTruncation)
+{
+    std::string big_cookie(4096, 'C');
+    esi_vars_t vars = {};
+    vars.cookie = big_cookie.c_str();
+    esi_ctx_set_vars(&ctx, &vars);
+
+    /* 560 * "$(HTTP_COOKIE)" = 7,840 bytes (< ESI_HOLD_MAX 8192),
+     * expanding to 560 * 4,096 = 2,293,760 bytes (> 2 * ESI_MAX_BUFFER). */
+    std::string body = "<esi:vars>";
+    for (int i = 0; i < 560; i++)
+        body += "$(HTTP_COOKIE)";
+    body += ":TAIL";
+
+    char *out = nullptr;
+    size_t out_len = 0;
+    size_t consumed = esi_process(&ctx, body.data(), body.size(), &out, &out_len);
+    EXPECT_EQ(consumed, body.size());
+
+    std::string total;
+    if (out_len > 0 && out)
+        total.append(out, out_len);
+
+    int steps = 0;
+    do {
+        out = nullptr;
+        out_len = 0;
+        esi_finish(&ctx, &out, &out_len);
+        if (out_len > 0 && out)
+            total.append(out, out_len);
+        steps++;
+        ASSERT_LT(steps, 16);
+    } while (ctx.hold_len > 0);
+
+    EXPECT_GE(steps, 3);
+    EXPECT_EQ(total.size(), 560u * big_cookie.size() + 5u);
+    EXPECT_EQ(total.substr(total.size() - 5), ":TAIL");
+}
+
+static int noop_emit_cb(void *, const uint8_t *, size_t)
+{
+    return LHT_RS_OK;
+}
+
+TEST_F(EsiTest, SingleVarExceedingMaxEmitReturnsBufErrorAndDictSpamStaysFast)
+{
+    const char *big = "0123456789ABCDEF";
+    lht_esi_vars_t rs_vars = {};
+    rs_vars.host = reinterpret_cast<const uint8_t *>(big);
+    rs_vars.host_len = strlen(big);
+
+    const char *expr = "$(HTTP_HOST)";
+    size_t consumed = 99;
+    /* max_emit=8 < host_len=16 at emitted==0 MUST fail with LHT_RS_ERR_BUF, not truncate */
+    EXPECT_EQ(lht_esi_flush_vars(reinterpret_cast<const uint8_t *>(expr), strlen(expr), 8, &rs_vars,
+                                 noop_emit_cb, nullptr, &consumed),
+              LHT_RS_ERR_BUF);
+    EXPECT_EQ(consumed, 0u);
+
+    /* Dictionary pre-indexing: 500 missing + present Cookie/Query lookups against 4KB headers */
+    std::string ck = "first=alpha;";
+    while (ck.size() < 4000)
+        ck += "pad=1234567890;";
+    ck += "last=omega";
+    std::string qs = "a=1&";
+    while (qs.size() < 4000)
+        qs += "p=9876543210&";
+    qs += "z=9&bare";
+
+    esi_vars_t vars = {};
+    vars.cookie = ck.c_str();
+    vars.query_string = qs.c_str();
+    esi_ctx_set_vars(&ctx, &vars);
+
+    std::string tpl = "<esi:vars>$(HTTP_COOKIE{first})|$(HTTP_COOKIE{last})|$(QUERY_STRING{z})|"
+                      "$(QUERY_STRING{bare})|";
+    for (int i = 0; i < 400; i++)
+        tpl += "$(HTTP_COOKIE{missing_key})$(QUERY_STRING{missing_q})";
+    tpl += "</esi:vars>";
+    EXPECT_EQ(process(tpl), "alpha|omega|9||");
+}
+
+TEST_F(EsiTest, StaticIncludesCountTowardMaxBufferAndNeverLeakEsiRemove)
+{
+    /* Works even in read-only sandboxes (zero disk writes): 16 * 64 KiB in-memory
+     * static includes = 1,048,576 B (exact ESI_MAX_BUFFER), plus >8 KiB split
+     * <esi:remove> opening tag and <esi:vars>$(HTTP_COOKIE)</esi:vars>. */
+    struct MemIncCtx {
+        std::string out;
+        size_t batch = 0;
+    } mctx;
+
+    auto emit_cb = [](void *u, const uint8_t *d, size_t n) -> int {
+        auto *mc = static_cast<MemIncCtx *>(u);
+        if (mc->batch + n > ESI_MAX_BUFFER)
+            return LHT_RS_ERR_BUF;
+        mc->batch += n;
+        mc->out.append(reinterpret_cast<const char *>(d), n);
+        return LHT_RS_OK;
+    };
+    auto inc_cb = [](void *u, const uint8_t *, size_t, size_t max_avail,
+                     size_t *out_emitted) -> int {
+        auto *mc = static_cast<MemIncCtx *>(u);
+        const size_t kFrag = 65536;
+        if (kFrag > max_avail) {
+            *out_emitted = 0;
+            return (mc->batch > 0) ? LHT_RS_AGAIN : LHT_RS_ERR_BUF;
+        }
+        mc->batch += kFrag;
+        mc->out.append(kFrag, 'I');
+        *out_emitted = kFrag;
+        return LHT_RS_OK;
+    };
+
+    std::string cookie(2048, 'V');
+    lht_esi_vars_t rs_vars = {};
+    rs_vars.cookie = reinterpret_cast<const uint8_t *>(cookie.data());
+    rs_vars.cookie_len = cookie.size();
+
+    lht_esi_state_t st = {};
+    uint8_t hold[LHT_ESI_HOLD_MAX] = {};
+    size_t hold_len = 0;
+
+    std::string payload = "<esi:remove attr=\"" + std::string(ESI_HOLD_MAX + 600, 'x') +
+                          "\">SECRET_NEVER_EXPOSE</esi:remove>";
+    for (int i = 0; i < 16; i++)
+        payload += "<esi:include src=\"/frag64k.html\"/>";
+    payload += "<esi:vars>$(HTTP_COOKIE)</esi:vars>:DONE";
+
+    /* Feed across a split inside the >8 KiB <esi:remove> tag header, then remainder */
+    size_t split_at = 8500;
+    size_t consumed1 = 0;
+    ASSERT_EQ(lht_esi_process_chunk_vars(&st, hold, sizeof(hold), &hold_len,
+                                         reinterpret_cast<const uint8_t *>(payload.data()),
+                                         split_at, ESI_MAX_BUFFER, &rs_vars, emit_cb, inc_cb, &mctx,
+                                         &consumed1),
+              LHT_RS_OK);
+    EXPECT_EQ(consumed1, split_at);
+
+    size_t off = split_at;
+    int steps = 0;
+    while (off < payload.size()) {
+        mctx.batch = 0;
+        size_t step = 0;
+        ASSERT_EQ(lht_esi_process_chunk_vars(
+                      &st, hold, sizeof(hold), &hold_len,
+                      reinterpret_cast<const uint8_t *>(payload.data() + off), payload.size() - off,
+                      ESI_MAX_BUFFER, &rs_vars, emit_cb, inc_cb, &mctx, &step),
+                  LHT_RS_OK);
+        ASSERT_GT(step, 0u);
+        off += step;
+        steps++;
+        ASSERT_LT(steps, 16);
+    }
+    EXPECT_GE(steps, 2);
+    EXPECT_EQ(mctx.out.find("SECRET_NEVER_EXPOSE"), std::string::npos);
+    EXPECT_EQ(mctx.out.size(), 16u * 65536u + cookie.size() + 5u);
+    EXPECT_EQ(mctx.out.substr(mctx.out.size() - 5), ":DONE");
+
+    /* Even if ctx.buf is unavailable (simulated OOM), esi_process fails closed without
+     * emitting raw <esi:remove> markup, and >8 KiB split <esi:remove> via esi_process strips too */
+    esi_ctx_free(&ctx);
+    esi_ctx_init(&ctx, NULL, 0);
+    std::string ov1 = "PRE|<esi:remove x=\"" + std::string(ESI_HOLD_MAX + 500, 'a');
+    std::string ov2 = "\">HIDDEN_SECRET</esi:remove>|POST";
+    char *out = nullptr;
+    size_t out_len = 0;
+    std::string ov_got = process_all(ctx, ov1.data(), ov1.size(), &out, &out_len);
+    ov_got += process_all(ctx, ov2.data(), ov2.size(), &out, &out_len);
+    esi_finish(&ctx, &out, &out_len);
+    if (out && out_len > 0)
+        ov_got.append(out, out_len);
+    EXPECT_EQ(ov_got, "PRE||POST");
+
+    esi_ctx_t oom_ctx;
+    esi_ctx_init(&oom_ctx, NULL, 0);
+    free(oom_ctx.buf);
+    oom_ctx.buf = nullptr;
+    oom_ctx.buf_cap = 0;
+    const char *secret_in = "<esi:remove>TOP_SECRET</esi:remove>VISIBLE";
+    char *oom_out = nullptr;
+    size_t oom_len = 99;
+    (void)esi_process(&oom_ctx, secret_in, strlen(secret_in), &oom_out, &oom_len);
+    EXPECT_EQ(oom_ctx.error, 1);
+    EXPECT_EQ(oom_out, nullptr);
+    EXPECT_EQ(oom_len, 0u);
+    esi_ctx_free(&oom_ctx);
 }

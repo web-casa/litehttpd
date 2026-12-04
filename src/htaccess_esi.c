@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 /* Compile-time C/Rust ABI verification (AGENTS.md §2) */
+_Static_assert(LHT_RS_ABI_VERSION == 6u, "litehttpd_rs ABI version must be 6");
 _Static_assert(ESI_MAX_BUFFER == LHT_ESI_MAX_BUFFER, "ESI_MAX_BUFFER mismatch");
 _Static_assert(ESI_HOLD_MAX == LHT_ESI_HOLD_MAX, "ESI_HOLD_MAX mismatch");
 _Static_assert(ESI_PH_NONCE_LEN == LHT_ESI_PH_NONCE_LEN, "ESI_PH_NONCE_LEN mismatch");
@@ -51,6 +52,12 @@ _Static_assert(offsetof(lht_esi_state_t, subrequest) == 9, "lht_esi_state_t subr
 _Static_assert(offsetof(lht_esi_state_t, dyn_enabled) == 10, "lht_esi_state_t dyn_enabled offset");
 _Static_assert(offsetof(lht_esi_state_t, dyn_count) == 12, "lht_esi_state_t dyn_count offset");
 _Static_assert(offsetof(lht_esi_state_t, dyn_nonce) == 16, "lht_esi_state_t dyn_nonce offset");
+_Static_assert(sizeof(lht_esi_vars_t) == 14 * sizeof(size_t), "lht_esi_vars_t size mismatch");
+_Static_assert(offsetof(lht_esi_vars_t, cookie) == 2 * sizeof(size_t),
+               "lht_esi_vars_t cookie offset");
+_Static_assert(offsetof(lht_esi_vars_t, host) == 6 * sizeof(size_t), "lht_esi_vars_t host offset");
+_Static_assert(offsetof(lht_esi_vars_t, remote_addr) == 12 * sizeof(size_t),
+               "lht_esi_vars_t remote_addr offset");
 
 /* Fill 8-byte nonce strictly from OS CSPRNG. Returns 0 on success, -1 if OS
  * entropy is unreachable (caller disables dynamic includes rather than using a
@@ -115,6 +122,83 @@ void esi_ctx_init(esi_ctx_t *ctx, const char *docroot, size_t docroot_len)
     }
 }
 
+#define ESI_VAR_FIELD_MAX 4096
+
+void esi_ctx_set_var_slice(char **dst, size_t *dst_len, const char *src, int len)
+{
+    if (!dst || !dst_len)
+        return;
+    char *copy = NULL;
+    size_t n = 0;
+    if (src && len > 0) {
+        n = (size_t)len;
+        if (n > ESI_VAR_FIELD_MAX)
+            n = ESI_VAR_FIELD_MAX;
+        copy = (char *)malloc(n + 1);
+        if (copy) {
+            memcpy(copy, src, n);
+            copy[n] = '\0';
+        } else {
+            n = 0;
+        }
+    }
+    free(*dst);
+    *dst = copy;
+    *dst_len = n;
+}
+
+void esi_ctx_set_vars(esi_ctx_t *ctx, const esi_vars_t *vars)
+{
+    if (!ctx)
+        return;
+    if (!vars) {
+        esi_ctx_set_var_slice(&ctx->var_user_agent, &ctx->var_user_agent_len, NULL, 0);
+        esi_ctx_set_var_slice(&ctx->var_cookie, &ctx->var_cookie_len, NULL, 0);
+        esi_ctx_set_var_slice(&ctx->var_referer, &ctx->var_referer_len, NULL, 0);
+        esi_ctx_set_var_slice(&ctx->var_host, &ctx->var_host_len, NULL, 0);
+        esi_ctx_set_var_slice(&ctx->var_query_string, &ctx->var_query_string_len, NULL, 0);
+        esi_ctx_set_var_slice(&ctx->var_request_method, &ctx->var_request_method_len, NULL, 0);
+        esi_ctx_set_var_slice(&ctx->var_remote_addr, &ctx->var_remote_addr_len, NULL, 0);
+        return;
+    }
+    esi_ctx_set_var_slice(&ctx->var_user_agent, &ctx->var_user_agent_len, vars->user_agent,
+                          vars->user_agent ? (int)strlen(vars->user_agent) : 0);
+    esi_ctx_set_var_slice(&ctx->var_cookie, &ctx->var_cookie_len, vars->cookie,
+                          vars->cookie ? (int)strlen(vars->cookie) : 0);
+    esi_ctx_set_var_slice(&ctx->var_referer, &ctx->var_referer_len, vars->referer,
+                          vars->referer ? (int)strlen(vars->referer) : 0);
+    esi_ctx_set_var_slice(&ctx->var_host, &ctx->var_host_len, vars->host,
+                          vars->host ? (int)strlen(vars->host) : 0);
+    esi_ctx_set_var_slice(&ctx->var_query_string, &ctx->var_query_string_len, vars->query_string,
+                          vars->query_string ? (int)strlen(vars->query_string) : 0);
+    esi_ctx_set_var_slice(&ctx->var_request_method, &ctx->var_request_method_len,
+                          vars->request_method,
+                          vars->request_method ? (int)strlen(vars->request_method) : 0);
+    esi_ctx_set_var_slice(&ctx->var_remote_addr, &ctx->var_remote_addr_len, vars->remote_addr,
+                          vars->remote_addr ? (int)strlen(vars->remote_addr) : 0);
+}
+
+static void esi_ctx_build_rs_vars(const esi_ctx_t *ctx, lht_esi_vars_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!ctx)
+        return;
+    out->user_agent = (const uint8_t *)ctx->var_user_agent;
+    out->user_agent_len = ctx->var_user_agent_len;
+    out->cookie = (const uint8_t *)ctx->var_cookie;
+    out->cookie_len = ctx->var_cookie_len;
+    out->referer = (const uint8_t *)ctx->var_referer;
+    out->referer_len = ctx->var_referer_len;
+    out->host = (const uint8_t *)ctx->var_host;
+    out->host_len = ctx->var_host_len;
+    out->query_string = (const uint8_t *)ctx->var_query_string;
+    out->query_string_len = ctx->var_query_string_len;
+    out->request_method = (const uint8_t *)ctx->var_request_method;
+    out->request_method_len = ctx->var_request_method_len;
+    out->remote_addr = (const uint8_t *)ctx->var_remote_addr;
+    out->remote_addr_len = ctx->var_remote_addr_len;
+}
+
 void esi_ctx_free(esi_ctx_t *ctx)
 {
     if (!ctx)
@@ -141,6 +225,8 @@ void esi_ctx_free(esi_ctx_t *ctx)
     }
     ctx->dyn_count = 0;
     ctx->hold_len = 0;
+
+    esi_ctx_set_vars(ctx, NULL);
 }
 
 static int buf_append(esi_ctx_t *ctx, const char *data, size_t len)
@@ -209,9 +295,12 @@ static int esi_emit_cb(void *user, const uint8_t *data, size_t len)
     return (buf_append(ctx, (const char *)data, len) == 0) ? LHT_RS_OK : LHT_RS_ERR_BUF;
 }
 
-static int esi_include_cb(void *user, const uint8_t *src_bytes, size_t src_len)
+static int esi_include_cb(void *user, const uint8_t *src_bytes, size_t src_len, size_t max_avail,
+                          size_t *out_emitted)
 {
     esi_ctx_t *ctx = (esi_ctx_t *)user;
+    if (out_emitted)
+        *out_emitted = 0;
     if (!ctx || !src_bytes || src_len == 0 || src_len >= 4096)
         return LHT_RS_OK;
 
@@ -235,26 +324,37 @@ static int esi_include_cb(void *user, const uint8_t *src_bytes, size_t src_len)
 
     int rc = LHT_RS_OK;
     if (inc_content && inc_len > 0) {
-        if (buf_append(ctx, inc_content, inc_len) != 0)
+        if (inc_len > max_avail) {
+            rc = (ctx->buf_len > 0) ? LHT_RS_AGAIN : LHT_RS_ERR_BUF;
+        } else if (buf_append(ctx, inc_content, inc_len) != 0) {
             rc = LHT_RS_ERR_BUF;
-        else
+        } else {
+            if (out_emitted)
+                *out_emitted = inc_len;
             LHT_METRICS_INC(esi_includes_static_total);
+        }
         free(inc_content);
     } else if (!ctx->subrequest && !ctx->dyn_disabled && ctx->dyn_count < ESI_DYN_MAX &&
                esi_dyn_uri_valid(src)) {
-        char *dup = strdup(src);
-        if (!dup) {
-            rc = LHT_RS_ERR_BUF;
+        if ((size_t)ESI_PH_LEN > max_avail) {
+            rc = (ctx->buf_len > 0) ? LHT_RS_AGAIN : LHT_RS_ERR_BUF;
         } else {
-            uint8_t ph[ESI_PH_LEN];
-            if (lht_esi_format_placeholder(ctx->dyn_nonce, ctx->dyn_count, ph) == LHT_RS_OK &&
-                buf_append(ctx, (const char *)ph, ESI_PH_LEN) == 0) {
-                ctx->dyn_uri[ctx->dyn_count] = dup;
-                ctx->dyn_count++;
-                ctx->dyn_holding = 1;
-            } else {
-                free(dup);
+            char *dup = strdup(src);
+            if (!dup) {
                 rc = LHT_RS_ERR_BUF;
+            } else {
+                uint8_t ph[ESI_PH_LEN];
+                if (lht_esi_format_placeholder(ctx->dyn_nonce, ctx->dyn_count, ph) == LHT_RS_OK &&
+                    buf_append(ctx, (const char *)ph, ESI_PH_LEN) == 0) {
+                    ctx->dyn_uri[ctx->dyn_count] = dup;
+                    ctx->dyn_count++;
+                    ctx->dyn_holding = 1;
+                    if (out_emitted)
+                        *out_emitted = (size_t)ESI_PH_LEN;
+                } else {
+                    free(dup);
+                    rc = LHT_RS_ERR_BUF;
+                }
             }
         }
     } else {
@@ -278,11 +378,15 @@ size_t esi_process(esi_ctx_t *ctx, const char *input, size_t input_len, char **o
         return 0; /* caller: drain first, then re-invoke */
     }
 
-    /* Fail-open passthrough if buffer allocation failed at init. */
-    if (!ctx->buf) {
-        ctx->bypassed = 1;
-        *out_buf = (char *)input;
-        *out_len = input_len;
+    /* Fail closed if buffer allocation failed or a prior processing error occurred
+     * (never pass through raw <esi:remove> / <esi:comment> content). */
+    if (!ctx->buf || ctx->error) {
+        ctx->error = 1;
+        ctx->hold_len = 0;
+        ctx->buf_len = 0;
+        ctx->dyn_holding = 0;
+        *out_buf = NULL;
+        *out_len = 0;
         return input_len;
     }
 
@@ -296,34 +400,39 @@ size_t esi_process(esi_ctx_t *ctx, const char *input, size_t input_len, char **o
     st.strip_is_comment = (uint8_t)(ctx->strip_is_comment ? 1 : 0);
     st.subrequest = (uint8_t)(ctx->subrequest ? 1 : 0);
     st.dyn_enabled = (uint8_t)(ctx->dyn_disabled ? 0 : 1);
-    st._pad = 0;
+    st._pad = ctx->open_tag_flags;
     st.dyn_count = ctx->dyn_count;
     memcpy(st.dyn_nonce, ctx->dyn_nonce, ESI_PH_NONCE_LEN);
 
+    lht_esi_vars_t rs_vars;
+    esi_ctx_build_rs_vars(ctx, &rs_vars);
+
     size_t consumed = 0;
-    int rc = lht_esi_process_chunk(&st, (uint8_t *)ctx->hold, sizeof(ctx->hold), &ctx->hold_len,
-                                   (const uint8_t *)input, input_len, ESI_MAX_BUFFER, esi_emit_cb,
-                                   esi_include_cb, ctx, &consumed);
+    int rc = lht_esi_process_chunk_vars(
+        &st, (uint8_t *)ctx->hold, sizeof(ctx->hold), &ctx->hold_len, (const uint8_t *)input,
+        input_len, ESI_MAX_BUFFER, &rs_vars, esi_emit_cb, esi_include_cb, ctx, &consumed);
 
     if (rc != LHT_RS_OK) {
-        /* Explicit fail-open on OOM/overflow/panic: reset all ESI state cleanly
-         * (never retain half-mutated state after LHT_RS_ERR_PANIC) and pass
-         * through without spinning on consumed == 0. */
+        /* Fail closed on OOM/overflow/panic: never emit raw input containing
+         * unstripped <esi:remove> or <esi:comment> blocks. */
+        ctx->error = 1;
         ctx->state = ESI_STATE_PASSTHROUGH;
         ctx->strip_depth = 0;
         ctx->strip_is_comment = 0;
+        ctx->open_tag_flags = 0;
         ctx->hold_len = 0;
         ctx->dyn_disabled = 1;
-        ctx->bypassed = 1;
+        ctx->dyn_holding = 0;
         ctx->buf_len = 0;
-        *out_buf = (char *)input;
-        *out_len = input_len;
+        *out_buf = NULL;
+        *out_len = 0;
         return input_len;
     }
 
     ctx->state = (esi_state_t)st.state;
     ctx->strip_depth = st.strip_depth;
     ctx->strip_is_comment = (int)st.strip_is_comment;
+    ctx->open_tag_flags = st._pad;
 
     *out_buf = ctx->buf;
     *out_len = ctx->buf_len;
@@ -333,26 +442,92 @@ size_t esi_process(esi_ctx_t *ctx, const char *input, size_t input_len, char **o
     return consumed;
 }
 
+static int hold_is_unclosed_strip_tag(const char *hold, size_t len)
+{
+    if (!hold || len < 11 || strncmp(hold, "<esi:", 5) != 0)
+        return 0;
+    if (len >= 11 && strncasecmp(hold + 5, "remove", 6) == 0 &&
+        (len == 11 || hold[11] == ' ' || hold[11] == '\t' || hold[11] == '\r' || hold[11] == '\n' ||
+         hold[11] == '/')) {
+        return 1;
+    }
+    if (len >= 12 && strncasecmp(hold + 5, "comment", 7) == 0 &&
+        (len == 12 || hold[12] == ' ' || hold[12] == '\t' || hold[12] == '\r' || hold[12] == '\n' ||
+         hold[12] == '/')) {
+        return 1;
+    }
+    return 0;
+}
+
 void esi_finish(esi_ctx_t *ctx, char **out_buf, size_t *out_len)
 {
     if (!ctx || !out_buf || !out_len)
         return;
+    if (ctx->error || !ctx->buf) {
+        ctx->error = 1;
+        ctx->hold_len = 0;
+        ctx->buf_len = 0;
+        *out_buf = NULL;
+        *out_len = 0;
+        return;
+    }
     /* Preserve undrained backpressure bytes ahead of any flushed hold tail. */
     if (ctx->pend_len > 0) {
         *out_buf = ctx->buf;
         *out_len = ctx->pend_len;
         return;
     }
+    ctx->buf_len = 0;
     /* Emit held partial markup literally on stream end, EXCEPT inside
-     * ESI_STATE_STRIP where unclosed remove/comment tails must stay stripped. */
+     * ESI_STATE_STRIP / ESI_STATE_TAG_OPEN (or an unclosed <esi:remove/comment>
+     * opening tag) where unclosed remove/comment bytes must stay stripped.
+     * Inside unclosed ESI_STATE_VARS, apply variable substitution incrementally
+     * so expansions > ESI_MAX_BUFFER drain across repeated esi_finish() calls
+     * without truncating the remaining held bytes. */
     if (ctx->hold_len > 0) {
-        if (ctx->state != ESI_STATE_STRIP && ctx->buf)
-            (void)buf_append(ctx, ctx->hold, ctx->hold_len);
+        if (ctx->state == ESI_STATE_VARS && ctx->buf) {
+            lht_esi_vars_t rs_vars;
+            esi_ctx_build_rs_vars(ctx, &rs_vars);
+            size_t flushed = 0;
+            int rc = lht_esi_flush_vars((const uint8_t *)ctx->hold, ctx->hold_len, ESI_MAX_BUFFER,
+                                        &rs_vars, esi_emit_cb, ctx, &flushed);
+            if (rc == LHT_RS_OK) {
+                if (flushed < ctx->hold_len && (flushed > 0 || ctx->buf_len > 0)) {
+                    if (flushed > 0) {
+                        size_t rem = ctx->hold_len - flushed;
+                        memmove(ctx->hold, ctx->hold + flushed, rem);
+                        ctx->hold_len = rem;
+                    }
+                    *out_buf = ctx->buf;
+                    *out_len = ctx->buf_len;
+                    ctx->buf_len = 0;
+                    return;
+                }
+            } else {
+                ctx->error = 1;
+                ctx->buf_len = 0;
+                ctx->hold_len = 0;
+                *out_buf = NULL;
+                *out_len = 0;
+                return;
+            }
+        } else if (ctx->state != ESI_STATE_STRIP && ctx->state != ESI_STATE_TAG_OPEN &&
+                   !hold_is_unclosed_strip_tag(ctx->hold, ctx->hold_len) && ctx->buf) {
+            if (buf_append(ctx, ctx->hold, ctx->hold_len) != 0) {
+                ctx->error = 1;
+                ctx->buf_len = 0;
+                ctx->hold_len = 0;
+                *out_buf = NULL;
+                *out_len = 0;
+                return;
+            }
+        }
         ctx->hold_len = 0;
     }
     ctx->state = ESI_STATE_PASSTHROUGH;
     ctx->strip_depth = 0;
     ctx->strip_is_comment = 0;
+    ctx->open_tag_flags = 0;
     *out_buf = ctx->buf;
     *out_len = ctx->buf_len;
     ctx->buf_len = 0;
@@ -471,6 +646,16 @@ void esi_dyn_strip_remaining(esi_ctx_t *ctx)
                                     &out_len) == LHT_RS_OK) {
         ctx->dyn_hold_len = out_len;
     }
+}
+
+size_t esi_dyn_strip_buf(const esi_ctx_t *ctx, char *buf, size_t len)
+{
+    if (!ctx || !buf || len == 0)
+        return len;
+    size_t out_len = len;
+    if (lht_esi_dyn_strip_remaining(ctx->dyn_nonce, (uint8_t *)buf, len, &out_len) == LHT_RS_OK)
+        return out_len;
+    return len;
 }
 
 /* ------------------------------------------------------------------ */

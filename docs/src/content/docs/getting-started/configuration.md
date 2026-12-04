@@ -17,7 +17,7 @@ Add to your vhost config (`/usr/local/lsws/conf/vhosts/<name>/vhconf.conf`):
 
 ```
 allowOverride 255
-autoLoadHtaccess 1
+autoLoadHtaccess 0
 ```
 
 ### AllowOverride Values

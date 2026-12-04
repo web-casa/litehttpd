@@ -103,6 +103,7 @@ rpm_arch_from_name() {
 
     case "$name" in
         *.x86_64.rpm) printf 'x86_64\n' ;;
+        *.aarch64.rpm) printf 'aarch64\n' ;;
         *) printf 'unknown\n' ;;
     esac
 }
@@ -112,6 +113,7 @@ tgz_arch_from_name() {
 
     case "$name" in
         *-x86_64-linux.tgz) printf 'x86_64\n' ;;
+        *-aarch64-linux.tgz) printf 'aarch64\n' ;;
         *) printf 'unknown\n' ;;
     esac
 }
@@ -141,7 +143,7 @@ expected_ols_version="$(spec_global_value ols_version "$OLS_SPEC")"
 expected_module_version="$(spec_version "$MODULE_SPEC")"
 [ -n "$expected_ols_version" ] || die "could not read OLS version from $OLS_SPEC"
 [ -n "$expected_module_version" ] || die "could not read module version from $MODULE_SPEC"
-RELEASE_ARCHES=(x86_64)
+RELEASE_ARCHES=(x86_64 aarch64)
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/artifacts" "$OUT_DIR/repo-staging" "$OUT_DIR/repo"
@@ -207,8 +209,8 @@ while IFS= read -r rpm_file; do
         litehttpd)
             [ "$rpm_version" = "$expected_module_version" ] ||
                 die "litehttpd version mismatch: $base has $rpm_version, expected $expected_module_version"
-            [ "$(rpm_dist "$base")" = "el9" ] ||
-                die "standalone litehttpd module RPM is only expected for el9: $base"
+            [ "$(rpm_dist "$base")" != "unknown" ] ||
+                die "standalone litehttpd module RPM missing supported EL dist tag: $base"
             ;;
         *)
             die "unexpected RPM package name in metadata: $base has $rpm_name"
@@ -261,6 +263,25 @@ while IFS= read -r tgz_file; do
     if tar tzf "$tgz_file" | grep -Eq '(^|/)adminpasswd$|(^|/)phpbuild(/|$)'; then
         die "tarball contains build-time secret or phpbuild tree: $base"
     fi
+    if have_tool readelf; then
+        elf_candidate="$(tar tzf "$tgz_file" | grep -E '(^|/)(lsws/bin/openlitespeed|openlitespeed|litehttpd_htaccess\.so)$' | head -1 || true)"
+        if [ -n "$elf_candidate" ]; then
+            tmp_elf_dir="$(mktemp -d)"
+            tar xzf "$tgz_file" -C "$tmp_elf_dir" "$elf_candidate"
+            elf_machine="$(readelf -h "$tmp_elf_dir/$elf_candidate" 2>/dev/null | awk -F: '/Machine:/ { gsub(/^[[:space:]]+/, "", $2); print $2; exit }')"
+            rm -rf "$tmp_elf_dir"
+            case "$arch" in
+                x86_64)
+                    printf '%s\n' "$elf_machine" | grep -Fq 'Advanced Micro Devices X86-64' || \
+                        die "tarball ELF arch mismatch: $base expected x86_64, got '${elf_machine:-unknown}'"
+                    ;;
+                aarch64)
+                    printf '%s\n' "$elf_machine" | grep -Fq 'AArch64' || \
+                        die "tarball ELF arch mismatch: $base expected aarch64, got '${elf_machine:-unknown}'"
+                    ;;
+            esac
+        fi
+    fi
     echo "OK: tarball $base ($arch)"
 done < <(find "$OUT_DIR/artifacts" -maxdepth 1 -type f -name '*.tgz' | sort)
 
@@ -270,23 +291,17 @@ for dist in el8 el9 el10; do
         rpm_dir="$repo_dir/RPMS"
         mkdir -p "$rpm_dir"
         copy_matching "$OUT_DIR/repo-staging" "openlitespeed-litehttpd-*.$dist.$arch.rpm" "$rpm_dir"
-        if [ "$dist" = "el9" ]; then
-            copy_matching "$OUT_DIR/repo-staging" "litehttpd-*.$dist.$arch.rpm" "$rpm_dir"
-        fi
+        copy_matching "$OUT_DIR/repo-staging" "litehttpd-*.$dist.$arch.rpm" "$rpm_dir"
 
         ols_slot_count="$(find "$rpm_dir" -maxdepth 1 -type f -name "openlitespeed-litehttpd-*.$dist.$arch.rpm" | wc -l | tr -d ' ')"
         module_slot_count="$(find "$rpm_dir" -maxdepth 1 -type f -name "litehttpd-*.$dist.$arch.rpm" | wc -l | tr -d ' ')"
         slot_count=$((ols_slot_count + module_slot_count))
         if [ "$REQUIRE_FULL_MATRIX" = "1" ]; then
-            expected_module_count=0
-            if [ "$dist" = "el9" ]; then
-                expected_module_count=1
-            fi
             if [ "$ols_slot_count" -ne 1 ]; then
                 die "RPM matrix mismatch for $dist/$arch: got $ols_slot_count full OLS RPMs, expected 1"
             fi
-            if [ "$module_slot_count" -ne "$expected_module_count" ]; then
-                die "RPM matrix mismatch for $dist/$arch: got $module_slot_count module RPMs, expected $expected_module_count"
+            if [ "$module_slot_count" -ne 1 ]; then
+                die "RPM matrix mismatch for $dist/$arch: got $module_slot_count module RPMs, expected 1"
             fi
         fi
 
@@ -304,11 +319,14 @@ find "$OUT_DIR/artifacts" -maxdepth 1 -type f -name '*.tgz' -exec cp {} "$OUT_DI
 bash "$ROOT/packaging/generate-index.sh" "$OUT_DIR/repo" >/dev/null
 test -f "$OUT_DIR/repo/index.html"
 test -f "$OUT_DIR/repo/el8/x86_64/index.html"
+test -f "$OUT_DIR/repo/el8/aarch64/index.html"
 
 grep -q 'repo_gpgcheck=1' "$OUT_DIR/repo/setup.sh"
 # shellcheck disable=SC2016
 grep -q 'baseurl=${REPO_URL}/el${MAJOR}/${ARCH}/' "$OUT_DIR/repo/setup.sh"
-grep -q 'supported: x86_64' "$OUT_DIR/repo/setup.sh"
+grep -q 'supported: x86_64, aarch64' "$OUT_DIR/repo/setup.sh"
+grep -q 'litehttpd-archive-keyring.gpg' "$OUT_DIR/repo/setup.sh"
+grep -q 'litehttpd.sources' "$OUT_DIR/repo/setup.sh"
 
 echo "OK: setup.sh syntax and arch-aware baseurl"
 echo "OK: static indexes generated"

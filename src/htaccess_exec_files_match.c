@@ -12,16 +12,20 @@
 #endif
 
 #include "htaccess_exec_files_match.h"
+#include "htaccess_dirwalker.h"
 #include "htaccess_exec_header.h"
 #include "htaccess_exec_error_doc.h"
 #include "htaccess_exec_encoding.h"
 #include "htaccess_exec_forcetype.h"
 #include "htaccess_exec_handler.h"
+#include "htaccess_exec_cache.h"
 #include "htaccess_expr.h"
+#include "htaccess_req_ctx.h"
 
 #define PCRE2_CODE_UNIT_WIDTH 8
 #include <pcre2.h>
 
+#include <fnmatch.h>
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
@@ -147,8 +151,14 @@ static int dispatch_child(lsi_session_t *session, const htaccess_directive_t *ch
     case DIR_HEADER_EDIT:
     case DIR_HEADER_EDIT_STAR:
     case DIR_HEADER_ALWAYS_EDIT:
-    case DIR_HEADER_ALWAYS_EDIT_STAR:
+    case DIR_HEADER_ALWAYS_EDIT_STAR: {
+        htaccess_req_ctx_t *rctx = htaccess_req_ctx_get(session, 0);
+        if (rctx && cache_bridge_should_skip_send_header(rctx->rcvd_cache_headers_applied,
+                                                         rctx->local_cache_hit, child->name)) {
+            return LSI_OK;
+        }
         return exec_header(session, child);
+    }
 
     case DIR_ERROR_DOCUMENT:
         return exec_error_document(session, child);
@@ -222,6 +232,14 @@ static int dispatch_child(lsi_session_t *session, const htaccess_directive_t *ch
     case DIR_SATISFY:
     case DIR_ELSEIF:
     case DIR_ELSE:
+    /* Cache/ESI policy directives — handled during RCVD_RESP_HEADER bridge pass */
+    case DIR_CACHE_ENABLE:
+    case DIR_CACHE_DISABLE:
+    case DIR_CACHE_MAX_EXPIRE:
+    case DIR_CACHE_DEFAULT_EXPIRE:
+    case DIR_CACHE_LOOKUP:
+    case DIR_LITEMAGE:
+    case DIR_ESI_ENABLE:
         return LSI_OK;
 
     default:
@@ -252,7 +270,12 @@ static void fm_dispatch_list(lsi_session_t *session, const htaccess_directive_t 
                         should_exec = 1;
                     } else {
                         expr_node_t *expr = (expr_node_t *)d->data.if_block.condition;
-                        should_exec = (eval_expr(session, expr) > 0);
+                        int er = eval_expr(session, expr);
+                        if (er < 0) {
+                            branch_taken = 1; /* Fail closed: never fall into Else on error */
+                        } else {
+                            should_exec = (er > 0);
+                        }
                     }
                     if (should_exec) {
                         branch_taken = 1;
@@ -345,4 +368,293 @@ void fm_regex_cache_cleanup(void)
             fm_cache[i].valid = 0;
         }
     }
+}
+
+int htaccess_uri_matches_files_pattern(const char *pattern, const char *uri, int uri_len)
+{
+    if (!pattern || !uri || uri_len <= 0)
+        return 0;
+    const char *q = (const char *)memchr(uri, '?', (size_t)uri_len);
+    int plain_len = q ? (int)(q - uri) : uri_len;
+
+    char seg[1024];
+    int i = 0;
+    while (i < plain_len) {
+        while (i < plain_len && uri[i] == '/')
+            i++;
+        int start = i;
+        while (i < plain_len && uri[i] != '/')
+            i++;
+        int seg_len = i - start;
+        if (seg_len <= 0)
+            continue;
+        if (seg_len >= (int)sizeof(seg))
+            seg_len = (int)sizeof(seg) - 1;
+        memcpy(seg, uri + start, (size_t)seg_len);
+        seg[seg_len] = '\0';
+        if (fnmatch(pattern, seg, 0) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+const char *htaccess_extract_filename(const char *uri, int uri_len)
+{
+    static __thread char fnbuf[1024];
+    fnbuf[0] = '\0';
+    if (!uri || uri_len <= 0)
+        return fnbuf;
+    const char *q = (const char *)memchr(uri, '?', (size_t)uri_len);
+    int end = q ? (int)(q - uri) : uri_len;
+    while (end > 0 && uri[end - 1] == '/')
+        end--;
+    if (end <= 0)
+        return fnbuf;
+    int i = end;
+    while (i > 0 && uri[i - 1] != '/')
+        i--;
+    int n = end - i;
+    if (n < 0)
+        n = 0;
+    if (n > (int)sizeof(fnbuf) - 1)
+        n = (int)sizeof(fnbuf) - 1;
+    memcpy(fnbuf, uri + i, (size_t)n);
+    fnbuf[n] = '\0';
+    return fnbuf;
+}
+
+static void walk_cache_phase_list(lsi_session_t *session, const htaccess_directive_t *list,
+                                  const char *uri, int uri_len, const char *filename,
+                                  htaccess_cache_walk_mode_t mode, cache_bridge_state_t *st,
+                                  int depth);
+
+static void walk_cache_if_chain(lsi_session_t *session, const htaccess_directive_t **cursor,
+                                const char *uri, int uri_len, const char *filename,
+                                htaccess_cache_walk_mode_t mode, cache_bridge_state_t *st,
+                                int depth)
+{
+    const htaccess_directive_t *cur = *cursor;
+    int branch_taken = 0;
+    do {
+        if (!branch_taken) {
+            int er = (cur->type == DIR_ELSE)
+                         ? 1
+                         : eval_expr(session, (htaccess_expr_t *)cur->data.if_block.condition);
+            if (er < 0) {
+                branch_taken = 1;
+                if (mode == HTACCESS_CACHE_WALK_STATE_ONLY && st) {
+                    st->lookup_off_mask |= HTACCESS_CACHE_SCOPE_ALL;
+                    st->base_enabled = 0;
+                }
+            } else if (er > 0) {
+                branch_taken = 1;
+                walk_cache_phase_list(session, cur->data.if_block.children, uri, uri_len, filename,
+                                      mode, st, depth + 1);
+            }
+        }
+        cur = cur->next;
+    } while (cur && (cur->type == DIR_ELSEIF || cur->type == DIR_ELSE));
+    *cursor = cur;
+}
+
+static void apply_cache_leaf(lsi_session_t *session, const htaccess_directive_t *d,
+                             htaccess_cache_walk_mode_t mode, cache_bridge_state_t *st)
+{
+    if (mode == HTACCESS_CACHE_WALK_STATE_ONLY && st) {
+        cache_bridge_state_step(st, d);
+    } else if (htaccess_is_header_directive(d->type) && d->name) {
+        if ((mode == HTACCESS_CACHE_WALK_HDR_CACHE_CONTROL &&
+             strcasecmp(d->name, "Cache-Control") == 0) ||
+            (mode == HTACCESS_CACHE_WALK_HDR_LITESPEED &&
+             cache_bridge_is_modcache_x_header_name(d->name))) {
+            (void)exec_header(session, d);
+        }
+    }
+}
+
+static void walk_cache_phase_list(lsi_session_t *session, const htaccess_directive_t *list,
+                                  const char *uri, int uri_len, const char *filename,
+                                  htaccess_cache_walk_mode_t mode, cache_bridge_state_t *st,
+                                  int depth);
+
+static void walk_cache_pass(lsi_session_t *session, const htaccess_directive_t *list,
+                            const char *uri, int uri_len, const char *filename,
+                            htaccess_cache_walk_mode_t mode, cache_bridge_state_t *st, int pass)
+{
+    for (const htaccess_directive_t *d = list; d;) {
+        if (d->type == DIR_IFMODULE) {
+            int present = htaccess_ifmodule_is_supported(d->name);
+            int cond = d->data.ifmodule.negated ? !present : present;
+            if (cond) {
+                walk_cache_pass(session, d->data.ifmodule.children, uri, uri_len, filename, mode,
+                                st, pass);
+            }
+            d = d->next;
+            continue;
+        }
+        if (pass == 1) {
+            if (d->type != DIR_FILES && d->type != DIR_FILES_MATCH && d->type != DIR_IF &&
+                d->type != DIR_ELSEIF && d->type != DIR_ELSE) {
+                apply_cache_leaf(session, d, mode, st);
+            }
+            d = d->next;
+        } else if (pass == 2) {
+            if (d->type == DIR_FILES && d->name && uri && uri_len > 0 &&
+                htaccess_uri_matches_files_pattern(d->name, uri, uri_len)) {
+                walk_cache_phase_list(session, d->data.files.children, uri, uri_len, filename, mode,
+                                      st, 1);
+            }
+            d = d->next;
+        } else if (pass == 3) {
+            if (d->type == DIR_FILES_MATCH && d->data.files_match.pattern && filename &&
+                fm_regex_matches(d->data.files_match.pattern, filename) > 0) {
+                walk_cache_phase_list(session, d->data.files_match.children, uri, uri_len, filename,
+                                      mode, st, 1);
+            }
+            d = d->next;
+        } else if (d->type == DIR_IF) {
+            walk_cache_if_chain(session, &d, uri, uri_len, filename, mode, st, 0);
+        } else {
+            d = d->next;
+        }
+    }
+}
+
+static void walk_cache_phase_list(lsi_session_t *session, const htaccess_directive_t *list,
+                                  const char *uri, int uri_len, const char *filename,
+                                  htaccess_cache_walk_mode_t mode, cache_bridge_state_t *st,
+                                  int depth)
+{
+    if (!list || depth > 32)
+        return;
+
+    /* Inside containers (<Files>, <FilesMatch>, <IfModule>, <If>), children
+     * execute in exact source order (eval_directive_list_with_if / exec_files_match);
+     * at depth 0, preserve top-level hook stage order: scalars -> <Files> -> <FilesMatch> -> <If>.
+     */
+    if (depth > 0) {
+        for (const htaccess_directive_t *d = list; d;) {
+            if (d->type == DIR_IF) {
+                walk_cache_if_chain(session, &d, uri, uri_len, filename, mode, st, depth);
+                continue;
+            }
+            if (d->type == DIR_IFMODULE) {
+                int present = htaccess_ifmodule_is_supported(d->name);
+                int cond = d->data.ifmodule.negated ? !present : present;
+                if (cond) {
+                    walk_cache_phase_list(session, d->data.ifmodule.children, uri, uri_len,
+                                          filename, mode, st, depth + 1);
+                }
+            } else if (d->type == DIR_FILES && d->name && uri && uri_len > 0 &&
+                       htaccess_uri_matches_files_pattern(d->name, uri, uri_len)) {
+                walk_cache_phase_list(session, d->data.files.children, uri, uri_len, filename, mode,
+                                      st, depth + 1);
+            } else if (d->type == DIR_FILES_MATCH && d->data.files_match.pattern && filename &&
+                       fm_regex_matches(d->data.files_match.pattern, filename) > 0) {
+                walk_cache_phase_list(session, d->data.files_match.children, uri, uri_len, filename,
+                                      mode, st, depth + 1);
+            } else if (d->type != DIR_ELSEIF && d->type != DIR_ELSE) {
+                apply_cache_leaf(session, d, mode, st);
+            }
+            d = d->next;
+        }
+        return;
+    }
+
+    for (int pass = 1; pass <= 4; pass++)
+        walk_cache_pass(session, list, uri, uri_len, filename, mode, st, pass);
+}
+
+void htaccess_collect_cache_state_active_uri(lsi_session_t *session,
+                                             const htaccess_directive_t *directives,
+                                             const char *uri, int uri_len,
+                                             cache_bridge_state_t *out_state)
+{
+    cache_bridge_state_init(out_state);
+    if (!session || !directives)
+        return;
+    const char *filename = (uri && uri_len > 0) ? htaccess_extract_filename(uri, uri_len) : "";
+    walk_cache_phase_list(session, directives, uri, uri_len, filename,
+                          HTACCESS_CACHE_WALK_STATE_ONLY, out_state, 0);
+}
+
+void htaccess_collect_cache_state_active(lsi_session_t *session,
+                                         const htaccess_directive_t *directives,
+                                         cache_bridge_state_t *out_state)
+{
+    int uri_len = 0;
+    const char *uri = session ? lsi_session_get_uri(session, &uri_len) : NULL;
+    htaccess_collect_cache_state_active_uri(session, directives, uri, uri_len, out_state);
+}
+
+void htaccess_apply_cache_headers_active(lsi_session_t *session,
+                                         const htaccess_directive_t *directives,
+                                         htaccess_cache_walk_mode_t mode)
+{
+    if (!session || !directives)
+        return;
+    int uri_len = 0;
+    const char *uri = lsi_session_get_uri(session, &uri_len);
+    const char *filename = (uri && uri_len > 0) ? htaccess_extract_filename(uri, uri_len) : "";
+    walk_cache_phase_list(session, directives, uri, uri_len, filename, mode, NULL, 0);
+}
+
+int htaccess_response_cache_control_is_private(lsi_session_t *session)
+{
+    if (!session)
+        return 0;
+    int cc_len = 0;
+    const char *cc = lsi_session_get_resp_header_by_name(session, "Cache-Control", 13, &cc_len);
+    if (cc_len < 0)
+        return 1;
+    if (cc && cc_len > 0 &&
+        (cache_bridge_value_has_malformed_quote(cc, (size_t)cc_len) ||
+         cache_bridge_value_has_token(cc, (size_t)cc_len, "private")))
+        return 1;
+    int xcc_len = 0;
+    const char *xcc =
+        lsi_session_get_resp_header_by_name(session, "X-LiteSpeed-Cache-Control", 25, &xcc_len);
+    if (xcc_len < 0)
+        return 1;
+    if (xcc && xcc_len > 0 &&
+        (cache_bridge_value_has_malformed_quote(xcc, (size_t)xcc_len) ||
+         cache_bridge_value_has_token(xcc, (size_t)xcc_len, "private")))
+        return 1;
+    return 0;
+}
+
+int htaccess_response_cache_control_vetoes_store(lsi_session_t *session,
+                                                 const cache_bridge_state_t *active_state)
+{
+    int cc_len = 0;
+    const char *cc = lsi_session_get_resp_header_by_name(session, "Cache-Control", 13, &cc_len);
+    if (cc_len < 0)
+        return 1;
+    if (!cc || cc_len <= 0)
+        return 0;
+    if (cache_bridge_value_has_malformed_quote(cc, (size_t)cc_len) ||
+        cache_bridge_value_has_token(cc, (size_t)cc_len, "no-store") ||
+        cache_bridge_value_has_token(cc, (size_t)cc_len, "no-cache") ||
+        cache_bridge_value_has_zero_ttl(cc, (size_t)cc_len)) {
+        return 1;
+    }
+    if (cache_bridge_value_has_token(cc, (size_t)cc_len, "private")) {
+        /* Preserve private caching ONLY if CacheEnable private (2) or current
+         * X-LiteSpeed-Cache-Control already keeps private without public. */
+        if (active_state && active_state->base_enabled == 2)
+            return 0;
+        int xcc_len = 0;
+        const char *xcc =
+            lsi_session_get_resp_header_by_name(session, "X-LiteSpeed-Cache-Control", 25, &xcc_len);
+        if (xcc_len < 0)
+            return 1;
+        if (xcc && xcc_len > 0 &&
+            cache_bridge_value_has_bare_token(xcc, (size_t)xcc_len, "private") &&
+            !cache_bridge_value_has_token(xcc, (size_t)xcc_len, "public") &&
+            !cache_bridge_value_has_token(xcc, (size_t)xcc_len, "shared")) {
+            return 0;
+        }
+        return 1;
+    }
+    return 0;
 }

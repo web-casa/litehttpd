@@ -32,8 +32,11 @@ extern "C" {
 #define LHT_METRICS_DEFAULT_PATH "/run/litehttpd/metrics.shm"
 /* Header feature_flags bitmask (offset 24..28 in Cacheline 0).
  * v2.7.0 pages have feature_flags == 0; v2.8.0+ advertises LHT_METRICS_FEAT_CL6
- * after zero-initializing Cacheline 6 (bytes 384..448). */
+ * after zero-initializing Cacheline 6 (bytes 384..448); v2.11.0+ advertises
+ * LHT_METRICS_FEAT_CL7 after zero-initializing Cacheline 7 (bytes 448..512). */
 #define LHT_METRICS_FEAT_CL6 (1u << 0)
+#define LHT_METRICS_FEAT_CL7 (1u << 1)
+#define LHT_METRICS_FEAT_CL8 (1u << 2)
 
 typedef struct {
     /* Cacheline 0 (0..64): Header (written only in master init_module before fork) */
@@ -99,8 +102,29 @@ typedef struct {
     uint64_t esi_includes_chunked_total;
     uint64_t _pad6[3];
 
-    /* Reserved tail (448..4096) for backward-compatible v1 extensions */
-    uint8_t _reserved[LHT_METRICS_STRUCT_SIZE - 448u];
+    /* Cacheline 7 (448..512): v2.11.0 policy integrity & AIPolicy counters
+     * (valid when feature_flags & LHT_METRICS_FEAT_CL7 is set). */
+    LHT_METRICS_ALIGNAS(64) uint64_t policy_sig_verified_total;
+    uint64_t policy_sig_failed_total;
+    uint64_t policy_parse_errors_total;
+    uint64_t policy_lkg_fallback_total;
+    uint64_t ai_policy_allowed_total;
+    uint64_t ai_policy_denied_total;
+    uint64_t ai_policy_payment_total;
+    uint64_t ai_policy_challenged_total;
+
+    /* Cacheline 8 (512..576): v2.12.0 Verified Bot Auth & BOT_SCORE counters
+     * (valid when feature_flags & LHT_METRICS_FEAT_CL8 is set). */
+    LHT_METRICS_ALIGNAS(64) uint64_t verified_bot_rfc9421_total;
+    uint64_t verified_bot_cidr_total;
+    uint64_t verified_bot_spoofed_total;
+    uint64_t verified_bot_sig_failed_total;
+    uint64_t verified_bot_replay_blocked_total;
+    uint64_t bot_score_high_total;
+    uint64_t _pad8[2];
+
+    /* Reserved tail (576..4096) for backward-compatible v1 extensions */
+    uint8_t _reserved[LHT_METRICS_STRUCT_SIZE - 576u];
 } lht_metrics_shm_t;
 
 /* Always non-NULL (defaults to process-local atomic page until master init_module()

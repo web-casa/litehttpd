@@ -2,9 +2,14 @@
 # Generate static index.html files for R2 directory listing
 # Usage: generate-index.sh <repo-root-dir>
 
-set -e
-REPO_DIR="${1%/}"
-SITE_NAME="LiteHTTPD RPM Repository"
+set -euo pipefail
+REPO_DIR="${1:-}"
+REPO_DIR="${REPO_DIR%/}"
+[ -n "$REPO_DIR" ] && [ -d "$REPO_DIR" ] || {
+    echo "FATAL: repository directory not found: ${REPO_DIR:-<empty>}" >&2
+    exit 1
+}
+SITE_NAME="LiteHTTPD Package Repository"
 SITE_URL="https://rpms.litehttpd.com"
 
 # HTML-escape: & < > "
@@ -73,11 +78,11 @@ generate_html() {
             fi
             icon="&#x1F4C4;"
             case "$name" in
-                *.rpm) icon="&#x1F4E6;" ;;
-                *.xml|*.xml.asc|*.asc) icon="&#x1F510;" ;;
+                *.rpm|*.deb) icon="&#x1F4E6;" ;;
+                *.xml|*.xml.asc|*.asc|InRelease|Release|SHA256SUMS) icon="&#x1F510;" ;;
                 *.sh) icon="&#x2699;&#xFE0F;" ;;
-                *.gz|*.bz2|*.xz|*.zst) icon="&#x1F5DC;&#xFE0F;" ;;
-                RPM-GPG-KEY*) icon="&#x1F511;" ;;
+                *.gz|*.bz2|*.xz|*.zst|*.tgz) icon="&#x1F5DC;&#xFE0F;" ;;
+                RPM-GPG-KEY*|*.gpg) icon="&#x1F511;" ;;
             esac
             href=$(url_encode "$name")
         fi
@@ -113,7 +118,7 @@ generate_html() {
     # Install hint
     local install_block=""
     if [ -z "$rel_path" ]; then
-        install_block='<div class="install"><strong>Quick Install:</strong><br><code>curl -s https://rpms.litehttpd.com/setup.sh | bash &amp;&amp; dnf install openlitespeed-litehttpd</code></div>'
+        install_block='<div class="install"><strong>Quick Install (EL 8/9/10 &mdash; x86_64 &amp; aarch64):</strong><br><code>curl -fsSL https://rpms.litehttpd.com/setup.sh | sudo bash &amp;&amp; sudo dnf install openlitespeed-litehttpd</code><br><br><strong>Quick Install (Debian 13 Trixie &amp; Ubuntu 26.04 LTS &mdash; amd64 &amp; arm64):</strong><br><code>curl -fsSL https://rpms.litehttpd.com/setup.sh | sudo bash &amp;&amp; sudo apt install openlitespeed-litehttpd</code></div>'
     fi
 
     cat > "$index_file" << HTMLEOF
@@ -180,8 +185,11 @@ HTMLEOF
 }
 
 # Generate for all directories recursively (null-delimited for safety)
-find "$REPO_DIR" -type d -print0 | sort -z | while IFS= read -r -d '' dir; do
+count=0
+while IFS= read -r -d '' dir; do
     generate_html "$dir"
-done
+    count=$((count + 1))
+done < <(find "$REPO_DIR" -type d -print0 | sort -z)
 
-echo "Generated index.html files in $REPO_DIR"
+test -s "$REPO_DIR/index.html"
+echo "Generated $count index.html files in $REPO_DIR"

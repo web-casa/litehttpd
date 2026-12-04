@@ -17,7 +17,7 @@ module litehttpd_htaccess {
 
 ```
 allowOverride 255
-autoLoadHtaccess 1
+autoLoadHtaccess 0
 ```
 
 ### AllowOverride 值

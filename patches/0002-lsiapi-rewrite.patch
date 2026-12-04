@@ -1,6 +1,8 @@
+diff --git a/include/ls.h b/include/ls.h
+index 562ae09..1837479 100644
 --- a/include/ls.h
 +++ b/include/ls.h
-@@ -3996,6 +3996,12 @@
+@@ -3996,6 +3996,12 @@ struct lsi_api_s
                            const char *value, int value_len,
                            int op);
  
@@ -13,34 +15,132 @@
  };
  
  /* litehttpd ABI version handshake */
---- a/src/http/rewriteengine.h
-+++ b/src/http/rewriteengine.h
-@@ -110,9 +110,11 @@
-     static int parseRules(char *&pRules, RewriteRuleList *pRuleList,
-                           const RewriteMapList *pMapList, HttpContext *pContext);
-     int processRuleSet(const RewriteRuleList *pRuleList, HttpSession *pSession,
--                       const HttpContext *pContext, const HttpContext *pRootContext);
-+                       const HttpContext *pContext, const HttpContext *pRootContext,
-+                       const char *pOverrideBase = NULL, int overrideBaseLen = 0);
-     const char *getResultURI()     {   return m_pSourceURL;    }
-     int          getResultURILen()  {   return m_sourceURLLen;  }
-+    int          getStatusCode()    {   return m_statusCode;    }
- 
-     void clearUnparsedRuleBuf()     {   m_qsLen = 0;            }
-     int appendUnparsedRule(AutoStr2 &sDirective, char *pBegin,
+diff --git a/src/http/rewriteengine.cpp b/src/http/rewriteengine.cpp
+index c510e5b..e6635a4 100644
 --- a/src/http/rewriteengine.cpp
 +++ b/src/http/rewriteengine.cpp
-@@ -1442,7 +1442,8 @@
+@@ -82,6 +82,11 @@ RewriteEngine::RewriteEngine()
+     , m_lastTestStrLen(0)
+     , m_noStat(0)
+     , m_stripLen(0)
++    , m_preservePhpPathInfo(0)
++    , m_stoppedByLast(0)
++    , m_hasPreservedPathInfo(0)
++    , m_preservedPathInfoLen(0)
++    , m_pPreservedPathInfo(NULL)
+ {
+     memset(&m_st, 0, sizeof(m_st));
+     memset(m_ruleVec, 0, sizeof(m_ruleVec));
+@@ -563,8 +568,26 @@ int RewriteEngine::getSubstValue(const RewriteSubstItem *pItem,
+     case REF_SCRIPTFILENAME:
+         if (m_iScriptLen == -1)
+         {
+-            pReq->checkPathInfo(m_pSourceURL, m_sourceURLLen, m_iFilePathLen,
+-                                m_iScriptLen, m_iPathInfoLen, m_pContext);
++            const AutoStr2 *pRelPrefix = (m_rewritten & 2) ? m_pBase : m_pStrip;
++            if (*m_pSourceURL != '/' && pRelPrefix && pRelPrefix->len() > 0 &&
++                pRelPrefix->len() + m_sourceURLLen + 1 < REWRITE_BUF_SIZE)
++            {
++                static char s_achFullURI[REWRITE_BUF_SIZE];
++                int pfxLen = pRelPrefix->len();
++                memcpy(s_achFullURI, pRelPrefix->c_str(), pfxLen);
++                if (s_achFullURI[pfxLen - 1] != '/')
++                    s_achFullURI[pfxLen++] = '/';
++                memcpy(s_achFullURI + pfxLen, m_pSourceURL, m_sourceURLLen);
++                s_achFullURI[pfxLen + m_sourceURLLen] = 0;
++                pReq->checkPathInfo(s_achFullURI, pfxLen + m_sourceURLLen,
++                                    m_iFilePathLen, m_iScriptLen, m_iPathInfoLen,
++                                    m_pContext);
++            }
++            else
++            {
++                pReq->checkPathInfo(m_pSourceURL, m_sourceURLLen, m_iFilePathLen,
++                                    m_iScriptLen, m_iPathInfoLen, m_pContext);
++            }
+         }
+         pValue = HttpResourceManager::getGlobalBuf();
+         //if ( m_pStrip )
+@@ -574,18 +597,64 @@ int RewriteEngine::getSubstValue(const RewriteSubstItem *pItem,
+         //   return m_iFilePathLen + m_iPathInfoLen;
+         return m_iFilePathLen;
+     case REF_PATH_INFO:
++        if (m_preservePhpPathInfo && m_hasPreservedPathInfo)
++        {
++            if (m_hasPreservedPathInfo == 2 || !m_pPreservedPathInfo)
++            {
++                pValue = (char *)"";
++                return 0;
++            }
++            pValue = (char *)m_pPreservedPathInfo;
++            return m_preservedPathInfoLen;
++        }
+         if (m_iScriptLen == -1)
+         {
+-            pReq->checkPathInfo(m_pSourceURL, m_sourceURLLen, m_iFilePathLen,
+-                                m_iScriptLen, m_iPathInfoLen, m_pContext);
++            const AutoStr2 *pRelPrefix = (m_rewritten & 2) ? m_pBase : m_pStrip;
++            if (*m_pSourceURL != '/' && pRelPrefix && pRelPrefix->len() > 0 &&
++                pRelPrefix->len() + m_sourceURLLen + 1 < REWRITE_BUF_SIZE)
++            {
++                static char s_achFullURI[REWRITE_BUF_SIZE];
++                int pfxLen = pRelPrefix->len();
++                memcpy(s_achFullURI, pRelPrefix->c_str(), pfxLen);
++                if (s_achFullURI[pfxLen - 1] != '/')
++                    s_achFullURI[pfxLen++] = '/';
++                memcpy(s_achFullURI + pfxLen, m_pSourceURL, m_sourceURLLen);
++                s_achFullURI[pfxLen + m_sourceURLLen] = 0;
++                pReq->checkPathInfo(s_achFullURI, pfxLen + m_sourceURLLen,
++                                    m_iFilePathLen, m_iScriptLen, m_iPathInfoLen,
++                                    m_pContext);
++            }
++            else
++            {
++                pReq->checkPathInfo(m_pSourceURL, m_sourceURLLen, m_iFilePathLen,
++                                    m_iScriptLen, m_iPathInfoLen, m_pContext);
++            }
+         }
+         pValue = &HttpResourceManager::getGlobalBuf()[ m_iFilePathLen ];
+         return m_iPathInfoLen;
+     case REF_SCRIPT_NAME:
+         if (m_iScriptLen == -1)
+         {
+-            pReq->checkPathInfo(m_pSourceURL, m_sourceURLLen, m_iFilePathLen,
+-                                m_iScriptLen, m_iPathInfoLen, m_pContext);
++            const AutoStr2 *pRelPrefix = (m_rewritten & 2) ? m_pBase : m_pStrip;
++            if (*m_pSourceURL != '/' && pRelPrefix && pRelPrefix->len() > 0 &&
++                pRelPrefix->len() + m_sourceURLLen + 1 < REWRITE_BUF_SIZE)
++            {
++                static char s_achFullURI[REWRITE_BUF_SIZE];
++                int pfxLen = pRelPrefix->len();
++                memcpy(s_achFullURI, pRelPrefix->c_str(), pfxLen);
++                if (s_achFullURI[pfxLen - 1] != '/')
++                    s_achFullURI[pfxLen++] = '/';
++                memcpy(s_achFullURI + pfxLen, m_pSourceURL, m_sourceURLLen);
++                s_achFullURI[pfxLen + m_sourceURLLen] = 0;
++                pReq->checkPathInfo(s_achFullURI, pfxLen + m_sourceURLLen,
++                                    m_iFilePathLen, m_iScriptLen, m_iPathInfoLen,
++                                    m_pContext);
++            }
++            else
++            {
++                pReq->checkPathInfo(m_pSourceURL, m_sourceURLLen, m_iFilePathLen,
++                                    m_iScriptLen, m_iPathInfoLen, m_pContext);
++            }
+         }
+         pValue = (char *)pReq->getOrgReqURL();
+         return m_iScriptLen;
+@@ -1442,7 +1511,9 @@ const RewriteRule *RewriteEngine::getNextRule(const RewriteRule *pRule,
  
  int RewriteEngine::processRuleSet(const RewriteRuleList *pRuleList,
                                    HttpSession *pSession,
 -                                  const HttpContext *pContext, const HttpContext *pRootContext)
 +                                  const HttpContext *pContext, const HttpContext *pRootContext,
-+                                  const char *pOverrideBase, int overrideBaseLen)
++                                  const char *pOverrideBase, int overrideBaseLen,
++                                  const char *pStripPrefix, int stripPrefixLen)
  {
      const RewriteRule *pRule = NULL;
      int loopCount = 0;
-@@ -1458,6 +1459,7 @@
+@@ -1458,6 +1529,7 @@ int RewriteEngine::processRuleSet(const RewriteRuleList *pRuleList,
      HttpReq *pReq = pSession->getReq();
      const AutoStr2 *pBase = NULL;
      AutoStr2    sStrip;
@@ -48,18 +148,23 @@
      m_rewritten = 0;
      //initialize rewrite engine
      //strip prefix aka. RewriteBase
-@@ -1467,7 +1469,18 @@
+@@ -1467,7 +1539,23 @@ int RewriteEngine::processRuleSet(const RewriteRuleList *pRuleList,
      m_pStrip = m_pBase = NULL;
      m_iScriptLen = -1;
      m_iPathInfoLen = 0;
 -    if (m_pContext)
-+    if (pOverrideBase && overrideBaseLen > 0)
++    if ((pStripPrefix && stripPrefixLen > 0) || (pOverrideBase && overrideBaseLen > 0))
 +    {
-+        sOverrideBase.setStr(pOverrideBase, overrideBaseLen);
++        const char *stripPtr = (pStripPrefix && stripPrefixLen > 0) ? pStripPrefix : pOverrideBase;
++        int stripLen = (pStripPrefix && stripPrefixLen > 0) ? stripPrefixLen : overrideBaseLen;
++        const char *basePtr = (pOverrideBase && overrideBaseLen > 0) ? pOverrideBase : stripPtr;
++        int baseLen = (pOverrideBase && overrideBaseLen > 0) ? overrideBaseLen : stripLen;
++        sOverrideBase.setStr(basePtr, baseLen);
 +        m_pBase = &sOverrideBase;
-+        if (strncmp(m_pSourceURL, sOverrideBase.c_str(), sOverrideBase.len()) == 0)
++        if (stripPtr && stripLen > 0 && strncmp(m_pSourceURL, stripPtr, stripLen) == 0)
 +        {
-+            m_pStrip = &sOverrideBase;
++            sStrip.setStr(stripPtr, stripLen);
++            m_pStrip = &sStrip;
 +            m_pSourceURL += m_pStrip->len();
 +            m_sourceURLLen -= m_pStrip->len();
 +        }
@@ -68,13 +173,368 @@
      {
          pBase = m_pContext->getContextURI();
          if ((pBase) &&
+@@ -1529,12 +1617,136 @@ int RewriteEngine::processRuleSet(const RewriteRuleList *pRuleList,
+     m_action   = RULE_ACTION_NONE;
+     m_flag     = 0;
+     m_statusCode = 0;
++    m_stoppedByLast = 0;
++    m_hasPreservedPathInfo = 0;
++    m_preservedPathInfoLen = 0;
++    m_pPreservedPathInfo = NULL;
+     AutoStr2 cacheCtlStr = "";
+ 
++    bool hasPhpPi = false;
++    bool phpPiDpiSeen = false;
++    bool phpPiFinalPreserveOk = false;
++    bool prevPhpPiDpiSeen = false;
++    bool prevPhpPiFinalPreserveOk = false;
++    int origPhpScriptLen = 0;
++    int origPhpPiLen = 0;
++    int phpPiAppendedBytes = 0;
++    int prevPhpPiAppendedBytes = 0;
++    AutoStr2 origPhpUri;
++    AutoStr2 origQsBuf;
++    int origQsSnapLen = 0;
++    if (m_preservePhpPathInfo)
++    {
++        const char *u0 = pReq->getURI();
++        int u0len = pReq->getURILen();
++        if (u0 && u0len > 2 && u0len < REWRITE_BUF_SIZE)
++        {
++            const char *forced = pReq->getForcedType();
++            bool forcedNonScript =
++                (forced && forced[0] &&
++                 (strncasecmp(forced, "application/x-httpd-", 20) != 0 ||
++                  strcasestr(forced, "-source") != NULL));
++            bool forcedScript = (forced && forced[0] && !forcedNonScript);
++            const HttpContext *uCtx = pReq->getContext() ? pReq->getContext() : m_pContext;
++            bool isCgiCtx = (uCtx && uCtx->getHandler() &&
++                             uCtx->getHandlerType() == HandlerType::HT_CGI);
++            if (!forcedNonScript)
++            {
++                char pathBuf[4096];
++                struct stat st;
++                int segStart = 0;
++                while (segStart < u0len)
++                {
++                    while (segStart < u0len && u0[segStart] == '/')
++                        ++segStart;
++                    if (segStart >= u0len)
++                        break;
++                    int segEnd = segStart;
++                    while (segEnd < u0len && u0[segEnd] != '/')
++                        ++segEnd;
++                    if (segEnd < u0len && u0[segEnd] == '/')
++                    {
++                        bool segIsScript = (forcedScript || isCgiCtx);
++                        if (!segIsScript)
++                        {
++                            int dot = -1;
++                            for (int k = segEnd - 1; k > segStart; --k)
++                            {
++                                if (u0[k] == '.')
++                                {
++                                    dot = k;
++                                    break;
++                                }
++                            }
++                            int extLen = (dot > segStart) ? (segEnd - dot - 1) : 0;
++                            if (extLen > 0 && extLen < 16)
++                            {
++                                char extBuf[16];
++                                bool extCharsOk = true;
++                                for (int j = 0; j < extLen; ++j)
++                                {
++                                    unsigned char c = (unsigned char)u0[dot + 1 + j];
++                                    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++                                          (c >= '0' && c <= '9') || c == '_' || c == '-'))
++                                    {
++                                        extCharsOk = false;
++                                        break;
++                                    }
++                                    extBuf[j] = (char)tolower(c);
++                                }
++                                extBuf[extLen] = 0;
++                                if (extCharsOk)
++                                {
++                                    const char *extMime = pReq->getMimeBySuffix(extBuf);
++                                    segIsScript =
++                                        (extMime &&
++                                         strncasecmp(extMime, "application/x-httpd-", 20) == 0 &&
++                                         strcasestr(extMime, "-source") == NULL);
++                                }
++                            }
++                        }
++                        if (segIsScript)
++                        {
++                            int plen = pReq->translatePath(u0, segEnd, pathBuf,
++                                                           (int)sizeof(pathBuf));
++                            if (plen > 0 && plen < (int)sizeof(pathBuf) &&
++                                ::stat(pathBuf, &st) == 0 && S_ISREG(st.st_mode))
++                            {
++                                bool uriSnapOk = (origPhpUri.setStr(u0, u0len) == u0len &&
++                                                  origPhpUri.c_str() != NULL);
++                                bool qsSnapOk = true;
++                                if (m_qsLen > 0)
++                                {
++                                    qsSnapOk = (m_pQS != NULL &&
++                                                origQsBuf.setStr(m_pQS, m_qsLen) == m_qsLen &&
++                                                origQsBuf.c_str() != NULL);
++                                }
++                                if (uriSnapOk && qsSnapOk && u0len > segEnd)
++                                {
++                                    origPhpScriptLen = segEnd;
++                                    origPhpPiLen = u0len - segEnd;
++                                    origQsSnapLen = (m_qsLen > 0) ? m_qsLen : 0;
++                                    hasPhpPi = true;
++                                    phpPiFinalPreserveOk = true;
++                                    m_pPreservedPathInfo = origPhpUri.c_str() + segEnd;
++                                    m_preservedPathInfoLen = u0len - segEnd;
++                                    m_hasPreservedPathInfo = 1;
++                                }
++                                break;
++                            }
++                        }
++                    }
++                    segStart = segEnd;
++                }
++            }
++        }
++    }
+ 
++    const char *preRuleUrl = NULL;
+     while (pRule)
+     {
+         flag = pRule->getFlag();
++        preRuleUrl = m_pSourceURL;
+ //        if (( flag & RULE_FLAG_NOSUBREQ )&&( pReq->isSubReq() > 0 ))
+ //            ret = -1;
+ //        else
+@@ -1556,8 +1768,85 @@ int RewriteEngine::processRuleSet(const RewriteRuleList *pRuleList,
+             }
+             continue;
+         }
++        if (hasPhpPi)
++        {
++            prevPhpPiDpiSeen = phpPiDpiSeen;
++            prevPhpPiFinalPreserveOk = phpPiFinalPreserveOk;
++            prevPhpPiAppendedBytes = phpPiAppendedBytes;
++            if (m_pSourceURL != preRuleUrl || m_action != RULE_ACTION_NONE)
++            {
++                if (m_pSourceURL != preRuleUrl)
++                    phpPiAppendedBytes = 0;
++                if (flag & RULE_FLAG_DPI)
++                {
++                    phpPiDpiSeen = true;
++                    phpPiFinalPreserveOk = false;
++                    m_hasPreservedPathInfo = 2;
++                }
++                bool qsUnchanged =
++                    (m_qsLen == origQsSnapLen) &&
++                    (origQsSnapLen == 0 ||
++                     (m_pQS != NULL &&
++                      memcmp(m_pQS, origQsBuf.c_str(), (size_t)origQsSnapLen) == 0));
++                bool targetMatchesScript = false;
++                if (m_action == RULE_ACTION_NONE && m_sourceURLLen > 0 &&
++                    !isAbsoluteURI(m_pSourceURL, m_sourceURLLen))
++                {
++                    if (*m_pSourceURL == '/')
++                    {
++                        targetMatchesScript =
++                            (m_sourceURLLen == origPhpScriptLen &&
++                             memcmp(m_pSourceURL, origPhpUri.c_str(),
++                                    (size_t)origPhpScriptLen) == 0);
++                    }
++                    else
++                    {
++                        const AutoStr2 *pfx =
++                            (m_pBase && m_pBase->len() > 0) ? m_pBase : m_pStrip;
++                        const char *pfxStr = (pfx && pfx->len() > 0) ? pfx->c_str() : "/";
++                        int pfxLen = (pfx && pfx->len() > 0) ? pfx->len() : 1;
++                        int sepLen = (pfxLen > 0 && pfxStr[pfxLen - 1] == '/') ? 0 : 1;
++                        int fullLen = pfxLen + sepLen + m_sourceURLLen;
++                        if (fullLen == origPhpScriptLen &&
++                            memcmp(origPhpUri.c_str(), pfxStr, (size_t)pfxLen) == 0 &&
++                            (sepLen == 0 || origPhpUri.c_str()[pfxLen] == '/') &&
++                            memcmp(origPhpUri.c_str() + pfxLen + sepLen, m_pSourceURL,
++                                   (size_t)m_sourceURLLen) == 0)
++                        {
++                            targetMatchesScript = true;
++                        }
++                    }
++                }
++                if (m_action != RULE_ACTION_NONE || !qsUnchanged || !targetMatchesScript)
++                    phpPiFinalPreserveOk = false;
++
++                if (!phpPiDpiSeen && m_pSourceURL != preRuleUrl &&
++                    m_action == RULE_ACTION_NONE && m_sourceURLLen > 0 &&
++                    !isAbsoluteURI(m_pSourceURL, m_sourceURLLen))
++                {
++                    const char *piSrc = origPhpUri.c_str() + origPhpScriptLen;
++                    int appLen = origPhpPiLen;
++                    if (appLen > 0 && m_sourceURLLen >= 0 &&
++                        appLen < REWRITE_BUF_SIZE - m_sourceURLLen)
++                    {
++                        memmove((char *)m_pSourceURL + m_sourceURLLen, piSrc,
++                                (size_t)appLen);
++                        m_sourceURLLen += appLen;
++                        ((char *)m_pSourceURL)[m_sourceURLLen] = 0;
++                        m_iScriptLen = -1;
++                        m_iPathInfoLen = 0;
++                        phpPiAppendedBytes = appLen;
++                    }
++                    else if (appLen > 0)
++                    {
++                        phpPiFinalPreserveOk = false;
++                    }
++                }
++            }
++        }
+         if ((flag & RULE_FLAG_LAST) && !pRule->getSkip())
+         {
++            m_stoppedByLast = 1;
+             if (m_logLevel > 5)
+                 LS_INFO(pSession,
+                         "[REWRITE] Last Rule, stop!");
+@@ -1619,6 +1908,13 @@ NEXT_RULE:
+             return m_statusCode;
+         if (m_rewritten & 2)
+         {
++            if (hasPhpPi && !phpPiFinalPreserveOk && phpPiAppendedBytes > 0 &&
++                m_action == RULE_ACTION_NONE && m_sourceURLLen > phpPiAppendedBytes)
++            {
++                m_sourceURLLen -= phpPiAppendedBytes;
++                ((char *)m_pSourceURL)[m_sourceURLLen] = 0;
++                phpPiAppendedBytes = 0;
++            }
+             //set the final URL and query string
+             if (! isAbsoluteURI(m_pSourceURL, m_sourceURLLen))
+             {
+@@ -1657,6 +1953,17 @@ NEXT_RULE:
+             }
+             if (m_action == RULE_ACTION_NONE)
+             {
++                if (hasPhpPi && phpPiFinalPreserveOk &&
++                    m_sourceURLLen == origPhpUri.len() &&
++                    memcmp(m_pSourceURL, origPhpUri.c_str(), (size_t)m_sourceURLLen) == 0 &&
++                    (m_qsLen == origQsSnapLen) &&
++                    (origQsSnapLen == 0 ||
++                     (m_pQS != NULL &&
++                      memcmp(m_pQS, origQsBuf.c_str(), (size_t)origQsSnapLen) == 0)))
++                {
++                    m_rewritten = m_statusCode = 0;
++                    return 0;
++                }
+                 if (!pReq->getRedirects() || pBase)
+                 {
+                     ret = pReq->saveCurURL();
+@@ -1682,8 +1989,13 @@ NEXT_RULE:
+                             "[REWRITE] detect external loop redirection with target URL: %s, skip.",
+                             m_pSourceURL);
+                     m_rewritten = m_statusCode = 0;
++                    m_stoppedByLast = 0;
+                     m_pSourceURL = m_pOrgSourceURL;
+                     m_sourceURLLen = m_orgSourceURLLen ;
++                    phpPiDpiSeen = prevPhpPiDpiSeen;
++                    phpPiFinalPreserveOk = prevPhpPiFinalPreserveOk;
++                    phpPiAppendedBytes = prevPhpPiAppendedBytes;
++                    m_hasPreservedPathInfo = phpPiDpiSeen ? 2 : (hasPhpPi ? 1 : 0);
+ 
+                     goto NEXT_RULE;
+                 }
+diff --git a/src/http/rewriteengine.h b/src/http/rewriteengine.h
+index fdc3354..2d3b792 100644
+--- a/src/http/rewriteengine.h
++++ b/src/http/rewriteengine.h
+@@ -75,6 +75,11 @@ class RewriteEngine : public TSingleton<RewriteEngine>
+     struct stat     m_st;
+ 
+     int             m_stripLen;
++    int             m_preservePhpPathInfo;
++    int             m_stoppedByLast;
++    int             m_hasPreservedPathInfo;
++    int             m_preservedPathInfoLen;
++    const char     *m_pPreservedPathInfo;
+     int             m_ruleVec[ MAX_REWRITE_MATCH * 3 ];
+     int             m_condVec[ MAX_REWRITE_MATCH * 3 ];
+ 
+@@ -110,9 +115,24 @@ public:
+     static int parseRules(char *&pRules, RewriteRuleList *pRuleList,
+                           const RewriteMapList *pMapList, HttpContext *pContext);
+     int processRuleSet(const RewriteRuleList *pRuleList, HttpSession *pSession,
+-                       const HttpContext *pContext, const HttpContext *pRootContext);
++                       const HttpContext *pContext, const HttpContext *pRootContext,
++                       const char *pOverrideBase = NULL, int overrideBaseLen = 0,
++                       const char *pStripPrefix = NULL, int stripPrefixLen = 0);
+     const char *getResultURI()     {   return m_pSourceURL;    }
+     int          getResultURILen()  {   return m_sourceURLLen;  }
++    int          getStatusCode()    {   return m_statusCode;    }
++    int          getLastRuleFlag()  {   return m_flag;          }
++    int          isStoppedByLast() const { return m_stoppedByLast; }
++    void         setPreservePhpPathInfo(int v)
++    {
++        m_preservePhpPathInfo = v;
++        if (!v)
++        {
++            m_hasPreservedPathInfo = 0;
++            m_preservedPathInfoLen = 0;
++            m_pPreservedPathInfo = NULL;
++        }
++    }
+ 
+     void clearUnparsedRuleBuf()     {   m_qsLen = 0;            }
+     int appendUnparsedRule(AutoStr2 &sDirective, char *pBegin,
+diff --git a/src/http/rewriterule.cpp b/src/http/rewriterule.cpp
+index a4ccd48..1e7ba8a 100644
+--- a/src/http/rewriterule.cpp
++++ b/src/http/rewriterule.cpp
+@@ -856,6 +856,11 @@ int RewriteRule::parseOneFlag(const char *&pRuleStr, const char *pEnd,
+             pRuleStr += 15;
+             m_flag |= RULE_FLAG_DPI;
+         }
++        else if (strncasecmp(pRuleStr, "discardpath", 11) == 0)
++        {
++            pRuleStr += 11;
++            m_flag |= RULE_FLAG_DPI;
++        }
+         else
+             ++pRuleStr;
+         break;
+@@ -1072,11 +1077,20 @@ int RewriteRule::parseOneFlag(const char *&pRuleStr, const char *pEnd,
+             }
+             else
+             {
+-                m_statusCode = HttpStatusCode::getInstance().codeToIndex(pRuleStr);
+-                if (m_statusCode == -1)
++                int rawCode = atoi(pRuleStr);
++                pRuleStr += n;
++                m_statusCode = HttpStatusCode::getInstance().codeToIndex(pRuleStr - n);
++                if (rawCode >= 400 && rawCode <= 599)
++                {
++                    if (m_statusCode < SC_400 || m_statusCode >= SC_END)
++                        m_statusCode = SC_500;
++                    m_action = RULE_ACTION_FORBID;
++                    m_flag |= (RULE_FLAG_LAST | RULE_FLAG_NOREWRITE);
++                }
++                else if (m_statusCode < SC_300 || m_statusCode >= SC_400)
++                {
+                     m_statusCode = SC_302;
+-                else
+-                    pRuleStr += n;
++                }
+             }
+         }
+         else
+diff --git a/src/lsiapi/lsiapilib.cpp b/src/lsiapi/lsiapilib.cpp
+index d58932a..22627ca 100644
 --- a/src/lsiapi/lsiapilib.cpp
 +++ b/src/lsiapi/lsiapilib.cpp
-@@ -65,6 +65,14 @@
+@@ -65,6 +65,15 @@ int litehttpd_lsiapi_extensions_v1(void)
  #include <http/reqparser.h>
  #include <http/clientinfo.h>
  #include <http/ntwkiolink.h>
 +#include <http/rewriteengine.h>
++#include <http/rewriterule.h>
 +#include <http/rewriterulelist.h>
 +
 +struct LiteHttpdRewriteHandle
@@ -85,7 +545,7 @@
  
  #include <log4cxx/logger.h>
  #include <lsiapi/envmanager.h>
-@@ -3974,6 +3982,112 @@
+@@ -3974,6 +3983,132 @@ void lsiapi_init_server_api()
          return 0;
      };
  
@@ -140,14 +600,16 @@
 +        if (!pReq) return -1;
 +        LiteHttpdRewriteHandle *pHandle = (LiteHttpdRewriteHandle *)handle;
 +
-+        const HttpContext *pCtx = pReq->getContext();
-+        if (!pCtx) return -1;
++        const HttpContext *pRootCtx = pReq->getVHost()
++            ? &pReq->getVHost()->getRootContext()
++            : pReq->getContext();
++        if (!pRootCtx) return -1;
 +
 +        /* Clear any stale redirect bit from an earlier rewrite pass */
 +        pReq->clearContextState(REWRITE_REDIR);
 +
-+        const char *effBase = NULL;
-+        int effBaseLen = 0;
++        const char *effBase = "/";
++        int effBaseLen = 1;
 +        if (pHandle->rewriteBase.len() > 0) {
 +            effBase = pHandle->rewriteBase.c_str();
 +            effBaseLen = pHandle->rewriteBase.len();
@@ -155,13 +617,18 @@
 +            effBase = base;
 +            effBaseLen = base_len;
 +        }
++        const char *stripPrefix = (base && base_len > 0) ? base : effBase;
++        int stripPrefixLen = (base && base_len > 0) ? base_len : effBaseLen;
 +
 +        /* Note: RewriteEngine::getInstance() is a per-process singleton; OLS
 +         * executes URI_MAP hooks sequentially on its single-threaded worker
 +         * event loop. */
 +        RewriteEngine &rwe = RewriteEngine::getInstance();
++        rwe.setPreservePhpPathInfo(1);
 +        int ret = rwe.processRuleSet(
-+            &pHandle->rules, pSession, pCtx, pCtx, effBase, effBaseLen);
++            &pHandle->rules, pSession, pRootCtx, pRootCtx,
++            effBase, effBaseLen, stripPrefix, stripPrefixLen);
++        rwe.setPreservePhpPathInfo(0);
 +
 +        if (ret == -3) {
 +            if (pReq->postRewriteProcess(
@@ -170,22 +637,35 @@
 +                return -1;
 +            return 1;
 +        }
-+        if (ret == SC_403 || ret == SC_410 || ret == SC_500) {
++        if (ret >= SC_400 && ret < SC_END) {
 +            int httpCode = HttpStatusCode::getInstance().indexToCode(ret);
-+            if (httpCode <= 0) httpCode = 403;
++            if (httpCode < 400 || httpCode > 599) httpCode = 403;
 +            g_lsiapi.set_status_code(session, httpCode);
 +            g_lsiapi.end_resp(session);
 +            return httpCode;
 +        }
 +        if (pReq->getContextState(REWRITE_REDIR)) {
 +            int sc = rwe.getStatusCode();
-+            if (sc < SC_301 || sc >= SC_400)
++            if (sc >= SC_400 && sc < SC_END) {
++                pReq->clearContextState(REWRITE_REDIR);
++                int httpCode = HttpStatusCode::getInstance().indexToCode(sc);
++                if (httpCode < 400 || httpCode > 599) httpCode = 403;
++                g_lsiapi.set_status_code(session, httpCode);
++                g_lsiapi.end_resp(session);
++                return httpCode;
++            }
++            if (sc < SC_300 || sc >= SC_400)
 +                sc = SC_302;
 +            int httpCode = HttpStatusCode::getInstance().indexToCode(sc);
 +            if (httpCode < 300 || httpCode >= 400) httpCode = 302;
 +            g_lsiapi.set_status_code(session, httpCode);
 +            g_lsiapi.end_resp(session);
 +            return httpCode;
++        }
++        if (rwe.isStoppedByLast()
++            || (rwe.getLastRuleFlag() & RULE_FLAG_LAST)
++            || pReq->getContextState(SKIP_REWRITE)) {
++            return 2;
 +        }
 +        return 0;
 +    };

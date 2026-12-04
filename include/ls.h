@@ -456,6 +456,8 @@ extern __thread const lsi_api_t *g_api;
 /* Request headers */
 const char *lsi_session_get_req_header_by_name(lsi_session_t *session, const char *name,
                                                int name_len, int *val_len);
+int lsi_session_get_req_headers_all(lsi_session_t *session, struct iovec *names, struct iovec *vals,
+                                    int max_count);
 int lsi_session_set_req_header(lsi_session_t *session, const char *name, int name_len,
                                const char *val, int val_len);
 int lsi_session_remove_req_header(lsi_session_t *session, const char *name, int name_len);
@@ -489,6 +491,7 @@ void lsi_session_end_resp(lsi_session_t *session);
 
 /* Request URI */
 const char *lsi_session_get_uri(lsi_session_t *session, int *uri_len);
+int lsi_session_get_org_uri(lsi_session_t *session, char *buf, int buf_size);
 
 /* Document root */
 const char *lsi_session_get_doc_root(lsi_session_t *session, int *len);
@@ -519,6 +522,7 @@ int lsi_session_set_php_ini(lsi_session_t *session, const char *name, const char
 
 /* Response body */
 int lsi_session_set_resp_body(lsi_session_t *session, const char *buf, int len);
+int lsi_session_suppress_resp_body(lsi_session_t *session, const lsi_module_t *module);
 
 /* Hook registration */
 int lsi_register_hook(int hook_point, lsi_hook_cb cb, int priority);
@@ -545,10 +549,16 @@ int lsi_session_set_uri_internal(lsi_session_t *session, const char *uri, int ur
 int lsi_session_set_uri_internal_qs(lsi_session_t *session, const char *uri, int uri_len,
                                     const char *qs, int qs_len, int delete_qs);
 int lsi_session_file_exists(lsi_session_t *session, const char *path);
+int lsi_session_probe_regular_file(lsi_session_t *session, const char *path);
+int lsi_session_get_file_path_by_uri(lsi_session_t *session, const char *uri, int uri_len,
+                                     char *out, int out_cap);
+int lsi_session_get_script_filename(lsi_session_t *session, char *out, int out_cap);
+int lsi_session_suffix_is_script(lsi_session_t *session, const char *suffix);
 const char *lsi_session_get_method(lsi_session_t *session, int *len);
 const char *lsi_session_get_auth_header(lsi_session_t *session, int *len);
 const char *lsi_session_get_query_string(lsi_session_t *session, int *len);
 int lsi_session_set_www_authenticate(lsi_session_t *session, const char *realm, int realm_len);
+const char *lsi_session_get_req_handler_type(lsi_session_t *session);
 
 /* litehttpd private LSIAPI extension helpers.
  * These must be used instead of reading appended lsi_api_t fields directly:

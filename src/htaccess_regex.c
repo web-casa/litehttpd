@@ -37,7 +37,7 @@ typedef struct {
 } htre_cache_t;
 
 /* One cache per tag; tags are small ints assigned per executor. */
-#define HTRE_MAX_TAGS 8
+#define HTRE_MAX_TAGS 12
 static __thread htre_cache_t g_caches[HTRE_MAX_TAGS];
 static __thread int g_init_done = 0;
 

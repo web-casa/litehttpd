@@ -98,7 +98,7 @@ expr_node_t *expr_parse(const char *text);
 
 /**
  * Evaluate an expression AST against the current request.
- * Returns 1 if true, 0 if false.
+ * Returns 1 if true, 0 if false, or -1 on evaluation/regex resource-limit error.
  * Uses short-circuit evaluation for && and ||.
  */
 int expr_eval(lsi_session_t *session, const expr_node_t *node);

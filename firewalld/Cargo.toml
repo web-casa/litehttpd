@@ -1,6 +1,6 @@
 [package]
 name = "litehttpd-firewalld"
-version = "2.10.0"
+version = "2.12.2"
 edition = "2021"
 description = "Firewall daemon for litehttpd"
 

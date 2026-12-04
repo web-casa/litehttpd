@@ -1,0 +1,6 @@
+\x08\x18\x28\x1bbot googlebot category=search ua="Googlebot"
+cidr 66.249.64.0/19 bot=googlebot
+sig1=("@authority");created=1799999995;expires=1800000050;keyid="k1";alg="ed25519";tag="web-bot-auth"Googlebot/2.1VerifiedBot On
+VerifiedBotSigPolicy compat
+VerifiedBotNonceReplay On
+AIPolicyVerify require-verified

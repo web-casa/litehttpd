@@ -24,7 +24,11 @@ file(GLOB UNIT_TEST_SOURCES unit/*.cpp)
 list(FILTER UNIT_TEST_SOURCES EXCLUDE REGEX "test_apacheconf\\.cpp$")
 if(UNIT_TEST_SOURCES)
     add_executable(unit_tests ${UNIT_TEST_SOURCES} ${MODULE_SOURCES} ${MOCK_SOURCES})
-    target_compile_definitions(unit_tests PRIVATE MNAME=litehttpd_htaccess HTACCESS_UNIT_TEST)
+    target_compile_definitions(unit_tests PRIVATE
+        MNAME=litehttpd_htaccess
+        HTACCESS_UNIT_TEST
+        LITEHTTPD_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    )
     litehttpd_link_pcre2(unit_tests)
     litehttpd_link_rust_core(unit_tests)
     target_link_libraries(unit_tests
@@ -186,5 +190,6 @@ target_compile_definitions(test_explain PRIVATE
     LITEHTTPD_EXPLAIN_BIN="$<TARGET_FILE:litehttpd-explain>"
 )
 add_dependencies(test_explain litehttpd-explain)
+litehttpd_link_rust_core(test_explain)
 target_link_libraries(test_explain gtest_main)
 gtest_discover_tests(test_explain)

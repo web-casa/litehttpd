@@ -275,7 +275,15 @@ fn fuzz_esi_streaming_and_vars_stay_bounded() {
                     emitted += bytes.len();
                     Ok(())
                 },
-                |_src| Ok(()),
+                |_src, avail| {
+                    if avail >= 4 {
+                        Ok(Some(4))
+                    } else if avail == max_emit {
+                        Ok(Some(0))
+                    } else {
+                        Ok(None)
+                    }
+                },
             );
             assert!(hold_len <= hold.len());
             if let Ok(consumed) = res {
@@ -655,4 +663,258 @@ fn fuzz_esi_http_incremental_chunked_enforces_bounds_and_fail_closed() {
             assert_eq!(st.status_code, 200);
         }
     }
+}
+
+#[test]
+fn fuzz_ed25519_policysig_and_aipolicy_never_panic() {
+    let sig_corpus: &[&[u8]] = &[
+        b"LHTSIG-V1\ndomain=default\nscope=/.htaccess\nversion=1\nkid=k1\nalg=ed25519\nsha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nexpires=0\nsig=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\n",
+        b"LHTSIG-V1\r\ndomain=x\r\nscope=/a/b\r\n",
+        b"k1=ed25519:1111111111111111111111111111111111111111110=\n",
+        b"default /admin/.htaccess min_version=1 required=1\n",
+        b"",
+    ];
+    let ua_corpus: &[&[u8]] = &[
+        b"Mozilla/5.0 (compatible; GPTBot/1.0)",
+        b"Applebot-Extended/0.1",
+        b"ChatGPT-User/1.0",
+        b"Googlebot/2.1",
+        b"/licenses/rsl.xml",
+        b"https://example.com/rsl.xml\r\nInject: 1",
+    ];
+    let mut rng = Rng::new(0x2b11_0007_ed25_519a);
+    let iters = fuzz_iters();
+    let seed = [0x5au8; 32];
+    let pk = ed25519::pubkey_from_seed(&seed);
+    let ring = format!("k1=ed25519:{}\n", b64::encode_standard(&pk));
+    let keys = policysig::parse_keyring(ring.as_bytes()).unwrap();
+
+    for i in 0..iters {
+        let mut_sig = rng.mutate(sig_corpus, 1024);
+        let _ = policysig::parse_signature(&mut_sig);
+        let _ = policysig::parse_keyring(&mut_sig);
+        let _ = policysig::parse_manifest(&mut_sig);
+        let mut vout = policysig::LhtPolicyVerifyOut::ZERO;
+        let rc = unsafe {
+            lht_policysig_verify_bundle(
+                mut_sig.as_ptr(),
+                mut_sig.len(),
+                mut_sig.as_ptr(),
+                mut_sig.len(),
+                b"default".as_ptr(),
+                7,
+                b"/.htaccess".as_ptr(),
+                10,
+                keys.as_ptr(),
+                keys.len(),
+                1_700_000_000,
+                0,
+                &mut vout,
+            )
+        };
+        assert_ne!(
+            rc, LHT_RS_ERR_PANIC,
+            "policysig verify panicked on iter {i}"
+        );
+
+        // Random Ed25519 verify on arbitrary 32B pk + 64B sig never panics
+        let mut rand_pk = [0u8; 32];
+        let mut rand_sig = [0u8; 64];
+        for b in &mut rand_pk {
+            *b = rng.next_byte();
+        }
+        for b in &mut rand_sig {
+            *b = rng.next_byte();
+        }
+        let vrc = unsafe {
+            lht_ed25519_verify(
+                rand_pk.as_ptr(),
+                mut_sig.as_ptr(),
+                mut_sig.len(),
+                rand_sig.as_ptr(),
+            )
+        };
+        assert!(vrc == 0 || vrc == 1, "unexpected ed25519 rc {vrc}");
+
+        // AIPolicy UA classifier, RSL link validator, and JSON renderer
+        let mut_ua = rng.mutate(ua_corpus, 1536);
+        let mut ai_out = aipolicy::LhtAiClassifyOut::ZERO;
+        let arc = unsafe {
+            lht_ai_classify_ua(
+                mut_ua.as_ptr(),
+                mut_ua.len(),
+                core::ptr::null(),
+                0,
+                &mut ai_out,
+            )
+        };
+        assert_eq!(arc, LHT_RS_OK);
+        assert!(ai_out.category <= aipolicy::LHT_AI_CAT_AI_INPUT);
+        assert!(ai_out.bot_name.contains(&0u8));
+
+        let mut link_buf = [0u8; 640];
+        let mut link_len = 0usize;
+        let lrc = unsafe {
+            lht_ai_format_rsl_link(
+                mut_ua.as_ptr(),
+                mut_ua.len(),
+                link_buf.as_mut_ptr(),
+                link_buf.len(),
+                &mut link_len,
+            )
+        };
+        assert_ne!(lrc, LHT_RS_ERR_PANIC);
+        if lrc == LHT_RS_OK {
+            assert!(!link_buf[..link_len].contains(&b'\r'));
+            assert!(!link_buf[..link_len].contains(&b'\n'));
+        }
+    }
+}
+
+#[test]
+fn fuzz_webbotauth_bundle_rfc9421_and_xff_never_panic() {
+    let bundle_corpus: &[&[u8]] = &[
+        b"bot OAI-SearchBot category=search ua=oai-searchbot agent=\"https://chatgpt.com\"\ncidr 66.249.64.0/19 bot=OAI-SearchBot\n",
+        b"bot Googlebot category=search ua=googlebot\nkey k1 bot=Googlebot alg=ed25519 pub=dGhpcyBpcyBhIDMyIGJ5dGUgdGVzdCBwdWJrZXkgISE=\n",
+        b"# empty\n",
+    ];
+    let sig_in_corpus: &[&[u8]] = &[
+        b"sig1=(\"@method\" \"@target-uri\" \"signature-agent\";key=\"sig1\");created=1700000000;expires=1700000100;keyid=\"k1\";alg=\"ed25519\";tag=\"web-bot-auth\";nonce=\"abc\"",
+        b"sig1=(\"@authority\");created=1700000000;expires=1700000100;keyid=\"k1\";tag=\"web-bot-auth\"",
+        b"bad=();created=\"wrong\"",
+    ];
+    let sig_corpus: &[&[u8]] = &[
+        b"sig1=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==:",
+        b"sig1=:bad_b64:",
+    ];
+
+    let seed = [0x55u8; 32];
+    let pk = ed25519::pubkey_from_seed(&seed);
+    let valid_bundle_txt = format!(
+        "bot Googlebot category=search ua=googlebot\nkey k1 bot=Googlebot alg=ed25519 pub={}\ncidr 66.249.64.0/19 bot=Googlebot\n",
+        b64::encode_base64url_unpadded(&pk)
+    );
+    let mut valid_handle: *mut LhtVbBundleOpaque = core::ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            lht_vb_bundle_parse(
+                valid_bundle_txt.as_ptr(),
+                valid_bundle_txt.len(),
+                &mut valid_handle,
+                core::ptr::null_mut(),
+                0,
+            )
+        },
+        LHT_RS_OK
+    );
+    assert!(!valid_handle.is_null());
+
+    let mut rng = Rng::new(0x2c00_0012_9421_b075);
+    let iters = fuzz_iters();
+    for _ in 0..iters {
+        let mut_bundle = rng.mutate(bundle_corpus, 1024);
+        let mut h: *mut LhtVbBundleOpaque = core::ptr::null_mut();
+        let mut ebuf = [0u8; 128];
+        let brc = unsafe {
+            lht_vb_bundle_parse(
+                mut_bundle.as_ptr(),
+                mut_bundle.len(),
+                &mut h,
+                ebuf.as_mut_ptr(),
+                ebuf.len(),
+            )
+        };
+        assert_ne!(brc, LHT_RS_ERR_PANIC);
+        if !h.is_null() {
+            unsafe { lht_vb_bundle_free(h) };
+        }
+
+        let mut_sin = rng.mutate(sig_in_corpus, 512);
+        let mut_sig = rng.mutate(sig_corpus, 256);
+        let mut_ua = rng.mutate(
+            &[b"Googlebot/2.1", b"curl/8.0", b"Mozilla/5.0 Chrome/120.0"],
+            256,
+        );
+
+        let hdrs = [
+            webbotauth::LhtVbHeader {
+                name_ptr: b"Host".as_ptr(),
+                name_len: 4,
+                val_ptr: b"example.com".as_ptr(),
+                val_len: 11,
+            },
+            webbotauth::LhtVbHeader {
+                name_ptr: b"User-Agent".as_ptr(),
+                name_len: 10,
+                val_ptr: mut_ua.as_ptr(),
+                val_len: mut_ua.len(),
+            },
+            webbotauth::LhtVbHeader {
+                name_ptr: b"Signature-Input".as_ptr(),
+                name_len: 15,
+                val_ptr: mut_sin.as_ptr(),
+                val_len: mut_sin.len(),
+            },
+            webbotauth::LhtVbHeader {
+                name_ptr: b"Signature".as_ptr(),
+                name_len: 9,
+                val_ptr: mut_sig.as_ptr(),
+                val_len: mut_sig.len(),
+            },
+            webbotauth::LhtVbHeader {
+                name_ptr: b"X-Forwarded-For".as_ptr(),
+                name_len: 15,
+                val_ptr: mut_ua.as_ptr(),
+                val_len: mut_ua.len(),
+            },
+        ];
+
+        let mut ip_out = [0u8; 64];
+        let mut ip_len = 0usize;
+        let mut trusted = 0u8;
+        let xrc = unsafe {
+            lht_vb_extract_client_ip(
+                b"127.0.0.1".as_ptr(),
+                9,
+                hdrs.as_ptr(),
+                hdrs.len(),
+                b"127.0.0.1, 10.0.0.0/8".as_ptr(),
+                21,
+                ip_out.as_mut_ptr(),
+                ip_out.len(),
+                &mut ip_len,
+                &mut trusted,
+            )
+        };
+        assert_ne!(xrc, LHT_RS_ERR_PANIC);
+
+        let req = webbotauth::LhtVbReqIn {
+            method_ptr: b"GET".as_ptr(),
+            method_len: 3,
+            scheme_ptr: b"https".as_ptr(),
+            scheme_len: 5,
+            org_uri_ptr: b"/test?a=1".as_ptr(),
+            org_uri_len: 9,
+            client_ip_ptr: b"66.249.66.1".as_ptr(),
+            client_ip_len: 11,
+            headers_ptr: hdrs.as_ptr(),
+            headers_count: hdrs.len(),
+            now_unix: 1_700_000_050,
+            clock_skew_sec: 60,
+            max_window_sec: 300,
+            sig_policy: (mut_ua.first().copied().unwrap_or(0) & 1),
+            nonce_replay_on: 0,
+            pow_or_altcha_cleared: 0,
+            ip_currently_blocked: 0,
+            shm_http_fails: 0,
+            shm_challenge_fails: 0,
+            _pad: [0u8; 4],
+        };
+        let mut eval_out = webbotauth::LhtVbEvalOut::ZERO;
+        let erc = unsafe { lht_vb_evaluate(valid_handle, &req, &mut eval_out) };
+        assert_ne!(erc, LHT_RS_ERR_PANIC);
+        assert!(eval_out.bot_score <= 100);
+    }
+
+    unsafe { lht_vb_bundle_free(valid_handle) };
 }

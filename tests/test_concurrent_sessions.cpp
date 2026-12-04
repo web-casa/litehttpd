@@ -41,7 +41,7 @@ int on_rcvd_resp_body_esi_hook(lsi_param_t *param);
 namespace {
 
 /* Helper: invoke a registered module server hook by hook-point ID. */
-int run_hook(int hkpt, lsi_session_t *session, int priority_match = -1)
+int run_hook(int hkpt, lsi_session_t *session, int priority_match = -9999)
 {
     const lsi_serverhook_t *h = litehttpd_htaccess.serverhook;
     if (!h)
@@ -50,7 +50,7 @@ int run_hook(int hkpt, lsi_session_t *session, int priority_match = -1)
     for (; h->cb != nullptr; ++h) {
         if (h->index != hkpt)
             continue;
-        if (priority_match >= 0 && h->priority != priority_match)
+        if (priority_match != -9999 && h->priority != priority_match)
             continue;
         lsi_param_t param{};
         param.session = session;

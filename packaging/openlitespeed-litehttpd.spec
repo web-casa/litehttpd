@@ -1,5 +1,5 @@
 %global ols_version  1.9.5
-%global litehttpd_version 2.10.0
+%global litehttpd_version 2.12.2
 %global install_dir  /usr/local/lsws
 %global third_party_commit 2f45015407c5c4baa5bbe30d7a37c2f82ec050a3
 %global php_version 7.4.33
@@ -35,7 +35,7 @@
 
 Name:           openlitespeed-litehttpd
 Version:        %{ols_version}
-Release:        7.litehttpd%{?dist}
+Release:        11.litehttpd%{?dist}
 Summary:        OpenLiteSpeed with LiteHTTPD patches (fully static, like official)
 AutoReqProv:    no
 
@@ -102,6 +102,9 @@ Conflicts:      openlitespeed
 # SONAME capability resolves to libxcrypt on EL8 and libxcrypt-compat on EL9/EL10
 # (avoiding %%if 0%%{?el10}, which is always false inside an EL8 builder).
 Requires:       /bin/sh
+Requires:       bash
+Requires:       curl
+Requires:       python3
 Requires:       libnsl
 Requires:       openssl
 Requires:       libcrypt.so.1()(64bit)
@@ -434,13 +437,14 @@ if [ ! -e "libxml2-$VERSION" ]; then
 fi
 cd libxml2
 
-CPPFLAGS="-fPIC ${CPPFLAGS:-}" ./configure --prefix="$PREFIX" --with-python=no --disable-shared --with-lzma=no
+CPPFLAGS="-fPIC ${CPPFLAGS:-}" ./configure --prefix="$PREFIX" --with-python=no --disable-shared --with-lzma=no --with-zlib="$PREFIX"
 make
 if [ ! -f ./.libs/libxml2.a ]; then
     echo "FATAL: libxml2.a not built"
     exit 1
 fi
 make install
+rm -f "$PREFIX"/lib/libxml2.so* "$PREFIX"/lib/libz.so*
 BUILD_LIBXML2_SH
     chmod +x ./build_libxml2.sh
 
@@ -1057,17 +1061,21 @@ tail -3 "$MODULE_BUILD_LOG"
 [ -x build/litehttpd-explain ] || { echo "FATAL: litehttpd-explain build failed!"; exit 1; }
 
 # Build pure-std Rust operational CLIs (zero external crates -> --offline safe)
-cargo build --release --offline --manifest-path rust/Cargo.toml -p litehttpd-audit
+cargo build --release --offline --manifest-path rust/Cargo.toml -p litehttpd-audit -p litehttpd-policy
 cargo build --release --offline --manifest-path firewalld/Cargo.toml
 [ -x rust/target/release/litehttpd-audit ] || { echo "FATAL: litehttpd-audit build failed!"; exit 1; }
+[ -x rust/target/release/litehttpd-policy ] || { echo "FATAL: litehttpd-policy build failed!"; exit 1; }
 [ -x firewalld/target/release/litehttpd-firewalld ] || { echo "FATAL: litehttpd-firewalld build failed!"; exit 1; }
 
 strip build/litehttpd_htaccess.so build/litehttpd-confconv build/litehttpd-explain \
-    rust/target/release/litehttpd-audit firewalld/target/release/litehttpd-firewalld
+    rust/target/release/litehttpd-audit rust/target/release/litehttpd-policy \
+    firewalld/target/release/litehttpd-firewalld
 cp build/litehttpd_htaccess.so $SAVE_DIR/litehttpd_htaccess.so
 cp build/litehttpd-confconv $SAVE_DIR/litehttpd-confconv
 cp build/litehttpd-explain $SAVE_DIR/litehttpd-explain
 cp rust/target/release/litehttpd-audit $SAVE_DIR/litehttpd-audit
+cp rust/target/release/litehttpd-policy $SAVE_DIR/litehttpd-policy
+cp tools/update-verified-bots.sh $SAVE_DIR/litehttpd-update-verified-bots
 cp firewalld/target/release/litehttpd-firewalld $SAVE_DIR/litehttpd-firewalld
 cp firewalld/litehttpd-firewalld.service $SAVE_DIR/litehttpd-firewalld.service
 
@@ -1083,7 +1091,7 @@ done
 # Verify EL8 glibc 2.28 ceiling on all compiled LiteHTTPD binaries/libs
 for bin in $SAVE_DIR/litehttpd_htaccess.so $SAVE_DIR/litehttpd-confconv \
            $SAVE_DIR/litehttpd-explain $SAVE_DIR/litehttpd-audit \
-           $SAVE_DIR/litehttpd-firewalld; do
+           $SAVE_DIR/litehttpd-policy $SAVE_DIR/litehttpd-firewalld; do
     if readelf -V "$bin" 2>/dev/null | grep -Eq 'GLIBC_2\.(29|[3-9][0-9])'; then
         echo "FATAL: $(basename "$bin") requires GLIBC newer than EL8 provides" >&2
         readelf -V "$bin" | grep -o 'GLIBC_[0-9]\+\.[0-9]\+' | sort -uV >&2
@@ -1194,12 +1202,35 @@ for adminphp_build in dist/admin/misc/build_admin_php.sh admin/misc/build_admin_
         { print }
     ' "$adminphp_build" > "$adminphp_build.patched"
     mv -f "$adminphp_build.patched" "$adminphp_build"
+    # Patch ext/libxml/libxml.c for libxml2 2.12+ compatibility (ATTRIBUTE_UNUSED
+    # removed; xmlStructuredErrorFunc takes const xmlError *) so admin_php links
+    # statically against third-party/lib/libxml2.a + libz.a (zero libxml2.so.2
+    # dependency — required for Ubuntu 26.04+ which ships libxml2-16 only).
+    awk '
+        $0 ~ /\.\/buildconf --force/ {
+            print "\tsed -i -e '\''s/int compression ATTRIBUTE_UNUSED/int compression/'\'' -e '\''s/php_libxml_structured_error_handler(void \\*userData, xmlErrorPtr error)/php_libxml_structured_error_handler(void *userData, const xmlError *error)/'\'' ext/libxml/libxml.c"
+            print "\tcheck_errs $? \"Could not patch ext/libxml/libxml.c for static libxml2\""
+        }
+        { print }
+    ' "$adminphp_build" > "$adminphp_build.patched"
+    mv -f "$adminphp_build.patched" "$adminphp_build"
     chmod 755 "$adminphp_build"
     grep -Fq 'mkdir -p ${PHP_BUILD_DIR}' "$adminphp_build" || \
         { echo "FATAL: admin_php build script mkdir -p patch failed"; exit 1; }
     grep -Fq 'already downloaded, use the saved copy' "$adminphp_build" || \
         { echo "FATAL: admin_php LSAPI cache patch failed"; exit 1; }
+    grep -Fq 'php_libxml_structured_error_handler' "$adminphp_build" || \
+        { echo "FATAL: admin_php static libxml2 compat patch failed"; exit 1; }
 done
+TP_PREFIX="%{_builddir}/third-party"
+[ -s "$TP_PREFIX/lib/libxml2.a" ] || { echo "FATAL: static libxml2.a missing at $TP_PREFIX/lib/libxml2.a"; exit 1; }
+[ -s "$TP_PREFIX/lib/libz.a" ] || { echo "FATAL: static libz.a missing at $TP_PREFIX/lib/libz.a"; exit 1; }
+rm -f "$TP_PREFIX"/lib/libxml2.so* "$TP_PREFIX"/lib/libz.so*
+PKG_CONFIG_LIBDIR="$TP_PREFIX/lib/pkgconfig" \
+LIBXML_CFLAGS="-I$TP_PREFIX/include/libxml2 -I$TP_PREFIX/include" \
+LIBXML_LIBS="-L$TP_PREFIX/lib -lxml2 -lz -lm -ldl" \
+ZLIB_CFLAGS="-I$TP_PREFIX/include" \
+ZLIB_LIBS="-L$TP_PREFIX/lib -lz" \
 bash install.sh
 
 # Systemd unit
@@ -1265,11 +1296,15 @@ install -D -m 755 $SAVE_DIR/litehttpd-confconv %{buildroot}%{install_dir}/bin/li
 install -D -m 755 $SAVE_DIR/litehttpd-explain %{buildroot}%{install_dir}/bin/litehttpd-explain
 install -D -m 755 $SAVE_DIR/litehttpd-firewalld %{buildroot}%{install_dir}/bin/litehttpd-firewalld
 install -D -m 755 $SAVE_DIR/litehttpd-audit %{buildroot}%{install_dir}/bin/litehttpd-audit
+install -D -m 755 $SAVE_DIR/litehttpd-policy %{buildroot}%{install_dir}/bin/litehttpd-policy
+install -D -m 755 $SAVE_DIR/litehttpd-update-verified-bots %{buildroot}%{install_dir}/bin/litehttpd-update-verified-bots
 install -d -m 755 %{buildroot}%{_bindir}
 ln -sf %{install_dir}/bin/litehttpd-confconv %{buildroot}%{_bindir}/litehttpd-confconv
 ln -sf %{install_dir}/bin/litehttpd-explain %{buildroot}%{_bindir}/litehttpd-explain
 ln -sf %{install_dir}/bin/litehttpd-firewalld %{buildroot}%{_bindir}/litehttpd-firewalld
 ln -sf %{install_dir}/bin/litehttpd-audit %{buildroot}%{_bindir}/litehttpd-audit
+ln -sf %{install_dir}/bin/litehttpd-policy %{buildroot}%{_bindir}/litehttpd-policy
+ln -sf %{install_dir}/bin/litehttpd-update-verified-bots %{buildroot}%{_bindir}/litehttpd-update-verified-bots
 # Install firewalld systemd unit (NOT auto-enabled; operator opts in via systemctl)
 install -D -m 644 $SAVE_DIR/litehttpd-firewalld.service %{buildroot}%{_unitdir}/litehttpd-firewalld.service
 [ -s %{buildroot}%{install_dir}/modules/mod_security.so ] || \
@@ -1289,7 +1324,31 @@ if readelf -V "$ADMINPHP" 2>/dev/null | grep -Eq 'GLIBC_2\.(29|[3-9][0-9])'; the
     readelf -V "$ADMINPHP" | grep -o 'GLIBC_[0-9]\+\.[0-9]\+' | sort -uV
     exit 1
 fi
-echo "=== admin_php verification passed ==="
+for phpbin in "$ADMINPHP" "$LSPHP5"; do
+    if readelf -d "$phpbin" 2>/dev/null | grep -F '(NEEDED)' | grep -Eq 'lib(xml2|z|nsl)\.so'; then
+        echo "FATAL: $phpbin dynamically links libxml2/libz/libnsl instead of static archives!"
+        readelf -d "$phpbin" | grep -F '(NEEDED)'
+        exit 1
+    fi
+done
+ADMINPHP_SMOKE="$(mktemp)"
+cat > "$ADMINPHP_SMOKE" <<'PHPSMOKE'
+<?php
+$p = xml_parser_create();
+if (!$p) exit(2);
+$tags = [];
+xml_set_element_handler($p, function($p, $name) use (&$tags) { $tags[] = $name; }, function() {});
+if (!xml_parse($p, "<root><item>ok</item></root>", true)) exit(4);
+xml_parser_free($p);
+if ($tags !== ["ROOT", "ITEM"]) exit(5);
+if (gzuncompress(gzcompress("litehttpd")) !== "litehttpd") exit(3);
+if (libxml_get_last_error() !== false) exit(6);
+echo "ADMINPHP_STATIC_XML_ZLIB_OK\n";
+PHPSMOKE
+"$ADMINPHP" -q "$ADMINPHP_SMOKE" | grep -Fq "ADMINPHP_STATIC_XML_ZLIB_OK" || \
+    { rm -f "$ADMINPHP_SMOKE"; echo "FATAL: admin_php static libxml2/zlib runtime check failed"; exit 1; }
+rm -f "$ADMINPHP_SMOKE"
+echo "=== admin_php verification passed (GLIBC<=2.28, static libxml2+zlib) ==="
 
 # The upstream installer creates an adminpasswd file during rpmbuild. Shipping
 # that file would publish one shared WebAdmin credential across every RPM/tgz
@@ -1415,6 +1474,8 @@ fi
 %{_bindir}/litehttpd-explain
 %{_bindir}/litehttpd-firewalld
 %{_bindir}/litehttpd-audit
+%{_bindir}/litehttpd-policy
+%{_bindir}/litehttpd-update-verified-bots
 /etc/init.d/lsws
 %{_unitdir}/lshttpd.service
 %{_unitdir}/litehttpd-firewalld.service
@@ -1422,6 +1483,59 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Sat Dec 05 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.5-11.litehttpd
+- LiteHTTPD 2.12.2 on OpenLiteSpeed 1.9.5 (Unified RPM + APT Distribution & Native Dual-Arch):
+  - Published native x86_64 and aarch64 packages across EL 8/9/10, Debian 13 (trixie),
+    and Ubuntu 26.04 LTS (resolute) with zero QEMU emulation
+  - Added multi-version append-only RPM & GPG-signed APT repository publishing on
+    https://rpms.litehttpd.com/ with unified setup.sh, two-phase zero-404 R2 sync,
+    signed SHA256SUMS.asc, and ELF architecture cross-checks
+
+* Sat Dec 05 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.5-10.litehttpd
+- Maintenance release LiteHTTPD 2.12.1 on OpenLiteSpeed 1.9.5:
+  - Fixed Options -Indexes bypass on stock OLS 1.7/1.8 when HSPS_FILE_MAP
+    redirects unresolved non-empty directories to /_autoindex/default.php
+    (or custom autoIndexURI aliases outside doc_root), while preserving
+    legitimate custom vhost indexFiles resolution
+  - Statically linked libxml2 + libz into local WebAdmin admin_php (zero
+    libxml2.so.2 runtime dependency, full Ubuntu 26.04 LTS & Debian 13 compat)
+  - Synced COMPATIBILITY_SCOREBOARD.md (132 DIR_* directive types)
+
+* Mon Nov 30 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.5-9.litehttpd
+- LiteHTTPD 2.12.0 on OpenLiteSpeed 1.9.5 (RFC 9421 Web Bot Auth, Trusted Crawler CIDRs, BOT_SCORE & AIPolicyVerify):
+  - Added pure-std Rust RFC 8941/9421 Ed25519 Web Bot Auth verifier & signer,
+    per-bot merged IPv4/IPv6 CIDR trust bundle (/etc/litehttpd/verified-bots.conf),
+    right-to-left multi-hop X-Forwarded-For peeling (LITEHTTPD_TRUSTED_PROXIES),
+    and deterministic BOT_SCORE (0..100) in litehttpd-core (ABI v5, zero external crates)
+  - Added 5 append-only directives (125 -> 130 DIR_* types, 0 consistency gaps):
+    VerifiedBot, VerifiedBotNonceReplay, VerifiedBotMaxWindow, VerifiedBotSigPolicy,
+    and AIPolicyVerify (spoof-deny | spoof-challenge | require-verified)
+  - Added 6th isolated SHM table LHTvb4 (v: prefix, 2048 slots inside existing
+    LHTbf4 pool for rolling-upgrade continuity), 7 write-protected session env vars,
+    RFC 9421 header tamper protection, and LSCache anti-cache-poisoning
+  - Extended SHM Metrics v1 with Cacheline 8 (LHT_METRICS_FEAT_CL8, 6 counters),
+    upgraded litehttpd-policy (bot-keygen, bot-sign, bot-verify-bundle; EL8 GLIBC
+    2.28 ceiling verified), litehttpd-explain, litehttpd-audit (LHT-BOT-001), and
+    bundled litehttpd-update-verified-bots
+
+* Mon Nov 30 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.5-8.litehttpd
+- LiteHTTPD 2.11.0 on OpenLiteSpeed 1.9.5 (Ed25519 Policy Integrity, Atomic LKG Hot-Reload & Per-Directory AIPolicy):
+  - Added pure-std Rust SHA-512 + RFC 8032 PureEd25519 .htaccess policy integrity
+    (LHTSIG-V1 domain/scope/version/expires/sha256 binding, zero OpenSSL/BoringSSL
+    dependency, ABI v4) and optional read-only manifest anti-deletion/anti-rollback
+  - Added structured parser diagnostics (htaccess_parse_ex), nanosecond file-meta
+    cache, and atomic Last-Known-Good (LKG) hot-reload with anti-DoS bad-snapshot cache
+  - Bundled pure-std Rust CLI litehttpd-policy (keygen, sign, verify, manifest-gen,
+    inspect; EL8 GLIBC 2.28 ceiling verified)
+  - Added 5 per-directory AIPolicy directives (120 -> 125 DIR_* types, 0 consistency gaps):
+    AIPolicy, AIPolicySignal, AIPolicyLicense, AIPolicyExempt, AIPolicyBot with two-phase
+    runtime classification/enforcement (402 Payment Required + RSL Link, 403, isolated
+    3-state BotChallenge handoff, tri-state Content-Signal, Vary: User-Agent merge,
+    and ErrorDocument 402/403 immunity)
+  - Extended SHM Metrics v1 with rolling-upgrade safe Cacheline 7 (LHT_METRICS_FEAT_CL7,
+    8 policy/AIPolicy counters) and integrated AIPolicy/signing into litehttpd-explain
+    and litehttpd-audit (LHT-AI-001)
+
 * Mon Nov 30 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.5-7.litehttpd
 - LiteHTTPD 2.10.0 on OpenLiteSpeed 1.9.5 (Apache 2.4 Conformance, Differential Scoreboard & litehttpd-explain):
   - Closed 5 Apache 2.4 conformance gaps (116 -> 120 DIR_* types, 0 consistency gaps):

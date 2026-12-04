@@ -2,9 +2,8 @@
  * htaccess_parser.h - .htaccess file parser for OLS .htaccess module
  *
  * Parses .htaccess file content into a linked list of htaccess_directive_t
- * nodes. Supports all 28 directive types including nested FilesMatch blocks.
- *
- * Validates: Requirements 2.1, 2.2, 2.3, 9.1
+ * nodes. Provides both legacy tolerant htaccess_parse() and structured
+ * diagnostic htaccess_parse_ex() for OnPolicyError / Last-Known-Good.
  */
 #ifndef HTACCESS_PARSER_H
 #define HTACCESS_PARSER_H
@@ -16,25 +15,39 @@
 extern "C" {
 #endif
 
+typedef enum {
+    HTACCESS_PARSE_OK = 0, /* Parsed cleanly (*out_dirs may be NULL for empty/comment file) */
+    HTACCESS_PARSE_ERR_SYNTAX = 1, /* Structural or recognized-directive syntax hard error */
+    HTACCESS_PARSE_ERR_OOM = 2,    /* Heap allocation failure (always fail closed) */
+} htaccess_parse_status_t;
+
+typedef struct {
+    int hard_errors;
+    int unknown_directives;
+    int first_error_line;
+    char first_error_msg[128];
+} htaccess_parse_diag_t;
+
 /**
- * Parse .htaccess file content into a directive linked list.
+ * Extended .htaccess parser returning explicit status and structured diagnostics.
  *
- * Processes the content line by line, creating a htaccess_directive_t node
- * for each recognised directive. Comments (lines starting with #) and
- * empty lines are skipped. On syntax error, a warning is logged with the
- * file path and line number, and the malformed line is skipped.
+ * Distinguishes:
+ *   - valid empty/comment-only files (HTACCESS_PARSE_OK, *out_dirs == NULL)
+ *   - structural or known-directive syntax errors (hard_errors > 0 -> HTACCESS_PARSE_ERR_SYNTAX)
+ *   - unrecognized third-party directives (unknown_directives > 0, does not fail unless strict)
+ *   - out-of-memory failures (HTACCESS_PARSE_ERR_OOM, *out_dirs == NULL)
  *
- * FilesMatch blocks (<FilesMatch "pattern"> ... </FilesMatch>) are parsed
- * as a single DIR_FILES_MATCH directive whose children field holds the
- * nested directive list.
- *
- * The returned list preserves the original order of directives.
- *
- * @param content   .htaccess file content (not necessarily NUL-terminated).
- * @param len       Length of content in bytes.
- * @param filepath  File path for error messages (may be NULL).
- * @return Head of directive linked list, or NULL if no directives found.
- *         Caller must free with htaccess_directives_free().
+ * On HTACCESS_PARSE_ERR_SYNTAX, *out_dirs still receives any partial parsed list
+ * so legacy callers (htaccess_parse()) preserve 100% backward-compatible behavior;
+ * strict/OnPolicyError callers MUST free *out_dirs and reject or fall back to LKG.
+ */
+htaccess_parse_status_t htaccess_parse_ex(const char *content, size_t len, const char *filepath,
+                                          htaccess_directive_t **out_dirs,
+                                          htaccess_parse_diag_t *diag);
+
+/**
+ * Legacy wrapper around htaccess_parse_ex() returning the directive linked list.
+ * Caller must free with htaccess_directives_free().
  */
 htaccess_directive_t *htaccess_parse(const char *content, size_t len, const char *filepath);
 

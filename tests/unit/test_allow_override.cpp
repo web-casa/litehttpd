@@ -198,3 +198,11 @@ TEST_F(AllowOverrideTest, OptionsWithIndexes)
     int cat = directive_category(DIR_OPTIONS);
     EXPECT_EQ(ao & cat, cat);
 }
+
+TEST_F(AllowOverrideTest, CacheLookupAndLiteMageAreFileInfoAndNamed)
+{
+    EXPECT_EQ(directive_category(DIR_CACHE_LOOKUP), ALLOW_OVERRIDE_FILEINFO);
+    EXPECT_EQ(directive_category(DIR_LITEMAGE), ALLOW_OVERRIDE_FILEINFO);
+    EXPECT_STREQ(directive_default_name(DIR_CACHE_LOOKUP), "CacheLookup");
+    EXPECT_STREQ(directive_default_name(DIR_LITEMAGE), "LiteMage");
+}

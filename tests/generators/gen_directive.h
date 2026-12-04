@@ -169,15 +169,29 @@ inline rc::Gen<directive_type_t> directiveTypeV9()
                             DIR_REQUIRE_INVALID);
 }
 
+inline rc::Gen<directive_type_t> directiveTypeV10()
+{
+    return rc::gen::element(DIR_AI_POLICY, DIR_AI_POLICY_SIGNAL, DIR_AI_POLICY_LICENSE,
+                            DIR_AI_POLICY_EXEMPT, DIR_AI_POLICY_BOT);
+}
+
+inline rc::Gen<directive_type_t> directiveTypeV11()
+{
+    return rc::gen::element(DIR_VERIFIED_BOT, DIR_VERIFIED_BOT_NONCE_REPLAY,
+                            DIR_VERIFIED_BOT_MAX_WINDOW, DIR_VERIFIED_BOT_SIG_POLICY,
+                            DIR_AI_POLICY_VERIFY, DIR_CACHE_LOOKUP, DIR_LITEMAGE);
+}
+
 /**
- * Generate any of the 120 directive types.
+ * Generate any of the 130 directive types.
  */
 inline rc::Gen<directive_type_t> anyDirectiveType()
 {
     return rc::gen::oneOf(directiveType(), directiveTypeExtra(), directiveTypeV2a(),
                           directiveTypeV2b(), directiveTypeV3(), directiveTypeV4(),
                           directiveTypeV5(), directiveTypeV6(), directiveTypeV7(),
-                          directiveTypeV8a(), directiveTypeV8b(), directiveTypeV9());
+                          directiveTypeV8a(), directiveTypeV8b(), directiveTypeV9(),
+                          directiveTypeV10(), directiveTypeV11());
 }
 
 /**
@@ -1010,6 +1024,104 @@ inline rc::Gen<htaccess_directive_t *> directiveOfType(directive_type_t type)
                                              std::string("%{REQUEST_URI} =~ m#^/api/#")),
                             [](const std::string &v) {
                                 auto *d = allocDir(DIR_ALTCHA_IF);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
+
+    case DIR_AI_POLICY:
+        return rc::gen::map(rc::gen::element(0, 1, 2), [](int mode) {
+            auto *d = allocDir(DIR_AI_POLICY);
+            if (mode == 0) {
+                d->data.ai_policy.is_off = 1;
+            } else if (mode == 1) {
+                d->data.ai_policy.search_act = 1;
+                d->data.ai_policy.train_act = 2;
+                d->data.ai_policy.input_act = 4;
+            } else {
+                d->data.ai_policy.train_act = 3;
+            }
+            return d;
+        });
+
+    case DIR_AI_POLICY_SIGNAL:
+        return rc::gen::map(rc::gen::arbitrary<bool>(), [](bool on) {
+            auto *d = allocDir(DIR_AI_POLICY_SIGNAL);
+            d->data.ai_policy.signal_on = on ? 1 : 0;
+            return d;
+        });
+
+    case DIR_AI_POLICY_LICENSE:
+        return rc::gen::map(rc::gen::element(std::string("/licenses/rsl.xml"),
+                                             std::string("https://example.com/rsl.xml"),
+                                             std::string("Off")),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_AI_POLICY_LICENSE);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
+
+    case DIR_AI_POLICY_EXEMPT:
+        return rc::gen::map(
+            rc::gen::element(std::string("PartnerBot"), std::string("InternalMonitor/1\\.0")),
+            [](const std::string &v) {
+                auto *d = allocDir(DIR_AI_POLICY_EXEMPT);
+                d->value = strdup(v.c_str());
+                return d;
+            });
+
+    case DIR_AI_POLICY_BOT:
+        return rc::gen::map(rc::gen::element(std::pair<uint8_t, std::string>(2, "NewTrainBot"),
+                                             std::pair<uint8_t, std::string>(3, "NewAgentBot"),
+                                             std::pair<uint8_t, std::string>(0, "GPTBot")),
+                            [](const std::pair<uint8_t, std::string> &p) {
+                                auto *d = allocDir(DIR_AI_POLICY_BOT);
+                                d->data.ai_policy.bot_cat = p.first;
+                                d->value = strdup(p.second.c_str());
+                                return d;
+                            });
+
+    case DIR_VERIFIED_BOT:
+    case DIR_VERIFIED_BOT_NONCE_REPLAY:
+        return rc::gen::map(rc::gen::arbitrary<bool>(), [type](bool on) {
+            auto *d = allocDir(type);
+            d->data.verified_bot.enabled = on ? 1 : 0;
+            return d;
+        });
+
+    case DIR_VERIFIED_BOT_MAX_WINDOW:
+        return rc::gen::map(rc::gen::inRange(1, 3601), [](int win) {
+            auto *d = allocDir(DIR_VERIFIED_BOT_MAX_WINDOW);
+            d->data.verified_bot.max_window = (int32_t)win;
+            return d;
+        });
+
+    case DIR_VERIFIED_BOT_SIG_POLICY:
+        return rc::gen::map(rc::gen::arbitrary<bool>(), [](bool compat) {
+            auto *d = allocDir(DIR_VERIFIED_BOT_SIG_POLICY);
+            d->data.verified_bot.sig_policy = compat ? 1 : 0;
+            return d;
+        });
+
+    case DIR_AI_POLICY_VERIFY:
+        return rc::gen::map(rc::gen::inRange(0, 4), [](int mode) {
+            auto *d = allocDir(DIR_AI_POLICY_VERIFY);
+            d->data.ai_policy.verify_mode = (uint8_t)mode;
+            return d;
+        });
+
+    case DIR_CACHE_LOOKUP:
+        return rc::gen::map(rc::gen::element(std::string("on"), std::string("off"),
+                                             std::string("public on"), std::string("private on")),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_CACHE_LOOKUP);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
+
+    case DIR_LITEMAGE:
+        return rc::gen::map(rc::gen::element(std::string("on"), std::string("off")),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_LITEMAGE);
                                 d->value = strdup(v.c_str());
                                 return d;
                             });

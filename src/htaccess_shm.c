@@ -32,6 +32,7 @@
 #define SHM_BC_HASH_NAME "LHTbc4"
 #define SHM_SC_HASH_NAME "LHTsc4"
 #define SHM_AL_HASH_NAME "LHTal4"
+#define SHM_VB_HASH_NAME "LHTvb4"
 
 #define SHM_POOL_SIZE (4 * 1024 * 1024)
 #define SHM_RING_GROUPS 512u
@@ -56,7 +57,8 @@ typedef enum {
     SHM_TBL_BC = 2,
     SHM_TBL_SC = 3,
     SHM_TBL_AL = 4,
-    SHM_TBL_COUNT = 5
+    SHM_TBL_VB = 5,
+    SHM_TBL_COUNT = 6
 } shm_table_id_t;
 
 static shm_table_id_t table_id_for_key(const char *key)
@@ -73,6 +75,8 @@ static shm_table_id_t table_id_for_key(const char *key)
             return SHM_TBL_SC;
         case 'a':
             return SHM_TBL_AL;
+        case 'v':
+            return SHM_TBL_VB;
         default:
             break;
         }
@@ -144,7 +148,8 @@ static int native_shm_init(size_t max_records)
         return -1;
 
     static const char *const names[SHM_TBL_COUNT] = {
-        SHM_BF_HASH_NAME, SHM_RL_HASH_NAME, SHM_BC_HASH_NAME, SHM_SC_HASH_NAME, SHM_AL_HASH_NAME,
+        SHM_BF_HASH_NAME, SHM_RL_HASH_NAME, SHM_BC_HASH_NAME,
+        SHM_SC_HASH_NAME, SHM_AL_HASH_NAME, SHM_VB_HASH_NAME,
     };
 
     for (int i = 0; i < SHM_TBL_COUNT; i++) {
@@ -162,29 +167,78 @@ static int native_shm_init(size_t max_records)
 
 static __thread brute_force_record_t g_shm_get_buf;
 
-static brute_force_record_t *native_shm_get(const char *key)
+/* Read-only slot lookup distinguishing:
+ *   0  — slot key has never been allocated yet (*out_ptr = NULL)
+ *   1  — slot mapped and valid size (*out_ptr != NULL)
+ *  -1  — SHM API missing, truncated value size, or off2ptr mapping failure */
+static int native_slot_lookup(const ols_native_api_t *api, ls_shmhash_t ht, uint32_t slot,
+                              brute_force_record_t **out_ptr)
+{
+    if (!api || !ht || !out_ptr || !api->shmhash_off2ptr)
+        return -1;
+    *out_ptr = NULL;
+    char skey[8];
+    format_slot_key(slot, skey);
+    int val_len = (int)sizeof(brute_force_record_t);
+    ls_shmoff_t val_off = 0;
+    if (api->shmhash_find) {
+        val_off = api->shmhash_find(ht, skey, SHM_SLOT_KEY_LEN, &val_len);
+    } else if (api->shmhash_get) {
+        int flags = 0;
+        val_off = api->shmhash_get(ht, skey, SHM_SLOT_KEY_LEN, &val_len, &flags);
+    } else {
+        return -1;
+    }
+    if (val_off == 0)
+        return 0; /* genuinely unallocated slot */
+    if (val_len < (int)sizeof(brute_force_record_t))
+        return -1; /* truncated/incompatible SHM slot */
+    brute_force_record_t *ptr = (brute_force_record_t *)api->shmhash_off2ptr(ht, val_off);
+    if (!ptr)
+        return -1; /* failed to map existing SHM offset */
+    *out_ptr = ptr;
+    return 1;
+}
+
+static int native_shm_lookup(const char *key, brute_force_record_t *out)
 {
     const ols_native_api_t *api = ols_native_api_get();
     uint32_t groups = SHM_RING_GROUPS;
     ls_shmhash_t ht = native_ht_for_key(key, &groups);
-    if (!ht || !api || !key)
-        return NULL;
+    if (!ht || !api || !key || !out || !api->shmhash_lock || !api->shmhash_unlock)
+        return -1;
 
     uint32_t base = (shm_fnv1a(key) & (groups - 1u)) * SHM_RING_WAYS;
     int found = 0;
 
     if (api->shmhash_lock(ht) != 0)
-        return NULL;
+        return -1;
     for (uint32_t w = 0; w < SHM_RING_WAYS; w++) {
-        brute_force_record_t *rec = native_slot_ptr(api, ht, base + w, 0);
-        if (rec && rec->magic == BF_RECORD_MAGIC && strncmp(rec->ip, key, sizeof(rec->ip)) == 0) {
-            memcpy(&g_shm_get_buf, rec, sizeof(brute_force_record_t));
+        brute_force_record_t *rec = NULL;
+        int slrc = native_slot_lookup(api, ht, base + w, &rec);
+        if (slrc < 0) {
+            api->shmhash_unlock(ht);
+            return -1;
+        }
+        if (slrc == 0 || !rec || rec->magic == 0)
+            continue; /* empty or zero-initialized unused way */
+        if (rec->magic != BF_RECORD_MAGIC) {
+            api->shmhash_unlock(ht);
+            return -1; /* foreign/corrupted magic in allocated slot */
+        }
+        if (strncmp(rec->ip, key, sizeof(rec->ip)) == 0) {
+            memcpy(out, rec, sizeof(brute_force_record_t));
             found = 1;
             break;
         }
     }
     api->shmhash_unlock(ht);
-    return found ? &g_shm_get_buf : NULL;
+    return found;
+}
+
+static brute_force_record_t *native_shm_get(const char *key)
+{
+    return (native_shm_lookup(key, &g_shm_get_buf) == 1) ? &g_shm_get_buf : NULL;
 }
 
 static brute_force_record_t *native_select_slot(const ols_native_api_t *api, ls_shmhash_t ht,
@@ -525,11 +579,12 @@ static int native_shm_atomic_robot_hit(const char *key, time_t now, int window_s
     return rc;
 }
 
-static int native_shm_atomic_replay_insert(const char *key, time_t now, time_t expires)
+static int native_shm_atomic_replay_insert_tbl(shm_table_id_t tid, const char *key, time_t now,
+                                               time_t expires)
 {
     const ols_native_api_t *api = ols_native_api_get();
     uint32_t groups = SHM_RING_GROUPS;
-    ls_shmhash_t ht = g_native_hts[SHM_TBL_AL];
+    ls_shmhash_t ht = g_native_hts[tid];
     if (!ht || !api || !key)
         return -1;
 
@@ -569,11 +624,22 @@ static int native_shm_atomic_replay_insert(const char *key, time_t now, time_t e
         rc = 0;
     } else {
         /* All 4 ways hold unexpired replay records -> fail closed */
-        LHT_METRICS_INC(altcha_table_saturated_total);
+        if (tid == SHM_TBL_AL)
+            LHT_METRICS_INC(altcha_table_saturated_total);
         rc = -1;
     }
     api->shmhash_unlock(ht);
     return rc;
+}
+
+static int native_shm_atomic_replay_insert(const char *key, time_t now, time_t expires)
+{
+    return native_shm_atomic_replay_insert_tbl(SHM_TBL_AL, key, now, expires);
+}
+
+static int native_shm_atomic_vb_replay_insert(const char *key, time_t now, time_t expires)
+{
+    return native_shm_atomic_replay_insert_tbl(SHM_TBL_VB, key, now, expires);
 }
 
 static int native_shm_atomic_clear_challenge_state(const char *key)
@@ -624,9 +690,11 @@ typedef struct {
 } shm_store_t;
 
 static shm_store_t *g_stores[SHM_TBL_COUNT] = {0};
-/* Dedicated 4-way ring for ALTCHA replay testing in built-in fallback */
+/* Dedicated 4-way rings for ALTCHA (LHTal4) and VerifiedBot (LHTvb4) replay testing */
 static brute_force_record_t *g_al_ring = NULL;
 static uint32_t g_al_groups = 0;
+static brute_force_record_t *g_vb_ring = NULL;
+static uint32_t g_vb_groups = 0;
 
 static size_t shm_hash(const char *key, size_t capacity)
 {
@@ -663,6 +731,9 @@ static void builtin_shm_destroy(void)
     free(g_al_ring);
     g_al_ring = NULL;
     g_al_groups = 0;
+    free(g_vb_ring);
+    g_vb_ring = NULL;
+    g_vb_groups = 0;
 }
 
 static int builtin_shm_init(size_t max_records)
@@ -672,7 +743,7 @@ static int builtin_shm_init(size_t max_records)
         return -1;
 
     for (int i = 0; i < SHM_TBL_COUNT; i++) {
-        if (i == SHM_TBL_AL)
+        if (i == SHM_TBL_AL || i == SHM_TBL_VB)
             continue;
         size_t cap = max_records;
         if (i == SHM_TBL_SC && cap < 64)
@@ -683,7 +754,7 @@ static int builtin_shm_init(size_t max_records)
             return -1;
         }
     }
-    /* Power-of-two group count for ALTCHA 4-way fail-closed replay ring.
+    /* Power-of-two group count for ALTCHA & VerifiedBot 4-way fail-closed replay rings.
      * Respect small max_records (e.g. 4..16) so unit tests can easily exercise
      * 4-way saturation fail-closed semantics. */
     uint32_t groups = (uint32_t)(max_records / SHM_RING_WAYS);
@@ -695,7 +766,10 @@ static int builtin_shm_init(size_t max_records)
     g_al_groups = p2;
     g_al_ring = (brute_force_record_t *)calloc((size_t)g_al_groups * SHM_RING_WAYS,
                                                sizeof(brute_force_record_t));
-    if (!g_al_ring) {
+    g_vb_groups = p2;
+    g_vb_ring = (brute_force_record_t *)calloc((size_t)g_vb_groups * SHM_RING_WAYS,
+                                               sizeof(brute_force_record_t));
+    if (!g_al_ring || !g_vb_ring) {
         builtin_shm_destroy();
         return -1;
     }
@@ -705,7 +779,7 @@ static int builtin_shm_init(size_t max_records)
 static shm_store_t *builtin_store_for_key(const char *key)
 {
     shm_table_id_t tid = table_id_for_key(key);
-    if (tid == SHM_TBL_AL)
+    if (tid == SHM_TBL_AL || tid == SHM_TBL_VB)
         return NULL;
     return g_stores[tid];
 }
@@ -730,12 +804,15 @@ static brute_force_record_t *builtin_shm_get(const char *key)
 {
     if (!key)
         return NULL;
-    if (table_id_for_key(key) == SHM_TBL_AL) {
-        if (!g_al_ring || g_al_groups == 0)
+    shm_table_id_t tid = table_id_for_key(key);
+    if (tid == SHM_TBL_AL || tid == SHM_TBL_VB) {
+        brute_force_record_t *ring = (tid == SHM_TBL_VB) ? g_vb_ring : g_al_ring;
+        uint32_t groups = (tid == SHM_TBL_VB) ? g_vb_groups : g_al_groups;
+        if (!ring || groups == 0)
             return NULL;
-        uint32_t base = (shm_fnv1a(key) & (g_al_groups - 1u)) * SHM_RING_WAYS;
+        uint32_t base = (shm_fnv1a(key) & (groups - 1u)) * SHM_RING_WAYS;
         for (uint32_t w = 0; w < SHM_RING_WAYS; w++) {
-            brute_force_record_t *rec = &g_al_ring[base + w];
+            brute_force_record_t *rec = &ring[base + w];
             if (rec->magic == BF_RECORD_MAGIC && strncmp(rec->ip, key, sizeof(rec->ip)) == 0)
                 return rec;
         }
@@ -1076,14 +1153,16 @@ static int builtin_shm_atomic_robot_hit(const char *key, time_t now, int window_
     return (nr.robot_hits <= limit) ? 1 : 0;
 }
 
-static int builtin_shm_atomic_replay_insert(const char *key, time_t now, time_t expires)
+static int builtin_shm_atomic_replay_insert_ring(brute_force_record_t *ring, uint32_t groups,
+                                                 int is_altcha, const char *key, time_t now,
+                                                 time_t expires)
 {
-    if (!g_al_ring || g_al_groups == 0 || !key)
+    if (!ring || groups == 0 || !key)
         return -1;
-    uint32_t base = (shm_fnv1a(key) & (g_al_groups - 1u)) * SHM_RING_WAYS;
+    uint32_t base = (shm_fnv1a(key) & (groups - 1u)) * SHM_RING_WAYS;
     brute_force_record_t *reusable = NULL;
     for (uint32_t w = 0; w < SHM_RING_WAYS; w++) {
-        brute_force_record_t *rec = &g_al_ring[base + w];
+        brute_force_record_t *rec = &ring[base + w];
         if (rec->magic != BF_RECORD_MAGIC) {
             if (!reusable)
                 reusable = rec;
@@ -1099,7 +1178,8 @@ static int builtin_shm_atomic_replay_insert(const char *key, time_t now, time_t 
             reusable = rec;
     }
     if (!reusable) {
-        LHT_METRICS_INC(altcha_table_saturated_total);
+        if (is_altcha)
+            LHT_METRICS_INC(altcha_table_saturated_total);
         return -1; /* fail-closed: all 4 ways unexpired */
     }
     memset(reusable, 0, sizeof(*reusable));
@@ -1108,6 +1188,16 @@ static int builtin_shm_atomic_replay_insert(const char *key, time_t now, time_t 
     reusable->first_attempt = now;
     reusable->blocked_until = expires;
     return 0;
+}
+
+static int builtin_shm_atomic_replay_insert(const char *key, time_t now, time_t expires)
+{
+    return builtin_shm_atomic_replay_insert_ring(g_al_ring, g_al_groups, 1, key, now, expires);
+}
+
+static int builtin_shm_atomic_vb_replay_insert(const char *key, time_t now, time_t expires)
+{
+    return builtin_shm_atomic_replay_insert_ring(g_vb_ring, g_vb_groups, 0, key, now, expires);
 }
 
 static int builtin_shm_atomic_clear_challenge_state(const char *key)
@@ -1150,11 +1240,58 @@ int shm_is_native(void)
     return g_use_native_shm;
 }
 
+static int g_force_require_native_for_test = 0;
+
+void shm_set_force_require_native_for_test(int require_native)
+{
+    g_force_require_native_for_test = require_native ? 1 : 0;
+}
+
+static int shm_cross_worker_required_but_missing(void)
+{
+#ifdef HTACCESS_UNIT_TEST
+    return g_force_require_native_for_test && !g_use_native_shm;
+#else
+    return !g_use_native_shm;
+#endif
+}
+
 brute_force_record_t *shm_get_record(const char *ip)
 {
     if (g_use_native_shm)
         return native_shm_get(ip);
     return builtin_shm_get(ip);
+}
+
+int shm_lookup_record(const char *ip, brute_force_record_t *out)
+{
+    if (!ip || !out)
+        return -1;
+    if (shm_cross_worker_required_but_missing())
+        return -1;
+    if (g_use_native_shm)
+        return native_shm_lookup(ip, out);
+
+    shm_table_id_t tid = table_id_for_key(ip);
+    if (tid == SHM_TBL_AL || tid == SHM_TBL_VB) {
+        brute_force_record_t *ring = (tid == SHM_TBL_VB) ? g_vb_ring : g_al_ring;
+        uint32_t groups = (tid == SHM_TBL_VB) ? g_vb_groups : g_al_groups;
+        if (!ring || groups == 0)
+            return -1;
+        brute_force_record_t *rec = builtin_shm_get(ip);
+        if (!rec)
+            return 0;
+        memcpy(out, rec, sizeof(*out));
+        return 1;
+    }
+    shm_store_t *st = builtin_store_for_key(ip);
+    if (!st)
+        return -1;
+    brute_force_record_t *rec = builtin_store_get(st, ip);
+    if (!rec)
+        return 0;
+    memcpy(out, rec, sizeof(*out));
+    return 1;
 }
 
 int shm_update_record(const char *ip, const brute_force_record_t *record)
@@ -1219,6 +1356,18 @@ int shm_atomic_replay_insert(const char *key, time_t now, time_t expires)
     if (g_use_native_shm)
         return native_shm_atomic_replay_insert(key, now, expires);
     return builtin_shm_atomic_replay_insert(key, now, expires);
+}
+
+int shm_atomic_vb_replay_insert(const char *key, time_t now, time_t expires)
+{
+    /* VerifiedBotNonceReplay On guarantees host-wide cross-worker replay
+     * protection: fail closed (-1 -> HTTP 500) if native OLS SHM is unavailable
+     * in production rather than silently degrading to per-worker rings. */
+    if (shm_cross_worker_required_but_missing())
+        return -1;
+    if (g_use_native_shm)
+        return native_shm_atomic_vb_replay_insert(key, now, expires);
+    return builtin_shm_atomic_vb_replay_insert(key, now, expires);
 }
 
 int shm_atomic_clear_challenge_state(const char *key)

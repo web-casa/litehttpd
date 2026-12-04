@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Classify dirty worktree files into the 1.9.1 release scope and everything
+# Classify dirty worktree files into the release scope and everything
 # else. Use --strict before publishing to prevent unrelated changes from
 # leaking into a release commit.
 
@@ -72,6 +72,8 @@ is_release_scope() {
         packaging/generate-index.sh | \
         packaging/tarball/install-full.sh | \
         packaging/tarball/install-patch.sh | \
+        private-packaging/* | \
+        public-repo/sync.sh | \
         scripts/assemble-release-tarballs.sh | \
         scripts/apps-matrix-final-do-gate.sh | \
         scripts/apps-matrix-ratchet-budgets.sh | \

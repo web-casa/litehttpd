@@ -27,6 +27,10 @@ typedef struct {
     char path[256];
     int exists;
     int directive_count;
+    char sig_status[16]; /* "off", "verified", "failed", "lkg", "missing" */
+    char sig_kid[33];
+    uint64_t sig_version;
+    int parse_errors;
 } htaccess_trace_walked_t;
 
 /**
@@ -91,6 +95,12 @@ htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *do
 htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char *doc_root,
                                               const char *target_dir, int *err_out,
                                               htaccess_walk_trace_t *trace);
+
+/**
+ * Evaluate whether an Apache/LiteSpeed module identifier is supported by LiteHTTPD
+ * for <IfModule [!]name> container evaluation.
+ */
+int htaccess_ifmodule_is_supported(const char *raw_name);
 
 #ifdef HTACCESS_UNIT_TEST
 /**

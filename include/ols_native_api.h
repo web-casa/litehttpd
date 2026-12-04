@@ -123,6 +123,10 @@ int ols_native_shm_available(void);
  */
 const ols_native_api_t *ols_native_api_get(void);
 
+#ifdef HTACCESS_UNIT_TEST
+void ols_native_api_set_for_test(const ols_native_api_t *override_api);
+#endif
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

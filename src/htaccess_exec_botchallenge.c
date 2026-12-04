@@ -845,6 +845,7 @@ typedef struct {
     const char *trusted_proxies;
     const char *page_path;
     const char *cond_expr;
+    int enable_state; /* 0 = unset, 1 = explicit On, -1 = explicit Off */
 } bc_cfg_t;
 
 uint64_t bc_docroot_fnv1a(const char *doc_root, int dr_len)
@@ -1071,6 +1072,7 @@ static void bc_collect_cfg(const htaccess_directive_t *directives, bc_cfg_t *cfg
         switch (d->type) {
         case DIR_BOT_CHALLENGE:
             cfg->enabled = d->value && strcasecmp(d->value, "on") == 0;
+            cfg->enable_state = cfg->enabled ? 1 : -1;
             break;
         case DIR_BOT_CHALLENGE_TTL:
             if (d->value)
@@ -1197,16 +1199,43 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
     if (!session || !directives)
         return BC_OFF;
 
-    bc_gate_input_t def_in = {BC_PHASE_EARLY, 0, 0, 0};
+    bc_gate_input_t def_in = {BC_PHASE_EARLY, 0, 0, 0, 0};
     if (!in)
         in = &def_in;
 
     bc_cfg_t cfg;
     bc_collect_cfg(directives, &cfg);
-    if (!cfg.enabled)
-        return BC_OFF;
-
     htaccess_req_ctx_t *rctx = htaccess_req_ctx_get(session, 1);
+
+    if (!cfg.enabled) {
+        if (in->ai_challenge_required) {
+            if (cfg.enable_state < 0) {
+                /* Explicit BotChallenge Off conflicts with AIPolicy ...=challenge -> fail closed.
+                 */
+                LHT_METRICS_INC(bc_denied_total);
+                if (rctx)
+                    rctx->challenge_self_denied = 1;
+                lsi_session_set_status(session, 403);
+                lsi_session_set_resp_header(session, "Cache-Control", 13, "private, no-store", 17);
+                lsi_session_set_resp_header(session, "X-LiteSpeed-Cache-Control", 25, "no-cache",
+                                            8);
+                lsi_session_set_resp_header(session, "Vary", 4, "User-Agent", 10);
+                bc_set_debug_reason(session, rctx, cfg.debug_header, "ai-policy:challenge-off", 1);
+                const char *ct = "text/plain; charset=utf-8";
+                lsi_session_add_resp_header(session, "Content-Type", 12, ct, (int)strlen(ct));
+                const char *body = "Forbidden\n";
+                lsi_session_set_resp_body(session, body, (int)strlen(body));
+                lsi_session_end_resp(session);
+                return BC_DENY;
+            }
+            /* BotChallenge not explicitly configured: auto-arm safe default builtin PoW. */
+            cfg.enabled = 1;
+            cfg.mode = BC_MODE_ON_DEMAND;
+        } else {
+            return BC_OFF;
+        }
+    }
+
     if (in->phase == BC_PHASE_LATE && rctx && rctx->challenge_early_passed)
         return BC_PASS;
 
@@ -1440,7 +1469,7 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
     } else {
         if (cfg.mode == BC_MODE_ALWAYS) {
             trigger = 1;
-            reason = "always";
+            reason = in->ai_challenge_required ? "ai-policy" : "always";
         } else {
             if (in->rl_challenge_required) {
                 trigger = 1;
@@ -1448,6 +1477,9 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
             } else if (in->bf_challenge_required) {
                 trigger = 1;
                 reason = "brute-force";
+            } else if (in->ai_challenge_required) {
+                trigger = 1;
+                reason = "ai-policy";
             } else if (cfg.conn_limit > 0 && cur_inflight >= cfg.conn_limit) {
                 trigger = 1;
                 reason = "conn-limit";
@@ -1470,40 +1502,48 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
     if (!trigger)
         return BC_PASS;
 
-    /* 4. Optional BotChallengeIf expression (AND filter, fail-open on syntax error). */
-    if (cfg.cond_expr && cfg.cond_expr[0]) {
-        expr_node_t *e = expr_parse(cfg.cond_expr);
-        if (!e) {
-            lsi_log(session, LSI_LOG_WARN,
-                    "mod_htaccess: BotChallengeIf expression unparsable "
-                    "(gate disabled): %s",
-                    cfg.cond_expr);
-            return BC_OFF;
+    /* 4-6. Optional BotChallengeIf / BotChallengeExempt / BotChallengeRobotList.
+     * Isolated bypass protection: when triggered by AIPolicy ...=challenge, skip
+     * these generic BotChallenge filters/allowlists so BotChallengeIf (returning
+     * BC_OFF) or BotChallengeRobotList/Exempt (returning BC_PASS) cannot silently
+     * bypass AIPolicy (which manages its own AIPolicyExempt list). */
+    if (!in->ai_challenge_required) {
+        /* 4. Optional BotChallengeIf expression (AND filter, fail-open on syntax error). */
+        if (cfg.cond_expr && cfg.cond_expr[0]) {
+            expr_node_t *e = expr_parse(cfg.cond_expr);
+            if (!e) {
+                lsi_log(session, LSI_LOG_WARN,
+                        "mod_htaccess: BotChallengeIf expression unparsable "
+                        "(gate disabled): %s",
+                        cfg.cond_expr);
+                return BC_OFF;
+            }
+            int hit = expr_eval(session, e);
+            expr_free(e);
+            if (!hit)
+                return BC_OFF;
         }
-        int hit = expr_eval(session, e);
-        expr_free(e);
-        if (!hit)
-            return BC_OFF;
-    }
 
-    /* 5. UA permanent allowlist (BotChallengeExempt). */
-    if (cfg.exempt_re && cfg.exempt_re[0] && bc_ua_matches_regex(session, 5, cfg.exempt_re)) {
-        if (rctx)
-            rctx->challenge_early_passed = 1;
-        bc_set_debug_reason(session, rctx, cfg.debug_header, "exempt", 0);
-        return BC_PASS;
-    }
-
-    /* 6. Good-bot rate-bounded allowlist (BotChallengeRobotList + RobotHits / 10s). */
-    if (cfg.robot_list && cfg.robot_list[0] && bc_ua_matches_regex(session, 6, cfg.robot_list)) {
-        int rhit = shm_atomic_robot_hit(ip_key, now, 10, cfg.robot_hits, NULL);
-        if (rhit == 1) {
+        /* 5. UA permanent allowlist (BotChallengeExempt). */
+        if (cfg.exempt_re && cfg.exempt_re[0] && bc_ua_matches_regex(session, 5, cfg.exempt_re)) {
             if (rctx)
                 rctx->challenge_early_passed = 1;
-            bc_set_debug_reason(session, rctx, cfg.debug_header, "robot-pass", 0);
+            bc_set_debug_reason(session, rctx, cfg.debug_header, "exempt", 0);
             return BC_PASS;
         }
-        reason = "robot-limit";
+
+        /* 6. Good-bot rate-bounded allowlist (BotChallengeRobotList + RobotHits / 10s). */
+        if (cfg.robot_list && cfg.robot_list[0] &&
+            bc_ua_matches_regex(session, 6, cfg.robot_list)) {
+            int rhit = shm_atomic_robot_hit(ip_key, now, 10, cfg.robot_hits, NULL);
+            if (rhit == 1) {
+                if (rctx)
+                    rctx->challenge_early_passed = 1;
+                bc_set_debug_reason(session, rctx, cfg.debug_header, "robot-pass", 0);
+                return BC_PASS;
+            }
+            reason = "robot-limit";
+        }
     }
 
     /* Record effective trigger & orthogonal dimension in lock-free metrics. */
@@ -1549,15 +1589,22 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
         if (cfg.altcha_if && cfg.altcha_if[0]) {
             expr_node_t *ae = expr_parse(cfg.altcha_if);
             if (!ae) {
-                lsi_log(session, LSI_LOG_WARN,
-                        "mod_htaccess: AltchaIf expression unparsable (fail-open): %s",
+                lsi_log(session, LSI_LOG_WARN, "mod_htaccess: AltchaIf expression unparsable: %s",
                         cfg.altcha_if);
-                return BC_PASS;
+                if (in->ai_challenge_required)
+                    altcha_ok = 0; /* Fall back to builtin PoW instead of bypassing AIPolicy */
+                else
+                    return BC_PASS;
+            } else {
+                int ahit = expr_eval(session, ae);
+                expr_free(ae);
+                if (!ahit) {
+                    if (in->ai_challenge_required)
+                        altcha_ok = 0;
+                    else
+                        return BC_PASS;
+                }
             }
-            int ahit = expr_eval(session, ae);
-            expr_free(ae);
-            if (!ahit)
-                return BC_PASS;
         }
         if (!is_https) {
             static time_t last_http_warn = 0;
@@ -1653,7 +1700,9 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
 
     LHT_METRICS_INC(pow_issued_total);
     lsi_session_set_status(session, 200);
-    lsi_session_add_resp_header(session, "Cache-Control", 13, "no-store", 8);
+    lsi_session_set_resp_header(session, "Cache-Control", 13, "private, no-store", 17);
+    if (in->ai_challenge_required)
+        lsi_session_set_resp_header(session, "Vary", 4, "User-Agent", 10);
     bc_set_debug_reason(session, rctx, cfg.debug_header, reason, 1);
     const char *ct = "text/html; charset=utf-8";
     lsi_session_add_resp_header(session, "Content-Type", 12, ct, (int)strlen(ct));
@@ -1666,6 +1715,104 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
 int exec_bot_challenge(lsi_session_t *session, const htaccess_directive_t *directives,
                        const char *base_dir)
 {
-    bc_gate_input_t in = {BC_PHASE_EARLY, 0, 0, 0};
+    bc_gate_input_t in = {BC_PHASE_EARLY, 0, 0, 0, 0};
     return exec_bot_challenge_gate(session, directives, base_dir, &in);
+}
+
+void bc_peek_reputation_and_clearance(lsi_session_t *session,
+                                      const htaccess_directive_t *directives,
+                                      const char *effective_ip, uint32_t *out_http_fails,
+                                      uint32_t *out_challenge_fails, uint8_t *out_pow_cleared,
+                                      uint8_t *out_ip_blocked)
+{
+    if (out_http_fails)
+        *out_http_fails = 0u;
+    if (out_challenge_fails)
+        *out_challenge_fails = 0u;
+    if (out_pow_cleared)
+        *out_pow_cleared = 0u;
+    if (out_ip_blocked)
+        *out_ip_blocked = 0u;
+    if (!session || !directives)
+        return;
+
+    bc_cfg_t cfg;
+    bc_collect_cfg(directives, &cfg);
+
+    char ipbuf[64];
+    const char *ip = effective_ip;
+    if (!ip || !ip[0]) {
+        int ip_len = 0;
+        const char *peer = lsi_session_get_client_ip(session, &ip_len);
+        char peerbuf[64];
+        if (peer && ip_len > 0) {
+            if (ip_len > 63)
+                ip_len = 63;
+            memcpy(peerbuf, peer, (size_t)ip_len);
+            peerbuf[ip_len] = '\0';
+            peer = peerbuf;
+        } else {
+            peer = NULL;
+        }
+        int xff_len = 0;
+        const char *xff =
+            lsi_session_get_req_header_by_name(session, "X-Forwarded-For", 15, &xff_len);
+        int dummy_trusted = 0;
+        bc_pick_effective_ip_slice(peer, xff, xff_len > 0 ? (size_t)xff_len : 0,
+                                   cfg.trusted_proxies, ipbuf, sizeof(ipbuf), &dummy_trusted);
+        ip = ipbuf;
+    }
+
+    char norm_ip[48];
+    bc_normalize_ip_key(ip, norm_ip, sizeof(norm_ip));
+
+    int host_len = 0;
+    const char *raw_host = lsi_session_get_req_header_by_name(session, "Host", 4, &host_len);
+    char host[128];
+    bc_normalize_host(raw_host, host_len, host, sizeof(host));
+
+    int dr_len = 0;
+    const char *doc_root = lsi_session_get_doc_root(session, &dr_len);
+    uint64_t dr_hash = (doc_root && dr_len > 0) ? bc_docroot_fnv1a(doc_root, dr_len)
+                                                : bc_docroot_fnv1a(host, (int)strlen(host));
+
+    char ip_key[72];
+    snprintf(ip_key, sizeof(ip_key), "c:%016llx:%s", (unsigned long long)dr_hash, norm_ip);
+
+    time_t now = time(NULL);
+    int actively_blocked = 0;
+    brute_force_record_t existing_rec;
+    memset(&existing_rec, 0, sizeof(existing_rec));
+    int shm_lrc = shm_lookup_record(ip_key, &existing_rec);
+    if (shm_lrc == 1) {
+        if (existing_rec.blocked_until > now) {
+            actively_blocked = 1;
+            if (out_ip_blocked)
+                *out_ip_blocked = 1u;
+        }
+        if (existing_rec.http_fail_start > 0 && existing_rec.http_fail_start <= now &&
+            (now - existing_rec.http_fail_start) < (time_t)cfg.fail_window &&
+            existing_rec.http_fails > 0 && out_http_fails) {
+            *out_http_fails = (uint32_t)existing_rec.http_fails;
+        }
+        if (((existing_rec.first_attempt > 0 && existing_rec.first_attempt <= now &&
+              (now - existing_rec.first_attempt) < (time_t)cfg.fail_window) ||
+             actively_blocked) &&
+            existing_rec.attempt_count > 0 && out_challenge_fails) {
+            *out_challenge_fails = (uint32_t)existing_rec.attempt_count;
+        }
+    }
+
+    /* Clearance cookie grants -35 ONLY when SHM lookup succeeded (shm_lrc >= 0)
+     * AND confirmed the IP is NOT currently blocked. If SHM is unavailable or
+     * unreadable (shm_lrc < 0), withhold the clearance reduction. */
+    if (shm_lrc >= 0 && !actively_blocked && out_pow_cleared) {
+        int ck_len = 0;
+        const char *ck = lsi_session_get_req_header_by_name(session, "Cookie", 6, &ck_len);
+        char cookie[160];
+        if (ck && find_cookie(ck, ck_len, BC_COOKIE_NAME, cookie, sizeof(cookie)) == 0 &&
+            bc_check_cookie_scoped(ip, host, cfg.difficulty, cookie) == 0) {
+            *out_pow_cleared = 1u;
+        }
+    }
 }

@@ -10,6 +10,9 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
+#include <strings.h>
+#include <sys/stat.h>
 #include <algorithm>
 
 /* Provide the g_api symbol required by htaccess_exec_rewrite.c.
@@ -41,6 +44,10 @@ static inline std::string make_str(const char *p, int len)
 static std::vector<HookRecord> g_hook_records;
 static std::vector<LogRecord> g_log_records;
 static lsi_datarelease_pf g_module_data_release[LSI_DATA_COUNT] = {nullptr};
+static int g_rw_ext_enabled = 0;
+static bool g_rw_fail_parse = false;
+static int g_rw_exec_ret = -1;
+static int g_rw_parse_calls = 0;
 
 namespace mock_lsiapi {
 
@@ -57,6 +64,22 @@ void reset_global_state()
 {
     g_hook_records.clear();
     g_log_records.clear();
+    g_rw_ext_enabled = 0;
+    g_rw_fail_parse = false;
+    g_rw_exec_ret = -1;
+    g_rw_parse_calls = 0;
+}
+
+void set_rewrite_extensions_mode(int enabled, bool fail_parse, int exec_ret)
+{
+    g_rw_ext_enabled = enabled;
+    g_rw_fail_parse = fail_parse;
+    g_rw_exec_ret = exec_ret;
+}
+
+int get_rewrite_parse_calls()
+{
+    return g_rw_parse_calls;
 }
 
 } /* namespace mock_lsiapi */
@@ -97,6 +120,10 @@ void MockSession::set_request_uri(const std::string &uri)
 {
     request_uri_ = uri;
 }
+void MockSession::set_org_uri(const std::string &org_uri)
+{
+    org_uri_ = org_uri;
+}
 void MockSession::set_doc_root(const std::string &root)
 {
     doc_root_ = root;
@@ -113,6 +140,33 @@ void MockSession::set_status_code(int code)
 void MockSession::add_request_header(const std::string &name, const std::string &value)
 {
     req_headers_[name] = value;
+    bool replaced = false;
+    for (auto it = req_header_list_.begin(); it != req_header_list_.end();) {
+        if (strcasecmp(it->first.c_str(), name.c_str()) == 0) {
+            if (!replaced) {
+                it->first = name;
+                it->second = value;
+                replaced = true;
+                ++it;
+            } else {
+                it = req_header_list_.erase(it);
+            }
+        } else {
+            ++it;
+        }
+    }
+    if (!replaced)
+        req_header_list_.emplace_back(name, value);
+}
+
+void MockSession::append_request_header(const std::string &name, const std::string &value)
+{
+    req_header_list_.emplace_back(name, value);
+    auto it = req_headers_.find(name);
+    if (it == req_headers_.end())
+        req_headers_[name] = value;
+    else
+        it->second += ", " + value;
 }
 
 void MockSession::add_response_header(const std::string &name, const std::string &value)
@@ -217,9 +271,35 @@ void MockSession::add_existing_file(const std::string &path)
 {
     existing_files_[path] = true;
 }
+
+void MockSession::set_mapped_context(const std::string &uri_prefix, const std::string &fs_dir)
+{
+    mapped_contexts_.emplace_back(uri_prefix, fs_dir);
+}
+
+void MockSession::set_suffix_mime(const std::string &suffix, const std::string &mime)
+{
+    suffix_mimes_[suffix] = mime;
+}
 void MockSession::set_query_string(const std::string &qs)
 {
     query_string_ = qs;
+}
+void MockSession::set_max_set_uri_qs_len(size_t cap)
+{
+    max_set_uri_qs_len_ = cap;
+}
+void MockSession::set_fail_resp_header_read(bool fail)
+{
+    fail_resp_header_read_ = fail;
+}
+void MockSession::set_fail_resp_header_write(bool fail)
+{
+    fail_resp_header_write_ = fail;
+}
+void MockSession::set_req_handler_type(const std::string &handler_type)
+{
+    req_handler_type_ = handler_type;
 }
 
 /* v2 inspection helpers */
@@ -259,9 +339,11 @@ void MockSession::reset()
 {
     release_all_module_data();
     req_headers_.clear();
+    req_header_list_.clear();
     resp_headers_.clear();
     env_vars_.clear();
     request_uri_.clear();
+    org_uri_.clear();
     doc_root_.clear();
     client_ip_.clear();
     status_code_ = 200;
@@ -271,9 +353,15 @@ void MockSession::reset()
     internal_uri_.clear();
     method_.clear();
     query_string_.clear();
+    req_handler_type_.clear();
     auth_header_.clear();
     www_authenticate_.clear();
     existing_files_.clear();
+    mapped_contexts_.clear();
+    suffix_mimes_.clear();
+    max_set_uri_qs_len_ = 0;
+    fail_resp_header_read_ = false;
+    fail_resp_header_write_ = false;
 }
 
 lsi_session_t *MockSession::handle()
@@ -299,14 +387,15 @@ int lsiapi_has_php_config_extensions(void)
 
 int lsiapi_has_rewrite_extensions(void)
 {
-    return 0;
+    return g_rw_ext_enabled;
 }
 
 void *lsiapi_parse_rewrite_rules(const char *rules_text, int text_len)
 {
-    (void)rules_text;
-    (void)text_len;
-    return nullptr;
+    g_rw_parse_calls++;
+    if (!g_rw_ext_enabled || g_rw_fail_parse || !rules_text || text_len <= 0)
+        return nullptr;
+    return new int(text_len);
 }
 
 int lsiapi_exec_rewrite_rules(lsi_session_t *session, void *handle, const char *base, int base_len)
@@ -315,12 +404,12 @@ int lsiapi_exec_rewrite_rules(lsi_session_t *session, void *handle, const char *
     (void)handle;
     (void)base;
     (void)base_len;
-    return -1;
+    return g_rw_exec_ret;
 }
 
 void lsiapi_free_rewrite_rules(void *handle)
 {
-    (void)handle;
+    delete static_cast<int *>(handle);
 }
 
 /* ---- Request headers ---- */
@@ -341,18 +430,43 @@ const char *lsi_session_get_req_header_by_name(lsi_session_t *session, const cha
     return it->second.c_str();
 }
 
+int lsi_session_get_req_headers_all(lsi_session_t *session, struct iovec *names, struct iovec *vals,
+                                    int max_count)
+{
+    if (!session || !names || !vals || max_count <= 0)
+        return -1;
+    auto *m = to_mock(session);
+    if (static_cast<int>(m->req_header_list_.size()) > max_count)
+        return -2;
+    int n = static_cast<int>(m->req_header_list_.size());
+    for (int i = 0; i < n; i++) {
+        names[i].iov_base = const_cast<char *>(m->req_header_list_[i].first.data());
+        names[i].iov_len = m->req_header_list_[i].first.size();
+        vals[i].iov_base = const_cast<char *>(m->req_header_list_[i].second.data());
+        vals[i].iov_len = m->req_header_list_[i].second.size();
+    }
+    return n;
+}
+
 int lsi_session_set_req_header(lsi_session_t *session, const char *name, int name_len,
                                const char *val, int val_len)
 {
     auto *m = to_mock(session);
-    m->req_headers_[make_str(name, name_len)] = make_str(val, val_len);
+    m->add_request_header(make_str(name, name_len), make_str(val, val_len));
     return LSI_OK;
 }
 
 int lsi_session_remove_req_header(lsi_session_t *session, const char *name, int name_len)
 {
     auto *m = to_mock(session);
-    m->req_headers_.erase(make_str(name, name_len));
+    std::string k = make_str(name, name_len);
+    m->req_headers_.erase(k);
+    for (auto it = m->req_header_list_.begin(); it != m->req_header_list_.end();) {
+        if (strcasecmp(it->first.c_str(), k.c_str()) == 0)
+            it = m->req_header_list_.erase(it);
+        else
+            ++it;
+    }
     return LSI_OK;
 }
 
@@ -361,7 +475,17 @@ int lsi_session_remove_req_header(lsi_session_t *session, const char *name, int 
 const char *lsi_session_get_resp_header_by_name(lsi_session_t *session, const char *name,
                                                 int name_len, int *val_len)
 {
+    if (!session || !name || name_len <= 0) {
+        if (val_len)
+            *val_len = 0;
+        return nullptr;
+    }
     auto *m = to_mock(session);
+    if (m->fail_resp_header_read_) {
+        if (val_len)
+            *val_len = -1;
+        return nullptr;
+    }
     std::string key = make_str(name, name_len);
     auto it = m->resp_headers_.find(key);
     if (it == m->resp_headers_.end() || it->second.empty()) {
@@ -369,17 +493,48 @@ const char *lsi_session_get_resp_header_by_name(lsi_session_t *session, const ch
             *val_len = 0;
         return nullptr;
     }
-    /* Return the first value (for single-value semantics) */
-    const std::string &v = it->second.front();
+    if (it->second.size() == 1) {
+        const std::string &v = it->second.front();
+        if (v.size() > 1024U * 1024U) {
+            if (val_len)
+                *val_len = -1;
+            return nullptr;
+        }
+        if (val_len)
+            *val_len = static_cast<int>(v.size());
+        return v.c_str();
+    }
+    static thread_local std::string joined_buf;
+    joined_buf.clear();
+    for (const auto &part : it->second) {
+        if (part.empty())
+            continue;
+        size_t sep = joined_buf.empty() ? 0U : 2U;
+        if (part.size() > 1024U * 1024U || joined_buf.size() + sep + part.size() > 1024U * 1024U) {
+            if (val_len)
+                *val_len = -1;
+            return nullptr;
+        }
+        if (sep)
+            joined_buf.append(", ", 2);
+        joined_buf.append(part);
+    }
+    if (joined_buf.empty()) {
+        if (val_len)
+            *val_len = 0;
+        return nullptr;
+    }
     if (val_len)
-        *val_len = static_cast<int>(v.size());
-    return v.c_str();
+        *val_len = static_cast<int>(joined_buf.size());
+    return joined_buf.c_str();
 }
 
 int lsi_session_set_resp_header(lsi_session_t *session, const char *name, int name_len,
                                 const char *val, int val_len)
 {
     auto *m = to_mock(session);
+    if (m->fail_resp_header_write_)
+        return -1;
     std::string key = make_str(name, name_len);
     /* "set" replaces all existing values with a single value */
     m->resp_headers_[key].clear();
@@ -467,6 +622,10 @@ int lsi_session_set_env(lsi_session_t *session, const char *name, int name_len, 
                         int val_len)
 {
     auto *m = to_mock(session);
+    if (name && name_len > 1 && name[0] == '!') {
+        m->env_vars_.erase(make_str(name + 1, name_len - 1));
+        return LSI_OK;
+    }
     m->env_vars_[make_str(name, name_len)] = make_str(val, val_len);
     return LSI_OK;
 }
@@ -498,6 +657,27 @@ const char *lsi_session_get_uri(lsi_session_t *session, int *uri_len)
     if (uri_len)
         *uri_len = static_cast<int>(m->request_uri_.size());
     return m->request_uri_.c_str();
+}
+
+int lsi_session_get_org_uri(lsi_session_t *session, char *buf, int buf_size)
+{
+    if (!session || !buf || buf_size <= 1)
+        return -1;
+    auto *m = to_mock(session);
+    std::string full = !m->org_uri_.empty() ? m->org_uri_
+                                            : (m->query_string_.empty()
+                                                   ? m->request_uri_
+                                                   : (m->request_uri_ + "?" + m->query_string_));
+    if (full.empty())
+        return -1;
+    if (static_cast<int>(full.size()) >= buf_size) {
+        std::memcpy(buf, full.data(), static_cast<size_t>(buf_size - 1));
+        buf[buf_size - 1] = '\0';
+        return -2;
+    }
+    std::memcpy(buf, full.data(), full.size());
+    buf[full.size()] = '\0';
+    return static_cast<int>(full.size());
 }
 
 /* ---- Document root ---- */
@@ -557,6 +737,17 @@ int lsi_session_set_resp_body(lsi_session_t *session, const char *buf, int len)
     return LSI_OK;
 }
 
+int lsi_session_suppress_resp_body(lsi_session_t *session, const lsi_module_t *module)
+{
+    if (!session || !module)
+        return LSI_ERROR;
+    (void)lsi_session_set_resp_body(session, "", 0);
+    (void)lsi_session_remove_resp_header(session, "Content-Encoding", 16);
+    (void)lsi_session_remove_resp_header(session, "Transfer-Encoding", 17);
+    (void)lsi_session_set_resp_header(session, "Content-Length", 14, "0", 1);
+    return LSI_OK;
+}
+
 /* ---- Hook registration ---- */
 
 int lsi_register_hook(int hook_point, lsi_hook_cb cb, int priority)
@@ -611,8 +802,21 @@ int lsi_session_set_uri_internal(lsi_session_t *session, const char *uri, int ur
 {
     if (!session || !uri || uri_len <= 0)
         return LSI_ERROR;
+    const char *q = static_cast<const char *>(std::memchr(uri, '?', static_cast<size_t>(uri_len)));
+    if (q) {
+        int plen = static_cast<int>(q - uri);
+        if (plen <= 0)
+            return LSI_ERROR;
+        int qlen = uri_len - plen - 1;
+        return lsi_session_set_uri_internal_qs(session, uri, plen, qlen > 0 ? (q + 1) : nullptr,
+                                               qlen, qlen == 0 ? 1 : 0);
+    }
     auto *m = to_mock(session);
-    m->internal_uri_ = std::string(uri, static_cast<size_t>(uri_len));
+    std::string path(uri, static_cast<size_t>(uri_len));
+    if (m->org_uri_.empty() && !m->request_uri_.empty())
+        m->org_uri_ = m->request_uri_;
+    m->request_uri_ = path;
+    m->internal_uri_ = path;
     return LSI_OK;
 }
 
@@ -622,7 +826,14 @@ int lsi_session_set_uri_internal_qs(lsi_session_t *session, const char *uri, int
     if (!session || !uri || uri_len <= 0)
         return LSI_ERROR;
     auto *m = to_mock(session);
+    if (!delete_qs && qs && qs_len > 0 && m->max_set_uri_qs_len_ > 0 &&
+        static_cast<size_t>(uri_len) + 1u + static_cast<size_t>(qs_len) > m->max_set_uri_qs_len_) {
+        return LSI_ERROR;
+    }
     std::string path(uri, static_cast<size_t>(uri_len));
+    if (m->org_uri_.empty() && !m->request_uri_.empty())
+        m->org_uri_ = m->request_uri_;
+    m->request_uri_ = path;
     if (!delete_qs && qs && qs_len > 0) {
         std::string q(qs, static_cast<size_t>(qs_len));
         m->internal_uri_ = path + "?" + q;
@@ -675,6 +886,78 @@ int lsi_session_file_exists(lsi_session_t *session, const char *path)
         return 0;
     auto *m = to_mock(session);
     return m->existing_files_.count(std::string(path)) > 0 ? 1 : 0;
+}
+
+int lsi_session_probe_regular_file(lsi_session_t *session, const char *path)
+{
+    if (!session || !path || !path[0])
+        return -1;
+    struct stat st;
+    if (stat(path, &st) == 0)
+        return S_ISREG(st.st_mode) ? 1 : 0;
+    auto *m = to_mock(session);
+    std::string p(path);
+    auto it = m->existing_files_.find(p);
+    if (it != m->existing_files_.end() && it->second)
+        return 1;
+    std::string prefix = p + "/";
+    for (const auto &kv : m->existing_files_) {
+        if (kv.second && kv.first.compare(0, prefix.size(), prefix) == 0)
+            return 0;
+    }
+    return -1;
+}
+
+int lsi_session_get_file_path_by_uri(lsi_session_t *session, const char *uri, int uri_len,
+                                     char *out, int out_cap)
+{
+    if (!session || !uri || uri_len <= 0 || !out || out_cap <= 0)
+        return -1;
+    auto *m = to_mock(session);
+    std::string u(uri, static_cast<size_t>(uri_len));
+    const std::pair<std::string, std::string> *best = nullptr;
+    for (const auto &ctx : m->mapped_contexts_) {
+        /* Simulate OLS regex context (`exp:...` or non-prefix) -> -2 */
+        if (ctx.first.compare(0, 4, "exp:") == 0 || ctx.first.empty() || ctx.first[0] != '/' ||
+            ctx.first.back() != '/') {
+            return -2;
+        }
+        if (u.compare(0, ctx.first.size(), ctx.first) == 0 &&
+            (!best || ctx.first.size() > best->first.size())) {
+            best = &ctx;
+        }
+    }
+    if (!best)
+        return -1;
+    std::string mapped = best->second + u.substr(best->first.size());
+    if (mapped.size() >= static_cast<size_t>(out_cap))
+        return -1;
+    memcpy(out, mapped.data(), mapped.size());
+    out[mapped.size()] = '\0';
+    return static_cast<int>(mapped.size());
+}
+
+int lsi_session_get_script_filename(lsi_session_t *session, char *out, int out_cap)
+{
+    (void)session;
+    if (!out || out_cap <= 1)
+        return -1;
+    out[0] = '\0';
+    return 0;
+}
+
+int lsi_session_suffix_is_script(lsi_session_t *session, const char *suffix)
+{
+    if (!session || !suffix || !suffix[0])
+        return 0;
+    auto *m = to_mock(session);
+    auto it = m->suffix_mimes_.find(std::string(suffix));
+    if (it == m->suffix_mimes_.end())
+        return (strcasecmp(suffix, "php") == 0) ? 1 : 0;
+    return (strncasecmp(it->second.c_str(), "application/x-httpd-", 20) == 0 &&
+            strcasestr(it->second.c_str(), "-source") == nullptr)
+               ? 1
+               : 0;
 }
 
 /* ---- v2: Request method ---- */
@@ -747,6 +1030,15 @@ int lsi_session_set_www_authenticate(lsi_session_t *session, const char *realm, 
     m->www_authenticate_ =
         "Basic realm=\"" + std::string(realm, static_cast<size_t>(realm_len)) + "\"";
     return LSI_OK;
+}
+
+const char *lsi_session_get_req_handler_type(lsi_session_t *session)
+{
+    if (!session)
+        return nullptr;
+    auto *m = to_mock(session);
+    const std::string &ht = m->get_req_handler_type();
+    return ht.empty() ? nullptr : ht.c_str();
 }
 
 /* ---- Per-session module data (LSI_DATA_HTTP, etc.) ---- */

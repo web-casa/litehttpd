@@ -38,7 +38,35 @@ _Static_assert(offsetof(lht_metrics_shm_t, ratelimit_allowed_total) == 256,
 _Static_assert(offsetof(lht_metrics_shm_t, auth_passed_total) == 320, "auth/esi cacheline offset");
 _Static_assert(offsetof(lht_metrics_shm_t, auth_cache_hits_total) == 384,
                "v2.8 extended cacheline 6 offset");
-_Static_assert(offsetof(lht_metrics_shm_t, _reserved) == 448, "reserved tail offset");
+_Static_assert(offsetof(lht_metrics_shm_t, policy_sig_verified_total) == 448,
+               "v2.11 policy_sig_verified_total offset");
+_Static_assert(offsetof(lht_metrics_shm_t, policy_sig_failed_total) == 456,
+               "v2.11 policy_sig_failed_total offset");
+_Static_assert(offsetof(lht_metrics_shm_t, policy_parse_errors_total) == 464,
+               "v2.11 policy_parse_errors_total offset");
+_Static_assert(offsetof(lht_metrics_shm_t, policy_lkg_fallback_total) == 472,
+               "v2.11 policy_lkg_fallback_total offset");
+_Static_assert(offsetof(lht_metrics_shm_t, ai_policy_allowed_total) == 480,
+               "v2.11 ai_policy_allowed_total offset");
+_Static_assert(offsetof(lht_metrics_shm_t, ai_policy_denied_total) == 488,
+               "v2.11 ai_policy_denied_total offset");
+_Static_assert(offsetof(lht_metrics_shm_t, ai_policy_payment_total) == 496,
+               "v2.11 ai_policy_payment_total offset");
+_Static_assert(offsetof(lht_metrics_shm_t, ai_policy_challenged_total) == 504,
+               "v2.11 ai_policy_challenged_total offset");
+_Static_assert(offsetof(lht_metrics_shm_t, verified_bot_rfc9421_total) == 512,
+               "v2.12 verified_bot_rfc9421_total offset");
+_Static_assert(offsetof(lht_metrics_shm_t, verified_bot_cidr_total) == 520,
+               "v2.12 verified_bot_cidr_total offset");
+_Static_assert(offsetof(lht_metrics_shm_t, verified_bot_spoofed_total) == 528,
+               "v2.12 verified_bot_spoofed_total offset");
+_Static_assert(offsetof(lht_metrics_shm_t, verified_bot_sig_failed_total) == 536,
+               "v2.12 verified_bot_sig_failed_total offset");
+_Static_assert(offsetof(lht_metrics_shm_t, verified_bot_replay_blocked_total) == 544,
+               "v2.12 verified_bot_replay_blocked_total offset");
+_Static_assert(offsetof(lht_metrics_shm_t, bot_score_high_total) == 552,
+               "v2.12 bot_score_high_total offset");
+_Static_assert(offsetof(lht_metrics_shm_t, _reserved) == 576, "reserved tail offset");
 
 static lht_metrics_shm_t g_local_metrics = {
     .magic = LHT_METRICS_MAGIC,
@@ -46,7 +74,7 @@ static lht_metrics_shm_t g_local_metrics = {
     .struct_size = LHT_METRICS_STRUCT_SIZE,
     .generation = 1u,
     .started_at = 0u,
-    .feature_flags = LHT_METRICS_FEAT_CL6,
+    .feature_flags = LHT_METRICS_FEAT_CL6 | LHT_METRICS_FEAT_CL7 | LHT_METRICS_FEAT_CL8,
 };
 
 lht_metrics_shm_t *g_lht_metrics_ptr = &g_local_metrics;
@@ -230,17 +258,42 @@ static int metrics_try_reuse_existing(int dirfd, const struct stat *dst, const c
         return -1;
 
     lht_metrics_shm_t *m = (lht_metrics_shm_t *)mem;
-    /* Rolling upgrade from v2.7.0 (feature_flags == 0) in place before fork():
-     * explicitly zero Cacheline 6 before publishing LHT_METRICS_FEAT_CL6 so a
-     * reader never observes uninitialized bytes from an older SHM inode. */
+    /* Rolling upgrade in place before fork(): explicitly zero newly adopted
+     * cachelines (CL6 / CL7) BEFORE publishing their feature_flags bits with
+     * RELEASE ordering so readers never observe uninitialized bytes from an
+     * older SHM inode. Existing active cachelines are never cleared. */
     uint32_t feats = __atomic_load_n(&m->feature_flags, __ATOMIC_ACQUIRE);
+    uint32_t new_feats = feats;
     if ((feats & LHT_METRICS_FEAT_CL6) == 0u) {
         __atomic_store_n(&m->auth_cache_hits_total, (uint64_t)0, __ATOMIC_RELAXED);
         __atomic_store_n(&m->auth_cache_misses_total, (uint64_t)0, __ATOMIC_RELAXED);
         __atomic_store_n(&m->firewalld_notify_errors_total, (uint64_t)0, __ATOMIC_RELAXED);
         __atomic_store_n(&m->altcha_table_saturated_total, (uint64_t)0, __ATOMIC_RELAXED);
         __atomic_store_n(&m->esi_includes_chunked_total, (uint64_t)0, __ATOMIC_RELAXED);
-        __atomic_store_n(&m->feature_flags, feats | LHT_METRICS_FEAT_CL6, __ATOMIC_RELEASE);
+        new_feats |= LHT_METRICS_FEAT_CL6;
+    }
+    if ((feats & LHT_METRICS_FEAT_CL7) == 0u) {
+        __atomic_store_n(&m->policy_sig_verified_total, (uint64_t)0, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->policy_sig_failed_total, (uint64_t)0, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->policy_parse_errors_total, (uint64_t)0, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->policy_lkg_fallback_total, (uint64_t)0, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->ai_policy_allowed_total, (uint64_t)0, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->ai_policy_denied_total, (uint64_t)0, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->ai_policy_payment_total, (uint64_t)0, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->ai_policy_challenged_total, (uint64_t)0, __ATOMIC_RELAXED);
+        new_feats |= LHT_METRICS_FEAT_CL7;
+    }
+    if ((feats & LHT_METRICS_FEAT_CL8) == 0u) {
+        __atomic_store_n(&m->verified_bot_rfc9421_total, (uint64_t)0, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->verified_bot_cidr_total, (uint64_t)0, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->verified_bot_spoofed_total, (uint64_t)0, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->verified_bot_sig_failed_total, (uint64_t)0, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->verified_bot_replay_blocked_total, (uint64_t)0, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->bot_score_high_total, (uint64_t)0, __ATOMIC_RELAXED);
+        new_feats |= LHT_METRICS_FEAT_CL8;
+    }
+    if (new_feats != feats) {
+        __atomic_store_n(&m->feature_flags, new_feats, __ATOMIC_RELEASE);
     }
 
     uint32_t next_gen = __atomic_load_n(&m->generation, __ATOMIC_RELAXED) + 1u;
@@ -316,7 +369,7 @@ static int metrics_create_atomic(int dirfd, const char *fname, int allow_replace
     m->struct_size = LHT_METRICS_STRUCT_SIZE;
     m->generation = 1u;
     m->started_at = (uint64_t)time(NULL);
-    m->feature_flags = LHT_METRICS_FEAT_CL6;
+    m->feature_flags = LHT_METRICS_FEAT_CL6 | LHT_METRICS_FEAT_CL7 | LHT_METRICS_FEAT_CL8;
     __atomic_thread_fence(__ATOMIC_RELEASE);
 
     int pub_rc;
@@ -439,7 +492,8 @@ void lht_metrics_reset_for_test(void)
     g_local_metrics.struct_size = LHT_METRICS_STRUCT_SIZE;
     g_local_metrics.generation = 1u;
     g_local_metrics.started_at = (uint64_t)time(NULL);
-    g_local_metrics.feature_flags = LHT_METRICS_FEAT_CL6;
+    g_local_metrics.feature_flags =
+        LHT_METRICS_FEAT_CL6 | LHT_METRICS_FEAT_CL7 | LHT_METRICS_FEAT_CL8;
     g_lht_metrics_ptr = &g_local_metrics;
     g_metrics_is_shared = 0;
 }

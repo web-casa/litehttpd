@@ -283,7 +283,10 @@ static authz_result_t eval_single_require(const htaccess_directive_t *dir, const
                               strcasecmp(ctx->auth_cfg->auth_type, "Basic") == 0);
         if (uses_user && has_basic_auth && ctx->auth_status == AUTH_STATUS_CONFIG_ERR)
             return AUTHZ_CONFIG_ERR;
-        int m = (expr_eval(ctx->session, dir->data.require_expr.condition) > 0);
+        int er = expr_eval(ctx->session, dir->data.require_expr.condition);
+        if (er < 0)
+            return AUTHZ_CONFIG_ERR;
+        int m = (er > 0);
         if (dir->data.require_expr.negated)
             return m ? AUTHZ_DENIED : AUTHZ_NEUTRAL;
         if (m)
@@ -294,6 +297,12 @@ static authz_result_t eval_single_require(const htaccess_directive_t *dir, const
     }
     case DIR_REQUIRE_ENV:
         if (ctx->session && dir->name) {
+            if (strcasecmp(dir->name, "no-gzip") == 0 || strcasecmp(dir->name, "dontlog") == 0 ||
+                strcasecmp(dir->name, "nokeepalive") == 0 ||
+                strcasecmp(dir->name, "noconntimeout") == 0 ||
+                strcasecmp(dir->name, "noabort") == 0) {
+                return AUTHZ_CONFIG_ERR;
+            }
             int len = 0;
             const char *val =
                 lsi_session_get_env(ctx->session, dir->name, (int)strlen(dir->name), &len);

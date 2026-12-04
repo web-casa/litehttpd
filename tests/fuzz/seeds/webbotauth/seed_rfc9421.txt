@@ -1,0 +1,4 @@
+\x10\x20\x30\x0dbot gptbot category=ai-train ua="GPTBot" agent="https://openai.com/gptbot"
+key k1 bot=gptbot alg=ed25519 pub=O2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2ik=
+sig1=("@method" "@target-uri" "signature-agent");created=1799999990;expires=1800000060;keyid="k1";alg="ed25519";nonce="n1";tag="web-bot-auth"sig1=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==:VerifiedBot On
+AIPolicyVerify spoof-deny

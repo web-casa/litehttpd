@@ -84,6 +84,8 @@ static void directive_free_fields(htaccess_directive_t *dir)
     case DIR_REWRITE_RULE:
         free(dir->data.rewrite_rule.pattern);
         free(dir->data.rewrite_rule.flags_raw);
+        free(dir->data.rewrite_rule.perdir_prefix);
+        free(dir->data.rewrite_rule.rewrite_base);
         htaccess_directives_free(dir->data.rewrite_rule.conditions);
         break;
 
@@ -147,6 +149,16 @@ int directive_category(directive_type_t type)
     case DIR_BOT_CHALLENGE_TRUSTED_PROXY:
     case DIR_BOT_CHALLENGE_PAGE:
     case DIR_BOT_CHALLENGE_IF:
+    case DIR_AI_POLICY:
+    case DIR_AI_POLICY_SIGNAL:
+    case DIR_AI_POLICY_LICENSE:
+    case DIR_AI_POLICY_EXEMPT:
+    case DIR_AI_POLICY_BOT:
+    case DIR_VERIFIED_BOT:
+    case DIR_VERIFIED_BOT_NONCE_REPLAY:
+    case DIR_VERIFIED_BOT_MAX_WINDOW:
+    case DIR_VERIFIED_BOT_SIG_POLICY:
+    case DIR_AI_POLICY_VERIFY:
         return ALLOW_OVERRIDE_LIMIT;
 
     /* AuthConfig category */
@@ -216,6 +228,8 @@ int directive_category(directive_type_t type)
     case DIR_CACHE_DISABLE:
     case DIR_CACHE_MAX_EXPIRE:
     case DIR_CACHE_DEFAULT_EXPIRE:
+    case DIR_CACHE_LOOKUP:
+    case DIR_LITEMAGE:
     case DIR_ESI_ENABLE:
     case DIR_SEC_RULE_ENGINE:
         return ALLOW_OVERRIDE_FILEINFO;
@@ -472,6 +486,30 @@ const char *directive_default_name(directive_type_t type)
         return "AltchaInvisible";
     case DIR_ALTCHA_IF:
         return "AltchaIf";
+    case DIR_AI_POLICY:
+        return "AIPolicy";
+    case DIR_AI_POLICY_SIGNAL:
+        return "AIPolicySignal";
+    case DIR_AI_POLICY_LICENSE:
+        return "AIPolicyLicense";
+    case DIR_AI_POLICY_EXEMPT:
+        return "AIPolicyExempt";
+    case DIR_AI_POLICY_BOT:
+        return "AIPolicyBot";
+    case DIR_VERIFIED_BOT:
+        return "VerifiedBot";
+    case DIR_VERIFIED_BOT_NONCE_REPLAY:
+        return "VerifiedBotNonceReplay";
+    case DIR_VERIFIED_BOT_MAX_WINDOW:
+        return "VerifiedBotMaxWindow";
+    case DIR_VERIFIED_BOT_SIG_POLICY:
+        return "VerifiedBotSigPolicy";
+    case DIR_AI_POLICY_VERIFY:
+        return "AIPolicyVerify";
+    case DIR_CACHE_LOOKUP:
+        return "CacheLookup";
+    case DIR_LITEMAGE:
+        return "LiteMage";
     default:
         return NULL;
     }

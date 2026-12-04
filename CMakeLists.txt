@@ -115,6 +115,7 @@ set(LITEHTTPD_RUST_CORE_LIB
 
 file(GLOB LITEHTTPD_RUST_CORE_SOURCES
     "${CMAKE_SOURCE_DIR}/rust/Cargo.toml"
+    "${CMAKE_SOURCE_DIR}/rust/Cargo.lock"
     "${CMAKE_SOURCE_DIR}/rust/litehttpd-core/Cargo.toml"
     "${CMAKE_SOURCE_DIR}/rust/litehttpd-core/src/*.rs"
 )
@@ -150,6 +151,7 @@ set(CORE_MODULE_SOURCES
     src/htaccess_directive.c
     src/htaccess_dirwalker.c
     src/htaccess_exec_acl.c
+    src/htaccess_exec_aipolicy.c
     src/htaccess_exec_auth.c
     src/htaccess_exec_cache.c
     src/htaccess_exec_dirindex.c
@@ -167,10 +169,12 @@ set(CORE_MODULE_SOURCES
     src/htaccess_exec_php.c
     src/htaccess_exec_redirect.c
     src/htaccess_exec_require.c
+    src/htaccess_exec_verified_bot.c
     src/htaccess_expires.c
     src/htaccess_expr.c
     src/htaccess_metrics.c
     src/htaccess_parser.c
+    src/htaccess_policy_integrity.c
     src/htaccess_printer.c
     src/htaccess_regex.c
     src/htaccess_rewrite_native.c

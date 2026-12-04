@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "litehttpd-core",
     "litehttpd-audit",
+    "litehttpd-policy",
 ]
 
 [profile.release]

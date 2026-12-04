@@ -10,7 +10,7 @@
 #include <string.h>
 #include <stdio.h>
 
-_Static_assert(LHT_RS_ABI_VERSION == 3u, "litehttpd_rs ABI version mismatch");
+_Static_assert(LHT_RS_ABI_VERSION == 6u, "litehttpd_rs ABI version mismatch");
 
 /* ── SHA-256 ─────────────────────────────────────────────────────── */
 

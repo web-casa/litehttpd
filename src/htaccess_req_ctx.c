@@ -54,6 +54,17 @@ void htaccess_req_ctx_set_directives(htaccess_req_ctx_t *ctx, htaccess_directive
     ctx->directives = dirs;
 }
 
+void htaccess_req_ctx_set_uri_map_tdir(htaccess_req_ctx_t *ctx, char *tdir)
+{
+    if (!ctx) {
+        free(tdir);
+        return;
+    }
+    if (ctx->uri_map_tdir && ctx->uri_map_tdir != tdir)
+        free(ctx->uri_map_tdir);
+    ctx->uri_map_tdir = tdir;
+}
+
 void htaccess_req_ctx_release_inflight(htaccess_req_ctx_t *ctx)
 {
     if (!ctx || !ctx->inflight_counted)
@@ -64,13 +75,35 @@ void htaccess_req_ctx_release_inflight(htaccess_req_ctx_t *ctx)
     ctx->challenge_scope_key[0] = '\0';
 }
 
+void htaccess_req_ctx_reset_for_early_uri_map(htaccess_req_ctx_t *ctx)
+{
+    if (!ctx)
+        return;
+    ctx->esi_cache_veto = 0;
+    ctx->rewrite_cache_veto = 0;
+    ctx->upstream_cache_veto = 0;
+    ctx->esi_resolved = 0;
+    ctx->early_pass_pending = 1;
+    ctx->early_cache_checked = 1;
+    ctx->early_cache_key_count = 0;
+    memset(ctx->early_cache_keys, 0, sizeof(ctx->early_cache_keys));
+    memset(ctx->early_cache_key_consumed, 0, sizeof(ctx->early_cache_key_consumed));
+    ctx->early_vary_snap_valid = 0;
+    ctx->early_vary_had_init = 0;
+    ctx->early_vary_had_post = 0;
+    ctx->early_vary_init[0] = '\0';
+    ctx->early_vary_post[0] = '\0';
+}
+
 void htaccess_req_ctx_reset_for_uri_map(htaccess_req_ctx_t *ctx)
 {
     if (!ctx)
         return;
     htaccess_req_ctx_set_directives(ctx, NULL);
     htaccess_req_ctx_reset_esi(ctx);
+    ctx->esi_failed = 0;
     ctx->esi_enabled = 0;
+    ctx->esi_resolved = 0;
     htaccess_hdr_shadow_reset(&ctx->hdr_shadow);
     ctx->indexes_state = 0;
     /* Preserve inflight_counted & challenge_scope_key across internal rewrites! */
@@ -82,6 +115,41 @@ void htaccess_req_ctx_reset_for_uri_map(htaccess_req_ctx_t *ctx)
     ctx->challenge_debug_reason[0] = '\0';
     ctx->altcha_pending = 0;
     ctx->altcha_responded = 0;
+    memset(&ctx->ai_eval, 0, sizeof(ctx->ai_eval));
+    ctx->ai_self_responded = 0;
+    ctx->ai_headers_applied = 0;
+    ctx->drop_resp_body = 0;
+    {
+        char saved_rk[LHT_VB_REPLAY_KEY_CAP];
+        memcpy(saved_rk, ctx->vb_eval.recorded_replay_key, sizeof(saved_rk));
+        memset(&ctx->vb_eval, 0, sizeof(ctx->vb_eval));
+        memcpy(ctx->vb_eval.recorded_replay_key, saved_rk, sizeof(saved_rk));
+    }
+    ctx->cache_bridge_applied = 0;
+    ctx->upstream_cache_veto = 0;
+    ctx->upstream_private_lock = 0;
+    ctx->rcvd_cache_headers_applied = 0;
+    ctx->local_cache_hit = 0;
+    ctx->nogzip_committed = 0;
+    ctx->bf_counted_count = 0;
+    ctx->uri_map_ended_on_dir = 0;
+    htaccess_req_ctx_set_uri_map_tdir(ctx, NULL);
+    if (ctx->early_pass_pending) {
+        /* Preserve vetoes and pre-applied cache-key envs from this pass's on_uri_map_early(). */
+        ctx->early_pass_pending = 0;
+    } else {
+        ctx->esi_cache_veto = 0;
+        ctx->rewrite_cache_veto = 0;
+        ctx->early_cache_checked = 0;
+        ctx->early_cache_key_count = 0;
+        memset(ctx->early_cache_keys, 0, sizeof(ctx->early_cache_keys));
+        memset(ctx->early_cache_key_consumed, 0, sizeof(ctx->early_cache_key_consumed));
+        ctx->early_vary_snap_valid = 0;
+        ctx->early_vary_had_init = 0;
+        ctx->early_vary_had_post = 0;
+        ctx->early_vary_init[0] = '\0';
+        ctx->early_vary_post[0] = '\0';
+    }
 }
 
 int htaccess_req_ctx_release(void *data)
@@ -96,6 +164,8 @@ int htaccess_req_ctx_release(void *data)
     }
     htaccess_req_ctx_reset_esi(ctx);
     htaccess_hdr_shadow_reset(&ctx->hdr_shadow);
+    htaccess_env_snap_free_list(&ctx->setenvif_snaps);
+    htaccess_req_ctx_set_uri_map_tdir(ctx, NULL);
     free(ctx);
     return 0;
 }

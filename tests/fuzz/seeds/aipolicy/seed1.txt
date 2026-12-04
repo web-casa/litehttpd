@@ -1,0 +1,4 @@
+@AIPolicy search=allow ai-train=payment ai-input=challenge
+AIPolicySignal On
+AIPolicyLicense /licenses/rsl.xml
+Mozilla/5.0 (compatible; GPTBot/1.2)

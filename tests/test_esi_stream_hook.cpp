@@ -34,10 +34,12 @@ extern "C" {
 
 extern "C" {
 #include "htaccess_directive.h"
+#include "htaccess_parser.h"
 #include "htaccess_stream.h"
 #include "htaccess_esi.h"
 
-/* mod_htaccess.c internals exposed for tests */
+extern lsi_module_t litehttpd_htaccess;
+int mod_htaccess_cleanup(lsi_module_t *pModule);
 int on_recv_resp_body_esi_hook(lsi_param_t *param);
 int on_rcvd_resp_body_esi_hook(lsi_param_t *param);
 void mod_htaccess_test_prime(lsi_session_t *session, htaccess_directive_t *dirs);
@@ -51,10 +53,12 @@ struct RecordedWrite {
 };
 
 std::vector<RecordedWrite> g_writes;
-int g_accept_limit = -1; /* <0: accept all; else accept at most this many bytes */
+int g_accept_limit = -1; /* -2: return -1 error; -1: accept all; >=0: cap per write */
 
 static int record_write(lsi_param_t *, const char *buf, int len)
 {
+    if (g_accept_limit == -2)
+        return -1;
     if (buf == NULL && len == 0) {
         g_writes.push_back({"", true});
         return 0;
@@ -675,4 +679,275 @@ TEST(EsiDynFetchRealTest, ChunkedSmugglingTruncationAndOverflowRejected)
                      "Transfer-Encoding: chunked\r\n\r\n"
                      "2\r\nhi\r\n0\r\n\r\n";
     EXPECT_EQ(run_single_loopback_response(gz), nullptr);
+}
+
+TEST_F(EsiStreamHookTest, ResolvedConditionalEsiMatchesFramingAndBodyGate)
+{
+    mock_lsiapi::reset_global_state();
+    ht_stream_write_test_fn = record_write;
+    ASSERT_EQ(litehttpd_htaccess.init_pf(&litehttpd_htaccess), LSI_OK);
+
+    lsi_callback_pf rcvd_hdr_cb = nullptr;
+    lsi_callback_pf send_hdr_cb = nullptr;
+    for (const lsi_serverhook_t *h = litehttpd_htaccess.serverhook; h && h->cb; ++h) {
+        if (h->index == LSI_HKPT_RCVD_RESP_HEADER)
+            rcvd_hdr_cb = h->cb;
+        else if (h->index == LSI_HKPT_SEND_RESP_HEADER)
+            send_hdr_cb = h->cb;
+    }
+    ASSERT_NE(rcvd_hdr_cb, nullptr);
+    ASSERT_NE(send_hdr_cb, nullptr);
+
+    const char *ht_cond = "EsiEnable On\n"
+                          "<If \"%{REQUEST_URI} == '/raw'\">\n"
+                          "  EsiEnable Off\n"
+                          "</If>\n"
+                          "<FilesMatch \"\\.esi\\.html$\">\n"
+                          "  EsiEnable On\n"
+                          "</FilesMatch>\n";
+
+    /* Case A: /raw matches <If> EsiEnable Off overriding top-level EsiEnable On:
+     * Content-Length stays intact AND body filter forwards ESI tag literal. */
+    {
+        MockSession s_raw;
+        s_raw.set_doc_root("/tmp");
+        s_raw.set_request_uri("/raw");
+        lsi_session_set_status(s_raw.handle(), 200);
+        lsi_session_set_resp_content_type(s_raw.handle(), "text/html", 9);
+        s_raw.add_response_header("Content-Length", "33");
+        htaccess_directive_t *dirs_raw = htaccess_parse(ht_cond, strlen(ht_cond), "/.htaccess");
+        ASSERT_NE(dirs_raw, nullptr);
+        mod_htaccess_test_prime(s_raw.handle(), dirs_raw);
+
+        lsi_param_t hp = {};
+        hp.session = s_raw.handle();
+        EXPECT_EQ(rcvd_hdr_cb(&hp), LSI_OK);
+        EXPECT_EQ(send_hdr_cb(&hp), LSI_OK);
+        EXPECT_EQ(s_raw.get_response_header("Content-Length"), "33");
+
+        g_writes.clear();
+        const char raw_body[] = "<esi:remove>keep-lit</esi:remove>";
+        int fout = 0;
+        lsi_param_t bp = {};
+        bp.session = s_raw.handle();
+        bp.ptr1 = raw_body;
+        bp.len1 = (int)strlen(raw_body);
+        bp.flag_in = LSI_CBFI_EOF;
+        bp.flag_out = &fout;
+        on_recv_resp_body_esi_hook(&bp);
+        on_rcvd_resp_body_esi_hook(&bp);
+        EXPECT_EQ(all_data(), raw_body);
+    }
+
+    /* Case B: FilesMatch enables EsiEnable On (no top-level EsiEnable On):
+     * Content-Length MUST be removed AND ESI tag MUST execute. */
+    {
+        const char *ht_fm = "<FilesMatch \"\\.esi\\.html$\">\n  EsiEnable On\n</FilesMatch>\n";
+        MockSession s_fm;
+        s_fm.set_doc_root("/tmp");
+        s_fm.set_request_uri("/page.esi.html");
+        lsi_session_set_status(s_fm.handle(), 200);
+        lsi_session_set_resp_content_type(s_fm.handle(), "text/html", 9);
+        s_fm.add_response_header("Content-Length", "31");
+        htaccess_directive_t *dirs_fm = htaccess_parse(ht_fm, strlen(ht_fm), "/.htaccess");
+        ASSERT_NE(dirs_fm, nullptr);
+        mod_htaccess_test_prime(s_fm.handle(), dirs_fm);
+
+        lsi_param_t hp = {};
+        hp.session = s_fm.handle();
+        EXPECT_EQ(rcvd_hdr_cb(&hp), LSI_OK);
+        EXPECT_EQ(send_hdr_cb(&hp), LSI_OK);
+        EXPECT_FALSE(s_fm.has_response_header("Content-Length"));
+
+        g_writes.clear();
+        const char esi_body[] = "A<esi:remove>secret</esi:remove>B";
+        int fout = 0;
+        lsi_param_t bp = {};
+        bp.session = s_fm.handle();
+        bp.ptr1 = esi_body;
+        bp.len1 = (int)strlen(esi_body);
+        bp.flag_in = LSI_CBFI_EOF;
+        bp.flag_out = &fout;
+        on_recv_resp_body_esi_hook(&bp);
+        on_rcvd_resp_body_esi_hook(&bp);
+        EXPECT_EQ(all_data(), "AB");
+    }
+
+    mod_htaccess_cleanup(&litehttpd_htaccess);
+}
+
+TEST_F(EsiStreamHookTest, MultiMegabyteVarExpansionDrainsUnderBackpressureAndUnclosedEof)
+{
+    std::string cookie_val(4092, 'K');
+    std::string cookie_hdr = "tok=" + cookie_val; /* 4096 bytes == ESI_VAR_FIELD_MAX */
+
+    /* Part A: Closed <esi:vars> in a single chunk expanding > 2.29 MiB (> 2 * ESI_MAX_BUFFER)
+     * with downstream accepting at most 200 KiB per write (exercises partial input consumption
+     * + LSI_CBFO_BUFFERED re-delivery of unconsumed input tail). */
+    {
+        session_.reset();
+        session_.set_doc_root("/tmp");
+        session_.add_request_header("Cookie", cookie_hdr);
+        mod_htaccess_test_prime(session_.handle(), make_esi_enable("on"));
+        lsi_session_set_resp_content_type(session_.handle(), "text/html", 9);
+
+        std::string chunk = "HEAD:<esi:vars>";
+        for (int i = 0; i < 560; i++)
+            chunk += "$(HTTP_COOKIE{tok})";
+        chunk += "</esi:vars>:END";
+
+        g_writes.clear();
+        g_accept_limit = 200 * 1024;
+        size_t off = 0;
+        int guard = 0;
+        while (true) {
+            auto p = make_param(chunk.data() + off, (int)(chunk.size() - off), LSI_CBFI_EOF);
+            int rc = on_recv_resp_body_esi_hook(&p);
+            ASSERT_GE(rc, 0);
+            off += (size_t)rc;
+            ASSERT_LE(off, chunk.size());
+            guard++;
+            ASSERT_LT(guard, 64);
+            if (off == chunk.size() && (flag_out_ & LSI_CBFO_BUFFERED) == 0)
+                break;
+        }
+        std::string got = all_data();
+        ASSERT_EQ(got.size(), 5u + 560u * cookie_val.size() + 4u);
+        EXPECT_EQ(got.substr(0, 5), "HEAD:");
+        EXPECT_EQ(got.substr(got.size() - 4), ":END");
+    }
+
+    /* Part B: Unclosed <esi:vars> at EOF (< 8192B hold) expanding > 2.25 MiB under backpressure. */
+    {
+        session_.reset();
+        session_.set_doc_root("/tmp");
+        session_.add_request_header("Cookie", cookie_hdr);
+        mod_htaccess_test_prime(session_.handle(), make_esi_enable("on"));
+        lsi_session_set_resp_content_type(session_.handle(), "text/html", 9);
+
+        std::string chunk = "<esi:vars>";
+        for (int i = 0; i < 550; i++)
+            chunk += "$(HTTP_COOKIE)";
+        chunk += ":UNCLOSED_EOF";
+
+        g_writes.clear();
+        g_accept_limit = 300 * 1024;
+        size_t off = 0;
+        int guard = 0;
+        while (true) {
+            auto p = make_param(chunk.data() + off, (int)(chunk.size() - off), LSI_CBFI_EOF);
+            int rc = on_recv_resp_body_esi_hook(&p);
+            ASSERT_GE(rc, 0);
+            off += (size_t)rc;
+            ASSERT_LE(off, chunk.size());
+            guard++;
+            ASSERT_LT(guard, 64);
+            if (off == chunk.size() && (flag_out_ & LSI_CBFO_BUFFERED) == 0)
+                break;
+        }
+        std::string got = all_data();
+        ASSERT_EQ(got.size(), 550u * cookie_hdr.size() + 13u);
+        EXPECT_EQ(got.substr(got.size() - 13), ":UNCLOSED_EOF");
+    }
+
+    /* Part C: If RCVD_RESP_BODY safety net fires while downstream is still blocked
+     * (accepting 0 bytes), parked data must NOT be duplicated or followed by a clean EOF marker. */
+    {
+        session_.reset();
+        session_.set_doc_root("/tmp");
+        mod_htaccess_test_prime(session_.handle(), make_esi_enable("on"));
+        lsi_session_set_resp_content_type(session_.handle(), "text/html", 9);
+
+        g_writes.clear();
+        g_accept_limit = 4;
+        const char body[] = "abcdefgh<esi:inc";
+        auto p1 = make_param(body, (int)strlen(body));
+        EXPECT_EQ(on_recv_resp_body_esi_hook(&p1), (int)strlen(body));
+        EXPECT_EQ(all_data(), "abcd");
+
+        g_accept_limit = 0; /* downstream completely stalled at abort */
+        lsi_param_t fin{};
+        fin.session = session_.handle();
+        EXPECT_EQ(on_rcvd_resp_body_esi_hook(&fin), LSI_ERROR);
+        EXPECT_EQ(all_data(), "abcd");
+        for (const auto &w : g_writes)
+            EXPECT_FALSE(w.is_eof_marker);
+    }
+
+    /* Part D: When accumulated dynamic-hold output exceeds ESI_MAX_BUFFER, neither the
+     * overflowing chunk nor any subsequent chunk may leak internal \x01LHE placeholders. */
+    {
+        session_.reset();
+        session_.set_doc_root("/tmp");
+        mod_htaccess_test_prime(session_.handle(), make_esi_enable("on"));
+        lsi_session_set_resp_content_type(session_.handle(), "text/html", 9);
+
+        g_writes.clear();
+        g_accept_limit = -1;
+        std::string c1 = "HEAD|<esi:include src=\"/frag1.php\"/>|" + std::string(900000, 'A');
+        std::string c2 = std::string(200000, 'B') + "|<esi:include src=\"/frag2.php\"/>|MID";
+        std::string c3 = "|<esi:include src=\"/frag3.php\"/>|TAIL";
+
+        auto p1 = make_param(c1.data(), (int)c1.size());
+        EXPECT_EQ(on_recv_resp_body_esi_hook(&p1), (int)c1.size());
+        auto p2 = make_param(c2.data(), (int)c2.size());
+        EXPECT_EQ(on_recv_resp_body_esi_hook(&p2), (int)c2.size());
+        auto p3 = make_param(c3.data(), (int)c3.size(), LSI_CBFI_EOF);
+        EXPECT_EQ(on_recv_resp_body_esi_hook(&p3), (int)c3.size());
+
+        std::string got = all_data();
+        EXPECT_EQ(got.find('\x01'), std::string::npos);
+        EXPECT_EQ(got.find("LHE"), std::string::npos);
+        EXPECT_EQ(got.substr(0, 6), "HEAD||");
+        EXPECT_EQ(got.substr(got.size() - 11), "||MID||TAIL");
+    }
+
+    /* Part E: Response header read failure (ct_len < 0 / ce_len < 0) when ESI is enabled
+     * fails closed (-1) instead of falling through to esi_bypass and leaking <esi:remove>,
+     * and any subsequent body callback also fails closed instead of forwarding unfiltered chunks.
+     */
+    {
+        session_.reset();
+        session_.set_doc_root("/tmp");
+        mod_htaccess_test_prime(session_.handle(), make_esi_enable("on"));
+        lsi_session_set_resp_content_type(session_.handle(), "text/html", 9);
+        session_.set_fail_resp_header_read(true);
+
+        g_writes.clear();
+        g_accept_limit = -1;
+        const char secret_body[] = "PUB<esi:remove>SECRET_TOKEN</esi:remove>END";
+        auto p = make_param(secret_body, (int)strlen(secret_body));
+        EXPECT_EQ(on_recv_resp_body_esi_hook(&p), -1);
+        session_.set_fail_resp_header_read(false);
+        auto p2 = make_param(secret_body, (int)strlen(secret_body), LSI_CBFI_EOF);
+        EXPECT_EQ(on_recv_resp_body_esi_hook(&p2), -1);
+        lsi_param_t fin{};
+        fin.session = session_.handle();
+        EXPECT_EQ(on_rcvd_resp_body_esi_hook(&fin), LSI_ERROR);
+        EXPECT_TRUE(all_data().empty());
+    }
+
+    /* Part F: Downstream write error mid-ESI latches esi_failed so a subsequent body chunk
+     * containing <esi:remove> is rejected (-1) rather than forwarded unfiltered via esi_bypass. */
+    {
+        session_.reset();
+        session_.set_doc_root("/tmp");
+        mod_htaccess_test_prime(session_.handle(), make_esi_enable("on"));
+        lsi_session_set_resp_content_type(session_.handle(), "text/html", 9);
+
+        g_writes.clear();
+        g_accept_limit = -2; /* force ht_stream_write() -> -1 error */
+        const char c1[] = "HELLO";
+        auto p1 = make_param(c1, (int)strlen(c1));
+        EXPECT_EQ(on_recv_resp_body_esi_hook(&p1), -1);
+
+        g_accept_limit = -1; /* downstream recovers, but stream is permanently failed */
+        const char c2[] = "LEAK<esi:remove>TOP_SECRET</esi:remove>";
+        auto p2 = make_param(c2, (int)strlen(c2), LSI_CBFI_EOF);
+        EXPECT_EQ(on_recv_resp_body_esi_hook(&p2), -1);
+        lsi_param_t fin{};
+        fin.session = session_.handle();
+        EXPECT_EQ(on_rcvd_resp_body_esi_hook(&fin), LSI_ERROR);
+        EXPECT_TRUE(all_data().empty());
+    }
 }

@@ -58,6 +58,7 @@ typedef struct {
     int rl_challenge_required;
     int bf_challenge_required;
     int bf_challenge_drop;
+    int ai_challenge_required;
 } bc_gate_input_t;
 
 /**
@@ -128,6 +129,15 @@ const uint8_t *bc_secret(size_t *len);
 /* Non-zero when the file-backed secret was unavailable and an in-memory
  * CSPRNG fallback secret is active instead. */
 int bc_secret_degraded(void);
+
+/* Read-only helper for v2.12.0 VerifiedBot BOT_SCORE: inspects per-IP LHTbc4
+ * reputation (http_fails, challenge_fails, active block) and verifies any
+ * scoped `lhttpd_bot` PoW/ALTCHA clearance cookie without mutating SHM. */
+void bc_peek_reputation_and_clearance(lsi_session_t *session,
+                                      const htaccess_directive_t *directives,
+                                      const char *effective_ip, uint32_t *out_http_fails,
+                                      uint32_t *out_challenge_fails, uint8_t *out_pow_cleared,
+                                      uint8_t *out_ip_blocked);
 
 #ifdef __cplusplus
 }

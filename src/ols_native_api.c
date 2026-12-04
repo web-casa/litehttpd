@@ -61,3 +61,16 @@ const ols_native_api_t *ols_native_api_get(void)
 {
     return g_initialized ? &g_native : NULL;
 }
+
+#ifdef HTACCESS_UNIT_TEST
+void ols_native_api_set_for_test(const ols_native_api_t *override_api)
+{
+    if (override_api) {
+        g_native = *override_api;
+        g_initialized = 1;
+    } else {
+        memset(&g_native, 0, sizeof(g_native));
+        g_initialized = 0;
+    }
+}
+#endif

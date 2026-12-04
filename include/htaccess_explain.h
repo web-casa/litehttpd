@@ -36,6 +36,7 @@ lsi_session_t *explain_session_handle(explain_session_t *es);
 
 /* Request input configuration */
 int explain_session_set_uri(explain_session_t *es, const char *uri);
+int explain_session_set_org_uri(explain_session_t *es, const char *org_uri);
 int explain_session_set_query_string(explain_session_t *es, const char *qs);
 int explain_session_set_method(explain_session_t *es, const char *method);
 int explain_session_set_client_ip(explain_session_t *es, const char *ip);
@@ -43,6 +44,7 @@ int explain_session_set_doc_root(explain_session_t *es, const char *doc_root);
 int explain_session_set_https(explain_session_t *es, int enabled);
 int explain_session_set_auth_header(explain_session_t *es, const char *auth_val);
 int explain_session_add_req_header(explain_session_t *es, const char *name, const char *val);
+int explain_session_append_req_header(explain_session_t *es, const char *name, const char *val);
 int explain_session_set_env_var(explain_session_t *es, const char *name, const char *val);
 
 /* Inspection getters after execution */

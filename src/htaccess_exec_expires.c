@@ -40,6 +40,8 @@ static void set_expires_headers(lsi_session_t *session, long duration_sec)
     int existing_len = 0;
     const char *existing_cc =
         lsi_session_get_resp_header_by_name(session, "Cache-Control", 13, &existing_len);
+    if (existing_len < 0)
+        return;
     if (existing_cc && existing_len > 0 &&
         (cc_contains_ci(existing_cc, existing_len, "no-store") ||
          cc_contains_ci(existing_cc, existing_len, "private") ||

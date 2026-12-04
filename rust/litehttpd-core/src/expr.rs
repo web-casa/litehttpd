@@ -324,35 +324,47 @@ impl<'a, 'b> Parser<'a, 'b> {
             return;
         }
 
-        // Regex: /pattern/ or /pattern/i -- ONLY after =~ or !~
-        if c == b'/'
-            && (self.prev_kind == TokKind::RegexMatch || self.prev_kind == TokKind::RegexNoMatch)
-        {
-            let mut q = p + 1;
-            while q < len {
-                if inp[q] == b'/' {
-                    // Count preceding backslashes to distinguish escaped `\/` from `\\/`
-                    let mut bs = 0usize;
-                    let mut k = q;
-                    while k > p + 1 && inp[k - 1] == b'\\' {
-                        bs += 1;
-                        k -= 1;
+        // Regex: /pattern/[i] or m<delim>pattern<delim>[i] -- ONLY after =~ or !~
+        if self.prev_kind == TokKind::RegexMatch || self.prev_kind == TokKind::RegexNoMatch {
+            let regex_delim = if c == b'/' {
+                Some((b'/', p + 1))
+            } else if c == b'm'
+                && p + 1 < len
+                && inp[p + 1].is_ascii_punctuation()
+                && inp[p + 1] != b'\\'
+            {
+                Some((inp[p + 1], p + 2))
+            } else {
+                None
+            };
+
+            if let Some((delim, body_start)) = regex_delim {
+                let mut q = body_start;
+                while q < len {
+                    if inp[q] == delim {
+                        // Count preceding backslashes to distinguish escaped `\<delim>` from `\\<delim>`
+                        let mut bs = 0usize;
+                        let mut k = q;
+                        while k > body_start && inp[k - 1] == b'\\' {
+                            bs += 1;
+                            k -= 1;
+                        }
+                        if (bs & 1) == 0 {
+                            break;
+                        }
                     }
-                    if (bs & 1) == 0 {
-                        break;
+                    q += 1;
+                }
+                if q < len {
+                    self.cur.kind = TokKind::Regex;
+                    self.cur.text = &inp[body_start..q];
+                    self.pos = q + 1;
+                    if self.pos < len && (inp[self.pos] == b'i' || inp[self.pos] == b'I') {
+                        self.cur.flags |= LHT_EXPR_REGEX_ICASE;
+                        self.pos += 1;
                     }
+                    return;
                 }
-                q += 1;
-            }
-            if q < len {
-                self.cur.kind = TokKind::Regex;
-                self.cur.text = &inp[p + 1..q];
-                self.pos = q + 1;
-                if self.pos < len && (inp[self.pos] == b'i' || inp[self.pos] == b'I') {
-                    self.cur.flags |= LHT_EXPR_REGEX_ICASE;
-                    self.pos += 1;
-                }
-                return;
             }
         }
 
@@ -746,6 +758,24 @@ mod tests {
         assert_eq!(r2.kind, NODE_CMP_EQ);
         assert_eq!(ir.nodes[r2.right as usize].kind, NODE_STRING);
         assert_eq!(node_str(&ir, r2.right), "/admin/");
+
+        // Nextcloud / Apache ap_expr alternate regex delimiter: m#/login$# and m|^/api/v1|i
+        parse_expr(b"%{REQUEST_URI} =~ m#/login$#", &mut ir).unwrap();
+        let r3 = ir.nodes[ir.root as usize];
+        assert_eq!(r3.kind, NODE_REGEX_MATCH);
+        assert_eq!(ir.nodes[r3.right as usize].kind, NODE_REGEX);
+        assert_eq!(ir.nodes[r3.right as usize].regex_flags, 0);
+        assert_eq!(node_str(&ir, r3.right), "/login$");
+
+        parse_expr(b"%{REQUEST_URI} !~ m|^/api/v1\\|v2|i", &mut ir).unwrap();
+        let r4 = ir.nodes[ir.root as usize];
+        assert_eq!(r4.kind, NODE_REGEX_NOMATCH);
+        assert_eq!(ir.nodes[r4.right as usize].kind, NODE_REGEX);
+        assert_eq!(
+            ir.nodes[r4.right as usize].regex_flags,
+            LHT_EXPR_REGEX_ICASE
+        );
+        assert_eq!(node_str(&ir, r4.right), "^/api/v1\\|v2");
     }
 
     #[test]
