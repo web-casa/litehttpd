@@ -33,7 +33,7 @@ For most use cases, LSAPI is the recommended choice. Use PHP-FPM only when you n
 
 The lsphp external application is defined in `httpd_config.conf`:
 
-```apacheconf
+```apache
 extprocessor lsphp {
   type                    lsapi
   address                 uds://usr/local/lsws/extapp-sock/lsphp.sock
@@ -74,7 +74,7 @@ extprocessor lsphp {
 
 Map PHP file extensions to the lsphp external application:
 
-```apacheconf
+```apache
 scripthandler {
   add                     lsapi:lsphp  php
 }
@@ -86,7 +86,7 @@ This tells OLS to route all `.php` requests to the `lsphp` extprocessor.
 
 OLS supports running lsphp under different user accounts per virtual host. In the virtual host configuration:
 
-```apacheconf
+```apache
 virtualhost example {
   ...
   extprocessor lsphp {

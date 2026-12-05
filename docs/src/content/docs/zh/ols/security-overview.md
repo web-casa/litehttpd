@@ -20,7 +20,7 @@ OLS 在 `httpd_config.conf` 中配置了多种防滥用机制：
 
 ### 单客户端限流
 
-```apacheconf
+```apache
 security {
   perClientConnLimit {
     staticReqsPerSec      40
@@ -48,7 +48,7 @@ security {
 
 ### 连接限制
 
-```apacheconf
+```apache
 tuning {
   maxConnections          10000
   maxSSLConnections       10000
@@ -62,7 +62,7 @@ tuning {
 
 OLS 默认不启用 CGI。如需使用，请谨慎限制：
 
-```apacheconf
+```apache
 security {
   CGIRLimit {
     maxCGIInstances       20
@@ -107,7 +107,7 @@ HTTP 安全响应头指示浏览器启用 HSTS、CSP 和框架嵌入限制等保
 
 ### 认证与授权
 
-```apacheconf
+```apache
 # .htaccess
 <RequireAll>
   Require ip 192.168.1.0/24
@@ -117,7 +117,7 @@ HTTP 安全响应头指示浏览器启用 HSTS、CSP 和框架嵌入限制等保
 
 ### 旧版访问控制
 
-```apacheconf
+```apache
 # .htaccess
 Order Deny,Allow
 Deny from all
@@ -128,7 +128,7 @@ Allow from 192.168.1.0/24
 
 在上传目录中阻止 PHP 执行：
 
-```apacheconf
+```apache
 # wp-content/uploads/.htaccess
 <FilesMatch "\.php$">
   Require all denied
@@ -137,7 +137,7 @@ Allow from 192.168.1.0/24
 
 ### 通过 .htaccess 设置安全响应头
 
-```apacheconf
+```apache
 Header set X-Frame-Options "SAMEORIGIN"
 Header set X-Content-Type-Options "nosniff"
 Header set Strict-Transport-Security "max-age=31536000; includeSubDomains"

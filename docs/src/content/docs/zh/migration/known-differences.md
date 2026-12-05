@@ -26,7 +26,7 @@ LiteHTTPD 增加了针对百分号编码绕过尝试的纵深防御路径遍历�
 
 ### 之前被忽略的 .htaccess 指令
 
-原版 OLS 忽略大多数 `.htaccess` 指令。添加 LiteHTTPD 后，所有 80 种支持的指令变为活跃状态。如果现有 `.htaccess` 文件包含之前不生效的规则，它们现在会执行：
+原版 OLS 忽略大多数 `.htaccess` 指令。添加 LiteHTTPD 后，全部 132 种支持的 `DIR_*` 指令类型变为活跃状态。如果现有 `.htaccess` 文件包含之前不生效的规则，它们现在会执行：
 
 - `Require all denied` → 阻止访问（403）
 - `Header set` → 添加响应头
@@ -54,7 +54,7 @@ LiteHTTPD 增加了针对百分号编码绕过尝试的纵深防御路径遍历�
 ### 完全兼容（无差异）
 
 以下功能与 Apache 完全一致：
-- 所有 80 种支持的指令
+- 全部 132 种支持的 `DIR_*` 指令类型
 - 跨目录级别的指令合并
 - AllowOverride 分类过滤
 - If/ElseIf/Else 条件表达式求值

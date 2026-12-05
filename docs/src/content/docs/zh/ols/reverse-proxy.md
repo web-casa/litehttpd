@@ -18,7 +18,7 @@ OLS 可以作为反向代理，将客户端请求转发到一个或多个后端�
 
 ### HTTP 后端
 
-```apacheconf
+```apache
 extprocessor backend {
   type                    proxy
   address                 127.0.0.1:8080
@@ -32,7 +32,7 @@ extprocessor backend {
 
 ### HTTPS 后端
 
-```apacheconf
+```apache
 extprocessor secure_backend {
   type                    proxy
   address                 https://192.168.1.10:8443
@@ -46,7 +46,7 @@ extprocessor secure_backend {
 
 ### Unix 套接字后端
 
-```apacheconf
+```apache
 extprocessor socket_backend {
   type                    proxy
   address                 uds://run/app/backend.sock
@@ -76,7 +76,7 @@ extprocessor socket_backend {
 
 ### 代理所有请求
 
-```apacheconf
+```apache
 context / {
   type                    proxy
   handler                 backend
@@ -86,7 +86,7 @@ context / {
 
 ### 代理特定路径
 
-```apacheconf
+```apache
 # API 请求发往后端
 context /api/ {
   type                    proxy
@@ -109,7 +109,7 @@ context /static/ {
 
 转发到后端时去除路径前缀：
 
-```apacheconf
+```apache
 context /app/ {
   type                    proxy
   handler                 backend
@@ -128,7 +128,7 @@ context /app/ {
 
 将真实客户端 IP 和协议传递给后端：
 
-```apacheconf
+```apache
 context / {
   type                    proxy
   handler                 backend
@@ -147,7 +147,7 @@ context / {
 
 OLS 通过 proxy 上下文自动处理 WebSocket 升级请求。无需特殊配置 -- `Connection: Upgrade` 和 `Upgrade: websocket` 头会自动转发到后端。
 
-```apacheconf
+```apache
 extprocessor wsbackend {
   type                    proxy
   address                 127.0.0.1:3000
@@ -181,7 +181,7 @@ OLS 对代理后端执行基本的健康检查：
 
 为每个后端定义单独的外部处理器，使用不同的上下文：
 
-```apacheconf
+```apache
 extprocessor api_backend {
   type                    proxy
   address                 127.0.0.1:8001
@@ -197,7 +197,7 @@ extprocessor web_backend {
 }
 ```
 
-```apacheconf
+```apache
 context /api/ {
   type                    proxy
   handler                 api_backend
@@ -215,7 +215,7 @@ context / {
 
 根据后端的响应特征配置超时：
 
-```apacheconf
+```apache
 extprocessor slow_backend {
   type                    proxy
   address                 127.0.0.1:8080

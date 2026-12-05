@@ -9,7 +9,7 @@ Listeners define the network addresses and ports that OpenLiteSpeed binds to. Ea
 
 Listeners are defined in `/usr/local/lsws/conf/httpd_config.conf`:
 
-```apacheconf
+```apache
 listener HTTP {
     address                 *:80
     secure                  0
@@ -37,7 +37,7 @@ listener HTTPS {
 
 Map virtual hosts to a listener in `httpd_config.conf`:
 
-```apacheconf
+```apache
 listener HTTP {
     address                 *:80
     secure                  0
@@ -54,7 +54,7 @@ map  <virtual-host-name>  <domain1>, <domain2>, ...
 
 The virtual host name must match the name defined in the `virtualhost` block. Domains can include wildcards:
 
-```apacheconf
+```apache
 map                     example.com       *.example.com
 ```
 
@@ -62,7 +62,7 @@ map                     example.com       *.example.com
 
 You can define separate listeners for different purposes:
 
-```apacheconf
+```apache
 # Public HTTP
 listener HTTP {
     address                 *:80
@@ -91,7 +91,7 @@ listener Admin {
 
 OLS supports IPv6 addresses:
 
-```apacheconf
+```apache
 listener HTTPv6 {
     address                 [::]:80
     secure                  0

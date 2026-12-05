@@ -44,7 +44,7 @@ EXIT;
 
 Drupal 的 Web 根目录是 `web/` 子目录：
 
-```apacheconf
+```apache
 virtualhost example {
   vhRoot                  /var/www/example.com
   configFile              conf/vhosts/example/vhconf.conf
@@ -75,7 +75,7 @@ Drupal 需要简洁 URL 才能正常运行。
 
 ### OLS 原生重写（在 vhconf.conf 中）
 
-```apacheconf
+```apache
 rewrite {
   enable                  1
   rules                   <<<END_rules
@@ -93,7 +93,7 @@ rewrite {
 
 Drupal 在其 `web/` 目录中自带 `.htaccess` 文件。使用 LiteHTTPD 模块后，该文件会被自动处理。关键重写部分：
 
-```apacheconf
+```apache
 <IfModule mod_rewrite.c>
   RewriteEngine on
 
@@ -138,7 +138,7 @@ chmod 555 web/sites/default
 
 使用 LiteHTTPD 模块后，Drupal 的 `.htaccess` 已经阻止了对 `.yml`、`.twig` 和其他敏感文件类型的访问：
 
-```apacheconf
+```apache
 <FilesMatch "\.(engine|inc|install|make|module|profile|po|sh|.*sql|theme|twig|tpl(\.php)?|xtmpl|yml)(~|\.sw[op]|\.bak|\.orig|\.save)?$|^(\.(?!well-known).*|Entries.*|Repository|Root|Tag|Template|composer\.(json|lock)|web\.config)$|^#.*#$|\.php(~|\.sw[op]|\.bak|\.orig|\.save)$">
   Require all denied
 </FilesMatch>
@@ -146,7 +146,7 @@ chmod 555 web/sites/default
 
 或通过 OLS 上下文配置：
 
-```apacheconf
+```apache
 context exp:^.+\.(yml|twig|engine|inc|install|module|profile|theme)$ {
   allowBrowse             0
 }

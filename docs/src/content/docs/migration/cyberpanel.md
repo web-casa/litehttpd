@@ -10,7 +10,7 @@ CyberPanel uses OpenLiteSpeed as its web server. Depending on your setup, you ma
 - **Stock OLS** (most users) — CyberPanel installed via the official LiteSpeed repo, no paid .htaccess module
 - **CyberPanel OLS with htaccess module** (paid license) — CyberPanel's `cyberpanel_ols.so` module providing ~29 .htaccess directives
 
-LiteHTTPD works with both scenarios. It provides 80 directives (vs CyberPanel's 29) and is free (GPLv3).
+LiteHTTPD works with both scenarios. It provides 132 `DIR_*` directive types (vs CyberPanel's 29) and is free (GPLv3).
 
 ## Before You Start
 

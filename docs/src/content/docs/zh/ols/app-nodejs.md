@@ -50,7 +50,7 @@ app.listen(PORT, '127.0.0.1', () => {
 
 在 `httpd_config.conf` 中将 Node.js 后端定义为 proxy 类型的外部处理器：
 
-```apacheconf
+```apache
 extprocessor nodeapp {
   type                    proxy
   address                 127.0.0.1:3000
@@ -64,7 +64,7 @@ extprocessor nodeapp {
 
 ### 虚拟主机
 
-```apacheconf
+```apache
 virtualhost nodeapp {
   vhRoot                  /var/www/nodeapp
   configFile              conf/vhosts/nodeapp/vhconf.conf
@@ -84,7 +84,7 @@ virtualhost nodeapp {
 
 将所有请求（或特定路径）路由到 Node.js 后端：
 
-```apacheconf
+```apache
 # 代理所有请求
 context / {
   type                    proxy
@@ -95,7 +95,7 @@ context / {
 
 仅代理 API 请求，同时直接提供静态文件：
 
-```apacheconf
+```apache
 # 直接从 public/ 提供静态文件
 context /static/ {
   location                $VH_ROOT/public/static/
@@ -126,7 +126,7 @@ OLS 支持 WebSocket 代理。使用 proxy 上下文时，WebSocket 升级请求
 
 对于使用 Socket.IO 的应用：
 
-```apacheconf
+```apache
 context /socket.io/ {
   type                    proxy
   handler                 nodeapp
@@ -136,7 +136,7 @@ context /socket.io/ {
 
 确保 `initTimeout` 和连接超时设置足够高，以支持长连接的 WebSocket：
 
-```apacheconf
+```apache
 extprocessor nodeapp {
   type                    proxy
   address                 127.0.0.1:3000
@@ -198,7 +198,7 @@ pm2 startup systemd
 
 要将真实客户端 IP 和协议传递给 Node.js，添加代理请求头：
 
-```apacheconf
+```apache
 context / {
   type                    proxy
   handler                 nodeapp

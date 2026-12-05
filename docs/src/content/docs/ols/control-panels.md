@@ -148,7 +148,7 @@ https://your-server-ip:7080
 
 Restrict WebAdmin access to trusted IPs:
 
-```apacheconf
+```apache
 listener admin {
   address                 *:7080
   secure                  1

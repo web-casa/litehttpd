@@ -1,18 +1,18 @@
 ---
 title: Directive Overview
-description: All 120 supported .htaccess directives
+description: All 132 supported .htaccess DIR_* directive types across 18 categories.
 ---
 
-LiteHTTPD supports **120** Apache and LiteHTTPD-native `.htaccess` directive types organized into 16 categories, continuously verified against live Apache httpd 2.4 via [`COMPATIBILITY_SCOREBOARD.md`](https://github.com/web-casa/litehttpd/blob/main/COMPATIBILITY_SCOREBOARD.md).
+LiteHTTPD `v2.12.2` supports **132** Apache and LiteHTTPD-native `.htaccess` `DIR_*` directive types organized into **18 categories** (0 consistency gaps across parser, printer, executor, dirwalker, free, and generator), continuously verified against live Apache httpd 2.4 via [`COMPATIBILITY_SCOREBOARD.md`](https://github.com/web-casa/litehttpd/blob/main/COMPATIBILITY_SCOREBOARD.md).
 
-| Category | Count | Page |
-|----------|-------|------|
-| [Headers](/directives/headers/) | 16 | `Header`, `RequestHeader` (set/unset/append/merge/add/edit/always) |
-| [Access Control](/directives/access-control/) | 13 | `Order`, `Allow`, `Deny`, `Require` (granted/denied/ip/not ip/user/env/group/expr/not expr/invalid-fail-closed), `Satisfy` |
+| Category | Count | Page & Key Directives |
+| :--- | ---: | :--- |
+| [Headers](/directives/headers/) | 16 | `Header`, `RequestHeader` (`set`/`unset`/`append`/`merge`/`add`/`edit`/`always`) |
+| [Access Control](/directives/access-control/) | 13 | `Order`, `Allow`, `Deny`, `Require` (`granted`/`denied`/`ip`/`not ip`/`user`/`env`/`group`/`expr`/`not expr`/fail-closed invalid), `Satisfy` |
 | [Authentication](/directives/authentication/) | 5 | `AuthType Basic` (bcrypt cost cap + positive cache), `AuthName`, `AuthUserFile`, `AuthGroupFile`, `Require valid-user`/`user`/`group` |
 | [Rewrite](/directives/rewrite/) | 6 | `RewriteEngine`, `RewriteBase`, `RewriteCond`, `RewriteRule` (`[QSD]`, `[QSA]`, `[E=verifycaptcha]`), `RewriteOptions`, `RewriteMap` |
 | [Redirects](/directives/redirects/) | 4 | `Redirect`, `RedirectPermanent`, `RedirectTemp`, `RedirectMatch`, `ErrorDocument`, `FallbackResource` |
-| [Caching & Expires](/directives/caching/) | 7 | `ExpiresActive`, `ExpiresByType`, `ExpiresDefault`, `CacheEnable`, `CacheDisable`, `CacheMaxExpire`, `CacheDefaultExpire` |
+| [Caching & Expires](/directives/caching/) | 9 | `ExpiresActive`, `ExpiresByType`, `ExpiresDefault`, `CacheEnable`, `CacheDisable`, `CacheMaxExpire`, `CacheDefaultExpire`, `CacheLookup` (alias `CacheEngine`), `LiteMage` |
 | [Content Type & Handlers](/directives/content-type/) | 12 | `AddHandler`, `SetHandler`, `AddType`, `DirectoryIndex`, `ForceType`, `AddEncoding`, `AddCharset`, `AddDefaultCharset`, `DefaultType`, `RemoveType`, `RemoveHandler`, `Action` |
 | [Environment](/directives/environment/) | 4 | `SetEnv`, `SetEnvIf`, `SetEnvIfNoCase`, `BrowserMatch` |
 | [Containers](/directives/containers/) | 8 | `<IfModule>`, `<Files>`, `<FilesMatch>`, `<RequireAny>`, `<RequireAll>`, `<RequireNone>`, `<Limit>`, `<LimitExcept>` |
@@ -23,6 +23,8 @@ LiteHTTPD supports **120** Apache and LiteHTTPD-native `.htaccess` directive typ
 | [Rate Limit](/directives/rate-limit/) | 1 | `RateLimit` (`action=deny\|throttle\|challenge\|ban`) |
 | [ModSecurity & ESI](/directives/modsecurity/) | 2 | `SecRuleEngine`, `EsiEnable` |
 | [Bot Challenge & ALTCHA](/directives/bot-challenge/) | 25 | `BotChallenge*` (5D triggers, presets, firewall escalation) + `Altcha*` (pure-`std` Rust ALTCHA v1) |
-| **Total** | **120** | |
+| [AI Policy & Content-Signal](/directives/ai-policy/) | 6 | `AIPolicy`, `AIPolicySignal`, `AIPolicyLicense`, `AIPolicyExempt`, `AIPolicyBot`, `AIPolicyVerify` |
+| [Verified Bot Auth (RFC 9421)](/directives/verified-bot-auth/) | 4 | `VerifiedBot`, `VerifiedBotNonceReplay`, `VerifiedBotMaxWindow`, `VerifiedBotSigPolicy` |
+| **Total (`DIR_*` enum types)** | **132** | Plus process-level [Ed25519 Policy Integrity](/directives/policy-integrity/) (`LHTSIG-V1`) |
 
-> Tip: Run `litehttpd-audit <path>` for static migration auditing and `litehttpd-explain --root <docroot> --uri <path>` (or `litehttpd-audit explain ...`) to simulate `.htaccess` execution offline and assert expected outcomes in CI.
+> Tip: Run `litehttpd-audit <path>` for static migration auditing and `litehttpd-explain --root <docroot> --uri <path>` to simulate `.htaccess` execution offline and assert status/headers in CI. See [Operational CLI Toolchain](/ols/cli-tools/).

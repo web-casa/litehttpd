@@ -148,7 +148,7 @@ https://your-server-ip:7080
 
 将 WebAdmin 访问限制为受信任的 IP：
 
-```apacheconf
+```apache
 listener admin {
   address                 *:7080
   secure                  1

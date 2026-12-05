@@ -33,7 +33,7 @@ cmake --build build-rel -j$(nproc)
 
 ## 一致性检查
 
-验证全部 120 种指令类型在解析器、打印器、执行器、目录遍历器、释放和生成器中均有实现：
+验证全部 132 种指令类型在解析器、打印器、执行器、目录遍历器、释放和生成器中均有实现：
 
 ```bash
 bash tests/check_consistency.sh

@@ -1,0 +1,705 @@
+---
+import { DEFAULT_LOGO_ID, LOGOS, getLogoById } from "../data/logos.mjs";
+
+const activeLogo = getLogoById(DEFAULT_LOGO_ID);
+const batch2 = LOGOS.filter((l) => l.batch === 2);
+const batch1 = LOGOS.filter((l) => l.batch === 1);
+---
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>LiteHTTPD — Brand Marks (New 8 + Active Swiss Grid L)</title>
+    <meta
+      name="description"
+      content="Compare 8 new studio-grade SVG logo concepts (L9-L16) alongside the active Swiss Grid L (L7) and Batch 1 marks."
+    />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2.12.2" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Parkinsans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <script is:inline>
+      (() => {
+        let raw = null;
+        try { raw = localStorage.getItem("starlight-theme"); } catch {}
+        const theme = raw === null ? "light" : raw || (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+        document.documentElement.dataset.theme = theme === "dark" ? "dark" : "light";
+      })();
+    </script>
+  </head>
+  <body>
+    <!-- Floating Dynamic Island Preview Nav (live updates with selected logo) -->
+    <div class="island-wrap">
+      <nav class="island-nav" aria-label="Logo live preview navbar">
+        <a href="/" class="island-brand">
+          <span class="island-mark" id="preview-nav-mark" set:html={activeLogo.darkSvg} />
+          <span class="island-word">LiteHTTPD</span>
+        </a>
+        <span class="island-dots" aria-hidden="true">
+          <i style="background:#c4b5fd"></i>
+          <i style="background:#fde047"></i>
+          <i style="background:#f9a8d4"></i>
+          <i style="background:#7dd3fc"></i>
+        </span>
+        <span class="island-id" id="preview-active-badge">{DEFAULT_LOGO_ID}</span>
+        <button type="button" class="island-btn" id="toggle-lang">中文</button>
+        <button type="button" class="island-btn" id="toggle-theme">Dark</button>
+        <a href="/" class="island-cta" data-i18n-en="Home ↗" data-i18n-zh="返回首页 ↗">Home ↗</a>
+      </nav>
+    </div>
+
+    <main class="lp-main">
+      <header class="lp-hero">
+        <div class="lp-status">
+          <span class="lp-dot"></span>
+          <span data-i18n-en="Active Default: L14 Twin Gate · 16 Studio Marks Below" data-i18n-zh="当前默认：L14 双拱速门 · 下方共 16 款品牌标识">
+            Active Default: L14 Twin Gate · 16 Studio Marks Below
+          </span>
+        </div>
+        <h1 data-i18n-en="Brand marks built for 16px tabs and giant wordmarks." data-i18n-zh="从 16px 浏览器标签到巨幅字标，都足够克制锋利。">
+          Brand marks built for 16px tabs and giant wordmarks.
+        </h1>
+        <p class="lp-sub" data-i18n-en="Click any card to test it live inside the floating dark island above, inspect 16px/32px favicon sharpness, or download the raw SVG." data-i18n-zh="点击任意卡片即可实时替换上方悬浮黑岛中的 Logo，同步检视浅/暗背景对比、16px/32px Favicon 锐度，或直接下载矢量 SVG。">
+          Click any card to test it live inside the floating dark island above, inspect 16px/32px favicon sharpness, or download the raw SVG.
+        </p>
+
+        <div class="lp-toolbar">
+          <div class="lp-cmd-bar" aria-live="polite">
+            <span class="lp-cmd-k" data-i18n-en="Switch site logo:" data-i18n-zh="一键切换全站命令：">Switch site logo:</span>
+            <code id="apply-cmd">node docs/scripts/export-logo-assets.mjs --id {DEFAULT_LOGO_ID}</code>
+            <button type="button" class="lp-copy-btn" id="copy-cmd" data-i18n-en="Copy" data-i18n-zh="复制">Copy</button>
+          </div>
+          <div class="lp-tab-sim" aria-label="16px browser tab simulation">
+            <span class="lp-tab-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="lp-tab-pill">
+              <span class="lp-tab-fav" id="preview-tab-fav" set:html={activeLogo.faviconSvg} />
+              <span class="lp-tab-title">LiteHTTPD — Docs</span>
+              <span class="lp-tab-x" aria-hidden="true">×</span>
+            </span>
+          </div>
+        </div>
+      </header>
+
+      <!-- BATCH 2: NEW 8 STUDIO MARKS -->
+      <section class="lp-sec">
+        <div class="lp-sec-head">
+          <div>
+            <span class="lp-kicker">Batch 02 · New Concepts</span>
+            <h2 data-i18n-en="8 New Studio Marks (L9 – L16)" data-i18n-zh="全新设计的 8 款标识（L9 – L16）">
+              8 New Studio Marks (L9 – L16)
+            </h2>
+          </div>
+          <span class="lp-count">08</span>
+        </div>
+
+        <div class="lp-grid">
+          {batch2.map((logo) => (
+            <article
+              class:list={["lp-card", { "is-selected": logo.id === DEFAULT_LOGO_ID }]}
+              data-logo-id={logo.id}
+              data-light-svg={logo.lightSvg}
+              data-dark-svg={logo.darkSvg}
+              data-favicon-svg={logo.faviconSvg}
+            >
+              <div class="lp-card-top">
+                <div>
+                  <span class="lp-id-chip">{logo.id}</span>
+                  {logo.id === DEFAULT_LOGO_ID && (
+                    <span class="lp-active-pill" data-i18n-en="Active" data-i18n-zh="当前启用">Active</span>
+                  )}
+                  <h3 data-i18n-en={logo.nameEn} data-i18n-zh={`${logo.nameZh} · ${logo.nameEn}`}>{logo.nameEn}</h3>
+                </div>
+                <span class="lp-tag" data-i18n-en={logo.tagEn} data-i18n-zh={logo.tagZh}>{logo.tagEn}</span>
+              </div>
+
+              <div class="lp-stages">
+                <div class="lp-stage lp-stage-l"><div class="lp-svg-lg" set:html={logo.lightSvg} /></div>
+                <div class="lp-stage lp-stage-d"><div class="lp-svg-lg" set:html={logo.darkSvg} /></div>
+              </div>
+
+              <div class="lp-wm-pair">
+                <div class="lp-wm lp-wm-l">
+                  <span class="lp-wm-ic" set:html={logo.lightSvg} />
+                  <span>LiteHTTPD</span>
+                </div>
+                <div class="lp-wm lp-wm-d">
+                  <span class="lp-wm-ic" set:html={logo.darkSvg} />
+                  <span>LiteHTTPD</span>
+                </div>
+              </div>
+
+              <div class="lp-card-foot">
+                <div class="lp-favs">
+                  <span>16</span><i class="f16" set:html={logo.faviconSvg} />
+                  <span>32</span><i class="f32" set:html={logo.faviconSvg} />
+                </div>
+                <div class="lp-btns">
+                  <button
+                    type="button"
+                    class="btn-pick"
+                    data-select-logo={logo.id}
+                    aria-pressed={logo.id === DEFAULT_LOGO_ID ? "true" : "false"}
+                    data-i18n-en="Try in Island"
+                    data-i18n-zh="悬浮岛试戴"
+                  >
+                    Try in Island
+                  </button>
+                  <button type="button" class="btn-dl" data-download-logo={logo.id}>SVG</button>
+                </div>
+              </div>
+
+              <p class="lp-desc" data-i18n-en={logo.descEn} data-i18n-zh={logo.descZh}>{logo.descEn}</p>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <!-- BATCH 1: ACTIVE L7 + ORIGINAL 7 FOR COMPARISON -->
+      <section class="lp-sec lp-sec-b1">
+        <div class="lp-sec-head">
+          <div>
+            <span class="lp-kicker">Batch 01 · Includes Active Default (L7)</span>
+            <h2 data-i18n-en="Active Logo & First Batch (L7, L1 – L8)" data-i18n-zh="当前启用（L7）与首批 8 款对照">
+              Active Logo &amp; First Batch (L7, L1 – L8)
+            </h2>
+          </div>
+          <span class="lp-count">08</span>
+        </div>
+
+        <div class="lp-grid">
+          {batch1.map((logo) => (
+            <article
+              class:list={["lp-card", { "is-selected": logo.id === DEFAULT_LOGO_ID }]}
+              data-logo-id={logo.id}
+              data-light-svg={logo.lightSvg}
+              data-dark-svg={logo.darkSvg}
+              data-favicon-svg={logo.faviconSvg}
+            >
+              <div class="lp-card-top">
+                <div>
+                  <span class="lp-id-chip">{logo.id}</span>
+                  {logo.id === DEFAULT_LOGO_ID && (
+                    <span class="lp-active-pill" data-i18n-en="Active" data-i18n-zh="当前启用">Active</span>
+                  )}
+                  <h3 data-i18n-en={logo.nameEn} data-i18n-zh={`${logo.nameZh} · ${logo.nameEn}`}>{logo.nameEn}</h3>
+                </div>
+                <span class="lp-tag" data-i18n-en={logo.tagEn} data-i18n-zh={logo.tagZh}>{logo.tagEn}</span>
+              </div>
+
+              <div class="lp-stages">
+                <div class="lp-stage lp-stage-l"><div class="lp-svg-lg" set:html={logo.lightSvg} /></div>
+                <div class="lp-stage lp-stage-d"><div class="lp-svg-lg" set:html={logo.darkSvg} /></div>
+              </div>
+
+              <div class="lp-wm-pair">
+                <div class="lp-wm lp-wm-l">
+                  <span class="lp-wm-ic" set:html={logo.lightSvg} />
+                  <span>LiteHTTPD</span>
+                </div>
+                <div class="lp-wm lp-wm-d">
+                  <span class="lp-wm-ic" set:html={logo.darkSvg} />
+                  <span>LiteHTTPD</span>
+                </div>
+              </div>
+
+              <div class="lp-card-foot">
+                <div class="lp-favs">
+                  <span>16</span><i class="f16" set:html={logo.faviconSvg} />
+                  <span>32</span><i class="f32" set:html={logo.faviconSvg} />
+                </div>
+                <div class="lp-btns">
+                  <button
+                    type="button"
+                    class="btn-pick"
+                    data-select-logo={logo.id}
+                    aria-pressed={logo.id === DEFAULT_LOGO_ID ? "true" : "false"}
+                    data-i18n-en="Try in Island"
+                    data-i18n-zh="悬浮岛试戴"
+                  >
+                    Try in Island
+                  </button>
+                  <button type="button" class="btn-dl" data-download-logo={logo.id}>SVG</button>
+                </div>
+              </div>
+
+              <p class="lp-desc" data-i18n-en={logo.descEn} data-i18n-zh={logo.descZh}>{logo.descEn}</p>
+            </article>
+          ))}
+        </div>
+      </section>
+    </main>
+
+    <script is:inline>
+      (() => {
+        let lang = navigator.language && navigator.language.toLowerCase().startsWith("zh") ? "zh" : "en";
+        let activeId = document.getElementById("preview-active-badge")?.textContent?.trim() || "L7";
+        const navMark = document.getElementById("preview-nav-mark");
+        const tabFav = document.getElementById("preview-tab-fav");
+        const navBadge = document.getElementById("preview-active-badge");
+        const applyCmd = document.getElementById("apply-cmd");
+        const langBtn = document.getElementById("toggle-lang");
+        const themeBtn = document.getElementById("toggle-theme");
+        const copyBtn = document.getElementById("copy-cmd");
+
+        function syncIslandMark() {
+          const card = document.querySelector(`[data-logo-id="${activeId}"]`);
+          if (card && navMark) {
+            navMark.innerHTML = card.dataset.darkSvg || "";
+          }
+          if (card && tabFav) {
+            tabFav.innerHTML = card.dataset.faviconSvg || "";
+          }
+          const isDark = document.documentElement.dataset.theme === "dark";
+          if (themeBtn) {
+            themeBtn.textContent = lang === "zh" ? (isDark ? "浅底" : "深底") : (isDark ? "Light" : "Dark");
+          }
+        }
+
+        function applyLang() {
+          document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+          document.querySelectorAll("[data-i18n-en]").forEach((el) => {
+            el.textContent = lang === "zh" ? el.dataset.i18nZh : el.dataset.i18nEn;
+          });
+          if (langBtn) langBtn.textContent = lang === "zh" ? "EN" : "中文";
+          syncIslandMark();
+        }
+
+        document.querySelectorAll("[data-select-logo]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            activeId = btn.dataset.selectLogo;
+            document.querySelectorAll(".lp-card").forEach((c) => {
+              const hit = c.dataset.logoId === activeId;
+              c.classList.toggle("is-selected", hit);
+              const b = c.querySelector("[data-select-logo]");
+              if (b) b.setAttribute("aria-pressed", hit ? "true" : "false");
+            });
+            if (navBadge) navBadge.textContent = activeId;
+            if (applyCmd) applyCmd.textContent = `node docs/scripts/export-logo-assets.mjs --id ${activeId}`;
+            syncIslandMark();
+          });
+        });
+
+        document.querySelectorAll("[data-download-logo]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const id = btn.dataset.downloadLogo;
+            const card = document.querySelector(`[data-logo-id="${id}"]`);
+            if (!card) return;
+            const isDark = document.documentElement.dataset.theme === "dark";
+            const svg = isDark ? card.dataset.darkSvg : card.dataset.lightSvg;
+            const blob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = `litehttpd-logo-${id.toLowerCase()}-${isDark ? "dark" : "light"}.svg`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            URL.revokeObjectURL(url);
+          });
+        });
+
+        langBtn?.addEventListener("click", () => { lang = lang === "zh" ? "en" : "zh"; applyLang(); });
+        themeBtn?.addEventListener("click", () => {
+          const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+          document.documentElement.dataset.theme = next;
+          try { localStorage.setItem("starlight-theme", next); } catch {}
+          syncIslandMark();
+        });
+        copyBtn?.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(applyCmd?.textContent || "");
+            copyBtn.textContent = lang === "zh" ? "已复制" : "Copied";
+          } catch {
+            copyBtn.textContent = lang === "zh" ? "请复制" : "Copy";
+          }
+          setTimeout(() => { copyBtn.textContent = lang === "zh" ? "复制" : "Copy"; }, 1600);
+        });
+
+        applyLang();
+      })();
+    </script>
+
+    <style>
+      :root {
+        --bg: #ffffff;
+        --card: #f6f6f4;
+        --ink: #0e0e0e;
+        --muted: #666660;
+        --line: rgba(14, 14, 14, 0.08);
+        --accent: #16a34a;
+        --font: "Parkinsans", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+        --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+      }
+      :root[data-theme="dark"] {
+        --bg: #0c0d0c;
+        --card: #151715;
+        --ink: #f4f4f1;
+        --muted: #989e99;
+        --line: rgba(244, 244, 241, 0.09);
+        --accent: #22c55e;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font-family: var(--font);
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .island-wrap {
+        position: fixed;
+        top: 14px;
+        left: 0;
+        right: 0;
+        z-index: 40;
+        display: flex;
+        justify-content: center;
+        padding: 0 12px;
+        pointer-events: none;
+      }
+      .island-nav {
+        pointer-events: auto;
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        background: #0e0e0e;
+        color: #ffffff;
+        padding: 6px 8px 6px 10px;
+        border-radius: 999px;
+        box-shadow: 0 14px 36px rgba(0, 0, 0, 0.16);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        max-width: 100%;
+        flex-wrap: wrap;
+        justify-content: center;
+      }
+      .island-brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        color: #ffffff;
+        text-decoration: none;
+        font-weight: 700;
+        letter-spacing: -0.025em;
+        font-size: 0.94rem;
+      }
+      .island-mark { width: 26px; height: 26px; display: inline-flex; }
+      .island-mark :global(svg) { width: 26px; height: 26px; }
+      .island-dots { display: inline-flex; gap: 5px; margin: 0 2px; }
+      .island-dots i { width: 6px; height: 6px; border-radius: 999px; display: block; }
+      .island-id {
+        font-family: var(--mono);
+        font-size: 0.72rem;
+        font-weight: 600;
+        color: #4ade80;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: rgba(74, 222, 128, 0.12);
+      }
+      .island-btn {
+        font-family: var(--font);
+        font-size: 0.76rem;
+        font-weight: 600;
+        background: rgba(255, 255, 255, 0.1);
+        color: #ffffff;
+        border: none;
+        border-radius: 999px;
+        padding: 6px 11px;
+        cursor: pointer;
+      }
+      .island-cta {
+        font-size: 0.78rem;
+        font-weight: 600;
+        background: #ffffff;
+        color: #0e0e0e;
+        text-decoration: none;
+        border-radius: 999px;
+        padding: 6px 13px;
+      }
+
+      .lp-main {
+        max-width: 1380px;
+        margin: 0 auto;
+        padding: 6.5rem 1.75rem 6rem;
+      }
+      .lp-hero {
+        max-width: 820px;
+        margin-bottom: 4rem;
+      }
+      .lp-status {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-family: var(--mono);
+        font-size: 0.76rem;
+        background: #dcfce7;
+        color: #0f4d22;
+        padding: 6px 14px;
+        border-radius: 999px;
+        margin-bottom: 1.4rem;
+      }
+      :root[data-theme="dark"] .lp-status {
+        background: #13281d;
+        color: #86efac;
+      }
+      .lp-dot { width: 7px; height: 7px; border-radius: 999px; background: #16a34a; }
+      .lp-hero h1 {
+        margin: 0 0 1rem;
+        font-size: clamp(2.2rem, 5vw, 3.85rem);
+        line-height: 1.06;
+        letter-spacing: -0.04em;
+      }
+      .lp-sub {
+        margin: 0 0 1.65rem;
+        font-size: 1.02rem;
+        line-height: 1.65;
+        color: var(--muted);
+      }
+      .lp-toolbar {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+      .lp-cmd-bar {
+        display: inline-flex;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+        background: var(--card);
+        padding: 10px 14px;
+        border-radius: 16px;
+        max-width: 100%;
+      }
+      .lp-tab-sim {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        background: var(--card);
+        padding: 8px 10px 8px 14px;
+        border-radius: 16px;
+      }
+      .lp-tab-dots {
+        display: inline-flex;
+        gap: 5px;
+      }
+      .lp-tab-dots i {
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+        background: var(--line);
+        display: block;
+      }
+      .lp-tab-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        background: var(--bg);
+        padding: 6px 12px;
+        border-radius: 10px;
+        font-size: 0.78rem;
+        font-weight: 600;
+        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.05);
+      }
+      .lp-tab-fav {
+        width: 16px;
+        height: 16px;
+        display: inline-flex;
+        flex-shrink: 0;
+      }
+      .lp-tab-fav :global(svg) {
+        width: 16px;
+        height: 16px;
+      }
+      .lp-tab-x {
+        color: var(--muted);
+        font-size: 0.9rem;
+        line-height: 1;
+        margin-left: 6px;
+      }
+      .lp-cmd-k { font-size: 0.78rem; color: var(--muted); }
+      .lp-cmd-bar code { font-family: var(--mono); font-size: 0.82rem; word-break: break-all; }
+      .lp-copy-btn {
+        font-family: var(--font);
+        font-size: 0.76rem;
+        font-weight: 600;
+        background: var(--ink);
+        color: var(--bg);
+        border: none;
+        border-radius: 999px;
+        padding: 6px 14px;
+        cursor: pointer;
+      }
+
+      .lp-sec { margin-bottom: 4.5rem; }
+      .lp-sec-head {
+        display: flex;
+        align-items: flex-end;
+        justify-content: space-between;
+        margin-bottom: 1.75rem;
+        gap: 1rem;
+      }
+      .lp-kicker {
+        display: block;
+        font-family: var(--mono);
+        font-size: 0.72rem;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        color: var(--muted);
+        margin-bottom: 0.35rem;
+      }
+      .lp-sec-head h2 {
+        margin: 0;
+        font-size: clamp(1.5rem, 3vw, 2.25rem);
+        letter-spacing: -0.03em;
+      }
+      .lp-count {
+        font-family: var(--mono);
+        font-size: 0.9rem;
+        color: var(--muted);
+      }
+
+      .lp-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 1.15rem;
+      }
+      .lp-card {
+        background: var(--card);
+        border-radius: 24px;
+        padding: 1.25rem;
+        display: flex;
+        flex-direction: column;
+        gap: 0.9rem;
+        border: 2px solid transparent;
+        transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.2s;
+      }
+      .lp-card:hover { transform: translateY(-3px); }
+      .lp-card.is-selected { border-color: var(--accent); }
+      .lp-card-top {
+        display: flex;
+        justify-content: space-between;
+        align-items: flex-start;
+        gap: 8px;
+      }
+      .lp-id-chip {
+        font-family: var(--mono);
+        font-size: 0.74rem;
+        font-weight: 700;
+        color: var(--accent);
+        margin-right: 6px;
+      }
+      .lp-active-pill {
+        font-size: 0.68rem;
+        font-weight: 700;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: #dcfce7;
+        color: #14532d;
+      }
+      .lp-card-top h3 {
+        margin: 4px 0 0;
+        font-size: 1.02rem;
+        letter-spacing: -0.02em;
+      }
+      .lp-tag {
+        font-family: var(--mono);
+        font-size: 0.66rem;
+        color: var(--muted);
+        background: var(--bg);
+        padding: 4px 8px;
+        border-radius: 999px;
+        white-space: nowrap;
+      }
+
+      .lp-stages {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+      .lp-stage {
+        height: 112px;
+        border-radius: 16px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .lp-stage-l { background: #ffffff; }
+      .lp-stage-d { background: #0e0e0e; }
+      .lp-svg-lg { width: 64px; height: 64px; }
+      .lp-svg-lg :global(svg) { width: 64px; height: 64px; }
+
+      .lp-wm-pair {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+      .lp-wm {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        padding: 8px;
+        border-radius: 12px;
+        font-size: 0.8rem;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+      }
+      .lp-wm-l { background: #ffffff; color: #0e0e0e; }
+      .lp-wm-d { background: #141615; color: #f4f4f1; }
+      .lp-wm-ic { width: 18px; height: 18px; display: inline-flex; }
+      .lp-wm-ic :global(svg) { width: 18px; height: 18px; }
+
+      .lp-card-foot {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        flex-wrap: wrap;
+        padding-top: 4px;
+      }
+      .lp-favs {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-family: var(--mono);
+        font-size: 0.66rem;
+        color: var(--muted);
+      }
+      .lp-favs i { display: inline-flex; font-style: normal; }
+      .f16 { width: 16px; height: 16px; }
+      .f16 :global(svg) { width: 16px; height: 16px; }
+      .f32 { width: 28px; height: 28px; }
+      .f32 :global(svg) { width: 28px; height: 28px; }
+
+      .lp-btns { display: inline-flex; gap: 5px; }
+      .btn-pick, .btn-dl {
+        font-family: var(--font);
+        font-size: 0.72rem;
+        font-weight: 600;
+        border-radius: 999px;
+        padding: 5px 10px;
+        border: none;
+        cursor: pointer;
+      }
+      .btn-pick { background: var(--bg); color: var(--ink); }
+      .btn-pick[aria-pressed="true"] { background: var(--ink); color: var(--bg); }
+      .btn-dl { background: transparent; color: var(--muted); border: 1px solid var(--line); }
+      .btn-dl:hover { color: var(--accent); border-color: var(--accent); }
+
+      .lp-desc {
+        margin: 0;
+        font-size: 0.79rem;
+        line-height: 1.55;
+        color: var(--muted);
+      }
+
+      @media (max-width: 1180px) { .lp-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+      @media (max-width: 640px) { .lp-grid { grid-template-columns: 1fr; } .lp-main { padding: 6rem 1rem 4rem; } }
+    </style>
+  </body>
+</html>

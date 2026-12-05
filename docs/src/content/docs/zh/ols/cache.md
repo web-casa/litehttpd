@@ -11,7 +11,7 @@ LiteSpeed Cache（LSCache）是 OLS 内置的服务器级全页面缓存。它�
 
 在 `httpd_config.conf` 中：
 
-```apacheconf
+```apache
 module cache {
   ls_enabled              1
 
@@ -57,7 +57,7 @@ module cache {
 
 为特定虚拟主机启用缓存：
 
-```apacheconf
+```apache
 virtualhost example {
   ...
   module cache {

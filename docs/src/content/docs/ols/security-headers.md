@@ -25,7 +25,7 @@ Security headers instruct browsers to enable built-in protections against common
 
 Apply headers to all virtual hosts in `httpd_config.conf`:
 
-```apacheconf
+```apache
 extraHeaders {
   set Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
   set X-Frame-Options "SAMEORIGIN"
@@ -40,7 +40,7 @@ extraHeaders {
 
 In the virtual host configuration:
 
-```apacheconf
+```apache
 virtualhost example {
   ...
   extraHeaders {
@@ -53,7 +53,7 @@ virtualhost example {
 
 ### Per-Context Headers
 
-```apacheconf
+```apache
 context /api/ {
   ...
   extraHeaders {
@@ -68,7 +68,7 @@ context /api/ {
 
 With the LiteHTTPD module, use standard Apache `Header` directives in `.htaccess`:
 
-```apacheconf
+```apache
 # Set headers
 Header set X-Frame-Options "SAMEORIGIN"
 Header set X-Content-Type-Options "nosniff"
@@ -93,7 +93,7 @@ Header set X-Robots-Tag "noindex, nofollow" env=staging
 
 Forces browsers to use HTTPS for all future requests to your domain:
 
-```apacheconf
+```apache
 Header set Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
 ```
 
@@ -109,7 +109,7 @@ Only add `preload` if you are certain all subdomains support HTTPS. Removal from
 
 Controls which resources the browser is allowed to load:
 
-```apacheconf
+```apache
 # Basic restrictive policy
 Header set Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'"
 
@@ -119,7 +119,7 @@ Header set Content-Security-Policy "default-src 'self'; script-src 'self' 'unsaf
 
 Start with `Content-Security-Policy-Report-Only` to test without blocking:
 
-```apacheconf
+```apache
 Header set Content-Security-Policy-Report-Only "default-src 'self'; report-uri /csp-report"
 ```
 
@@ -127,7 +127,7 @@ Header set Content-Security-Policy-Report-Only "default-src 'self'; report-uri /
 
 Prevents your site from being embedded in iframes (clickjacking protection):
 
-```apacheconf
+```apache
 # Block all framing
 Header set X-Frame-Options "DENY"
 
@@ -139,7 +139,7 @@ Header set X-Frame-Options "SAMEORIGIN"
 
 Prevents browsers from MIME-sniffing a response away from the declared content type:
 
-```apacheconf
+```apache
 Header set X-Content-Type-Options "nosniff"
 ```
 
@@ -147,7 +147,7 @@ Header set X-Content-Type-Options "nosniff"
 
 Controls how much referrer information is sent with requests:
 
-```apacheconf
+```apache
 # Send origin only on cross-origin requests
 Header set Referrer-Policy "strict-origin-when-cross-origin"
 
@@ -159,13 +159,13 @@ Header set Referrer-Policy "no-referrer"
 
 Restricts browser features like camera, microphone, and geolocation:
 
-```apacheconf
+```apache
 Header set Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
 ```
 
 ### Remove Information Disclosure Headers
 
-```apacheconf
+```apache
 Header unset X-Powered-By
 Header unset Server
 ```
@@ -174,7 +174,7 @@ Header unset Server
 
 ### OLS Native (httpd_config.conf)
 
-```apacheconf
+```apache
 extraHeaders {
   set Strict-Transport-Security "max-age=31536000; includeSubDomains"
   set X-Frame-Options "SAMEORIGIN"
@@ -187,7 +187,7 @@ extraHeaders {
 
 ### .htaccess (LiteHTTPD)
 
-```apacheconf
+```apache
 Header set Strict-Transport-Security "max-age=31536000; includeSubDomains"
 Header set X-Frame-Options "SAMEORIGIN"
 Header set X-Content-Type-Options "nosniff"

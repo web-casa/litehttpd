@@ -1,42 +1,40 @@
 ---
 title: Introduction
-description: What is LiteHTTPD and why use it
+description: What is LiteHTTPD and how its dual-track C11 + Rust architecture powers .htaccess and edge defense on OpenLiteSpeed.
 ---
 
-LiteHTTPD is an Apache .htaccess compatibility solution for [OpenLiteSpeed](https://openlitespeed.org/), consisting of the `litehttpd_htaccess.so` LSIAPI module and a patched OLS binary. Together they achieve 90%+ Apache compatibility with 80 supported directives.
+LiteHTTPD is an open-source Apache `.htaccess` compatibility and native edge-defense engine for [OpenLiteSpeed](https://openlitespeed.org/). It combines a thin C11 LSIAPI module (`litehttpd_htaccess.so`), a zero-external-crate pure-`std` Rust security core (`litehttpd-core`, **ABI v6**), and (in the Full edition) 3 zero-offset patches against OpenLiteSpeed `1.9.5`.
+
+Together, they implement **132** `DIR_*` directive types (0 consistency gaps across parser, printer, executor, and generator) alongside 5D `BotChallenge`, ALTCHA v1 PoW, `AIPolicy`, RFC 9421 Web Bot Auth, and Ed25519 `.htaccess` policy signing.
 
 ## Why LiteHTTPD?
 
-OpenLiteSpeed is fast, free, and lightweight -- but it does not natively process `.htaccess` directives like `Require`, `Header`, `RewriteRule`, or `ExpiresByType`. Applications like WordPress, Laravel, and Drupal rely heavily on `.htaccess` for security and routing.
-
-LiteHTTPD bridges this gap:
+OpenLiteSpeed is fast, free, and lightweight — but stock OLS does not natively process `.htaccess` directives such as `Require`, `FilesMatch`, `Header`, `Options -Indexes`, `ExpiresByType`, or `php_value`. Applications like WordPress, WooCommerce, Laravel, and Drupal rely on `.htaccess` for both security boundaries and routing.
 
 | Feature | Apache httpd | Stock OLS | LiteHTTPD |
-|---------|-------------|-----------|-----------|
-| .htaccess compatibility | 100% | 44% | **90%+** |
-| Static file throughput | 11K RPS | 23K RPS | **22K RPS** |
-| .htaccess parsing overhead | -4.2% | -18.8% | **-0.7%** |
-| Baseline memory | 969 MB | 663 MB | **676 MB** |
+| :--- | :--- | :--- | :--- |
+| `.htaccess` suite (`18/18` parity test) | 18/18 | 8/18 (44%) | **18/18 (132 `DIR_*` types)** |
+| Static file throughput *(v2.0.3 benchmark)* | 11,082 RPS | 23,242 RPS | **22,104 RPS** |
+| 200-line `.htaccess` overhead *(v2.0.3 benchmark)* | -4.2% | -18.8% | **-0.7%** |
+| Baseline memory *(v2.0.3 benchmark)* | 969 MB | 663 MB | **676 MB** |
+| Native Edge Defense & AI Policy | External modules | Missing | **Built-in (pure-`std` Rust)** |
+
+*Throughput, overhead, and memory measurements are from the documented [v2.0.3 Full benchmark](/performance/benchmark/).*
 
 ## How It Works
 
-LiteHTTPD consists of the `litehttpd_htaccess.so` LSIAPI module and (in the Full edition) a patched OLS binary. The module hooks into OLS at two phases:
+`litehttpd_htaccess.so` hooks into OpenLiteSpeed across request and response phases:
 
-1. **URI_MAP** (request phase) -- processes ACL, authentication, redirects, rewrite rules, PHP config, and environment variables
-2. **SEND_RESP_HEADER** (response phase) -- processes response headers, Expires/Cache-Control, Content-Type, and conditional blocks
+1. **Request phase (`URI_MAP` / `HTTP_AUTH`)** — evaluates early RFC 9421 `VerifiedBot` + `BOT_SCORE`, walks `.htaccess` files from document root to request path with mtime caching and `AllowOverride`/`AllowOverrideList` filtering, verifies optional Ed25519 signatures, and executes ACLs, `Options -Indexes`, `AIPolicy`, `BotChallenge`, `RateLimit`, redirects, native `RewriteRule`, and `php_value`.
+2. **Response phase (`SEND_RESP_HEADER` / stream filter)** — applies `Header`, `Expires`/`Cache-Control`, `Content-Signal` / RSL headers, `Content-Type` overrides, and ESI stream processing.
 
-The module reads `.htaccess` files from the document root up to the request path, merges directives with AllowOverride filtering, and executes them in Apache-compatible order.
+## LiteHTTPD-Full vs LiteHTTPD-Thin
 
-## LiteHTTPD and LiteHTTPD-Thin
+- **LiteHTTPD-Full** (`openlitespeed-litehttpd`, recommended): bundles `litehttpd_htaccess.so`, 6 operational CLIs, and OpenLiteSpeed `1.9.5` with 3 zero-offset patches (`php_value`/`php_flag`, native `RewriteEngine`, `readApacheConf`), plus static `zstd 1.5.7`, `libmodsecurity 3.0.17`, and static `admin_php`.
+- **LiteHTTPD-Thin** (`litehttpd`): standalone module + 6 CLIs for stock OpenLiteSpeed `>= 1.7.0`. Supports ACLs, `Options -Indexes`, headers, auth, expires, `AIPolicy`, `VerifiedBot`, and 5D `BotChallenge` without replacing the OLS binary (`RewriteRule` and `php_value` execution require Full).
 
-LiteHTTPD (Full) is the recommended installation. It includes the `litehttpd_htaccess.so` module plus 4 OLS patches that enable full RewriteRule execution, `php_value`/`php_flag` support, and engine-level `Options -Indexes`.
-
-For environments where the OLS binary cannot be modified (Docker images, shared hosting), LiteHTTPD-Thin provides the module alone with 70+ directives but without RewriteRule execution or `php_value` support.
-
-See [Editions](/getting-started/editions/) for a detailed feature comparison.
+See [Editions](/getting-started/editions/) and [Installation](/getting-started/installation/) to get started on EL 8/9/10 (`x86_64` & `aarch64`) or Debian 13 / Ubuntu 26.04 (`amd64` & `arm64`).
 
 ## Project
 
-LiteHTTPD is a sub-project of [Web.Casa](https://web.casa), an AI-native open source server control panel.
-
-Related project: [LLStack](https://llstack.com) -- a server management platform built on LiteHTTPD, providing a complete web hosting stack with OLS + .htaccess support out of the box.
+LiteHTTPD is a sub-project of [Web.Casa](https://web.casa), an open-source server control panel. Related project: [LLStack](https://llstack.com).

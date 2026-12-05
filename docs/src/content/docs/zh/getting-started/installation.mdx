@@ -1,154 +1,139 @@
 ---
-title: 安装
-description: 如何在 OpenLiteSpeed 上安装 LiteHTTPD
+title: 安装指南
+description: 通过统一 GPG 签名 RPM & APT 官方源（原生 x86_64 & aarch64）、通用 Tarball 或源码安装 LiteHTTPD。
 ---
 
 import { Tabs, TabItem, Steps } from '@astrojs/starlight/components';
 
-## LiteHTTPD 安装
+## 安装 LiteHTTPD（v2.12.2 / OLS 1.9.5）
 
-LiteHTTPD（完整版）是默认且推荐的版本。它包含打补丁的 OLS 二进制文件和 htaccess 模块。
+**LiteHTTPD-Full**（`openlitespeed-litehttpd`）是默认推荐版本，内置打补丁的 OpenLiteSpeed 1.9.5（静态 `zstd 1.5.7`、`libmodsecurity 3.0.17`、静态 `admin_php`）、`litehttpd_htaccess.so` 模块及全部 **6 款运维 CLI**（`litehttpd-explain`、`litehttpd-audit`、`litehttpd-policy`、`litehttpd-firewalld`、`litehttpd-confconv`、`litehttpd-update-verified-bots`）。
 
-### 前提条件
+### 支持平台
 
-- OpenLiteSpeed 1.7.0 或更高版本
-- Linux x86_64 或 ARM64
+- **EL 8 / 9 / 10**（AlmaLinux、Rocky Linux、RHEL）：原生 `x86_64` 与 `aarch64` RPM
+- **Debian 13 (Trixie) 与 Ubuntu 26.04 LTS (Resolute)**：原生 `amd64` 与 `arm64` DEB（GPG 签名 APT 源，宿主机无需预装 `gnupg`）
+- **通用 Linux（glibc >= 2.28）**：原生 `x86_64` 与 `aarch64` 二进制 Tarball
+- **LiteHTTPD-Thin（独立模块）**：兼容官方 OpenLiteSpeed `>= 1.7.0`
 
 <Tabs>
-<TabItem label="RPM 仓库 (EL 9) -- 推荐">
+<TabItem label="官方统一源 (RPM + APT) — 推荐">
 
 <Steps>
-1. 添加 LiteHTTPD RPM 仓库并安装：
+1. 一条命令配置官方 GPG 签名仓库（自动识别 EL 8/9/10 `x86_64`/`aarch64` 与 Debian 13 / Ubuntu 26.04 `amd64`/`arm64`）：
    ```bash
-   curl -s https://rpms.litehttpd.com/setup.sh | bash
-   dnf install openlitespeed-litehttpd
+   curl -fsSL https://rpms.litehttpd.com/setup.sh | sudo bash
    ```
 
-   一个 RPM 包含打补丁的 OLS 二进制文件、内置的 htaccess 模块和自动配置。软件包已 GPG 签名。
-
-2. 重启 OLS：
+2. 安装 LiteHTTPD-Full：
    ```bash
-   systemctl restart lsws
+   # AlmaLinux / Rocky / RHEL 8, 9, 10 (x86_64 & aarch64)
+   sudo dnf install -y openlitespeed-litehttpd
+
+   # Debian 13 (trixie) & Ubuntu 26.04 LTS (resolute) (amd64 & arm64)
+   sudo apt install -y openlitespeed-litehttpd
+   ```
+
+   官方 RPM 与 APT 源均**保留全部历史版本**，随时可通过 `dnf --showduplicates list openlitespeed-litehttpd` 或 `apt-cache madison openlitespeed-litehttpd` 固定版本或回滚。
+
+3. 重启 OpenLiteSpeed：
+   ```bash
+   sudo systemctl restart lsws
    ```
 </Steps>
 
 </TabItem>
-<TabItem label="手动下载 RPM">
+<TabItem label="通用二进制 Tarball（双架构）">
+
+跨发行版 Tarball（`glibc >= 2.28`），提供原生 `x86_64` 与 `aarch64` 构建。可从 [rpms.litehttpd.com](https://rpms.litehttpd.com/)（附签名 `SHA256SUMS.asc`）或 GitHub Release 下载。
 
 <Steps>
-1. 从 [rpms.litehttpd.com](https://rpms.litehttpd.com/) 下载，或添加仓库源：
-
-2. 安装：
+1. **全新安装**（完整打补丁 OLS 1.9.5 + 绑定模块 + 6 款 CLI）：
    ```bash
-   dnf install ./openlitespeed-litehttpd-*.rpm
+   ARCH="$(uname -m)"
+   curl -LO "https://rpms.litehttpd.com/openlitespeed-litehttpd-1.9.5-${ARCH}-linux.tgz"
+   tar xzf "openlitespeed-litehttpd-1.9.5-${ARCH}-linux.tgz"
+   cd openlitespeed-litehttpd-1.9.5 && sudo ./install.sh
    ```
 
-3. 重启 OLS：
-   ```bash
-   systemctl restart lsws
-   ```
-</Steps>
-
-</TabItem>
-<TabItem label="二进制 tarball（任意发行版）">
-
-发行版无关的二进制包（glibc 2.28+，与官方 OLS tarball 一样——解压后运行 `install.sh`）。从 [rpms.litehttpd.com](https://rpms.litehttpd.com/) 或 GitHub Release 下载。
-
-<Steps>
-1. **全新安装**（尚未安装 OpenLiteSpeed）——安装完整的打补丁 OLS + 模块：
-   ```bash
-   curl -LO https://rpms.litehttpd.com/openlitespeed-litehttpd-1.8.5-x86_64-linux.tgz
-   tar xzf openlitespeed-litehttpd-1.8.5-x86_64-linux.tgz
-   cd openlitespeed-litehttpd-1.8.5 && sudo ./install.sh
-   ```
-
-2. **已安装官方 OpenLiteSpeed**——选择一种叠加包：
-
-   - **完整功能**（叠加打补丁的二进制——必须与已装 OLS 版本一致；会备份原二进制）：
+2. **已有官方 OpenLiteSpeed 叠加安装**：
+   - **完整功能覆盖包**（需与已装 OLS `1.9.5` 版本一致，自动备份原二进制）：
      ```bash
-     tar xzf litehttpd-ols-patch-1.8.5-x86_64-linux.tgz
-     cd litehttpd-ols-patch-1.8.5 && sudo ./install.sh
+     ARCH="$(uname -m)"
+     curl -LO "https://rpms.litehttpd.com/litehttpd-ols-patch-1.9.5-${ARCH}-linux.tgz"
+     tar xzf "litehttpd-ols-patch-1.9.5-${ARCH}-linux.tgz"
+     cd litehttpd-ols-patch-1.9.5 && sudo ./install.sh
      ```
-   - **仅模块**（适用于*任意* OLS 版本；不替换二进制——`RewriteRule`/`php_value` 解析但不执行）：
+   - **仅安装模块**（兼容任意 OLS `>= 1.7.0`，不替换主程序，`RewriteRule`/`php_value` 仅解析不执行）：
      ```bash
-     tar xzf litehttpd-module-0.2.2-x86_64-linux.tgz
-     cd litehttpd-module-0.2.2 && sudo ./install.sh
+     ARCH="$(uname -m)"
+     curl -LO "https://rpms.litehttpd.com/litehttpd-module-2.12.2-${ARCH}-linux.tgz"
+     tar xzf "litehttpd-module-2.12.2-${ARCH}-linux.tgz"
+     cd litehttpd-module-2.12.2 && sudo ./install.sh
      ```
 
 3. 重启 OLS：
    ```bash
-   /usr/local/lsws/bin/lswsctrl restart
+   sudo /usr/local/lsws/bin/lswsctrl restart
    ```
 </Steps>
 
 </TabItem>
-<TabItem label="从源码构建（完整版）">
+<TabItem label="从源码编译（Full）">
 
 <Steps>
-1. 安装构建依赖：
+1. 安装编译依赖（C11、Rust >= 1.75.0、PCRE2）：
    ```bash
    # AlmaLinux / Rocky / RHEL
-   dnf install cmake gcc gcc-c++ libcrypt-devel
+   sudo dnf install -y cmake gcc gcc-c++ cargo rust libxcrypt-devel pcre2-devel
 
-   # Ubuntu / Debian
-   apt install cmake g++ libcrypt-dev
+   # Debian / Ubuntu
+   sudo apt install -y cmake g++ cargo rustc libcrypt-dev libpcre2-dev
    ```
 
-2. 克隆 OLS，应用补丁并构建：
+2. 克隆 OpenLiteSpeed `v1.9.5`，应用 3 个零偏移补丁并编译：
    ```bash
    git clone --branch v1.9.5 https://github.com/litespeedtech/openlitespeed.git
    cd openlitespeed
    cp /path/to/litehttpd/tools/apacheconf_parser.{c,h} \
       /path/to/litehttpd/tools/ols_config_writer.{c,h} src/main/
-   patch -p1 < /path/to/patches/0001-lsiapi-phpconfig.patch
-   patch -p1 < /path/to/patches/0002-lsiapi-rewrite.patch
-   patch -p1 < /path/to/patches/0003-readapacheconf.patch
+   patch -p1 < /path/to/litehttpd/patches/0001-lsiapi-phpconfig.patch
+   patch -p1 < /path/to/litehttpd/patches/0002-lsiapi-rewrite.patch
+   patch -p1 < /path/to/litehttpd/patches/0003-readapacheconf.patch
    bash build.sh
    ```
 
-3. 构建模块：
+3. 编译 C11 + 纯 `std` Rust 模块（离线可构建，零外部 crate）：
    ```bash
    cd /path/to/litehttpd
-   cmake -B build -DCMAKE_BUILD_TYPE=Release
-   cmake --build build --target litehttpd_htaccess
-   ```
-
-4. 安装：
-   ```bash
-   cp build/litehttpd_htaccess.so /usr/local/lsws/modules/
+   cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+   cmake --build build --target litehttpd_htaccess -j"$(nproc)"
+   sudo cp build/litehttpd_htaccess.so /usr/local/lsws/modules/
    ```
 </Steps>
 
 </TabItem>
 </Tabs>
 
-## LiteHTTPD-Thin（仅模块）
+## LiteHTTPD-Thin（仅独立模块）
 
-适用于未打补丁的原生 OLS。安装快捷但功能有限：
+适用于已运行官方 OpenLiteSpeed `>= 1.7.0` 且不希望替换主二进制的场景。完整支持访问控制、`Options -Indexes`、响应头、认证、缓存、5D `BotChallenge`、`AIPolicy` 与 RFC 9421 `VerifiedBot`（不含 `RewriteRule` 执行与 `php_value`/`php_flag` 透传）。
 
-- RewriteRule 指令会被解析但不会执行
-- `php_value`/`php_flag` 指令会被解析但不会传递给 lsphp
+```bash
+# 配置 https://rpms.litehttpd.com/setup.sh 后直接安装：
+# EL 8/9/10 (x86_64 & aarch64):
+sudo dnf install -y litehttpd
 
-<Steps>
-1. 将模块复制到 OLS：
-   ```bash
-   cp litehttpd_htaccess.so /usr/local/lsws/modules/
-   ```
+# Debian 13 / Ubuntu 26.04 (amd64 & arm64):
+sudo apt install -y litehttpd
+```
 
-2. 在 OLS 配置中启用模块：
-   ```bash
-   cat >> /usr/local/lsws/conf/httpd_config.conf <<'CONF'
+或手动复制 `litehttpd_htaccess.so` 到 `/usr/local/lsws/modules/` 并在 `/usr/local/lsws/conf/httpd_config.conf` 中启用：
 
-   module litehttpd_htaccess {
-       ls_enabled              1
-   }
-   CONF
-   ```
+```text
+module litehttpd_htaccess {
+    ls_enabled              1
+}
+```
 
-3. 重启 OLS：
-   ```bash
-   /usr/local/lsws/bin/lswsctrl restart
-   ```
-</Steps>
-
-对于依赖 `.htaccess` 重定向的生产环境 WordPress 站点，建议升级到完整版。
+随后运行 `sudo /usr/local/lsws/bin/lswsctrl restart` 生效。

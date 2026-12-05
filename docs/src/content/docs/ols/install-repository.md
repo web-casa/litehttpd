@@ -3,31 +3,59 @@ title: "Install from Repository"
 description: "Step-by-step instructions for installing OpenLiteSpeed from official RPM and APT repositories."
 ---
 
-LiteSpeed maintains official package repositories for RPM-based and Debian-based distributions. This is the recommended installation method.
+LiteHTTPD provides a **unified GPG-signed RPM + APT repository** at `https://rpms.litehttpd.com/` covering both `x86_64` and `aarch64` with full multi-version history retention.
 
-## AlmaLinux / Rocky Linux 9
+## LiteHTTPD Official Unified Repository (Recommended)
 
-### Add the Repository
+One setup command configures the right signed repository automatically for **EL 8/9/10 (`x86_64` & `aarch64`)** and **Debian 13 (`trixie`) / Ubuntu 26.04 LTS (`resolute`) (`amd64` & `arm64`)**:
+
+```bash
+curl -fsSL https://rpms.litehttpd.com/setup.sh | sudo bash
+```
+
+- **EL 8 / 9 / 10 (AlmaLinux, Rocky, RHEL)**: writes `/etc/yum.repos.d/litehttpd.repo` with `gpgcheck=1` and `repo_gpgcheck=1`, then install:
+  ```bash
+  sudo dnf install -y openlitespeed-litehttpd
+  ```
+- **Debian 13 & Ubuntu 26.04 LTS**: installs pre-dearmored `/usr/share/keyrings/litehttpd-archive-keyring.gpg` (zero `gnupg` required) and modern DEB822 `/etc/apt/sources.list.d/litehttpd.sources`, then install:
+  ```bash
+  sudo apt install -y openlitespeed-litehttpd
+  ```
+- **Version pinning & rollback**: all historical versions remain indexed:
+  ```bash
+  dnf --showduplicates list openlitespeed-litehttpd litehttpd
+  apt-cache madison openlitespeed-litehttpd litehttpd
+  ```
+
+---
+
+## Upstream Stock OpenLiteSpeed Repositories (For LiteHTTPD-Thin)
+
+If you prefer stock OpenLiteSpeed (without LiteHTTPD's OLS 1.9.5 patches) and plan to add `litehttpd` (Thin) separately, LiteSpeed maintains upstream repositories below.
+
+### AlmaLinux / Rocky Linux 9
+
+#### Add the Repository
 
 ```bash
 rpm -Uvh https://rpms.litespeedtech.com/centos/litespeed-repo-1.3-1.el9.noarch.rpm
 ```
 
-### Install OpenLiteSpeed
+#### Install OpenLiteSpeed
 
 ```bash
 dnf install openlitespeed
 ```
 
-### Install PHP (Optional)
+#### Install PHP (Optional)
 
 ```bash
 dnf install lsphp83 lsphp83-common lsphp83-mysqlnd lsphp83-opcache
 ```
 
-## Ubuntu 22.04 / 24.04
+### Ubuntu 22.04 / 24.04
 
-### Add the Repository and Install
+#### Add the Repository and Install
 
 ```bash
 wget -O - https://rpms.litespeedtech.com/debian/enable_lst_debian_repo.sh | bash
@@ -35,13 +63,13 @@ apt update
 apt install openlitespeed
 ```
 
-### Install PHP (Optional)
+#### Install PHP (Optional)
 
 ```bash
 apt install lsphp83 lsphp83-common lsphp83-mysql lsphp83-opcache
 ```
 
-## Debian 12
+### Debian 12
 
 The same repository script works for Debian:
 

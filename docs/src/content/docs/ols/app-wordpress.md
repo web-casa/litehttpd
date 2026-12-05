@@ -69,7 +69,7 @@ chown -R nobody:nobody .
 
 ## Virtual Host Configuration
 
-```apacheconf
+```apache
 virtualhost example {
   vhRoot                  /var/www/example.com
   configFile              conf/vhosts/example/vhconf.conf
@@ -101,7 +101,7 @@ OLS needs rewrite rules for WordPress pretty permalinks. There are two approache
 
 ### Option A: OLS Native Rewrite (in vhconf.conf)
 
-```apacheconf
+```apache
 rewrite {
   enable                  1
   autoLoadHtaccess        1
@@ -121,7 +121,7 @@ rewrite {
 
 WordPress automatically creates a `.htaccess` file. With the LiteHTTPD module loaded, OLS processes it natively:
 
-```apacheconf
+```apache
 # WordPress default .htaccess
 <IfModule mod_rewrite.c>
 RewriteEngine On
@@ -149,7 +149,7 @@ Or install from the WordPress admin dashboard: Plugins > Add New > search "LiteS
 
 In `httpd_config.conf`, ensure the cache module is loaded:
 
-```apacheconf
+```apache
 module cache {
   ls_enabled              1
 
@@ -197,7 +197,7 @@ wp litespeed-purge all --allow-root
 
 The default `.htaccess` rewrite rules work for subdirectory multisite. WordPress generates:
 
-```apacheconf
+```apache
 RewriteEngine On
 RewriteBase /
 RewriteRule ^index\.php$ - [L]
@@ -217,7 +217,7 @@ RewriteRule . index.php [L]
 
 For subdomain multisite, configure a wildcard listener in OLS and use the same virtual host with wildcard ServerName:
 
-```apacheconf
+```apache
 listener Wildcard {
   address                 *:443
   secure                  1
@@ -231,7 +231,7 @@ listener Wildcard {
 
 With the LiteHTTPD module, add to `wp-content/uploads/.htaccess`:
 
-```apacheconf
+```apache
 <FilesMatch "\.php$">
   Require all denied
 </FilesMatch>
@@ -239,7 +239,7 @@ With the LiteHTTPD module, add to `wp-content/uploads/.htaccess`:
 
 Or via OLS context in `vhconf.conf`:
 
-```apacheconf
+```apache
 context /wp-content/uploads/ {
   allowBrowse             1
   location                $VH_ROOT/wp-content/uploads/
@@ -254,7 +254,7 @@ context /wp-content/uploads/ {
 
 Using `.htaccess` with the LiteHTTPD module:
 
-```apacheconf
+```apache
 <Files wp-login.php>
   Require ip 192.168.1.0/24
 </Files>
@@ -262,7 +262,7 @@ Using `.htaccess` with the LiteHTTPD module:
 
 ### Disable XML-RPC
 
-```apacheconf
+```apache
 <Files xmlrpc.php>
   Require all denied
 </Files>
@@ -288,7 +288,7 @@ opcache.revalidate_freq = 60
 
 ### OLS Tuning for WordPress
 
-```apacheconf
+```apache
 extprocessor lsphp {
   type                    lsapi
   ...

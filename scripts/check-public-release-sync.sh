@@ -105,7 +105,7 @@ rm -f "$tmpdir/after/docs/rpm-build-lessons.md" "$tmpdir/after/.env"
 find "$tmpdir/after" -name .git -prune -o -type d \
     \( -name node_modules -o -name dist -o -name out -o -name build \
        -o -name 'build-*' -o -name target -o -name __pycache__ \
-       -o -name _deps -o -name CMakeFiles \) \
+       -o -name _deps -o -name CMakeFiles -o -name .astro \) \
     -exec rm -rf {} +
 find "$tmpdir/after" -name .git -prune -o -type f \
     \( -name '*.so' -o -name '*.o' -o -name '*.a' -o -name '*.dylib' \

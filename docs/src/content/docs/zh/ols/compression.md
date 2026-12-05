@@ -11,7 +11,7 @@ OpenLiteSpeed 1.9.5+ 支持 **Gzip**、**Brotli** 和 **Zstd**（静态 `.lzs` �
 
 在 `httpd_config.conf` 的 `tuning` 段中配置压缩参数：
 
-```apacheconf
+```apache
 tuning {
   enableGzipCompress      1
   enableDynGzipCompress   1
@@ -93,7 +93,7 @@ Brotli 在相似 CPU 开销下提供比 Gzip 更高的压缩比；级别高于 6
 
 `compressibleTypes` 的 `default` 值涵盖常见的文本类型。自定义配置：
 
-```apacheconf
+```apache
 tuning {
   compressibleTypes       text/*, application/javascript, application/json, \
                           application/xml, application/xhtml+xml, \
@@ -129,7 +129,7 @@ find /var/www/example.com -type f \
 
 ## 按虚拟主机配置压缩
 
-```apacheconf
+```apache
 virtualhost example {
   ...
   enableGzip              1

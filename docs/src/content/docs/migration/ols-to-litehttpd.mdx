@@ -9,7 +9,7 @@ import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
 If you are running stock OpenLiteSpeed (installed via the [official repo](https://docs.openlitespeed.org/installation/), [ols1clk.sh script](https://docs.openlitespeed.org/installation/script/), or manual download), adding LiteHTTPD gives you full `.htaccess` support without changing your existing configuration.
 
-Stock OLS only handles a small subset of `.htaccess` directives (primarily `RewriteFile` for basic rewrite rules). LiteHTTPD adds 80 directives including `Header`, `Require`, `FilesMatch`, `AuthType Basic`, `If/ElseIf/Else`, and more.
+Stock OLS only handles a small subset of `.htaccess` directives (primarily `RewriteFile` for basic rewrite rules). LiteHTTPD adds 132 `DIR_*` directive types including `Header`, `Require`, `FilesMatch`, `AuthType Basic`, `If/ElseIf/Else`, `AIPolicy`, `VerifiedBot`, and more.
 
 ## What You Gain
 

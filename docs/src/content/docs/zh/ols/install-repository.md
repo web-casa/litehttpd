@@ -3,31 +3,59 @@ title: "从仓库安装"
 description: "从官方 RPM 和 APT 仓库安装 OpenLiteSpeed 的逐步指南。"
 ---
 
-LiteSpeed 为 RPM 系和 Debian 系发行版维护了官方软件包仓库。这是推荐的安装方式。
+LiteHTTPD 在 `https://rpms.litehttpd.com/` 提供**统一 GPG 签名 RPM + APT 官方仓库**，全面覆盖原生 `x86_64` 与 `aarch64` 并保留全部历史版本。
 
-## AlmaLinux / Rocky Linux 9 安装
+## LiteHTTPD 官方统一仓库（推荐）
 
-### 添加仓库
+一条命令即可自动为 **EL 8/9/10（`x86_64` & `aarch64`）** 与 **Debian 13（`trixie`）/ Ubuntu 26.04 LTS（`resolute`）（`amd64` & `arm64`）** 完成签名仓库配置：
+
+```bash
+curl -fsSL https://rpms.litehttpd.com/setup.sh | sudo bash
+```
+
+- **EL 8 / 9 / 10（AlmaLinux / Rocky / RHEL）**：自动导入公钥并写入 `/etc/yum.repos.d/litehttpd.repo`（开启 `gpgcheck=1` 与 `repo_gpgcheck=1`），随后安装：
+  ```bash
+  sudo dnf install -y openlitespeed-litehttpd
+  ```
+- **Debian 13 & Ubuntu 26.04 LTS**：下载预反装甲密钥 `/usr/share/keyrings/litehttpd-archive-keyring.gpg`（无需预装 `gnupg`）并写入现代 DEB822 `/etc/apt/sources.list.d/litehttpd.sources`，随后安装：
+  ```bash
+  sudo apt install -y openlitespeed-litehttpd
+  ```
+- **多版本查询与回滚**：仓库永久保留历史版本：
+  ```bash
+  dnf --showduplicates list openlitespeed-litehttpd litehttpd
+  apt-cache madison openlitespeed-litehttpd litehttpd
+  ```
+
+---
+
+## 上游原版 OpenLiteSpeed 官方仓库（搭配 LiteHTTPD-Thin 使用）
+
+如果您只需保留原版 OpenLiteSpeed 并单独叠加 `litehttpd`（Thin）模块，可参考以下上游仓库步骤。
+
+### AlmaLinux / Rocky Linux 9 安装
+
+#### 添加仓库
 
 ```bash
 rpm -Uvh https://rpms.litespeedtech.com/centos/litespeed-repo-1.3-1.el9.noarch.rpm
 ```
 
-### 安装 OpenLiteSpeed
+#### 安装 OpenLiteSpeed
 
 ```bash
 dnf install openlitespeed
 ```
 
-### 安装 PHP（可选）
+#### 安装 PHP（可选）
 
 ```bash
 dnf install lsphp83 lsphp83-common lsphp83-mysqlnd lsphp83-opcache
 ```
 
-## Ubuntu 22.04 / 24.04 安装
+### Ubuntu 22.04 / 24.04 安装
 
-### 添加仓库并安装
+#### 添加仓库并安装
 
 ```bash
 wget -O - https://rpms.litespeedtech.com/debian/enable_lst_debian_repo.sh | bash
@@ -35,13 +63,13 @@ apt update
 apt install openlitespeed
 ```
 
-### 安装 PHP（可选）
+#### 安装 PHP（可选）
 
 ```bash
 apt install lsphp83 lsphp83-common lsphp83-mysql lsphp83-opcache
 ```
 
-## Debian 12 安装
+### Debian 12 安装
 
 Debian 使用相同的仓库脚本：
 

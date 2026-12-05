@@ -25,7 +25,7 @@ description: "在 OpenLiteSpeed 上配置安全响应头"
 
 在 `httpd_config.conf` 中为所有虚拟主机应用响应头：
 
-```apacheconf
+```apache
 extraHeaders {
   set Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
   set X-Frame-Options "SAMEORIGIN"
@@ -40,7 +40,7 @@ extraHeaders {
 
 在虚拟主机配置中：
 
-```apacheconf
+```apache
 virtualhost example {
   ...
   extraHeaders {
@@ -53,7 +53,7 @@ virtualhost example {
 
 ### 按上下文设置响应头
 
-```apacheconf
+```apache
 context /api/ {
   ...
   extraHeaders {
@@ -68,7 +68,7 @@ context /api/ {
 
 使用 LiteHTTPD 模块，可在 `.htaccess` 中使用标准 Apache `Header` 指令：
 
-```apacheconf
+```apache
 # 设置响应头
 Header set X-Frame-Options "SAMEORIGIN"
 Header set X-Content-Type-Options "nosniff"
@@ -93,7 +93,7 @@ Header set X-Robots-Tag "noindex, nofollow" env=staging
 
 强制浏览器对你的域名的所有后续请求使用 HTTPS：
 
-```apacheconf
+```apache
 Header set Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
 ```
 
@@ -109,7 +109,7 @@ Header set Strict-Transport-Security "max-age=31536000; includeSubDomains; prelo
 
 控制浏览器允许加载的资源：
 
-```apacheconf
+```apache
 # 基本限制策略
 Header set Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'"
 
@@ -119,7 +119,7 @@ Header set Content-Security-Policy "default-src 'self'; script-src 'self' 'unsaf
 
 使用 `Content-Security-Policy-Report-Only` 先测试而不阻止：
 
-```apacheconf
+```apache
 Header set Content-Security-Policy-Report-Only "default-src 'self'; report-uri /csp-report"
 ```
 
@@ -127,7 +127,7 @@ Header set Content-Security-Policy-Report-Only "default-src 'self'; report-uri /
 
 防止你的站点被嵌入到 iframe 中（点击劫持保护）：
 
-```apacheconf
+```apache
 # 阻止所有框架嵌入
 Header set X-Frame-Options "DENY"
 
@@ -139,7 +139,7 @@ Header set X-Frame-Options "SAMEORIGIN"
 
 防止浏览器对响应的 MIME 类型进行嗅探：
 
-```apacheconf
+```apache
 Header set X-Content-Type-Options "nosniff"
 ```
 
@@ -147,7 +147,7 @@ Header set X-Content-Type-Options "nosniff"
 
 控制请求中发送的引用来源信息量：
 
-```apacheconf
+```apache
 # 跨域请求仅发送来源
 Header set Referrer-Policy "strict-origin-when-cross-origin"
 
@@ -159,13 +159,13 @@ Header set Referrer-Policy "no-referrer"
 
 限制摄像头、麦克风和地理位置等浏览器功能：
 
-```apacheconf
+```apache
 Header set Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
 ```
 
 ### 移除信息泄露响应头
 
-```apacheconf
+```apache
 Header unset X-Powered-By
 Header unset Server
 ```
@@ -174,7 +174,7 @@ Header unset Server
 
 ### OLS 原生（httpd_config.conf）
 
-```apacheconf
+```apache
 extraHeaders {
   set Strict-Transport-Security "max-age=31536000; includeSubDomains"
   set X-Frame-Options "SAMEORIGIN"
@@ -187,7 +187,7 @@ extraHeaders {
 
 ### .htaccess（LiteHTTPD）
 
-```apacheconf
+```apache
 Header set Strict-Transport-Security "max-age=31536000; includeSubDomains"
 Header set X-Frame-Options "SAMEORIGIN"
 Header set X-Content-Type-Options "nosniff"

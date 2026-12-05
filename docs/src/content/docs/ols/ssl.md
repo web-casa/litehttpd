@@ -7,7 +7,7 @@ description: "Configure SSL/TLS certificates, Let's Encrypt integration, and sec
 
 Enable SSL on a listener in `/usr/local/lsws/conf/httpd_config.conf`:
 
-```apacheconf
+```apache
 listener HTTPS {
     address                 *:443
     secure                  1
@@ -67,7 +67,7 @@ certbot certonly --webroot -w /var/www/example.com/public/ -d example.com -d www
 
 Then point the listener to the generated files:
 
-```apacheconf
+```apache
 keyFile                 /etc/letsencrypt/live/example.com/privkey.pem
 certFile                /etc/letsencrypt/live/example.com/fullchain.pem
 ```
@@ -111,7 +111,7 @@ In the WebAdmin GUI:
 
 Add a rewrite rule to redirect all HTTP traffic to HTTPS. In the virtual host config:
 
-```apacheconf
+```apache
 rewrite {
     enable                  1
     rules                   <<<END_rules
@@ -123,7 +123,7 @@ RewriteRule ^(.*)$ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
 
 Or in `.htaccess` (with the LiteHTTPD module):
 
-```apacheconf
+```apache
 RewriteEngine On
 RewriteCond %{HTTPS} !on
 RewriteRule ^(.*)$ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]

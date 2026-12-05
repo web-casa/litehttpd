@@ -7,7 +7,7 @@ description: "Tuning PHP worker processes and configuration for OpenLiteSpeed"
 
 These environment variables control how lsphp worker processes behave. Set them in the extprocessor configuration in `httpd_config.conf`:
 
-```apacheconf
+```apache
 extprocessor lsphp {
   type                    lsapi
   ...
@@ -143,7 +143,7 @@ error_reporting = E_ALL & ~E_DEPRECATED & ~E_STRICT
 
 When the LiteHTTPD module is installed, you can override `php.ini` values per directory using `.htaccess`:
 
-```apacheconf
+```apache
 php_value memory_limit 512M
 php_value upload_max_filesize 128M
 php_value post_max_size 128M

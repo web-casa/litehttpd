@@ -9,7 +9,7 @@ Custom error pages replace the default OLS error responses with your own HTML pa
 
 In the virtual host config (`vhconf.conf`), define custom error pages using the `errorPage` directive:
 
-```apacheconf
+```apache
 errorPage 404 {
     url                     /errors/404.html
 }
@@ -39,7 +39,7 @@ The `url` can be:
 
 When using the LiteHTTPD module (`ols_htaccess.so`), you can use Apache-style `ErrorDocument` directives in `.htaccess` files:
 
-```apacheconf
+```apache
 ErrorDocument 404 /errors/404.html
 ErrorDocument 403 /errors/403.html
 ErrorDocument 500 "Internal Server Error - please try again later."

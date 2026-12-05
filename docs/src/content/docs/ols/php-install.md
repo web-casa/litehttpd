@@ -100,7 +100,7 @@ dnf install lsphp83 lsphp84
 
 Then configure separate external applications in `httpd_config.conf` for each version, pointing to the correct binary path:
 
-```apacheconf
+```apache
 extprocessor lsphp83 {
   type                    lsapi
   address                 uds://usr/local/lsws/extapp-sock/lsphp83.sock

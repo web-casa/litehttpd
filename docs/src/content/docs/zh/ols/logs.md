@@ -20,7 +20,7 @@ OpenLiteSpeed 记录两种类型的日志：错误日志和访问日志。两者
 
 在 `/usr/local/lsws/conf/httpd_config.conf` 中：
 
-```apacheconf
+```apache
 errorlog /usr/local/lsws/logs/error.log {
     logLevel                WARN
     debugLevel              0
@@ -33,7 +33,7 @@ errorlog /usr/local/lsws/logs/error.log {
 
 在虚拟主机配置（`vhconf.conf`）中：
 
-```apacheconf
+```apache
 errorlog /usr/local/lsws/logs/example.com-error.log {
     useServer               0
     logLevel                WARN
@@ -55,13 +55,13 @@ errorlog /usr/local/lsws/logs/example.com-error.log {
 
 在配置中设置级别：
 
-```apacheconf
+```apache
 logLevel                WARN
 ```
 
 临时调试时，将 `debugLevel` 设为非零值（0-10）。值越高，输出越详细：
 
-```apacheconf
+```apache
 debugLevel              5
 ```
 
@@ -71,7 +71,7 @@ debugLevel              5
 
 ### 服务器级别
 
-```apacheconf
+```apache
 accesslog /usr/local/lsws/logs/access.log {
     rollingSize             10M
     keepDays                30
@@ -83,7 +83,7 @@ accesslog /usr/local/lsws/logs/access.log {
 
 ### 按虚拟主机
 
-```apacheconf
+```apache
 accesslog /usr/local/lsws/logs/example.com-access.log {
     useServer               0
     logFormat               "%h %l %u %t \"%r\" %>s %b \"%{Referer}i\" \"%{User-Agent}i\""

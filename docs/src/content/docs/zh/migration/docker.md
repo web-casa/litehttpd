@@ -17,7 +17,7 @@ description: 在 ols-docker-env 和官方 OLS Docker 镜像中使用 LiteHTTPD
 构建包含打补丁 OLS 二进制和 LiteHTTPD 模块的自定义镜像：
 
 ```dockerfile
-FROM litespeedtech/openlitespeed:1.8.5-lsphp83
+FROM litespeedtech/openlitespeed:1.9.5-lsphp83
 
 # 复制打补丁的二进制和模块
 COPY openlitespeed-patched /usr/local/lsws/bin/openlitespeed
@@ -39,7 +39,7 @@ RUN mv /usr/local/lsws/admin/misc/lsup.sh /usr/local/lsws/admin/misc/lsup.sh.dis
 ```yaml
 services:
   litespeed:
-    image: your-registry/openlitespeed-litehttpd:1.8.5
+    image: your-registry/openlitespeed-litehttpd:1.9.5
     # ... 其余配置不变
 ```
 
@@ -50,7 +50,7 @@ services:
 ```yaml
 services:
   litespeed:
-    image: litespeedtech/openlitespeed:1.8.5-lsphp83
+    image: litespeedtech/openlitespeed:1.9.5-lsphp83
     volumes:
       - ./lsws/conf:/usr/local/lsws/conf
       - ./sites:/var/www/vhosts
@@ -91,7 +91,7 @@ volumes:
 当 `litespeedtech/openlitespeed` 发布新镜像时，不要直接 pull。在 `docker-compose.yml` 中固定标签，升级前先测试：
 
 ```yaml
-image: litespeedtech/openlitespeed:1.8.5-lsphp83  # 固定版本
+image: litespeedtech/openlitespeed:1.9.5-lsphp83  # 固定版本
 ```
 
 ### 禁用 lsup.sh

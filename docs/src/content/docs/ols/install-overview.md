@@ -7,13 +7,15 @@ OpenLiteSpeed (OLS) is a lightweight, high-performance, open-source HTTP server.
 
 ## Supported Operating Systems
 
-| OS | Versions | Package Format |
-|---|---|---|
-| AlmaLinux / Rocky Linux | 9 | RPM |
-| Ubuntu | 22.04 LTS, 24.04 LTS | DEB |
-| Debian | 12 (Bookworm) | DEB |
+LiteHTTPD provides a unified, GPG-signed RPM + APT repository (`https://rpms.litehttpd.com/`) with native dual-architecture (`x86_64` and `aarch64`) packages:
 
-Other RHEL 9-compatible distributions (Oracle Linux 9, CentOS Stream 9) are also supported via the RPM repository.
+| OS | Versions | Architecture | Package Format |
+|---|---|---|---|
+| AlmaLinux / Rocky Linux / RHEL | 8, 9, 10 | `x86_64`, `aarch64` | RPM |
+| Debian | 13 (`trixie`) | `amd64`, `arm64` | DEB |
+| Ubuntu | 26.04 LTS (`resolute`) | `amd64`, `arm64` | DEB |
+
+Other RHEL 8/9/10-compatible distributions (Oracle Linux, CentOS Stream) are also supported via the RPM repository. If you are running LiteHTTPD-Thin alongside upstream OpenLiteSpeed, upstream packages also remain available for Ubuntu 22.04/24.04 LTS and Debian 12.
 
 ## Minimum System Requirements
 
@@ -30,9 +32,13 @@ OLS is lightweight and can run on smaller instances than Apache or Nginx for equ
 
 ### Repository Install (Recommended)
 
-The fastest path to a working OLS server. LiteSpeed provides official RPM and APT repositories with pre-built packages.
+The fastest path to a production LiteHTTPD + OpenLiteSpeed 1.9.5 server. Run the unified setup script to configure the GPG-signed RPM or APT repository automatically:
 
-See [Install from Repository](/ols/install-repository/) for step-by-step instructions.
+```bash
+curl -fsSL https://rpms.litehttpd.com/setup.sh | sudo bash
+```
+
+See [Install from Repository](/ols/install-repository/) for step-by-step instructions, version pinning, and upstream Thin repository steps.
 
 ### Docker
 

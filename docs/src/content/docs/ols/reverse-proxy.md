@@ -18,7 +18,7 @@ Define each backend as an extprocessor of type `proxy` in `httpd_config.conf`:
 
 ### HTTP Backend
 
-```apacheconf
+```apache
 extprocessor backend {
   type                    proxy
   address                 127.0.0.1:8080
@@ -32,7 +32,7 @@ extprocessor backend {
 
 ### HTTPS Backend
 
-```apacheconf
+```apache
 extprocessor secure_backend {
   type                    proxy
   address                 https://192.168.1.10:8443
@@ -46,7 +46,7 @@ extprocessor secure_backend {
 
 ### Unix Socket Backend
 
-```apacheconf
+```apache
 extprocessor socket_backend {
   type                    proxy
   address                 uds://run/app/backend.sock
@@ -76,7 +76,7 @@ Route requests to the proxy backend using contexts in the virtual host configura
 
 ### Proxy All Requests
 
-```apacheconf
+```apache
 context / {
   type                    proxy
   handler                 backend
@@ -86,7 +86,7 @@ context / {
 
 ### Proxy Specific Paths
 
-```apacheconf
+```apache
 # API requests go to backend
 context /api/ {
   type                    proxy
@@ -109,7 +109,7 @@ context /static/ {
 
 Strip a prefix when forwarding to the backend:
 
-```apacheconf
+```apache
 context /app/ {
   type                    proxy
   handler                 backend
@@ -128,7 +128,7 @@ context /app/ {
 
 Pass the real client IP and protocol to the backend:
 
-```apacheconf
+```apache
 context / {
   type                    proxy
   handler                 backend
@@ -147,7 +147,7 @@ context / {
 
 OLS automatically handles WebSocket upgrade requests through proxy contexts. No special configuration is needed -- the `Connection: Upgrade` and `Upgrade: websocket` headers are forwarded to the backend.
 
-```apacheconf
+```apache
 extprocessor wsbackend {
   type                    proxy
   address                 127.0.0.1:3000
@@ -181,7 +181,7 @@ For more sophisticated health checking, use an external tool like HAProxy or a l
 
 Define separate extprocessors for each backend and use different contexts:
 
-```apacheconf
+```apache
 extprocessor api_backend {
   type                    proxy
   address                 127.0.0.1:8001
@@ -197,7 +197,7 @@ extprocessor web_backend {
 }
 ```
 
-```apacheconf
+```apache
 context /api/ {
   type                    proxy
   handler                 api_backend
@@ -215,7 +215,7 @@ context / {
 
 Configure timeouts to match your backend's response characteristics:
 
-```apacheconf
+```apache
 extprocessor slow_backend {
   type                    proxy
   address                 127.0.0.1:8080

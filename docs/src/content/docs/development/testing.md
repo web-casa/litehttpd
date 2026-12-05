@@ -33,7 +33,7 @@ cmake --build build-rel -j$(nproc)
 
 ## Consistency Check
 
-Validates all 120 directive types are implemented across parser, printer, executor, dirwalker, free, and generator:
+Validates all 132 directive types are implemented across parser, printer, executor, dirwalker, free, and generator:
 
 ```bash
 bash tests/check_consistency.sh

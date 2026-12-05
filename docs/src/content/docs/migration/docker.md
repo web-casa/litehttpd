@@ -17,7 +17,7 @@ All approaches share the same base image: `litespeedtech/openlitespeed`. The key
 Build a custom image with the patched OLS binary and LiteHTTPD module:
 
 ```dockerfile
-FROM litespeedtech/openlitespeed:1.8.5-lsphp83
+FROM litespeedtech/openlitespeed:1.9.5-lsphp83
 
 # Copy patched binary and module
 COPY openlitespeed-patched /usr/local/lsws/bin/openlitespeed
@@ -39,7 +39,7 @@ Update `docker-compose.yml`:
 ```yaml
 services:
   litespeed:
-    image: your-registry/openlitespeed-litehttpd:1.8.5
+    image: your-registry/openlitespeed-litehttpd:1.9.5
     # ... rest of config unchanged
 ```
 
@@ -50,7 +50,7 @@ Mount the patched binary and module into a stock container without building a cu
 ```yaml
 services:
   litespeed:
-    image: litespeedtech/openlitespeed:1.8.5-lsphp83
+    image: litespeedtech/openlitespeed:1.9.5-lsphp83
     volumes:
       - ./lsws/conf:/usr/local/lsws/conf
       - ./sites:/var/www/vhosts
@@ -91,7 +91,7 @@ If `./lsws/conf` is mounted from the host (standard in ols-docker-env), your `ht
 When `litespeedtech/openlitespeed` releases a new image, do not blindly pull it. Pin the tag in `docker-compose.yml` and test before upgrading:
 
 ```yaml
-image: litespeedtech/openlitespeed:1.8.5-lsphp83  # pinned
+image: litespeedtech/openlitespeed:1.9.5-lsphp83  # pinned
 ```
 
 ### Disable lsup.sh

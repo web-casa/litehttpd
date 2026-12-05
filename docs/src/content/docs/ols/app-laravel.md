@@ -53,7 +53,7 @@ QUEUE_CONNECTION=redis
 
 Laravel's entry point is `public/index.php`. The OLS document root must point to the `public/` directory:
 
-```apacheconf
+```apache
 virtualhost example {
   vhRoot                  /var/www/example.com
   configFile              conf/vhosts/example/vhconf.conf
@@ -84,7 +84,7 @@ Laravel requires all requests to be routed through `index.php`.
 
 ### Option A: OLS Native Rewrite (in vhconf.conf)
 
-```apacheconf
+```apache
 rewrite {
   enable                  1
   rules                   <<<END_rules
@@ -100,7 +100,7 @@ rewrite {
 
 Laravel ships with a `public/.htaccess` file that works with the LiteHTTPD module:
 
-```apacheconf
+```apache
 <IfModule mod_rewrite.c>
     RewriteEngine On
     RewriteRule ^(.*)$ public/$1 [L]
@@ -109,7 +109,7 @@ Laravel ships with a `public/.htaccess` file that works with the LiteHTTPD modul
 
 And in `public/.htaccess`:
 
-```apacheconf
+```apache
 <IfModule mod_rewrite.c>
     RewriteEngine On
     RewriteCond %{REQUEST_FILENAME} !-d
@@ -122,7 +122,7 @@ And in `public/.htaccess`:
 
 Serve static assets directly without PHP processing:
 
-```apacheconf
+```apache
 context /build/ {
   location                $VH_ROOT/public/build/
   allowBrowse             1
@@ -161,7 +161,7 @@ opcache.validate_timestamps = 0
 
 With the LiteHTTPD module, you can also set per-directory overrides in `.htaccess`:
 
-```apacheconf
+```apache
 php_value memory_limit 512M
 php_value max_execution_time 600
 ```

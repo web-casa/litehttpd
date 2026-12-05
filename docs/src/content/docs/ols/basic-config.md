@@ -24,7 +24,7 @@ httpd_config.conf
 
 ### Server Identity
 
-```apacheconf
+```apache
 serverName                your-hostname.example.com
 user                      nobody
 group                     nobody
@@ -34,7 +34,7 @@ The `user` and `group` determine the OS user under which worker processes run. U
 
 ### Tuning
 
-```apacheconf
+```apache
 tuning {
     maxConnections            10000
     maxSSLConnections         10000
@@ -68,7 +68,7 @@ Important tuning parameters:
 
 ### Access Control
 
-```apacheconf
+```apache
 accessControl {
     allow                     ALL
 }
@@ -80,7 +80,7 @@ This controls server-level IP access. Use `allow` and `deny` with IP addresses o
 
 Listeners define which addresses and ports the server binds to. They are covered in detail in [Listeners](/ols/listeners/).
 
-```apacheconf
+```apache
 listener Default {
     address                   *:8088
     secure                    0
@@ -91,7 +91,7 @@ listener Default {
 
 Virtual hosts are mapped to listeners:
 
-```apacheconf
+```apache
 vhostMap Default {
     vhost                     Example
     domain                    *
@@ -104,7 +104,7 @@ See [Virtual Hosts](/ols/virtual-hosts/) for full vhost configuration.
 
 Modules are loaded in the `module` block:
 
-```apacheconf
+```apache
 module cache {
     ls_enabled                1
     checkPrivateCache         1
@@ -119,7 +119,7 @@ module cache {
 
 To load the LiteHTTPD module for .htaccess support:
 
-```apacheconf
+```apache
 module ols_htaccess {
     ls_enabled                1
 }

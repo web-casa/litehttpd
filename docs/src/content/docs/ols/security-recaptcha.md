@@ -50,7 +50,7 @@ OLS uses reCAPTCHA v2. reCAPTCHA v3 (score-based) is not supported by the built-
 
 In `httpd_config.conf`:
 
-```apacheconf
+```apache
 security {
   reCAPTCHA {
     enabled               1
@@ -84,7 +84,7 @@ security {
 
 You can enable reCAPTCHA for specific virtual hosts only:
 
-```apacheconf
+```apache
 virtualhost example {
   ...
   security {
@@ -102,7 +102,7 @@ virtualhost example {
 
 Legitimate search engine bots should bypass reCAPTCHA. The `botWhiteList` setting accepts User-Agent substrings:
 
-```apacheconf
+```apache
 botWhiteList          Googlebot, Bingbot, baiduspider, YandexBot, DuckDuckBot, Slurp
 ```
 

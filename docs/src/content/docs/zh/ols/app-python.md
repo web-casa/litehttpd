@@ -24,7 +24,7 @@ pip install lswsgi
 
 在 `httpd_config.conf` 中配置外部应用：
 
-```apacheconf
+```apache
 extprocessor python {
   type                    lsapi
   address                 uds://usr/local/lsws/extapp-sock/python.sock
@@ -61,7 +61,7 @@ from myapp import app as application
 
 ### 脚本处理器和上下文
 
-```apacheconf
+```apache
 context / {
   type                    lsapi
   handler                 python
@@ -115,7 +115,7 @@ systemctl enable --now gunicorn
 
 ### OLS 代理配置
 
-```apacheconf
+```apache
 extprocessor gunicorn {
   type                    proxy
   address                 uds://run/gunicorn/gunicorn.sock
@@ -129,7 +129,7 @@ extprocessor gunicorn {
 
 虚拟主机上下文：
 
-```apacheconf
+```apache
 # 直接提供静态文件
 context /static/ {
   location                /var/www/myproject/static/
@@ -168,7 +168,7 @@ uwsgi --http-socket 127.0.0.1:8000 \
 
 ### OLS 配置
 
-```apacheconf
+```apache
 extprocessor uwsgi_app {
   type                    proxy
   address                 127.0.0.1:8000
@@ -201,7 +201,7 @@ daphne -b 127.0.0.1 -p 8000 myproject.asgi:application
 
 OLS 配置方式与任何反向代理相同：
 
-```apacheconf
+```apache
 extprocessor asgi_app {
   type                    proxy
   address                 127.0.0.1:8000

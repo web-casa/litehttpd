@@ -33,7 +33,7 @@ LSAPI（LiteSpeed Server Application Programming Interface）是 LiteSpeed 用�
 
 lsphp 外部应用程序在 `httpd_config.conf` 中定义：
 
-```apacheconf
+```apache
 extprocessor lsphp {
   type                    lsapi
   address                 uds://usr/local/lsws/extapp-sock/lsphp.sock
@@ -74,7 +74,7 @@ extprocessor lsphp {
 
 将 PHP 文件扩展名映射到 lsphp 外部应用程序：
 
-```apacheconf
+```apache
 scripthandler {
   add                     lsapi:lsphp  php
 }
@@ -86,7 +86,7 @@ scripthandler {
 
 OLS 支持在每个虚拟主机下以不同的用户账户运行 lsphp。在虚拟主机配置中：
 
-```apacheconf
+```apache
 virtualhost example {
   ...
   extprocessor lsphp {

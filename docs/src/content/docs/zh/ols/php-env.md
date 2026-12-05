@@ -7,7 +7,7 @@ description: "为 OpenLiteSpeed 调优 PHP 工作进程和配置。"
 
 这些环境变量控制 lsphp 工作进程的行为。在 `httpd_config.conf` 的 extprocessor 配置中设置：
 
-```apacheconf
+```apache
 extprocessor lsphp {
   type                    lsapi
   ...
@@ -143,7 +143,7 @@ error_reporting = E_ALL & ~E_DEPRECATED & ~E_STRICT
 
 安装 LiteHTTPD 模块后，您可以在 `.htaccess` 中按目录覆盖 `php.ini` 的值：
 
-```apacheconf
+```apache
 php_value memory_limit 512M
 php_value upload_max_filesize 128M
 php_value post_max_size 128M

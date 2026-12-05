@@ -11,7 +11,7 @@ description: LiteHTTPD 常见问题解答
 
 所有指令都是如此：Header、Require、Redirect、RewriteRule、php_value、ExpiresActive、ErrorDocument 等。
 
-唯一的例外是 **OLS vhost 级别的 rewrite 规则**（在 `vhconf.conf` 中），需要 `lswsctrl restart`。WordPress Permalink 的 fallback 路由需要这个——详见 [故障排除](/zh/getting-started/configuration/#wordpress-permalinks-return-404)。
+唯一的例外是 **OLS vhost 级别的 rewrite 规则**（在 `vhconf.conf` 中），需要 `lswsctrl restart`。WordPress Permalink 的 fallback 路由需要这个——详见 [故障排除](/zh/getting-started/configuration/)。
 
 ### 不同目录可以放不同的 .htaccess 吗？
 
@@ -158,9 +158,9 @@ Require all denied
 
 | | Full 模式 | Thin 模式 |
 |-|-----------|-----------|
-| **OLS 二进制** | 打补丁版（4 个 patch） | 原版（未修改） |
-| **指令数** | 80（全部功能） | 70+（无 RewriteRule 执行、无 php_value） |
-| **安装** | `dnf install openlitespeed-litehttpd` | 复制 `.so` 文件 |
+| **OLS 二进制** | 打补丁 OLS 1.9.5（3 个零偏移 patch） | 原版 OLS（>= 1.7.0，未修改） |
+| **指令数** | 132 种 `DIR_*` 指令（全部功能） | 132 种解析（不含 `RewriteRule` 执行与 `php_value` 透传；含 `Options -Indexes` 403） |
+| **安装** | `dnf/apt install openlitespeed-litehttpd` | `dnf/apt install litehttpd` 或复制 `.so` |
 
 ### 应该安装什么 PHP？
 
@@ -169,6 +169,22 @@ LiteHTTPD 不捆绑 PHP，你可以选择：
 - **lsphp（LiteSpeed 仓库）** — `dnf install lsphp83`（推荐）
 - **php-litespeed（Remi 仓库）** — `dnf install php-litespeed`
 - **任何 LSAPI 兼容的 PHP** — 配置 `httpd_config.conf` 中的 `extProcessor` 路径
+
+### 如何锁定或回滚 LiteHTTPD 版本？
+
+官方统一仓库 `https://rpms.litehttpd.com/` 永久保留全部历史版本（覆盖 EL 8/9/10 RPM 与 Debian 13 / Ubuntu 26.04 APT 的 `x86_64` 与 `aarch64` 双架构）：
+
+```bash
+# RHEL / AlmaLinux / Rocky
+dnf --showduplicates list openlitespeed-litehttpd litehttpd
+
+# Debian 13 / Ubuntu 26.04 LTS
+apt-cache madison openlitespeed-litehttpd litehttpd
+```
+
+### LiteHTTPD 可以前置加速 Rust、Node.js 或 Python 应用吗？
+
+**可以。** 通过 OLS `extprocessor` 反向代理，你可以无需修改业务代码，直接为 Axum、Actix-web、Rocket、Loco、Node.js 或 Python 服务套上 HTTP/3 + TLS 1.3 + Zstd 静态压缩 + 5D 原生边缘防御。详见 [Rust 应用部署](/zh/ols/app-rust/)、[Node.js](/zh/ols/app-nodejs/) 与 [Python](/zh/ols/app-python/)。
 
 ### 如何从 CyberPanel / aaPanel / Docker 切换到 LiteHTTPD？
 

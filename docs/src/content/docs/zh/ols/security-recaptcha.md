@@ -50,7 +50,7 @@ OLS 使用 reCAPTCHA v2。内置集成不支持 reCAPTCHA v3（基于评分）�
 
 在 `httpd_config.conf` 中：
 
-```apacheconf
+```apache
 security {
   reCAPTCHA {
     enabled               1
@@ -84,7 +84,7 @@ security {
 
 可以仅为特定虚拟主机启用 reCAPTCHA：
 
-```apacheconf
+```apache
 virtualhost example {
   ...
   security {
@@ -102,7 +102,7 @@ virtualhost example {
 
 合法的搜索引擎机器人应绕过 reCAPTCHA。`botWhiteList` 设置接受 User-Agent 子字符串：
 
-```apacheconf
+```apache
 botWhiteList          Googlebot, Bingbot, baiduspider, YandexBot, DuckDuckBot, Slurp
 ```
 

@@ -81,7 +81,7 @@ Add a `fcgiapp` (FastCGI application) extprocessor in `httpd_config.conf`:
 
 **TCP socket:**
 
-```apacheconf
+```apache
 extprocessor phpfpm {
   type                    fcgiapp
   address                 127.0.0.1:9000
@@ -99,7 +99,7 @@ extprocessor phpfpm {
 
 **Unix socket:**
 
-```apacheconf
+```apache
 extprocessor phpfpm {
   type                    fcgiapp
   address                 uds://run/php-fpm/www.sock
@@ -123,7 +123,7 @@ Key differences from lsphp configuration:
 
 ### Script Handler
 
-```apacheconf
+```apache
 scripthandler {
   add                     fcgi:phpfpm  php
 }
@@ -154,7 +154,7 @@ pm.max_spare_servers = 5
 
 **OLS virtual host configuration:**
 
-```apacheconf
+```apache
 virtualhost example {
   ...
   extprocessor phpfpm_example {
@@ -182,7 +182,7 @@ ping.path = /fpm-ping
 
 Create an OLS context to allow access:
 
-```apacheconf
+```apache
 context /fpm-status {
   type                    fcgi
   handler                 phpfpm

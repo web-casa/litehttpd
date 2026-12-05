@@ -41,7 +41,7 @@ LiteHTTPD-Full 在 OpenLiteSpeed 1.9.5 上内置 **`libmodsecurity 3.0.17`**，
 在 OLS 服务器或虚拟主机的 `modsecurity_rules` / `modsecurity_rules_file` 中可直接使用以下高级能力：
 
 ### JSON 与 XML 请求体解析
-```apacheconf
+```apache
 SecRequestBodyAccess On
 SecRequestBodyJsonDepthLimit 512
 SecParseXmlIntoArgs On
@@ -58,7 +58,7 @@ SecRule REQUEST_HEADERS:Content-Type "^(?:application|text)/xml" \
 ### 按规则/标签精细排除参数（`ctl:ruleRemoveTargetById` / `ctl:ruleRemoveTargetByTag`）
 无需对整个目录关闭 WAF，可仅对特定路径的指定参数放行单条规则或规则标签：
 
-```apacheconf
+```apache
 # 对 /wp-admin/post.php 的 ARGS:html_body 排除规则 942100
 # 注意：ctl:ruleRemoveTargetById 仅接受单个规则 ID（不支持 942100-942199 区间写法），
 # 多条规则请重复写多个 ctl 动作。

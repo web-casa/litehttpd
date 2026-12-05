@@ -7,7 +7,7 @@ description: "为 OpenLiteSpeed 配置 SSL/TLS 证书、Let's Encrypt 集成和�
 
 在 `/usr/local/lsws/conf/httpd_config.conf` 中为监听器启用 SSL：
 
-```apacheconf
+```apache
 listener HTTPS {
     address                 *:443
     secure                  1
@@ -67,7 +67,7 @@ certbot certonly --webroot -w /var/www/example.com/public/ -d example.com -d www
 
 然后将监听器指向生成的文件：
 
-```apacheconf
+```apache
 keyFile                 /etc/letsencrypt/live/example.com/privkey.pem
 certFile                /etc/letsencrypt/live/example.com/fullchain.pem
 ```
@@ -111,7 +111,7 @@ certbot renew --dry-run
 
 添加重写规则将所有 HTTP 流量重定向到 HTTPS。在虚拟主机配置中：
 
-```apacheconf
+```apache
 rewrite {
     enable                  1
     rules                   <<<END_rules
@@ -123,7 +123,7 @@ RewriteRule ^(.*)$ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]
 
 或在 `.htaccess` 中（使用 LiteHTTPD 模块）：
 
-```apacheconf
+```apache
 RewriteEngine On
 RewriteCond %{HTTPS} !on
 RewriteRule ^(.*)$ https://%{HTTP_HOST}%{REQUEST_URI} [R=301,L]

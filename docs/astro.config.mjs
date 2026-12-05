@@ -1,6 +1,7 @@
 // @ts-check
 import { defineConfig } from "astro/config";
 import starlight from "@astrojs/starlight";
+import starlightLinksValidator from "starlight-links-validator";
 
 export default defineConfig({
   site: "https://litehttpd.com",
@@ -8,15 +9,21 @@ export default defineConfig({
     starlight({
       title: "LiteHTTPD",
       logo: {
-        src: "./public/favicon.svg",
+        light: "./src/assets/logo-light.svg",
+        dark: "./src/assets/logo-dark.svg",
       },
       description:
-        "Apache .htaccess compatibility module for OpenLiteSpeed",
+        "Apache .htaccess compatibility module and native edge defense engine for OpenLiteSpeed (132 directives, dual-arch RPM & APT).",
       defaultLocale: "root",
       locales: {
         root: { label: "English", lang: "en" },
         zh: { label: "简体中文", lang: "zh-CN" },
       },
+      plugins: [
+        starlightLinksValidator({
+          exclude: ["/logo-preview", "/", "/zh/"],
+        }),
+      ],
       social: [
         {
           icon: "github",
@@ -26,14 +33,24 @@ export default defineConfig({
       ],
       customCss: ["./src/styles/custom.css"],
       head: [
-        { tag: "link", attrs: { rel: "icon", type: "image/png", href: "/favicon-96x96.png", sizes: "96x96" } },
-        { tag: "link", attrs: { rel: "icon", type: "image/svg+xml", href: "/favicon.svg" } },
-        { tag: "link", attrs: { rel: "shortcut icon", href: "/favicon.ico" } },
-        { tag: "link", attrs: { rel: "apple-touch-icon", sizes: "180x180", href: "/apple-touch-icon.png" } },
+        { tag: "link", attrs: { rel: "preconnect", href: "https://fonts.googleapis.com" } },
+        { tag: "link", attrs: { rel: "preconnect", href: "https://fonts.gstatic.com", crossorigin: "" } },
+        {
+          tag: "link",
+          attrs: {
+            rel: "stylesheet",
+            href: "https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Parkinsans:wght@500;600;700;800&display=swap",
+          },
+        },
+        { tag: "link", attrs: { rel: "icon", type: "image/png", href: "/favicon-96x96.png?v=2.12.2", sizes: "96x96" } },
+        { tag: "link", attrs: { rel: "icon", type: "image/svg+xml", href: "/favicon.svg?v=2.12.2" } },
+        { tag: "link", attrs: { rel: "shortcut icon", href: "/favicon.ico?v=2.12.2" } },
+        { tag: "link", attrs: { rel: "apple-touch-icon", sizes: "180x180", href: "/apple-touch-icon.png?v=2.12.2" } },
         { tag: "meta", attrs: { name: "apple-mobile-web-app-title", content: "LiteHTTPD" } },
         { tag: "link", attrs: { rel: "manifest", href: "/site.webmanifest" } },
       ],
       components: {
+        ThemeProvider: "./src/components/ThemeProvider.astro",
         PageFrame: "./src/components/PageFrame.astro",
         Footer: "./src/components/Footer.astro",
       },
@@ -47,6 +64,7 @@ export default defineConfig({
             { slug: "getting-started/installation" },
             { slug: "getting-started/configuration" },
             { slug: "getting-started/quick-start" },
+            { slug: "getting-started/faq" },
           ],
         },
         {
@@ -99,6 +117,7 @@ export default defineConfig({
             { slug: "ols/app-drupal" },
             { slug: "ols/app-nodejs" },
             { slug: "ols/app-python" },
+            { slug: "ols/app-rust" },
           ],
         },
         {
@@ -112,6 +131,7 @@ export default defineConfig({
             { slug: "ols/security-headers" },
             { slug: "ols/firewall" },
             { slug: "ols/metrics" },
+            { slug: "ols/cli-tools" },
           ],
         },
         {
@@ -148,6 +168,9 @@ export default defineConfig({
             { slug: "directives/rate-limit" },
             { slug: "directives/brute-force" },
             { slug: "directives/bot-challenge" },
+            { slug: "directives/ai-policy" },
+            { slug: "directives/verified-bot-auth" },
+            { slug: "directives/policy-integrity" },
           ],
         },
         {

@@ -18,7 +18,7 @@ OLS provides IP-based access control at three levels:
 
 OLS uses `accessControl` blocks with `allow` and `deny` directives:
 
-```apacheconf
+```apache
 accessControl {
   allow                   192.168.1.0/24, 10.0.0.0/8
   deny                    ALL
@@ -36,7 +36,7 @@ OLS evaluates `deny` rules first, then `allow` rules. A request is denied if it 
 
 In `httpd_config.conf`:
 
-```apacheconf
+```apache
 accessControl {
   allow                   ALL
   deny
@@ -47,7 +47,7 @@ accessControl {
 
 In the virtual host configuration file:
 
-```apacheconf
+```apache
 virtualhost example {
   ...
   accessControl {
@@ -61,7 +61,7 @@ virtualhost example {
 
 Restrict access to specific URL paths:
 
-```apacheconf
+```apache
 context /admin/ {
   location                $VH_ROOT/admin/
   allowBrowse             1
@@ -77,7 +77,7 @@ context /admin/ {
 
 Restrict the WebAdmin GUI (port 7080) to trusted IPs:
 
-```apacheconf
+```apache
 listener admin {
   address                 *:7080
   secure                  1
@@ -97,7 +97,7 @@ With the LiteHTTPD module installed, you can use Apache-compatible access contro
 
 The `Require` directive is the modern Apache 2.4+ syntax:
 
-```apacheconf
+```apache
 # Allow specific IP
 Require ip 192.168.1.0/24
 
@@ -132,7 +132,7 @@ Require all denied
 
 The LiteHTTPD module supports full IPv6 CIDR notation:
 
-```apacheconf
+```apache
 Require ip 2001:db8::/32
 Require ip ::1
 ```
@@ -141,7 +141,7 @@ Require ip ::1
 
 The older Apache 2.2 syntax is also supported:
 
-```apacheconf
+```apache
 # Deny by default, allow specific IPs
 Order Deny,Allow
 Deny from all
@@ -158,7 +158,7 @@ Deny from 192.168.1.100
 
 Protect specific files:
 
-```apacheconf
+```apache
 # Block access to .env files
 <Files .env>
   Require all denied
@@ -177,7 +177,7 @@ Protect specific files:
 
 ### Environment-Based Access
 
-```apacheconf
+```apache
 # Allow based on environment variable
 SetEnvIf User-Agent "MonitoringBot" allowed_bot
 Require env allowed_bot
@@ -189,7 +189,7 @@ Require env allowed_bot
 
 Create a deny list in the virtual host config:
 
-```apacheconf
+```apache
 accessControl {
   allow                   ALL
   deny                    1.2.3.4, 5.6.7.0/24, 10.20.30.0/24
@@ -198,7 +198,7 @@ accessControl {
 
 ### Allow Only Internal Networks
 
-```apacheconf
+```apache
 # OLS native
 accessControl {
   allow                   10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.1
@@ -211,7 +211,7 @@ Require ip 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 127.0.0.1
 
 ### Protect Admin Areas
 
-```apacheconf
+```apache
 # In .htaccess for /wp-admin/
 <Files "*.php">
   <RequireAny>

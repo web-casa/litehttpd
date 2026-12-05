@@ -10,11 +10,10 @@
     "astro": "astro"
   },
   "dependencies": {
-    "@astrojs/starlight": "^0.38.5",
-    "@astrojs/starlight-tailwind": "^5.0.0",
-    "astro": "^6.4.8",
-    "sharp": "^0.34.5",
-    "starlight-links-validator": "^0.21.0"
+    "@astrojs/starlight": "^0.43.2",
+    "astro": "^7.4.14",
+    "sharp": "^0.35.6",
+    "starlight-links-validator": "^0.27.1"
   },
   "pnpm": {
     "overrides": {

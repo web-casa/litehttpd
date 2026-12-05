@@ -18,7 +18,7 @@ OLS 在四个层级提供基于 IP 的访问控制：
 
 OLS 使用包含 `allow` 和 `deny` 指令的 `accessControl` 块：
 
-```apacheconf
+```apache
 accessControl {
   allow                   192.168.1.0/24, 10.0.0.0/8
   deny                    ALL
@@ -36,7 +36,7 @@ OLS 先评估 `deny` 规则，再评估 `allow` 规则。如果请求匹配 `den
 
 在 `httpd_config.conf` 中：
 
-```apacheconf
+```apache
 accessControl {
   allow                   ALL
   deny
@@ -47,7 +47,7 @@ accessControl {
 
 在虚拟主机配置文件中：
 
-```apacheconf
+```apache
 virtualhost example {
   ...
   accessControl {
@@ -61,7 +61,7 @@ virtualhost example {
 
 限制特定 URL 路径的访问：
 
-```apacheconf
+```apache
 context /admin/ {
   location                $VH_ROOT/admin/
   allowBrowse             1
@@ -77,7 +77,7 @@ context /admin/ {
 
 将 WebAdmin 界面（端口 7080）限制为受信任的 IP：
 
-```apacheconf
+```apache
 listener admin {
   address                 *:7080
   secure                  1
@@ -97,7 +97,7 @@ listener admin {
 
 `Require` 指令是 Apache 2.4+ 的现代语法：
 
-```apacheconf
+```apache
 # 允许特定 IP
 Require ip 192.168.1.0/24
 
@@ -132,7 +132,7 @@ Require all denied
 
 LiteHTTPD 模块支持完整的 IPv6 CIDR 表示法：
 
-```apacheconf
+```apache
 Require ip 2001:db8::/32
 Require ip ::1
 ```
@@ -141,7 +141,7 @@ Require ip ::1
 
 同时支持旧版 Apache 2.2 语法：
 
-```apacheconf
+```apache
 # 默认拒绝，允许特定 IP
 Order Deny,Allow
 Deny from all
@@ -158,7 +158,7 @@ Deny from 192.168.1.100
 
 保护特定文件：
 
-```apacheconf
+```apache
 # 阻止访问 .env 文件
 <Files .env>
   Require all denied
@@ -177,7 +177,7 @@ Deny from 192.168.1.100
 
 ### 基于环境变量的访问
 
-```apacheconf
+```apache
 # 根据环境变量允许访问
 SetEnvIf User-Agent "MonitoringBot" allowed_bot
 Require env allowed_bot
@@ -189,7 +189,7 @@ Require env allowed_bot
 
 在虚拟主机配置中创建拒绝列表：
 
-```apacheconf
+```apache
 accessControl {
   allow                   ALL
   deny                    1.2.3.4, 5.6.7.0/24, 10.20.30.0/24
@@ -198,7 +198,7 @@ accessControl {
 
 ### 仅允许内网访问
 
-```apacheconf
+```apache
 # OLS 原生
 accessControl {
   allow                   10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.1
@@ -211,7 +211,7 @@ Require ip 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 127.0.0.1
 
 ### 保护管理区域
 
-```apacheconf
+```apache
 # 在 /wp-admin/ 的 .htaccess 中
 <Files "*.php">
   <RequireAny>

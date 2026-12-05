@@ -100,7 +100,7 @@ dnf install lsphp83 lsphp84
 
 然后在 `httpd_config.conf` 中为每个版本配置单独的外部应用程序，指向正确的二进制路径：
 
-```apacheconf
+```apache
 extprocessor lsphp83 {
   type                    lsapi
   address                 uds://usr/local/lsws/extapp-sock/lsphp83.sock

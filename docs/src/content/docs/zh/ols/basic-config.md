@@ -24,7 +24,7 @@ httpd_config.conf
 
 ### 服务器标识
 
-```apacheconf
+```apache
 serverName                your-hostname.example.com
 user                      nobody
 group                     nobody
@@ -34,7 +34,7 @@ group                     nobody
 
 ### 性能调优
 
-```apacheconf
+```apache
 tuning {
     maxConnections            10000
     maxSSLConnections         10000
@@ -68,7 +68,7 @@ tuning {
 
 ### 访问控制
 
-```apacheconf
+```apache
 accessControl {
     allow                     ALL
 }
@@ -80,7 +80,7 @@ accessControl {
 
 监听器定义服务器绑定的地址和端口。详细内容请参阅[监听器](/zh/ols/listeners/)。
 
-```apacheconf
+```apache
 listener Default {
     address                   *:8088
     secure                    0
@@ -91,7 +91,7 @@ listener Default {
 
 虚拟主机映射到监听器：
 
-```apacheconf
+```apache
 vhostMap Default {
     vhost                     Example
     domain                    *
@@ -104,7 +104,7 @@ vhostMap Default {
 
 模块在 `module` 块中加载：
 
-```apacheconf
+```apache
 module cache {
     ls_enabled                1
     checkPrivateCache         1
@@ -119,7 +119,7 @@ module cache {
 
 如需加载 LiteHTTPD 模块以支持 .htaccess：
 
-```apacheconf
+```apache
 module ols_htaccess {
     ls_enabled                1
 }

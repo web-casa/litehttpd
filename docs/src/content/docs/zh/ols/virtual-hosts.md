@@ -39,7 +39,7 @@ mkdir -p /usr/local/lsws/conf/vhosts/example.com
 
 创建 `/usr/local/lsws/conf/vhosts/example.com/vhconf.conf`：
 
-```apacheconf
+```apache
 docRoot                   /var/www/example.com/public/
 
 index {
@@ -62,7 +62,7 @@ accesslog /usr/local/lsws/logs/example.com-access.log {
 
 然后在 `httpd_config.conf` 中引用它：
 
-```apacheconf
+```apache
 virtualhost example.com {
     vhRoot                  /usr/local/lsws/conf/vhosts/example.com/
     configFile              $VH_ROOT/vhconf.conf
@@ -80,13 +80,13 @@ listener Default {
 
 ## 文档根目录
 
-```apacheconf
+```apache
 docRoot                   /var/www/example.com/public/
 ```
 
 `docRoot` 可以使用 `$VH_ROOT` 变量：
 
-```apacheconf
+```apache
 docRoot                   $VH_ROOT/public/
 ```
 
@@ -94,7 +94,7 @@ docRoot                   $VH_ROOT/public/
 
 脚本处理器定义 OLS 如何处理动态内容：
 
-```apacheconf
+```apache
 scriptHandler {
     add                     lsapi:lsphp83 php
 }
@@ -106,7 +106,7 @@ scriptHandler {
 
 上下文定义了按目录或按 URI 的行为：
 
-```apacheconf
+```apache
 context / {
     location                $DOC_ROOT/
     allowBrowse             1
@@ -137,7 +137,7 @@ OpenLiteSpeed 内置的 .htaccess 支持有限。要获得完整的 Apache 兼�
 
 在虚拟主机配置中：
 
-```apacheconf
+```apache
 general {
     allowOverride           All
     autoLoadHtaccess        1
@@ -154,7 +154,7 @@ general {
 
 OLS 支持在虚拟主机配置中使用重写规则：
 
-```apacheconf
+```apache
 rewrite {
     enable                  1
     rules                   <<<END_rules
@@ -172,7 +172,7 @@ RewriteRule ^(.*)$ /index.php?$1 [L,QSA]
 
 按虚拟主机的 IP 访问控制：
 
-```apacheconf
+```apache
 accessControl {
     allow                   ALL
     deny                    192.168.1.100

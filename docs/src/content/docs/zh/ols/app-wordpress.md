@@ -69,7 +69,7 @@ chown -R nobody:nobody .
 
 ## 虚拟主机配置
 
-```apacheconf
+```apache
 virtualhost example {
   vhRoot                  /var/www/example.com
   configFile              conf/vhosts/example/vhconf.conf
@@ -101,7 +101,7 @@ OLS 需要重写规则来支持 WordPress 的友好固定链接。有两种方�
 
 ### 方式 A：OLS 原生重写（在 vhconf.conf 中）
 
-```apacheconf
+```apache
 rewrite {
   enable                  1
   autoLoadHtaccess        1
@@ -121,7 +121,7 @@ rewrite {
 
 WordPress 会自动创建 `.htaccess` 文件。加载 LiteHTTPD 模块后，OLS 可以原生处理该文件：
 
-```apacheconf
+```apache
 # WordPress 默认 .htaccess
 <IfModule mod_rewrite.c>
 RewriteEngine On
@@ -149,7 +149,7 @@ wp plugin install litespeed-cache --activate --allow-root
 
 在 `httpd_config.conf` 中，确保缓存模块已加载：
 
-```apacheconf
+```apache
 module cache {
   ls_enabled              1
 
@@ -197,7 +197,7 @@ wp litespeed-purge all --allow-root
 
 默认的 `.htaccess` 重写规则适用于子目录多站点。WordPress 会生成：
 
-```apacheconf
+```apache
 RewriteEngine On
 RewriteBase /
 RewriteRule ^index\.php$ - [L]
@@ -217,7 +217,7 @@ RewriteRule . index.php [L]
 
 对于子域名多站点，需要在 OLS 中配置通配符监听器，并在同一虚拟主机中使用通配符 ServerName：
 
-```apacheconf
+```apache
 listener Wildcard {
   address                 *:443
   secure                  1
@@ -231,7 +231,7 @@ listener Wildcard {
 
 使用 LiteHTTPD 模块，在 `wp-content/uploads/.htaccess` 中添加：
 
-```apacheconf
+```apache
 <FilesMatch "\.php$">
   Require all denied
 </FilesMatch>
@@ -239,7 +239,7 @@ listener Wildcard {
 
 或通过 OLS 上下文在 `vhconf.conf` 中配置：
 
-```apacheconf
+```apache
 context /wp-content/uploads/ {
   allowBrowse             1
   location                $VH_ROOT/wp-content/uploads/
@@ -254,7 +254,7 @@ context /wp-content/uploads/ {
 
 使用 LiteHTTPD 模块在 `.htaccess` 中配置：
 
-```apacheconf
+```apache
 <Files wp-login.php>
   Require ip 192.168.1.0/24
 </Files>
@@ -262,7 +262,7 @@ context /wp-content/uploads/ {
 
 ### 禁用 XML-RPC
 
-```apacheconf
+```apache
 <Files xmlrpc.php>
   Require all denied
 </Files>
@@ -288,7 +288,7 @@ opcache.revalidate_freq = 60
 
 ### 针对 WordPress 的 OLS 调优
 
-```apacheconf
+```apache
 extprocessor lsphp {
   type                    lsapi
   ...

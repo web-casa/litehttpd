@@ -7,13 +7,15 @@ OpenLiteSpeed (OLS) 是一款轻量、高性能的开源 HTTP 服务器。本章
 
 ## 支持的操作系统
 
-| 操作系统 | 版本 | 包格式 |
-|---|---|---|
-| AlmaLinux / Rocky Linux | 9 | RPM |
-| Ubuntu | 22.04 LTS, 24.04 LTS | DEB |
-| Debian | 12 (Bookworm) | DEB |
+LiteHTTPD 在 `https://rpms.litehttpd.com/` 提供统一 GPG 签名的 RPM + APT 官方仓库，原生覆盖双架构（`x86_64` 与 `aarch64`）：
 
-其他兼容 RHEL 9 的发行版（Oracle Linux 9、CentOS Stream 9）也可通过 RPM 仓库安装。
+| 操作系统 | 版本 | 架构 | 包格式 |
+|---|---|---|---|
+| AlmaLinux / Rocky Linux / RHEL | 8、9、10 | `x86_64`、`aarch64` | RPM |
+| Debian | 13（`trixie`） | `amd64`、`arm64` | DEB |
+| Ubuntu | 26.04 LTS（`resolute`） | `amd64`、`arm64` | DEB |
+
+其他兼容 RHEL 8/9/10 的发行版（Oracle Linux、CentOS Stream）也可直接通过 RPM 仓库安装。如果使用 LiteHTTPD-Thin 搭配上游原版 OpenLiteSpeed，上游仓库也支持 Ubuntu 22.04/24.04 LTS 与 Debian 12。
 
 ## 最低系统要求
 
@@ -30,9 +32,13 @@ OLS 非常轻量，在同等负载下可以运行在比 Apache 或 Nginx 更小�
 
 ### 仓库安装（推荐）
 
-这是获得可用 OLS 服务器的最快途径。LiteSpeed 提供了包含预编译包的官方 RPM 和 APT 仓库。
+这是部署生产级 LiteHTTPD + OpenLiteSpeed 1.9.5 最快的途径。一行命令即可自动接入统一 GPG 签名 RPM / APT 仓库：
 
-请参阅[从仓库安装](/zh/ols/install-repository/)获取逐步指引。
+```bash
+curl -fsSL https://rpms.litehttpd.com/setup.sh | sudo bash
+```
+
+请参阅[从仓库安装](/zh/ols/install-repository/)获取完整步骤、多版本锁定/回滚以及 Thin 版上游仓库说明。
 
 ### Docker
 

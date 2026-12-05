@@ -81,7 +81,7 @@ systemctl enable --now php-fpm
 
 **TCP 套接字：**
 
-```apacheconf
+```apache
 extprocessor phpfpm {
   type                    fcgiapp
   address                 127.0.0.1:9000
@@ -99,7 +99,7 @@ extprocessor phpfpm {
 
 **Unix 套接字：**
 
-```apacheconf
+```apache
 extprocessor phpfpm {
   type                    fcgiapp
   address                 uds://run/php-fpm/www.sock
@@ -123,7 +123,7 @@ extprocessor phpfpm {
 
 ### 脚本处理器
 
-```apacheconf
+```apache
 scripthandler {
   add                     fcgi:phpfpm  php
 }
@@ -154,7 +154,7 @@ pm.max_spare_servers = 5
 
 **OLS 虚拟主机配置：**
 
-```apacheconf
+```apache
 virtualhost example {
   ...
   extprocessor phpfpm_example {
@@ -182,7 +182,7 @@ ping.path = /fpm-ping
 
 创建 OLS 上下文以允许访问：
 
-```apacheconf
+```apache
 context /fpm-status {
   type                    fcgi
   handler                 phpfpm

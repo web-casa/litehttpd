@@ -20,7 +20,7 @@ OpenLiteSpeed writes two types of logs: error logs and access logs. Both can be 
 
 In `/usr/local/lsws/conf/httpd_config.conf`:
 
-```apacheconf
+```apache
 errorlog /usr/local/lsws/logs/error.log {
     logLevel                WARN
     debugLevel              0
@@ -33,7 +33,7 @@ errorlog /usr/local/lsws/logs/error.log {
 
 In the virtual host config (`vhconf.conf`):
 
-```apacheconf
+```apache
 errorlog /usr/local/lsws/logs/example.com-error.log {
     useServer               0
     logLevel                WARN
@@ -55,13 +55,13 @@ Set `useServer` to `0` to use a vhost-specific log file, or `1` to write to the 
 
 Set the level in the config:
 
-```apacheconf
+```apache
 logLevel                WARN
 ```
 
 For temporary debugging, set `debugLevel` to a non-zero value (0-10). Higher values produce more output:
 
-```apacheconf
+```apache
 debugLevel              5
 ```
 
@@ -71,7 +71,7 @@ Reset `debugLevel` to `0` after troubleshooting.
 
 ### Server-Level
 
-```apacheconf
+```apache
 accesslog /usr/local/lsws/logs/access.log {
     rollingSize             10M
     keepDays                30
@@ -83,7 +83,7 @@ accesslog /usr/local/lsws/logs/access.log {
 
 ### Per-Virtual-Host
 
-```apacheconf
+```apache
 accesslog /usr/local/lsws/logs/example.com-access.log {
     useServer               0
     logFormat               "%h %l %u %t \"%r\" %>s %b \"%{Referer}i\" \"%{User-Agent}i\""

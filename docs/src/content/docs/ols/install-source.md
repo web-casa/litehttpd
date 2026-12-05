@@ -78,7 +78,7 @@ bash build.sh
 cd dist && bash install.sh
 ```
 
-See the [LiteHTTPD directive reference](/directives/) for which directives require the custom OLS build versus stock OLS.
+See the [LiteHTTPD directive reference](/directives/overview/) for which directives require the custom OLS build versus stock OLS.
 
 ## Post-Installation
 

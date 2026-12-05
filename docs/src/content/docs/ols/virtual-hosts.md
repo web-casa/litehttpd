@@ -39,7 +39,7 @@ mkdir -p /usr/local/lsws/conf/vhosts/example.com
 
 Create `/usr/local/lsws/conf/vhosts/example.com/vhconf.conf`:
 
-```apacheconf
+```apache
 docRoot                   /var/www/example.com/public/
 
 index {
@@ -62,7 +62,7 @@ accesslog /usr/local/lsws/logs/example.com-access.log {
 
 Then reference it in `httpd_config.conf`:
 
-```apacheconf
+```apache
 virtualhost example.com {
     vhRoot                  /usr/local/lsws/conf/vhosts/example.com/
     configFile              $VH_ROOT/vhconf.conf
@@ -80,13 +80,13 @@ listener Default {
 
 ## Document Root
 
-```apacheconf
+```apache
 docRoot                   /var/www/example.com/public/
 ```
 
 The `docRoot` can use the `$VH_ROOT` variable:
 
-```apacheconf
+```apache
 docRoot                   $VH_ROOT/public/
 ```
 
@@ -94,7 +94,7 @@ docRoot                   $VH_ROOT/public/
 
 Script handlers define how OLS processes dynamic content:
 
-```apacheconf
+```apache
 scriptHandler {
     add                     lsapi:lsphp83 php
 }
@@ -106,7 +106,7 @@ This routes all `.php` files through the lsphp83 LSAPI handler.
 
 Contexts define per-directory or per-URI behavior:
 
-```apacheconf
+```apache
 context / {
     location                $DOC_ROOT/
     allowBrowse             1
@@ -137,7 +137,7 @@ OpenLiteSpeed has limited built-in .htaccess support. For full Apache-compatible
 
 In the virtual host config:
 
-```apacheconf
+```apache
 general {
     allowOverride           All
     autoLoadHtaccess        1
@@ -148,13 +148,13 @@ general {
 - **allowOverride** -- Controls which .htaccess directive categories are permitted. Values: `All`, `None`, or a combination of `AuthConfig`, `FileInfo`, `Indexes`, `Limit`, `Options`.
 - **autoLoadHtaccess** -- When set to `1`, OLS automatically loads and processes .htaccess files from the document root hierarchy.
 
-With the LiteHTTPD module loaded, these settings enable full .htaccess support including rewrite rules, access control, MIME types, and more. See the [directive reference](/directives/) for the complete list of supported directives.
+With the LiteHTTPD module loaded, these settings enable full .htaccess support including rewrite rules, access control, MIME types, and more. See the [directive reference](/directives/overview/) for the complete list of supported directives.
 
 ## Rewrite Rules
 
 OLS supports rewrite rules in the virtual host config:
 
-```apacheconf
+```apache
 rewrite {
     enable                  1
     rules                   <<<END_rules
@@ -172,7 +172,7 @@ When using the LiteHTTPD module, rewrite rules can also be placed in `.htaccess`
 
 Per-vhost IP access control:
 
-```apacheconf
+```apache
 accessControl {
     allow                   ALL
     deny                    192.168.1.100

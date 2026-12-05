@@ -2,46 +2,54 @@
 import MobileMenuToggle from 'virtual:starlight/components/MobileMenuToggle';
 
 const { hasSidebar } = Astro.locals.starlightRoute;
-const isZh = Astro.url.pathname.startsWith('/zh');
+const pathname = Astro.url.pathname;
+const isZh = /^\/zh(\/|$)/.test(pathname);
+const isLanding = /^\/(zh\/?)?$/.test(pathname);
 const prefix = isZh ? '/zh' : '';
 
 const navItems = isZh ? [
-  { href: `${prefix}/getting-started/introduction/`, section: `${prefix}/getting-started/`, label: '快速开始' },
-  { href: `${prefix}/compare/`, section: `${prefix}/compare`, label: '对比' },
-  { href: `${prefix}/ols/install-overview/`, section: `${prefix}/ols/install`, label: 'OLS 安装' },
-  { href: `${prefix}/ols/basic-config/`, section: `${prefix}/ols/basic-config`, label: 'OLS 配置' },
-  { href: `${prefix}/ols/php-install/`, section: `${prefix}/ols/php`, label: 'PHP' },
-  { href: `${prefix}/ols/app-wordpress/`, section: `${prefix}/ols/app-`, label: '应用' },
-  { href: `${prefix}/ols/security-overview/`, section: `${prefix}/ols/security`, label: '安全' },
-  { href: `${prefix}/directives/overview/`, section: `${prefix}/directives/`, label: '指令' },
-  { href: `${prefix}/migration/apache-to-ols/`, section: `${prefix}/migration/`, label: '迁移' },
+	{ href: `${prefix}/getting-started/introduction/`, section: `${prefix}/getting-started/`, label: '快速开始' },
+	{ href: `${prefix}/compare/`, section: `${prefix}/compare`, label: '对比' },
+	{ href: `${prefix}/ols/install-overview/`, section: `${prefix}/ols/install`, label: 'OLS 安装' },
+	{ href: `${prefix}/ols/basic-config/`, section: `${prefix}/ols/basic-config`, label: 'OLS 配置' },
+	{ href: `${prefix}/ols/php-install/`, section: `${prefix}/ols/php`, label: 'PHP' },
+	{ href: `${prefix}/ols/app-wordpress/`, section: `${prefix}/ols/app-`, label: '应用' },
+	{ href: `${prefix}/ols/security-overview/`, section: `${prefix}/ols/security`, label: '安全' },
+	{ href: `${prefix}/ols/cli-tools/`, section: `${prefix}/ols/cli-tools`, label: 'CLI 工具' },
+	{ href: `${prefix}/directives/overview/`, section: `${prefix}/directives/`, label: '132 指令' },
+	{ href: `${prefix}/migration/apache-to-ols/`, section: `${prefix}/migration/`, label: '迁移' },
 ] : [
-  { href: `${prefix}/getting-started/introduction/`, section: `${prefix}/getting-started/`, label: 'Get Started' },
-  { href: `${prefix}/compare/`, section: `${prefix}/compare`, label: 'Compare' },
-  { href: `${prefix}/ols/install-overview/`, section: `${prefix}/ols/install`, label: 'OLS Install' },
-  { href: `${prefix}/ols/basic-config/`, section: `${prefix}/ols/basic-config`, label: 'OLS Config' },
-  { href: `${prefix}/ols/php-install/`, section: `${prefix}/ols/php`, label: 'PHP' },
-  { href: `${prefix}/ols/app-wordpress/`, section: `${prefix}/ols/app-`, label: 'Apps' },
-  { href: `${prefix}/ols/security-overview/`, section: `${prefix}/ols/security`, label: 'Security' },
-  { href: `${prefix}/directives/overview/`, section: `${prefix}/directives/`, label: 'Directives' },
-  { href: `${prefix}/migration/apache-to-ols/`, section: `${prefix}/migration/`, label: 'Migration' },
+	{ href: `${prefix}/getting-started/introduction/`, section: `${prefix}/getting-started/`, label: 'Get Started' },
+	{ href: `${prefix}/compare/`, section: `${prefix}/compare`, label: 'Compare' },
+	{ href: `${prefix}/ols/install-overview/`, section: `${prefix}/ols/install`, label: 'OLS Install' },
+	{ href: `${prefix}/ols/basic-config/`, section: `${prefix}/ols/basic-config`, label: 'OLS Config' },
+	{ href: `${prefix}/ols/php-install/`, section: `${prefix}/ols/php`, label: 'PHP' },
+	{ href: `${prefix}/ols/app-wordpress/`, section: `${prefix}/ols/app-`, label: 'Apps' },
+	{ href: `${prefix}/ols/security-overview/`, section: `${prefix}/ols/security`, label: 'Security' },
+	{ href: `${prefix}/ols/cli-tools/`, section: `${prefix}/ols/cli-tools`, label: 'CLI Tools' },
+	{ href: `${prefix}/directives/overview/`, section: `${prefix}/directives/`, label: '132 Directives' },
+	{ href: `${prefix}/migration/apache-to-ols/`, section: `${prefix}/migration/`, label: 'Migration' },
 ];
 ---
 
-<div class="page sl-flex">
+<div class="page sl-flex" data-landing={isLanding ? 'true' : undefined}>
 	<header class="header"><slot name="header" /></header>
-	<nav class="top-nav" aria-label="Section navigation">
-		<div class="top-nav-inner">
-			{navItems.map(item => (
-				<a
-					href={item.href}
-					class:list={['top-nav-link', { active: Astro.url.pathname.includes(item.section) }]}
-				>
-					{item.label}
-				</a>
-			))}
-		</div>
-	</nav>
+	{
+		!isLanding && (
+			<nav class="top-nav" aria-label={isZh ? '文档分类导航' : 'Section navigation'}>
+				<div class="top-nav-inner">
+					{navItems.map((item) => (
+						<a
+							href={item.href}
+							class:list={['top-nav-link', { active: pathname.includes(item.section) }]}
+						>
+							{item.label}
+						</a>
+					))}
+				</div>
+			</nav>
+		)
+	}
 	{
 		hasSidebar && (
 			<nav class="sidebar print:hidden" aria-label={Astro.locals.t('sidebarNav.accessibleLabel')}>
@@ -61,7 +69,7 @@ const navItems = isZh ? [
 	@layer starlight.core {
 		.page {
 			flex-direction: column;
-			min-height: 100vh;
+			min-height: 100dvh;
 		}
 
 		.header {
@@ -73,7 +81,8 @@ const navItems = isZh ? [
 			height: var(--sl-nav-height);
 			padding: var(--sl-nav-pad-y) var(--sl-nav-pad-x);
 			padding-inline-end: var(--sl-nav-pad-x);
-			background-color: var(--sl-color-bg-nav);
+			background-color: color-mix(in srgb, var(--sl-color-bg-nav) 88%, transparent);
+			backdrop-filter: blur(12px);
 			border-bottom: 1px solid var(--sl-color-hairline-shade);
 		}
 
@@ -85,7 +94,7 @@ const navItems = isZh ? [
 			visibility: var(--sl-sidebar-visibility, hidden);
 			position: fixed;
 			z-index: var(--sl-z-index-menu);
-			inset-block: var(--sl-nav-height) 0;
+			inset-block: calc(var(--sl-nav-height) + 2.25rem) 0;
 			inset-inline-start: 0;
 			width: 100%;
 			background-color: var(--sl-color-black);
@@ -137,26 +146,31 @@ const navItems = isZh ? [
 		}
 	}
 
-	/* Top navigation bar */
 	.top-nav {
 		position: fixed;
 		top: var(--sl-nav-height);
 		left: 0;
 		right: 0;
+		height: 2.25rem;
 		z-index: calc(var(--sl-z-index-navbar) - 1);
-		background: var(--sl-color-gray-6);
-		border-bottom: 1px solid var(--sl-color-gray-5);
+		background: color-mix(in srgb, var(--sl-color-bg-nav) 94%, transparent);
+		backdrop-filter: blur(10px);
+		border-bottom: 1px solid var(--sl-color-hairline-shade);
 		overflow-x: auto;
 		-webkit-overflow-scrolling: touch;
 	}
 	.top-nav-inner {
 		display: flex;
-		gap: 0;
+		align-items: center;
+		height: 100%;
+		gap: 0.15rem;
 		padding: 0 var(--sl-nav-pad-x);
 	}
 	.top-nav-link {
-		display: inline-block;
-		padding: 0.45rem 0.7rem;
+		display: inline-flex;
+		align-items: center;
+		height: 100%;
+		padding: 0 0.7rem;
 		font-size: 0.8rem;
 		font-weight: 500;
 		color: var(--sl-color-gray-2);
@@ -167,23 +181,31 @@ const navItems = isZh ? [
 	}
 	.top-nav-link:hover {
 		color: var(--sl-color-white);
-		border-bottom-color: var(--sl-color-gray-3);
+		border-bottom-color: var(--sl-color-gray-4);
 	}
 	.top-nav-link.active {
 		color: var(--sl-color-accent-high);
 		border-bottom-color: var(--sl-color-accent);
 	}
-	/* Add space for the fixed top-nav on all pages */
-	.page .main-frame {
-		padding-top: calc(var(--sl-nav-height) + 2.2rem + var(--sl-mobile-toc-height));
+
+	/* Doc pages include the fixed secondary nav bar */
+	.page:not([data-landing='true']) .main-frame {
+		padding-top: calc(var(--sl-nav-height) + 2.25rem + var(--sl-mobile-toc-height));
 	}
+
+	/* Full-bleed landing page has no secondary bar */
+	.page[data-landing='true'] .main-frame {
+		padding-top: var(--sl-nav-height);
+		padding-inline-start: 0;
+	}
+
 	@media (max-width: 50rem) {
 		.top-nav-inner {
 			padding: 0 0.5rem;
 		}
 		.top-nav-link {
-			padding: 0.35rem 0.45rem;
-			font-size: 0.75rem;
+			padding: 0 0.48rem;
+			font-size: 0.76rem;
 		}
 	}
 </style>

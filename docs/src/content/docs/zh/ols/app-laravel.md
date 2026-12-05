@@ -53,7 +53,7 @@ QUEUE_CONNECTION=redis
 
 Laravel 的入口文件是 `public/index.php`。OLS 的文档根目录必须指向 `public/` 目录：
 
-```apacheconf
+```apache
 virtualhost example {
   vhRoot                  /var/www/example.com
   configFile              conf/vhosts/example/vhconf.conf
@@ -84,7 +84,7 @@ Laravel 需要将所有请求路由到 `index.php`。
 
 ### 方式 A：OLS 原生重写（在 vhconf.conf 中）
 
-```apacheconf
+```apache
 rewrite {
   enable                  1
   rules                   <<<END_rules
@@ -100,7 +100,7 @@ rewrite {
 
 Laravel 自带 `public/.htaccess` 文件，可与 LiteHTTPD 模块配合使用：
 
-```apacheconf
+```apache
 <IfModule mod_rewrite.c>
     RewriteEngine On
     RewriteRule ^(.*)$ public/$1 [L]
@@ -109,7 +109,7 @@ Laravel 自带 `public/.htaccess` 文件，可与 LiteHTTPD 模块配合使用�
 
 以及 `public/.htaccess` 中：
 
-```apacheconf
+```apache
 <IfModule mod_rewrite.c>
     RewriteEngine On
     RewriteCond %{REQUEST_FILENAME} !-d
@@ -122,7 +122,7 @@ Laravel 自带 `public/.htaccess` 文件，可与 LiteHTTPD 模块配合使用�
 
 直接提供静态资源，无需 PHP 处理：
 
-```apacheconf
+```apache
 context /build/ {
   location                $VH_ROOT/public/build/
   allowBrowse             1
@@ -161,7 +161,7 @@ opcache.validate_timestamps = 0
 
 使用 LiteHTTPD 模块，还可以在 `.htaccess` 中设置按目录覆盖：
 
-```apacheconf
+```apache
 php_value memory_limit 512M
 php_value max_execution_time 600
 ```

@@ -50,7 +50,7 @@ app.listen(PORT, '127.0.0.1', () => {
 
 Define the Node.js backend as a proxy extprocessor in `httpd_config.conf`:
 
-```apacheconf
+```apache
 extprocessor nodeapp {
   type                    proxy
   address                 127.0.0.1:3000
@@ -64,7 +64,7 @@ extprocessor nodeapp {
 
 ### Virtual Host
 
-```apacheconf
+```apache
 virtualhost nodeapp {
   vhRoot                  /var/www/nodeapp
   configFile              conf/vhosts/nodeapp/vhconf.conf
@@ -84,7 +84,7 @@ virtualhost nodeapp {
 
 Route all requests (or specific paths) to the Node.js backend:
 
-```apacheconf
+```apache
 # Proxy all requests
 context / {
   type                    proxy
@@ -95,7 +95,7 @@ context / {
 
 To proxy only API requests while serving static files directly:
 
-```apacheconf
+```apache
 # Serve static files from public/
 context /static/ {
   location                $VH_ROOT/public/static/
@@ -126,7 +126,7 @@ OLS supports WebSocket proxying. No special configuration is needed -- WebSocket
 
 For applications using Socket.IO:
 
-```apacheconf
+```apache
 context /socket.io/ {
   type                    proxy
   handler                 nodeapp
@@ -136,7 +136,7 @@ context /socket.io/ {
 
 Ensure `initTimeout` and connection timeouts are set high enough for long-lived WebSocket connections:
 
-```apacheconf
+```apache
 extprocessor nodeapp {
   type                    proxy
   address                 127.0.0.1:3000
@@ -198,7 +198,7 @@ pm2 startup systemd
 
 To pass the real client IP and protocol to Node.js, add proxy headers:
 
-```apacheconf
+```apache
 context / {
   type                    proxy
   handler                 nodeapp

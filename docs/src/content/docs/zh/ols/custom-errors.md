@@ -9,7 +9,7 @@ description: "在 OpenLiteSpeed 中配置自定义错误页，以及通过 LiteH
 
 在虚拟主机配置（`vhconf.conf`）中，使用 `errorPage` 指令定义自定义错误页：
 
-```apacheconf
+```apache
 errorPage 404 {
     url                     /errors/404.html
 }
@@ -39,7 +39,7 @@ errorPage 403 {
 
 使用 LiteHTTPD 模块（`ols_htaccess.so`）时，您可以在 `.htaccess` 文件中使用 Apache 风格的 `ErrorDocument` 指令：
 
-```apacheconf
+```apache
 ErrorDocument 404 /errors/404.html
 ErrorDocument 403 /errors/403.html
 ErrorDocument 500 "Internal Server Error - please try again later."

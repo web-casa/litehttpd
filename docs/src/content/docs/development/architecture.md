@@ -5,7 +5,7 @@ description: LiteHTTPD module architecture and internals
 
 ## Module Overview
 
-LiteHTTPD is an LSIAPI module (`litehttpd_htaccess.so`) that hooks into OpenLiteSpeed at two request lifecycle phases. The same `.so` binary is used in both editions: LiteHTTPD-Thin runs on stock OLS and provides all directives except RewriteRule execution and php_value passthrough. LiteHTTPD-Full runs on patched OLS (via `openlitespeed-litehttpd` RPM) and adds RewriteRule execution, php_value/php_flag, Options -Indexes 403, and readApacheConf. The module detects patch availability at runtime via NULL pointer checks on the extended LSIAPI function pointers.
+LiteHTTPD uses a dual-track hybrid architecture combining a C11 LSIAPI module (`litehttpd_htaccess.so`) with a zero-external-crate pure-`std` Rust security core (`liblitehttpd_core.a`, **FFI ABI v6**, `catch_unwind` panic containment) statically linked directly into the `.so`. The same `.so` binary is used in both editions: **LiteHTTPD-Thin** runs on stock OLS `>= 1.7.0` and provides 132 `DIR_*` directive types including ACLs, `Options -Indexes` 403, `AIPolicy`, RFC 9421 `VerifiedBot`, and 5D `BotChallenge` (all except RewriteRule execution and `php_value` passthrough). **LiteHTTPD-Full** runs on patched OLS `1.9.5` (3 zero-offset patches) and adds native `RewriteRule` execution, per-request `php_value`/`php_flag`, and `readApacheConf`, plus static `zstd 1.5.7`, `libmodsecurity 3.0.17`, and static `admin_php`. The module detects patch availability at runtime via the ABI handshake and function pointer checks.
 
 ```
 Client Request

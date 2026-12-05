@@ -11,7 +11,7 @@ OpenLiteSpeed 1.9.5+ supports **Gzip**, **Brotli**, and **Zstd** (static `.lzs` 
 
 Compression is configured in `httpd_config.conf` under the `tuning` section:
 
-```apacheconf
+```apache
 tuning {
   enableGzipCompress      1
   enableDynGzipCompress   1
@@ -93,7 +93,7 @@ Brotli provides better compression ratios than Gzip at similar CPU cost. Levels 
 
 The `default` value for `compressibleTypes` covers common text-based types. To customize:
 
-```apacheconf
+```apache
 tuning {
   compressibleTypes       text/*, application/javascript, application/json, \
                           application/xml, application/xhtml+xml, \
@@ -131,7 +131,7 @@ find /var/www/example.com -type f \
 
 Override compression settings for a specific virtual host:
 
-```apacheconf
+```apache
 virtualhost example {
   ...
   enableGzip              1

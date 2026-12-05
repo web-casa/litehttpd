@@ -19,7 +19,7 @@ ModSecurity is a web application firewall (WAF) engine that inspects HTTP reques
 
 In `httpd_config.conf`:
 
-```apacheconf
+```apache
 module mod_security {
   ls_enabled              1
   modsecurity             on
@@ -53,7 +53,7 @@ cp crs-setup.conf.example crs-setup.conf
 
 Create `/usr/local/lsws/conf/modsec/main.conf`:
 
-```apacheconf
+```apache
 # ModSecurity recommended configuration
 SecRuleEngine On
 SecRequestBodyAccess On
@@ -94,7 +94,7 @@ Edit `crs-setup.conf` to adjust the paranoia level and exclusions:
 
 ### Paranoia Level
 
-```apacheconf
+```apache
 # Level 1: Basic protection (default, low false positives)
 # Level 2: Moderate (recommended for most sites)
 # Level 3: Strict
@@ -105,7 +105,7 @@ SecAction "id:900000,phase:1,pass,t:none,nolog,\
 
 ### Anomaly Scoring Threshold
 
-```apacheconf
+```apache
 # Lower = stricter (default inbound: 5, outbound: 4)
 SecAction "id:900110,phase:1,pass,t:none,nolog,\
   setvar:tx.inbound_anomaly_score_threshold=5,\
@@ -120,7 +120,7 @@ False positives are common, especially with CMS applications. Create exclusion r
 
 Create `/usr/local/lsws/conf/modsec/exclusions.conf`:
 
-```apacheconf
+```apache
 # WordPress admin AJAX
 SecRule REQUEST_URI "@beginsWith /wp-admin/admin-ajax.php" \
   "id:1001,phase:1,pass,nolog,\
@@ -139,13 +139,13 @@ SecRule REQUEST_URI "@beginsWith /wp-admin/async-upload.php" \
 
 Include it in `main.conf` after the CRS rules:
 
-```apacheconf
+```apache
 Include /usr/local/lsws/conf/modsec/exclusions.conf
 ```
 
 ### Disable a Specific Rule Globally
 
-```apacheconf
+```apache
 SecRuleRemoveById 920350
 ```
 
@@ -153,7 +153,7 @@ SecRuleRemoveById 920350
 
 You can enable or disable ModSecurity per virtual host:
 
-```apacheconf
+```apache
 virtualhost example {
   ...
   module mod_security {
@@ -165,7 +165,7 @@ virtualhost example {
 
 To disable for a specific vhost:
 
-```apacheconf
+```apache
 virtualhost staging {
   ...
   module mod_security {

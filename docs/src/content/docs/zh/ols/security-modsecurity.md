@@ -19,7 +19,7 @@ ModSecurity 是一个 Web 应用防火墙（WAF）引擎，根据规则集检查
 
 在 `httpd_config.conf` 中：
 
-```apacheconf
+```apache
 module mod_security {
   ls_enabled              1
   modsecurity             on
@@ -53,7 +53,7 @@ cp crs-setup.conf.example crs-setup.conf
 
 创建 `/usr/local/lsws/conf/modsec/main.conf`：
 
-```apacheconf
+```apache
 # ModSecurity 推荐配置
 SecRuleEngine On
 SecRequestBodyAccess On
@@ -94,7 +94,7 @@ systemctl restart lsws
 
 ### 偏执等级
 
-```apacheconf
+```apache
 # 等级 1：基础保护（默认，误报率低）
 # 等级 2：中等保护（推荐大多数站点使用）
 # 等级 3：严格保护
@@ -105,7 +105,7 @@ SecAction "id:900000,phase:1,pass,t:none,nolog,\
 
 ### 异常评分阈值
 
-```apacheconf
+```apache
 # 越低越严格（默认入站：5，出站：4）
 SecAction "id:900110,phase:1,pass,t:none,nolog,\
   setvar:tx.inbound_anomaly_score_threshold=5,\
@@ -120,7 +120,7 @@ SecAction "id:900110,phase:1,pass,t:none,nolog,\
 
 创建 `/usr/local/lsws/conf/modsec/exclusions.conf`：
 
-```apacheconf
+```apache
 # WordPress 管理后台 AJAX
 SecRule REQUEST_URI "@beginsWith /wp-admin/admin-ajax.php" \
   "id:1001,phase:1,pass,nolog,\
@@ -139,13 +139,13 @@ SecRule REQUEST_URI "@beginsWith /wp-admin/async-upload.php" \
 
 在 `main.conf` 中 CRS 规则之后引入该文件：
 
-```apacheconf
+```apache
 Include /usr/local/lsws/conf/modsec/exclusions.conf
 ```
 
 ### 全局禁用特定规则
 
-```apacheconf
+```apache
 SecRuleRemoveById 920350
 ```
 
@@ -153,7 +153,7 @@ SecRuleRemoveById 920350
 
 可以为每个虚拟主机单独启用或禁用 ModSecurity：
 
-```apacheconf
+```apache
 virtualhost example {
   ...
   module mod_security {
@@ -165,7 +165,7 @@ virtualhost example {
 
 为特定虚拟主机禁用：
 
-```apacheconf
+```apache
 virtualhost staging {
   ...
   module mod_security {

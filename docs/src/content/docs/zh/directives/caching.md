@@ -66,3 +66,20 @@ CacheMaxExpire 3600
 ```
 
 即设置 `X-LiteSpeed-Cache-Control: public,max-age=3600`，无需改动应用代码即可让 OLS 公共缓存缓存该页面。
+
+
+### LSCache 插件与 Magento 指令（`CacheLookup`、`LiteMage`）
+
+LiteHTTPD 在 `.htaccess` 中直接兼容 LiteSpeed Cache 官方插件写入的指令（支持置于 `<IfModule LiteSpeed>` 内）：
+
+| 指令 | 语法 | 作用 |
+| :--- | :--- | :--- |
+| `CacheLookup` *（别名 `CacheEngine`）* | `[public\|private] on\|off` | 控制 WordPress / Drupal / Joomla 的 LSCache 缓存查询 |
+| `LiteMage` | `on\|off` | 控制 Magento 站点的 LiteMage 全页缓存开关 |
+
+```apache
+<IfModule LiteSpeed>
+  CacheLookup on
+  LiteMage on
+</IfModule>
+```

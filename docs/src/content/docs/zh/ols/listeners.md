@@ -9,7 +9,7 @@ description: "配置 OpenLiteSpeed 监听器的地址绑定、端口、SSL 和�
 
 监听器在 `/usr/local/lsws/conf/httpd_config.conf` 中定义：
 
-```apacheconf
+```apache
 listener HTTP {
     address                 *:80
     secure                  0
@@ -37,7 +37,7 @@ listener HTTPS {
 
 在 `httpd_config.conf` 中将虚拟主机映射到监听器：
 
-```apacheconf
+```apache
 listener HTTP {
     address                 *:80
     secure                  0
@@ -54,7 +54,7 @@ map  <虚拟主机名>  <域名1>, <域名2>, ...
 
 虚拟主机名必须与 `virtualhost` 块中定义的名称匹配。域名可以使用通配符：
 
-```apacheconf
+```apache
 map                     example.com       *.example.com
 ```
 
@@ -62,7 +62,7 @@ map                     example.com       *.example.com
 
 您可以为不同用途定义独立的监听器：
 
-```apacheconf
+```apache
 # 公网 HTTP
 listener HTTP {
     address                 *:80
@@ -91,7 +91,7 @@ listener Admin {
 
 OLS 支持 IPv6 地址：
 
-```apacheconf
+```apache
 listener HTTPv6 {
     address                 [::]:80
     secure                  0

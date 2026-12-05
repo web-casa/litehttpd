@@ -24,7 +24,7 @@ pip install lswsgi
 
 Configure the external application in `httpd_config.conf`:
 
-```apacheconf
+```apache
 extprocessor python {
   type                    lsapi
   address                 uds://usr/local/lsws/extapp-sock/python.sock
@@ -61,7 +61,7 @@ from myapp import app as application
 
 ### Script Handler and Context
 
-```apacheconf
+```apache
 context / {
   type                    lsapi
   handler                 python
@@ -115,7 +115,7 @@ systemctl enable --now gunicorn
 
 ### OLS Proxy Configuration
 
-```apacheconf
+```apache
 extprocessor gunicorn {
   type                    proxy
   address                 uds://run/gunicorn/gunicorn.sock
@@ -129,7 +129,7 @@ extprocessor gunicorn {
 
 Virtual host context:
 
-```apacheconf
+```apache
 # Serve static files directly
 context /static/ {
   location                /var/www/myproject/static/
@@ -168,7 +168,7 @@ uwsgi --http-socket 127.0.0.1:8000 \
 
 ### OLS Configuration
 
-```apacheconf
+```apache
 extprocessor uwsgi_app {
   type                    proxy
   address                 127.0.0.1:8000
@@ -201,7 +201,7 @@ daphne -b 127.0.0.1 -p 8000 myproject.asgi:application
 
 Configure OLS the same way as any reverse proxy:
 
-```apacheconf
+```apache
 extprocessor asgi_app {
   type                    proxy
   address                 127.0.0.1:8000

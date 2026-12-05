@@ -44,7 +44,7 @@ EXIT;
 
 Drupal's web root is the `web/` subdirectory:
 
-```apacheconf
+```apache
 virtualhost example {
   vhRoot                  /var/www/example.com
   configFile              conf/vhosts/example/vhconf.conf
@@ -75,7 +75,7 @@ Drupal requires clean URLs to function properly.
 
 ### OLS Native Rewrite (in vhconf.conf)
 
-```apacheconf
+```apache
 rewrite {
   enable                  1
   rules                   <<<END_rules
@@ -93,7 +93,7 @@ rewrite {
 
 Drupal ships a `.htaccess` file in its `web/` directory. With the LiteHTTPD module, it is processed automatically. The key rewrite section:
 
-```apacheconf
+```apache
 <IfModule mod_rewrite.c>
   RewriteEngine on
 
@@ -138,7 +138,7 @@ chmod 555 web/sites/default
 
 With the LiteHTTPD module, Drupal's `.htaccess` already blocks access to `.yml`, `.twig`, and other sensitive file types:
 
-```apacheconf
+```apache
 <FilesMatch "\.(engine|inc|install|make|module|profile|po|sh|.*sql|theme|twig|tpl(\.php)?|xtmpl|yml)(~|\.sw[op]|\.bak|\.orig|\.save)?$|^(\.(?!well-known).*|Entries.*|Repository|Root|Tag|Template|composer\.(json|lock)|web\.config)$|^#.*#$|\.php(~|\.sw[op]|\.bak|\.orig|\.save)$">
   Require all denied
 </FilesMatch>
@@ -146,7 +146,7 @@ With the LiteHTTPD module, Drupal's `.htaccess` already blocks access to `.yml`,
 
 Or via OLS context:
 
-```apacheconf
+```apache
 context exp:^.+\.(yml|twig|engine|inc|install|module|profile|theme)$ {
   allowBrowse             0
 }

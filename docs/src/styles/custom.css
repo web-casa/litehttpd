@@ -1,28 +1,216 @@
-/* LiteHTTPD green theme */
+/* LiteHTTPD Editorial Design System (inspired by Berlin Swiss-grid minimalism) */
+
 :root {
-  --sl-color-accent-low: #1a3a2a;
+  --sl-font: "Parkinsans", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --sl-font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+
+  /* Dark theme tokens (Starlight default root when data-theme="dark") */
+  --lh-bg: #101211;
+  --lh-surface: #171a18;
+  --lh-surface-elevated: #1e2320;
+  --lh-ink: #f4f4f1;
+  --lh-muted: #a1a8a2;
+  --lh-line: rgba(244, 244, 241, 0.12);
+  --lh-line-strong: rgba(244, 244, 241, 0.22);
+  --lh-accent: #22c55e;
+  --lh-accent-ink: #071b0e;
+
+  /* Dark-adapted pastel showcase surfaces */
+  --lh-pastel-green: #12261c;
+  --lh-pastel-green-ink: #d7f7e5;
+  --lh-pastel-lavender: #1d1831;
+  --lh-pastel-lavender-ink: #e7e0ff;
+  --lh-pastel-blue: #122233;
+  --lh-pastel-blue-ink: #d6edff;
+  --lh-pastel-yellow: #292412;
+  --lh-pastel-yellow-ink: #fff1b8;
+  --lh-pastel-cream: #1f1e18;
+
+  /* Starlight Dark Palette */
+  --sl-color-accent-low: #122b1d;
   --sl-color-accent: #22c55e;
   --sl-color-accent-high: #bbf7d0;
-  --sl-color-white: #ffffff;
-  --sl-color-gray-1: #eceef2;
-  --sl-color-gray-2: #c0c2c7;
-  --sl-color-gray-3: #888b96;
-  --sl-color-gray-4: #545861;
-  --sl-color-gray-5: #353841;
-  --sl-color-gray-6: #24272f;
-  --sl-color-black: #17181c;
+  --sl-color-white: #f4f4f1;
+  --sl-color-gray-1: #e4e6e3;
+  --sl-color-gray-2: #b4bab5;
+  --sl-color-gray-3: #838a85;
+  --sl-color-gray-4: #4d544f;
+  --sl-color-gray-5: #292e2b;
+  --sl-color-gray-6: #171a18;
+  --sl-color-black: #101211;
+  --sl-color-bg-nav: #101211;
+  --sl-color-bg-sidebar: #141715;
+  --sl-color-hairline-shade: rgba(244, 244, 241, 0.1);
 }
 
 :root[data-theme="light"] {
+  /* Light Editorial Paper Palette (primary default, pure white canvas) */
+  --lh-bg: #ffffff;
+  --lh-surface: #ffffff;
+  --lh-surface-elevated: #f6f6f4;
+  --lh-ink: #0e0e0e;
+  --lh-muted: #5c5c57;
+  --lh-line: rgba(14, 14, 14, 0.09);
+  --lh-line-strong: rgba(14, 14, 14, 0.2);
+  --lh-accent: #16a34a;
+  --lh-accent-ink: #ffffff;
+
+  /* Low-saturation Berlin studio pastel surfaces */
+  --lh-pastel-green: #dcf4e7;
+  --lh-pastel-green-ink: #0c3d20;
+  --lh-pastel-lavender: #e5deff;
+  --lh-pastel-lavender-ink: #2c1e6e;
+  --lh-pastel-blue: #d7edff;
+  --lh-pastel-blue-ink: #0c3d63;
+  --lh-pastel-yellow: #fff0ad;
+  --lh-pastel-yellow-ink: #4b3a00;
+  --lh-pastel-cream: #f5f5f2;
+
+  /* Starlight Light Palette */
   --sl-color-accent-low: #dcfce7;
   --sl-color-accent: #16a34a;
   --sl-color-accent-high: #14532d;
-  --sl-color-white: #17181c;
-  --sl-color-gray-1: #24272f;
-  --sl-color-gray-2: #353841;
-  --sl-color-gray-3: #545861;
-  --sl-color-gray-4: #888b96;
-  --sl-color-gray-5: #c0c2c7;
-  --sl-color-gray-6: #eceef2;
+  --sl-color-white: #0e0e0e;
+  --sl-color-gray-1: #232321;
+  --sl-color-gray-2: #4a4a46;
+  --sl-color-gray-3: #6c6c66;
+  --sl-color-gray-4: #a8a8a2;
+  --sl-color-gray-5: #e8e8e3;
+  --sl-color-gray-6: #f6f6f4;
   --sl-color-black: #ffffff;
+  --sl-color-bg-nav: #ffffff;
+  --sl-color-bg-sidebar: #fafaf8;
+  --sl-color-hairline-shade: rgba(14, 14, 14, 0.08);
+}
+
+html {
+  scroll-behavior: smooth;
+  font-feature-settings: "cv02", "cv03", "cv04";
+}
+
+body {
+  background-color: var(--lh-bg);
+  color: var(--lh-ink);
+}
+
+/* Refined Starlight Header Brand — aligned with homepage obsidian/emerald identity */
+.site-title {
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  gap: 0.55rem;
+  color: var(--lh-ink) !important;
+}
+
+.site-title img {
+  height: 1.75rem;
+  width: 1.75rem;
+}
+
+/* Fix right-sidebar ("On this page") clearance below the fixed 2.25rem secondary top-nav */
+.right-sidebar-panel {
+  padding-top: calc(var(--sl-nav-height) + 2.25rem + 1.25rem) !important;
+}
+
+.right-sidebar-container .right-sidebar {
+  top: 0;
+}
+
+/* Ensure anchor jumps also clear both fixed navbars */
+.sl-markdown-content :is(h1, h2, h3, h4, h5, h6) {
+  scroll-margin-top: calc(var(--sl-nav-height) + 3.25rem);
+}
+
+/* Polished docs prose & tables (applies cleanly to doc interior pages) */
+.sl-markdown-content h1,
+.sl-markdown-content h2,
+.sl-markdown-content h3 {
+  letter-spacing: -0.025em;
+}
+
+.sl-markdown-content table {
+  display: table;
+  width: 100%;
+  table-layout: auto;
+  border-radius: 12px;
+  overflow: hidden;
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid var(--lh-line);
+}
+
+.sl-markdown-content :is(th, td) {
+  padding: 0.75rem 1rem !important;
+  border-bottom: 1px solid var(--lh-line);
+  text-align: left;
+  vertical-align: top;
+}
+
+.sl-markdown-content tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.sl-markdown-content th {
+  background: var(--lh-surface-elevated);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+@media (max-width: 768px) {
+  .sl-markdown-content table {
+    display: block;
+    overflow-x: auto;
+    width: 100%;
+  }
+}
+
+.sl-markdown-content pre {
+  border-radius: 12px;
+  border: 1px solid var(--lh-line);
+}
+
+/* Full-bleed landing page overrides (strictly scoped to [data-landing="true"]) */
+.page[data-landing="true"] .main-pane,
+.page[data-landing="true"] main {
+  padding: 0;
+  width: 100%;
+  max-width: none;
+}
+
+.page[data-landing="true"] .content-panel {
+  padding: 0;
+  border: none;
+}
+
+.page[data-landing="true"] .sl-container {
+  max-width: none;
+  margin: 0;
+  padding: 0;
+}
+
+.page[data-landing="true"] .sl-markdown-content {
+  margin-top: 0;
+  max-width: none;
+}
+
+.page[data-landing="true"] .sl-markdown-content > :not(:first-child) {
+  margin-top: 0;
+}
+
+/* Hide Starlight default title panel on custom landing pages */
+.page[data-landing="true"] .content-panel:first-of-type {
+  display: none;
+}
+
+/* Global reduced-motion compliance */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

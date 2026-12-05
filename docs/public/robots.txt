@@ -1,0 +1,31 @@
+# LiteHTTPD (https://litehttpd.com)
+# Allow all search engines and AI citation crawlers.
+# Note: /decks/*.html carry <meta name="robots" content="noindex, follow"> and are intentionally
+# crawlable so search engines observe the noindex directive cleanly.
+
+User-agent: *
+Allow: /
+
+User-agent: Googlebot
+Allow: /
+
+User-agent: Bingbot
+Allow: /
+
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: ChatGPT-User
+Allow: /
+
+User-agent: GPTBot
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+Sitemap: https://litehttpd.com/sitemap-index.xml
+Sitemap: https://litehttpd.com/sitemap-site.xml

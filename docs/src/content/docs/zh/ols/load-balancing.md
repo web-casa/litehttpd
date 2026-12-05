@@ -11,7 +11,7 @@ OLS 通过将请求分发到多个后端服务器来支持负载均衡。这通�
 
 首先，将每个后端定义为单独的外部处理器：
 
-```apacheconf
+```apache
 extprocessor backend1 {
   type                    proxy
   address                 192.168.1.11:8080
@@ -47,7 +47,7 @@ extprocessor backend3 {
 
 创建一个引用后端的负载均衡器外部处理器：
 
-```apacheconf
+```apache
 extprocessor lb_pool {
   type                    loadbalancer
   workers                 backend1, backend2, backend3
@@ -67,7 +67,7 @@ extprocessor lb_pool {
 
 在上下文中使用负载均衡器，与使用单个代理后端相同：
 
-```apacheconf
+```apache
 context / {
   type                    proxy
   handler                 lb_pool
@@ -79,7 +79,7 @@ context / {
 
 通过在 `workers` 指令中多次列出后端来分配不同的权重：
 
-```apacheconf
+```apache
 extprocessor lb_weighted {
   type                    loadbalancer
   workers                 backend1, backend1, backend1, backend2, backend3
@@ -124,7 +124,7 @@ OLS 执行被动健康检查：
 
 在每个后端上配置 `retryTimeout`：
 
-```apacheconf
+```apache
 extprocessor backend1 {
   type                    proxy
   address                 192.168.1.11:8080
@@ -146,7 +146,7 @@ extprocessor backend1 {
 
 ## 完整示例
 
-```apacheconf
+```apache
 # 后端服务器
 extprocessor app1 {
   type                    proxy

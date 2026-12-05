@@ -10,7 +10,7 @@ CyberPanel 使用 OpenLiteSpeed 作为 Web 服务器。根据你的配置，你�
 - **原版 OLS**（大多数用户）— CyberPanel 从官方 LiteSpeed 仓库安装，没有付费 .htaccess 模块
 - **带 htaccess 模块的 CyberPanel OLS**（付费授权）— CyberPanel 的 `cyberpanel_ols.so` 模块，提供约 29 种 .htaccess 指令
 
-LiteHTTPD 适用于两种场景。它提供 80 种指令（vs CyberPanel 的 29 种），且免费（GPLv3）。
+LiteHTTPD 适用于两种场景。它提供 132 种 `DIR_*` 指令类型（vs CyberPanel 的 29 种），且免费（GPLv3）。
 
 ## 开始之前
 
@@ -139,7 +139,7 @@ sed -i 's/autoLoadHtaccess.*1/autoLoadHtaccess 0/' /usr/local/lsws/conf/vhosts/*
 
 2. **路径遍历返回 403** — 编码的 `../` 序列（如 `%2e%2e/`）返回 403，而非原版 OLS 的 400/404。这是安全性改进。
 
-3. **所有 80 种 .htaccess 指令被处理** — 如果你的 `.htaccess` 文件包含原版 OLS 之前忽略的指令（如 `Header set`、`Require`、`FilesMatch`），它们现在会生效。在生产环境启用前请检查你的 `.htaccess` 文件。
+3. **全部 132 种 `.htaccess` 指令类型会被处理** — 如果你的 `.htaccess` 文件包含原版 OLS 之前忽略的指令（如 `Header set`、`Require`、`FilesMatch`），它们现在会生效。在生产环境启用前请检查你的 `.htaccess` 文件。
 
 ## 验证
 

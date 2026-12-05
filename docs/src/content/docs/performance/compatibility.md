@@ -1,11 +1,27 @@
 ---
 title: Compatibility Results
-description: .htaccess compatibility test results across 4 engines
+description: Apache .htaccess compatibility results across 4 web engines and LiteHTTPD v2.12.2 (132 directives)
 ---
 
-## WordPress + 19 Plugins Test
+## Current Release Coverage (LiteHTTPD v2.12.2 / OLS 1.9.5)
 
-| Test | Apache | LiteHTTPD | Stock OLS | LSWS |
+LiteHTTPD **v2.12.2** builds on OpenLiteSpeed **1.9.5** with **132 registered `DIR_*` directives**, zero pipeline gaps (`tests/check_consistency.sh` = `0` gaps), and pure-`std` Rust parsers for `.htaccess`, `ap_expr`, ESI streams, and cryptographic edge defense.
+
+| Capability Area | LiteHTTPD-Full (v2.12.2) | LiteHTTPD-Thin | Stock OLS 1.9.5 |
+|---|---|---|---|
+| Registered Apache directives | **132 (`DIR_*`)** | 116 (LSIAPI hooks) | Rewrite subset only |
+| `Require` / `FilesMatch` / `.htpasswd` ACL | Native fail-closed 403 | Native fail-closed 403 | Ignored (returns 200) |
+| `Options -Indexes` | Native 403 in-module | Native 403 in-module | Requires global vhost config |
+| `RewriteEngine` / `RewriteCond` / `RewriteRule` | Native via OLS 1.9.5 patch | Delegated to OLS | Partial subset |
+| Per-directory `php_value` / `php_flag` | Native via LSIAPI patch | Not supported | Ignored |
+| `Header`, `Expires`, `LSCache`, `ESI` | Native | Native | Partial |
+| 5D Edge Defense (ModSec, ALTCHA, RFC 9421, AI Policy) | Native C11 + Rust | Native C11 + Rust | Not built-in |
+
+## WordPress + 19 Plugins Differential Test (Historical Cross-Engine Baseline)
+
+Tested side-by-side against Apache 2.4 using a real WordPress site with 19 production plugins (including Wordfence, W3TC/LSCache, Yoast, and WooCommerce):
+
+| Test | Apache 2.4 | LiteHTTPD-Full | Stock OLS | LSWS Enterprise |
 |------|--------|-----------|-----------|------|
 | Homepage (200) | 200 | 200 | 404 | 200 |
 | wp-login.php | 200 | 200 | 200 | 200 |
@@ -21,13 +37,25 @@ description: .htaccess compatibility test results across 4 engines
 | AddCharset | Yes | Yes | No | Yes |
 
 :::note
-"LiteHTTPD" in the tables above refers to the Full edition with all OLS patches applied. LiteHTTPD-Thin achieves the same results for ACL, Header, and Expires tests but RewriteRule tests require the Full edition.
+"LiteHTTPD-Full" refers to the Full edition (`openlitespeed-litehttpd`) with all 3 OLS patches applied. LiteHTTPD-Thin (`litehttpd`) achieves identical results for ACL, `Options -Indexes`, `Header`, and `Expires` tests, while full `RewriteRule` and `php_value` forwarding require the Full edition.
 :::
 
-## Compatibility Rate
+## Cross-Engine Match Rate
 
-| Engine | Match | Rate |
+| Engine | Differential Match | Compatibility Rate |
 |--------|-------|------|
-| **LiteHTTPD** | **18/18** | **90%+** |
-| LSWS Enterprise 6.3.5 | 18/18 | 100% |
-| Stock OLS 1.8.5 | 8/18 | 44% |
+| **LiteHTTPD-Full** | **18/18** | **90%+ real-world rules** |
+| LSWS Enterprise 6.3.5 *(historical baseline)* | 18/18 | 100% |
+| Stock OLS 1.8.5 *(historical baseline)* | 8/18 | 44% |
+
+## Pre-Migration Compatibility Check
+
+Before migrating an existing Apache site, run `litehttpd-audit` and `litehttpd-explain` offline against your `.htaccess` tree to verify every directive and simulate critical URLs:
+
+```bash
+# Audit every .htaccess file in a site root (supports --format sarif for CI)
+litehttpd-audit /var/www/html
+
+# Dry-run a specific request path against your directory rules
+litehttpd-explain --docroot /var/www/html --uri /wp-config.php --ip 203.0.113.10
+```

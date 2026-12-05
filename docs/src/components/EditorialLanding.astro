@@ -1,0 +1,2208 @@
+---
+import { DEFAULT_LOGO_ID, getLogoById } from "../data/logos.mjs";
+
+export interface Props {
+  lang: "en" | "zh";
+}
+
+const { lang } = Astro.props;
+const isZh = lang === "zh";
+const prefix = isZh ? "/zh" : "";
+const activeLogo = getLogoById(DEFAULT_LOGO_ID);
+const year = new Date().getFullYear();
+
+const title = isZh
+  ? "LiteHTTPD — OpenLiteSpeed 原生 .htaccess 引擎与边缘防御"
+  : "LiteHTTPD — Native .htaccess Engine & Edge Defense for OpenLiteSpeed";
+const description = isZh
+  ? "为 OpenLiteSpeed 带来 132 种 .htaccess 指令、5D 原生边缘防御、RFC 9421 爬虫验签与统一多版本 RPM/APT 双架构分发。"
+  : "132 .htaccess directives, native 5D edge defense, RFC 9421 Web Bot Auth, and unified dual-arch RPM & APT repos for OpenLiteSpeed.";
+
+const ecosystem = [
+  {
+    id: "wordpress",
+    name: "WordPress",
+    sub: isZh ? "CMS · 永久链接与安全加固" : "CMS · Permalinks & Hardening",
+    desc: isZh
+      ? "原样运行 WordPress 永久链接、wp-config.php / xmlrpc.php 封锁与 LSCache CacheLookup。"
+      : "Runs WordPress permalinks, wp-config.php protection, and LSCache CacheLookup unmodified.",
+    href: `${prefix}/solutions/wordpress/`,
+    svg: `<svg viewBox="0 0 40 40" fill="none"><circle cx="20" cy="20" r="15" stroke="currentColor" stroke-width="2"/><path d="M10.5 15.5L15.6 29.5L20 18.2L24.4 29.5L29.5 15.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><circle cx="20" cy="11.5" r="1.6" fill="currentColor"/></svg>`,
+  },
+  {
+    id: "woocommerce",
+    name: "WooCommerce",
+    sub: isZh ? "电商 · ESI 与频率限流" : "Commerce · ESI & RateLimit",
+    desc: isZh
+      ? "ESI 局部动态穿孔搭配 RateLimit 与 BruteForceProtection，保护结账与登录接口。"
+      : "ESI hole-punching paired with RateLimit and BruteForceProtection for checkout flows.",
+    href: `${prefix}/directives/esi/`,
+    svg: `<svg viewBox="0 0 40 40" fill="none"><rect x="6" y="9" width="28" height="20" rx="6" stroke="currentColor" stroke-width="2"/><path d="M23 29L27 34V29" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M12 16L14.5 23L17.5 17.5L20.5 23L23 16" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="27.5" cy="19.5" r="2.2" stroke="currentColor" stroke-width="2"/></svg>`,
+  },
+  {
+    id: "wordfence",
+    name: "Wordfence",
+    sub: isZh ? "安全插件 · 完整 403 拦截" : "Security · Full 403 Gates",
+    desc: isZh
+      ? "原版 OLS 会忽略安全插件写入的 Require / FilesMatch 规则；LiteHTTPD 全部严格生效。"
+      : "Enforces Require, FilesMatch, and Header rules that stock OLS silently ignores.",
+    href: `${prefix}/directives/access-control/`,
+    svg: `<svg viewBox="0 0 40 40" fill="none"><path d="M20 5L33 10.5V20.5C33 27.8 27.4 33.2 20 36C12.6 33.2 7 27.8 7 20.5V10.5L20 5Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M15 20.5L18.5 24L26 16.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  },
+  {
+    id: "laravel",
+    name: "Laravel",
+    sub: isZh ? "PHP 框架 · 路由与 php_value" : "Framework · Routing & PHP",
+    desc: isZh
+      ? "原生支持 public/.htaccess 前端控制器、Authorization 头透传与目录级 php_value。"
+      : "Supports public/.htaccess front-controller routing, Authorization headers, and php_value.",
+    href: `${prefix}/ols/app-laravel/`,
+    svg: `<svg viewBox="0 0 40 40" fill="none"><path d="M8 12L15 8L22 12V24L29 20L34 23V30L22 36L8 28V12Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M8 12L15 16L22 12M15 16V28L22 32V24M22 24L29 28L34 23" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>`,
+  },
+  {
+    id: "drupal",
+    name: "Drupal",
+    sub: isZh ? "企业 CMS · 复杂正则规则" : "Enterprise CMS · Regex ACL",
+    desc: isZh
+      ? "完整执行 Drupal 核心 FilesMatch、Options -Indexes 与 ExpiresByType 缓存头。"
+      : "Executes Drupal core FilesMatch, Options -Indexes, and ExpiresByType out of the box.",
+    href: `${prefix}/ols/app-drupal/`,
+    svg: `<svg viewBox="0 0 40 40" fill="none"><path d="M20 6C20 6 31 16.2 31 24.5C31 30.6 26.1 35 20 35C13.9 35 9 30.6 9 24.5C9 16.2 20 6 20 6Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M15 24.5C15 27.3 17.2 29.5 20 29.5C22.8 29.5 25 27.3 25 24.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`,
+  },
+  {
+    id: "ols",
+    name: "OpenLiteSpeed",
+    sub: isZh ? "上游引擎 · 1.9.5 零偏移补丁" : "Core · OLS 1.9.5 Patched",
+    desc: isZh
+      ? "基于 OLS 1.9.5 仅 3 个零偏移补丁，内置静态 zstd 1.5.7、ModSecurity 3.0.17 与静态 admin_php。"
+      : "3 zero-offset patches on OLS 1.9.5 with static zstd 1.5.7, ModSecurity 3.0.17 & static admin_php.",
+    href: `${prefix}/getting-started/editions/`,
+    svg: `<svg viewBox="0 0 40 40" fill="none"><circle cx="20" cy="20" r="14.5" stroke="currentColor" stroke-width="2"/><path d="M21.5 10L13.5 21.5H20L18.5 30L26.5 18.5H20L21.5 10Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>`,
+  },
+  {
+    id: "almalinux",
+    name: "AlmaLinux",
+    sub: isZh ? "EL 8/9/10 · 双架构 RPM 源" : "EL 8/9/10 · Dual-Arch RPM",
+    desc: isZh
+      ? "官方 GPG 签名 RPM 源原生覆盖 EL 8/9/10 x86_64 与 aarch64，保留全部历史版本。"
+      : "GPG-signed RPM repos cover EL 8/9/10 on native x86_64 and aarch64 with full history.",
+    href: `${prefix}/ols/install-repository/`,
+    svg: `<svg viewBox="0 0 40 40" fill="none"><path d="M20 7L24 15L33 14L27 21L31 30L22 26L15 33L15 24L7 20L15 16L20 7Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><circle cx="20" cy="20" r="3" fill="currentColor"/></svg>`,
+  },
+  {
+    id: "rocky",
+    name: "Rocky Linux",
+    sub: isZh ? "企业级 · repo_gpgcheck=1" : "Enterprise · Signed Metadata",
+    desc: isZh
+      ? "默认开启 repomd.xml.asc 验签，支持 dnf --showduplicates 精确固定版本与回滚。"
+      : "Verifies repomd.xml.asc by default and supports dnf --showduplicates version pinning.",
+    href: `${prefix}/ols/upgrade/`,
+    svg: `<svg viewBox="0 0 40 40" fill="none"><circle cx="20" cy="20" r="14.5" stroke="currentColor" stroke-width="2"/><path d="M10.5 29.5L21 15L26 22L29.5 17.5L32.5 22.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  },
+  {
+    id: "debian13",
+    name: "Debian 13",
+    sub: isZh ? "Trixie · DEB822 + sqv 验签" : "Trixie · DEB822 + sqv",
+    desc: isZh
+      ? "预反装甲公钥零 gnupg 依赖，最小化容器一键通过 sqv 1.3.0 严苛签名校验。"
+      : "Pre-dearmored keyring passes strict sqv 1.3.0 verification with zero gnupg installed.",
+    href: `${prefix}/getting-started/installation/`,
+    svg: `<svg viewBox="0 0 40 40" fill="none"><path d="M22.5 22.5C20 24.5 16.5 23.8 15.2 21C13.7 17.8 15.8 14 19.6 13.5C24.4 12.8 28.5 16.6 28.5 21.4C28.5 27.6 23.2 32.5 16.8 32.2C10.5 31.9 6.5 26.2 7 19.5C7.6 11.8 14.3 6.5 22 7C29 7.5 33.5 13 33.5 19.5" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/></svg>`,
+  },
+  {
+    id: "ubuntu2604",
+    name: "Ubuntu 26.04",
+    sub: isZh ? "Resolute · amd64 & arm64" : "Resolute · amd64 & arm64",
+    desc: isZh
+      ? "静态链接 libxml2/libz 至 admin_php，零 libxml2.so.2 依赖冲突，开箱即用。"
+      : "Statically links libxml2/libz into admin_php for clean libxml2-16 compatibility.",
+    href: `${prefix}/getting-started/installation/`,
+    svg: `<svg viewBox="0 0 40 40" fill="none"><circle cx="20" cy="20" r="10.5" stroke="currentColor" stroke-width="2"/><circle cx="31" cy="20" r="3" fill="currentColor"/><circle cx="14.5" cy="10.5" r="3" fill="currentColor"/><circle cx="14.5" cy="29.5" r="3" fill="currentColor"/></svg>`,
+  },
+  {
+    id: "docker",
+    name: "Docker",
+    sub: isZh ? "容器 · Thin .so 或双架构包" : "Containers · Thin & Full",
+    desc: isZh
+      ? "既可将独立 .so 挂载进官方 OLS 镜像，也可基于双架构 Tarball/DEB/RPM 构建精简镜像。"
+      : "Mount standalone .so into stock images or build slim Full images from dual-arch packages.",
+    href: `${prefix}/migration/docker/`,
+    svg: `<svg viewBox="0 0 40 40" fill="none"><rect x="11" y="16" width="4.5" height="4.5" rx="1" stroke="currentColor" stroke-width="1.8"/><rect x="17.5" y="16" width="4.5" height="4.5" rx="1" stroke="currentColor" stroke-width="1.8"/><rect x="24" y="16" width="4.5" height="4.5" rx="1" stroke="currentColor" stroke-width="1.8"/><rect x="17.5" y="10" width="4.5" height="4.5" rx="1" stroke="currentColor" stroke-width="1.8"/><path d="M7 22.5H31.5C33.5 22.5 34.5 21 35 19.5C35.5 24 32.5 31 21 31C11.5 31 7 27 7 22.5Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>`,
+  },
+  {
+    id: "cyberpanel",
+    name: "CyberPanel",
+    sub: isZh ? "面板 · 审计与迁移工具链" : "Panels · Audit & Confconv",
+    desc: isZh
+      ? "无缝补齐面板内置 OLS 的 .htaccess 能力缺口，配套 litehttpd-audit (SARIF) 审计。"
+      : "Closes panel OLS .htaccess gaps alongside litehttpd-audit SARIF reporting.",
+    href: `${prefix}/migration/cyberpanel/`,
+    svg: `<svg viewBox="0 0 40 40" fill="none"><rect x="7" y="8" width="26" height="24" rx="5" stroke="currentColor" stroke-width="2"/><path d="M7 15H33" stroke="currentColor" stroke-width="1.8"/><circle cx="11.5" cy="11.5" r="1.2" fill="currentColor"/><circle cx="15.5" cy="11.5" r="1.2" fill="currentColor"/><path d="M13 21.5L17 24.5L13 27.5M20 27H27" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  },
+];
+
+const tracks = [
+  {
+    id: "c11",
+    badge: "C11",
+    name: isZh ? "C11 LSIAPI 热路径" : "C11 LSIAPI Hot Path",
+    role: isZh ? "钩子调度 · SHM v4 (6 表) · 零拷贝缓冲" : "Hook dispatch · SHM v4 (6 tables) · bounded I/O",
+  },
+  {
+    id: "rust",
+    badge: "RS",
+    name: isZh ? "纯 std Rust 安全内核" : "Pure-std Rust Core",
+    role: isZh ? "ABI v6 · 零外部 crate · Ed25519 / ALTCHA / RFC 9421" : "ABI v6 · zero crates · Ed25519 / ALTCHA / RFC 9421",
+  },
+  {
+    id: "ols",
+    badge: "OLS",
+    name: isZh ? "OLS 1.9.5 零偏移补丁" : "OLS 1.9.5 Minimal Patches",
+    role: isZh ? "仅 3 补丁 · 静态 zstd 1.5.7 + ModSec 3.0.17" : "3 patches · static zstd 1.5.7 + ModSec 3.0.17",
+  },
+];
+---
+<!doctype html>
+<html lang={isZh ? "zh-CN" : "en"} data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2.12.2" />
+    <link rel="icon" type="image/png" href="/favicon-96x96.png?v=2.12.2" sizes="96x96" />
+    <link rel="shortcut icon" href="/favicon.ico?v=2.12.2" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=2.12.2" />
+    <link rel="manifest" href="/site.webmanifest" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Parkinsans:wght@500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <script is:inline>
+      (() => {
+        let raw = null;
+        try { raw = localStorage.getItem("starlight-theme"); } catch {}
+        const theme = raw === null ? "light" : raw || (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+        document.documentElement.dataset.theme = theme === "dark" ? "dark" : "light";
+      })();
+    </script>
+  </head>
+  <body data-lang={lang}>
+    <!-- FLOATING DYNAMIC ISLAND NAV (nicotm signature) -->
+    <div class="island-shell">
+      <nav class="island" aria-label={isZh ? "主导航" : "Primary navigation"}>
+        <a href={isZh ? "/zh/" : "/"} class="island-brand">
+          <span class="island-mark" set:html={activeLogo.darkSvg} />
+          <span class="island-word">LiteHTTPD</span>
+        </a>
+
+        <button
+          type="button"
+          class="island-dots-btn"
+          id="island-menu-btn"
+          aria-expanded="false"
+          aria-controls="island-drawer"
+          aria-label={isZh ? "展开导航菜单" : "Toggle navigation menu"}
+        >
+          <span class="d1"></span>
+          <span class="d2"></span>
+          <span class="d3"></span>
+          <span class="d4"></span>
+        </button>
+
+        <div class="island-links-inline">
+          <a href={`${prefix}/getting-started/introduction/`}>{isZh ? "文档" : "Docs"}</a>
+          <a href={`${prefix}/directives/overview/`}>{isZh ? "指令" : "Directives"}</a>
+          <a href={`${prefix}/compare/`}>{isZh ? "对比" : "Compare"}</a>
+          <a href="/logo-preview">{isZh ? "Logo" : "Logos"}</a>
+        </div>
+
+        <a href={isZh ? "/" : "/zh/"} class="island-mini" aria-label={isZh ? "Switch to English" : "切换中文"}>
+          {isZh ? "EN" : "中"}
+        </a>
+        <button type="button" class="island-mini" id="lh-theme-toggle" aria-label={isZh ? "切换深浅模式" : "Toggle theme"}>
+          ◐
+        </button>
+
+        <a href={`${prefix}/getting-started/installation/`} class="island-cta">
+          <span class="cta-dot" aria-hidden="true"></span>
+          <span>{isZh ? "立即安装" : "Install"}</span>
+        </a>
+      </nav>
+
+      <!-- Expandable mobile/quick drawer below the island -->
+      <div class="island-drawer" id="island-drawer" hidden>
+        <a href={`${prefix}/getting-started/introduction/`}>{isZh ? "快速开始" : "Getting Started"} <span>01</span></a>
+        <a href={`${prefix}/directives/overview/`}>{isZh ? "全部 132 条指令" : "132 Directives"} <span>132</span></a>
+        <a href={`${prefix}/directives/verified-bot-auth/`}>{isZh ? "RFC 9421 与 AI Policy" : "RFC 9421 & AI Policy"} <span>02</span></a>
+        <a href={`${prefix}/ols/cli-tools/`}>{isZh ? "6 款运维 CLI" : "6 Operational CLIs"} <span>06</span></a>
+        <a href={`${prefix}/compare/`}>{isZh ? "引擎对比与基准" : "Compare & Benchmarks"} <span>04</span></a>
+        <a href="/logo-preview">{isZh ? "8 款新 Logo 选型" : "Brand Logo Gallery"} <span>16</span></a>
+        <a href="https://github.com/web-casa/litehttpd" target="_blank" rel="noopener">GitHub <span>↗</span></a>
+      </div>
+    </div>
+
+    <!-- TOP CORNERS (nicotm top-left greeting + top-right live status pill) -->
+    <div class="top-corners">
+      <div class="corner-left">
+        <span class="corner-hi">{isZh ? "开源 · GPLv3" : "Open Source"}</span>
+        <span class="corner-ver">v2.12.2</span>
+      </div>
+      <a href={`${prefix}/getting-started/installation/`} class="corner-status">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span>{isZh ? "OLS 1.9.5 · 双架构 RPM & APT 已上线" : "OLS 1.9.5 · Dual-Arch RPM & APT Live"}</span>
+      </a>
+    </div>
+
+    <!-- 1. HERO: GENEROUS BREATHING SPACE + SIGNATURE COLLAGE WORD-BLOCKS -->
+    <header class="hero">
+      <div class="wrap hero-inner">
+        <div class="hero-stage">
+          <div class="hero-collage">
+            <!-- Signature oversized square badge card on left (mirrors nicotm avatar tile) -->
+            <a href="/logo-preview" class="hero-emblem-tile" aria-label={isZh ? "查看 16 款品牌 Logo" : "Explore brand logo concepts"}>
+              <span class="hero-emblem-svg" set:html={activeLogo.lightSvg} />
+            </a>
+
+            {isZh ? (
+              <h1 class="collage-h1">
+                <span class="w-chip">原生的</span>
+                <span class="w-chip w-code">.htaccess</span>
+                <span class="w-chip w-lav">与</span>
+                <span class="w-chip">边缘防御</span>
+                <span class="w-chip w-pink">为</span>
+                <span class="w-chip">OpenLiteSpeed</span>
+                <span class="w-chip w-yel">带来</span>
+                <span class="w-chip">2× 生产级速度。</span>
+              </h1>
+            ) : (
+              <h1 class="collage-h1">
+                <span class="w-chip">Native</span>
+                <span class="w-chip w-code">.htaccess</span>
+                <span class="w-chip w-lav">&amp;</span>
+                <span class="w-chip">edge defense</span>
+                <span class="w-chip w-pink">for</span>
+                <span class="w-chip">OpenLiteSpeed</span>
+                <span class="w-chip w-yel">at</span>
+                <span class="w-chip">2× speed.</span>
+              </h1>
+            )}
+          </div>
+
+          <div class="hero-actions-row">
+            <p class="hero-micro-note">
+              {isZh
+                ? "132 种 DIR_* 指令 · 纯 std Rust ABI v6 · 零外部依赖 · 一条命令支持 EL 8–10 与 Debian 13 / Ubuntu 26.04。"
+                : "132 DIR_* directives · Pure-std Rust ABI v6 · Zero crates · One command for EL 8–10 & Debian 13 / Ubuntu 26.04."}
+            </p>
+            <div class="hero-btns">
+              <a href={`${prefix}/getting-started/installation/`} class="pill-btn pill-dark">
+                <span class="roll">
+                  <span>{isZh ? "开始使用" : "Get started"}</span>
+                  <span aria-hidden="true">{isZh ? "开始使用" : "Get started"}</span>
+                </span>
+              </a>
+              <button
+                type="button"
+                class="pill-btn pill-light"
+                id="hero-copy-setup"
+                data-cmd="curl -fsSL https://rpms.litehttpd.com/setup.sh | sudo bash"
+                data-copied={isZh ? "已复制安装命令 ✓" : "Copied setup.sh ✓"}
+                data-default={isZh ? "复制 setup.sh" : "Copy setup.sh"}
+              >
+                <span class="roll">
+                  <span id="hero-copy-label-1">{isZh ? "复制 setup.sh" : "Copy setup.sh"}</span>
+                  <span id="hero-copy-label-2" aria-hidden="true">{isZh ? "复制 setup.sh" : "Copy setup.sh"}</span>
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Clean 4-column Swiss bottom info line (no heavy borders) -->
+        <div class="hero-meta-line">
+          <div>
+            <span class="ml-k">{isZh ? "版本" : "Engine"}</span>
+            <span class="ml-v">LiteHTTPD v2.12.2 · OLS 1.9.5</span>
+          </div>
+          <div>
+            <span class="ml-k">{isZh ? "指令一致性" : "Conformance"}</span>
+            <span class="ml-v">132 DIR_* · 0 {isZh ? "缺口" : "gaps"}</span>
+          </div>
+          <div>
+            <span class="ml-k">{isZh ? "统一源" : "Packages"}</span>
+            <span class="ml-v">EL 8/9/10 · Deb 13 · Ubu 26.04</span>
+          </div>
+          <div>
+            <span class="ml-k">{isZh ? "原生架构" : "Native Arch"}</span>
+            <span class="ml-v">x86_64 &amp; aarch64</span>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <!-- 2. SELECTED SHOWCASE: 2:1 ASYMMETRIC GALLERY CARDS WITH GPT-IMAGE-2.5 STILL-LIFE PHOTOGRAPHY -->
+      <section class="sec sec-gallery reveal">
+        <div class="wrap">
+          <div class="gallery-grid">
+            <!-- Left Tall Hero Visual Card -->
+            <a href={`${prefix}/directives/overview/`} class="gal-card gal-tall">
+              <img
+                src="/visuals/showcase-engine.webp"
+                alt={isZh ? "阳极氧化铝 L 雕塑与翠绿光学玻璃棱柱静物" : "Anodized aluminum L monolith beside emerald optical glass prism"}
+                width="1254"
+                height="1254"
+                loading="eager"
+              />
+              <div class="gal-top-pills">
+                <span class="gal-pill-dark">132 DIR_* · Apache 2.4 Parity</span>
+              </div>
+              <div class="gal-bottom-pills">
+                <span class="gal-pill-white">
+                  <strong>{isZh ? ".htaccess 兼容引擎" : ".htaccess Engine"}</strong>
+                  <em>{isZh ? "18/18 差分套件" : "18/18 Parity Suite"} ↗</em>
+                </span>
+                <span class="gal-pill-white gal-pill-metric">
+                  <span class="m-dot"></span>
+                  {isZh ? "0 缺口 · 132 种指令" : "0 gaps · 132 directives"}
+                </span>
+              </div>
+            </a>
+
+            <!-- Right Column: 2 Stacked Editorial Visual Cards -->
+            <div class="gal-stack">
+              <a href={`${prefix}/directives/verified-bot-auth/`} class="gal-card gal-half">
+                <img
+                  src="/visuals/showcase-defense.webp"
+                  alt={isZh ? "同心磨砂翠绿玻璃圆环与拉丝金属柱" : "Concentric frosted sage glass rings and brushed metal cylinder"}
+                  width="1536"
+                  height="1024"
+                  loading="lazy"
+                />
+                <div class="gal-bottom-pills">
+                  <span class="gal-pill-white">
+                    <strong>{isZh ? "5D 原生边缘防御" : "5D Edge Defense"}</strong>
+                    <em>RFC 9421 &amp; AI Policy ↗</em>
+                  </span>
+                  <span class="gal-pill-white gal-pill-metric">Pure-std Rust ABI v6</span>
+                </div>
+              </a>
+
+              <a href={`${prefix}/getting-started/installation/`} class="gal-card gal-half">
+                <img
+                  src="/visuals/showcase-distro.webp"
+                  alt={isZh ? "晴空下的极简石灰岩建筑折角与橄榄枝叶" : "Sunlit limestone architecture corner with olive branch against powder blue sky"}
+                  width="1536"
+                  height="1024"
+                  loading="lazy"
+                />
+                <div class="gal-top-pills">
+                  <span class="gal-pill-yel">{isZh ? "RPM + APT 统一多版本源" : "Unified RPM + APT Repo"}</span>
+                </div>
+                <div class="gal-bottom-pills">
+                  <span class="gal-pill-white">
+                    <strong>rpms.litehttpd.com</strong>
+                    <em>{isZh ? "零 404 发布" : "Zero-404 Atomic"} ↗</em>
+                  </span>
+                  <span class="gal-pill-white gal-pill-metric">x86_64 &amp; arm64</span>
+                </div>
+              </a>
+            </div>
+          </div>
+
+          <div class="big-pill-center">
+            <a href={`${prefix}/directives/overview/`} class="giant-pill">
+              <span class="giant-pill-text">{isZh ? "查看全部指令" : "All directives"}</span>
+              <span class="giant-pill-badge">
+                <span class="gp-dot"></span>
+                <span>132</span>
+              </span>
+            </a>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. BORDERLESS PASTEL BENTO METRICS WALL (mirrors nicotm pastel rolling cards + studio column) -->
+      <section class="sec reveal">
+        <div class="wrap">
+          <div class="bento-grid">
+            <!-- Top Left: Lavender — 132 Directives -->
+            <div class="b-card b-lav b-span2">
+              <div class="b-num" data-count-to="132" aria-label="132">132</div>
+              <div class="b-bottom">
+                <div class="b-pills">
+                  <span>{isZh ? "安全与认证 18" : "ACL & Auth 18"}</span>
+                  <span>{isZh ? "Bot 与 AI 35" : "Bot & AI 35"}</span>
+                  <span>{isZh ? "重写与核心 79" : "Rewrite & Core 79"}</span>
+                </div>
+                <p class="b-title">{isZh ? "已验证 .htaccess 指令类型" : "Verified .htaccess directive types"}</p>
+                <p class="b-sub">{isZh ? "v2.12.2 · 解析/执行/打印 0 缺口" : "v2.12.2 · 0 gaps across parser & executors"}</p>
+              </div>
+            </div>
+
+            <!-- Top Mid: Butter Yellow — 22,104 RPS -->
+            <div class="b-card b-yel">
+              <div class="b-num" data-count-to="22104" data-format="comma" aria-label="22,104">22,104</div>
+              <div class="b-bottom">
+                <p class="b-title">{isZh ? "静态吞吐量 (RPS)" : "Static file RPS"}</p>
+                <p class="b-sub">
+                  {isZh ? "Apache 11,082 的 2.0× · 历史基准 v2.0.3" : "2.0× Apache (11,082) · v2.0.3 benchmark"} ·{" "}
+                  <a href={`${prefix}/performance/benchmark/`}>{isZh ? "报告 ↗" : "Report ↗"}</a>
+                </p>
+              </div>
+            </div>
+
+            <!-- Right Tall Column: Studio Grey — Dual-Track Architecture (mirrors "Three people, one long table") -->
+            <div class="b-card b-grey b-tall">
+              <div>
+                <h2 class="b-studio-h2">
+                  {isZh ? "双轨内核，零妥协设计。" : "Two clean tracks, one shared object."}
+                </h2>
+                <p class="b-studio-p">
+                  {isZh
+                    ? "C11 贴近 OLS 引擎热路径，纯 std Rust 隔离一切不可信输入与密码学逻辑，支持完全离线编译。"
+                    : "Thin C11 LSIAPI hot paths paired with a zero-crate pure-std Rust staticlib for every parser and cryptographic primitive."}
+                </p>
+              </div>
+
+              <div class="b-track-list" role="tablist" aria-label={isZh ? "核心架构分层" : "Architecture layers"}>
+                {tracks.map((tr, i) => (
+                  <button
+                    type="button"
+                    role="tab"
+                    class:list={["b-track-item", { "is-active": i === 0 }]}
+                    aria-selected={i === 0 ? "true" : "false"}
+                    data-track-role={tr.role}
+                  >
+                    <span class="b-track-av">{tr.badge}</span>
+                    <span class="b-track-name">{tr.name}</span>
+                  </button>
+                ))}
+              </div>
+
+              <div class="b-studio-foot">
+                <p class="b-track-caption" id="b-track-caption" aria-live="polite">{tracks[0].role}</p>
+                <a href={`${prefix}/development/architecture/`} class="b-white-pill">
+                  {isZh ? "架构详解 ↗" : "Architecture ↗"}
+                </a>
+              </div>
+            </div>
+
+            <!-- Bottom Left: Ice Blue — -0.7% Overhead -->
+            <div class="b-card b-blue">
+              <div class="b-num" aria-label="-0.7%">-0.7%</div>
+              <div class="b-bottom">
+                <div class="b-pills">
+                  <span>Apache -4.2%</span>
+                  <span>OLS -18.8%</span>
+                </div>
+                <p class="b-title">{isZh ? "200 行 .htaccess 开销" : "200-line .htaccess overhead"}</p>
+                <p class="b-sub">{isZh ? "mtime 缓存复用 · 历史基准 v2.0.3" : "mtime stat cache · v2.0.3 benchmark"}</p>
+              </div>
+            </div>
+
+            <!-- Bottom Mid: Soft Pink — 676 MB -->
+            <div class="b-card b-pink b-span2">
+              <div class="b-num" data-count-to="676" data-suffix=" MB" aria-label="676 MB">676 MB</div>
+              <div class="b-bottom">
+                <div class="b-pills">
+                  <span>{isZh ? "较 Apache (969 MB) 节省 30%" : "30% less RAM vs Apache (969 MB)"}</span>
+                  <span>{isZh ? "较原版 OLS 仅 +13 MB" : "+13 MB over stock OLS"}</span>
+                </div>
+                <p class="b-title">{isZh ? "极低基线内存占用" : "Lean baseline memory footprint"}</p>
+                <p class="b-sub">{isZh ? "历史基准 v2.0.3 Full · 同测试集对比" : "Historical v2.0.3 Full baseline"}</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. WHAT IT SHIPS · 04 (4 borderless pastel cards — mirrors nicotm "What we do 04") -->
+      <section class="sec reveal">
+        <div class="wrap">
+          <div class="sec-head">
+            <h2 class="big-h2">
+              {isZh ? "核心能力" : "What it ships"}<sup>04</sup>
+            </h2>
+            <p class="sec-side-p">
+              {isZh ? "从兼容指令到边缘防御，开箱即用无需额外付费授权。" : "Everything needed to run Apache workloads on OpenLiteSpeed."}
+            </p>
+          </div>
+
+          <div class="four-grid">
+            <a href={`${prefix}/directives/overview/`} class="f-card b-yel">
+              <div class="f-top">
+                <span class="f-icon" aria-hidden="true">
+                  <svg viewBox="0 0 28 28" fill="none"><rect x="4" y="4" width="8" height="8" rx="2" fill="currentColor"/><rect x="4" y="16" width="8" height="8" rx="2" fill="currentColor"/><rect x="16" y="16" width="8" height="8" rx="2" fill="currentColor" opacity=".45"/></svg>
+                </span>
+                <span class="f-pill">{isZh ? "132 条指令 ↗" : "132 directives ↗"}</span>
+              </div>
+              <div class="f-body">
+                <h3>{isZh ? ".htaccess 引擎" : ".htaccess Engine"}</h3>
+                <p>{isZh ? "ACL、AuthGroupFile、Header、Expires、ap_expr、Options -Indexes 与原生 Rewrite。" : "ACLs, AuthGroupFile, Headers, Expires, ap_expr, Options -Indexes, and native Rewrite."}</p>
+              </div>
+            </a>
+
+            <a href={`${prefix}/directives/verified-bot-auth/`} class="f-card b-pink">
+              <div class="f-top">
+                <span class="f-icon" aria-hidden="true">
+                  <svg viewBox="0 0 28 28" fill="none"><circle cx="14" cy="14" r="9" stroke="currentColor" stroke-width="2.5"/><circle cx="14" cy="14" r="3.5" fill="currentColor"/></svg>
+                </span>
+                <span class="f-pill">{isZh ? "安全与 AI ↗" : "Edge & AI ↗"}</span>
+              </div>
+              <div class="f-body">
+                <h3>{isZh ? "5D 防御与 AI Policy" : "Defense & AI Policy"}</h3>
+                <p>{isZh ? "RFC 9421 Ed25519 验签、ALTCHA v1 PoW、BOT_SCORE 与目录级 Content-Signal。" : "RFC 9421 Ed25519 verification, ALTCHA v1 PoW, BOT_SCORE, and Content-Signal."}</p>
+              </div>
+            </a>
+
+            <a href={`${prefix}/ols/cli-tools/`} class="f-card b-blue">
+              <div class="f-top">
+                <span class="f-icon" aria-hidden="true">
+                  <svg viewBox="0 0 28 28" fill="none"><path d="M6 9L12 14L6 19" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M14 19H22" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg>
+                </span>
+                <span class="f-pill">{isZh ? "6 款工具 ↗" : "6 CLIs ↗"}</span>
+              </div>
+              <div class="f-body">
+                <h3>{isZh ? "运维 CLI 工具链" : "Rust & C CLIs"}</h3>
+                <p>{isZh ? "litehttpd-explain 离线 CI 模拟、audit SARIF 审计、policy 签名与 firewalld。" : "litehttpd-explain offline CI simulator, audit (SARIF), policy signer, and firewalld."}</p>
+              </div>
+            </a>
+
+            <a href={`${prefix}/getting-started/installation/`} class="f-card b-lav">
+              <div class="f-top">
+                <span class="f-icon" aria-hidden="true">
+                  <svg viewBox="0 0 28 28" fill="none"><path d="M14 4L23 9V19L14 24L5 19V9L14 4Z" stroke="currentColor" stroke-width="2.3"/><path d="M14 14L23 9M14 14V24M14 14L5 9" stroke="currentColor" stroke-width="2"/></svg>
+                </span>
+                <span class="f-pill">{isZh ? "官方包源 ↗" : "Unified Repo ↗"}</span>
+              </div>
+              <div class="f-body">
+                <h3>{isZh ? "双架构多版本分发" : "RPM & APT Repos"}</h3>
+                <p>{isZh ? "一条 setup.sh 覆盖 EL 8–10 与 Debian 13 / Ubuntu 26.04，原生 x86_64 & arm64。" : "One setup.sh for EL 8–10 and Debian 13 / Ubuntu 26.04 on native x86_64 & arm64."}</p>
+              </div>
+            </a>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. ECOSYSTEM · 12 (mirrors nicotm Clients 12: Left lavender feature card + Right 4x3 clean tile grid) -->
+      <section class="sec reveal">
+        <div class="wrap">
+          <div class="sec-head">
+            <h2 class="big-h2">
+              {isZh ? "兼容生态" : "Ecosystem"}<sup>12</sup>
+            </h2>
+            <p class="sec-side-p">
+              {isZh ? "点击任意平台，查看 LiteHTTPD 实测支持与文档。" : "Pick a platform to inspect verified LiteHTTPD support."}
+            </p>
+          </div>
+
+          <div class="eco-layout">
+            <!-- Left Lavender Preview Card -->
+            <div class="eco-stage b-lav" aria-live="polite">
+              <div class="eco-stage-top">
+                <span>{isZh ? "12 个主流应用与 Linux 发行版" : "12 verified apps & distros"}</span>
+                <span class="eco-stage-idx" id="eco-idx">01 / 12</span>
+              </div>
+              <div class="eco-stage-visual">
+                <div class="eco-stage-icon" id="eco-icon" set:html={ecosystem[0].svg} />
+              </div>
+              <div class="eco-stage-bar">
+                <div>
+                  <strong id="eco-name">{ecosystem[0].name}</strong>
+                  <span id="eco-sub">{ecosystem[0].sub}</span>
+                  <p id="eco-desc">{ecosystem[0].desc}</p>
+                </div>
+                <a href={ecosystem[0].href} id="eco-href" class="eco-go-pill">
+                  {isZh ? "查看指南 ↗" : "Read guide ↗"}
+                </a>
+              </div>
+            </div>
+
+            <!-- Right 4x3 Clean Grid -->
+            <div class="eco-grid" role="tablist" aria-label={isZh ? "生态平台矩阵" : "Compatible platforms"}>
+              {ecosystem.map((item, idx) => (
+                <button
+                  type="button"
+                  role="tab"
+                  class:list={["eco-cell", { "is-active": idx === 0 }]}
+                  aria-selected={idx === 0 ? "true" : "false"}
+                  data-idx={String(idx + 1).padStart(2, "0")}
+                  data-svg={item.svg}
+                  data-name={item.name}
+                  data-sub={item.sub}
+                  data-desc={item.desc}
+                  data-href={item.href}
+                >
+                  <span class="eco-cell-ic" aria-hidden="true" set:html={item.svg} />
+                  <span class="eco-cell-n">{item.name}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. EDITIONS · 02 (mirrors nicotm Plans: Left soft-grey Thin vs Right butter-yellow Full) -->
+      <section class="sec reveal">
+        <div class="wrap">
+          <div class="sec-head">
+            <h2 class="big-h2">
+              {isZh ? "双版本选择" : "Editions"}<sup>02</sup>
+            </h2>
+            <p class="sec-side-p">
+              {isZh ? "完全免费且 GPLv3 开源，按是否替换 OLS 主程序自由选择。" : "100% free and GPLv3 open source. Pick module-only or full drop-in."}
+            </p>
+          </div>
+
+          <div class="ed-grid">
+            <!-- Left Soft Grey: Thin -->
+            <article class="ed-card ed-thin">
+              <div class="ed-head">
+                <h3>LiteHTTPD-Thin</h3>
+                <p>{isZh ? "适用于不替换原版 OLS 二进制的轻量部署或容器。" : "Drop-in .so module for existing stock OpenLiteSpeed >= 1.7.0."}</p>
+              </div>
+              <div class="ed-price">
+                <span>$0</span>
+                <small>{isZh ? "独立模块 + 6 款 CLI · GPLv3" : "Standalone .so + 6 CLIs · GPLv3"}</small>
+              </div>
+              <ul class="ed-list">
+                <li>{isZh ? "完整 ACL、Auth、Header、Expires、Options -Indexes 403" : "Full ACL, Auth, Header, Expires & Options -Indexes 403"}</li>
+                <li>{isZh ? "内置 5D BotChallenge、ALTCHA v1、AI Policy 与 RFC 9421" : "5D BotChallenge, ALTCHA v1, AI Policy & RFC 9421"}</li>
+                <li>{isZh ? "零二进制替换，兼容官方 OLS 镜像与面板" : "Zero binary replacement — drops into stock OLS"}</li>
+                <li>{isZh ? "不含 RewriteRule 执行与 php_value 透传" : "Excludes RewriteRule execution & php_value passthrough"}</li>
+              </ul>
+              <div class="ed-specs">
+                <div><span>{isZh ? "软件包" : "Package"}</span><strong>litehttpd</strong></div>
+                <div><span>{isZh ? "架构" : "Arch"}</span><strong>x86_64 &amp; aarch64</strong></div>
+              </div>
+              <a href={`${prefix}/getting-started/editions/`} class="ed-btn ed-btn-dark">
+                {isZh ? "查看 Thin 安装说明" : "Install Thin edition"}
+              </a>
+            </article>
+
+            <!-- Right Butter Yellow: Full (Recommended) -->
+            <article class="ed-card ed-full">
+              <div class="ed-head">
+                <div class="ed-title-row">
+                  <h3>LiteHTTPD-Full</h3>
+                  <span class="ed-rec">{isZh ? "推荐" : "Recommended"}</span>
+                </div>
+                <p>{isZh ? "打补丁的 OLS 1.9.5 完整发行版，直接替代 Apache / LSWS。" : "Complete patched OLS 1.9.5 distribution replacing Apache or LSWS."}</p>
+              </div>
+              <div class="ed-price">
+                <span>$0</span>
+                <small>{isZh ? "OLS 1.9.5 + 绑定模块 + 6 款 CLI · GPLv3" : "OLS 1.9.5 + Bundled Module + 6 CLIs · GPLv3"}</small>
+              </div>
+              <ul class="ed-list">
+                <li>{isZh ? "全部 132 种 DIR_* 指令（含原生 RewriteEngine 与 php_value）" : "All 132 DIR_* directives incl. native RewriteEngine & php_value"}</li>
+                <li>{isZh ? "3 个零偏移 OLS 补丁 + readApacheConf 启动转换" : "3 zero-offset OLS patches + readApacheConf startup loader"}</li>
+                <li>{isZh ? "静态编译 zstd 1.5.7、ModSecurity 3.0.17 与静态 admin_php" : "Static zstd 1.5.7, ModSecurity 3.0.17 & static admin_php"}</li>
+                <li>{isZh ? "统一 RPM (EL 8–10) + GPG 签名 APT (Deb 13 / Ubu 26.04)" : "Unified RPM (EL 8–10) & signed APT (Deb 13 / Ubu 26.04)"}</li>
+              </ul>
+              <div class="ed-specs">
+                <div><span>{isZh ? "软件包" : "Package"}</span><strong>openlitespeed-litehttpd</strong></div>
+                <div><span>{isZh ? "一键接入" : "One-line repo"}</span><strong>rpms.litehttpd.com/setup.sh</strong></div>
+              </div>
+              <a href={`${prefix}/getting-started/installation/`} class="ed-btn ed-btn-gold">
+                <span class="ed-btn-dot" aria-hidden="true"></span>
+                <span>{isZh ? "立即部署 Full 版本 →" : "Deploy Full edition →"}</span>
+              </a>
+            </article>
+          </div>
+
+          <div class="ed-foot-bar">
+            <span>{isZh ? "全部历史版本均保留于官方 RPM & APT 仓库，支持精确固定版本与回滚。" : "Every historical release stays indexed in both RPM & APT repos for clean pinning and rollback."}</span>
+            <a href="/logo-preview">{isZh ? "查看 8 款全新 Logo ↗" : "Preview 8 new logos ↗"}</a>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- 7. EDITORIAL FOOTER WITH MASSIVE WORDMARK -->
+    <footer class="ed-footer">
+      <div class="wrap">
+        <div class="ef-grid">
+          <div class="ef-col">
+            <h4>{isZh ? "产品" : "Product"}</h4>
+            <a href={`${prefix}/getting-started/introduction/`}>{isZh ? "简介" : "Introduction"}</a>
+            <a href={`${prefix}/getting-started/editions/`}>{isZh ? "Thin vs Full" : "Editions"}</a>
+            <a href={`${prefix}/compare/`}>{isZh ? "引擎对比" : "Compare"}</a>
+            <a href={`${prefix}/performance/benchmark/`}>{isZh ? "性能基准" : "Benchmarks"}</a>
+          </div>
+          <div class="ef-col">
+            <h4>{isZh ? "文档" : "Documentation"}</h4>
+            <a href={`${prefix}/getting-started/installation/`}>{isZh ? "安装指南" : "Installation"}</a>
+            <a href={`${prefix}/directives/overview/`}>{isZh ? "132 条指令" : "132 Directives"}</a>
+            <a href={`${prefix}/directives/ai-policy/`}>AI Policy</a>
+            <a href={`${prefix}/directives/verified-bot-auth/`}>RFC 9421 Bot Auth</a>
+            <a href={`${prefix}/ols/cli-tools/`}>{isZh ? "CLI 工具链" : "CLI Toolchain"}</a>
+          </div>
+          <div class="ef-col">
+            <h4>{isZh ? "迁移" : "Migration"}</h4>
+            <a href={`${prefix}/migration/apache-to-ols/`}>{isZh ? "从 Apache 迁移" : "From Apache"}</a>
+            <a href={`${prefix}/migration/ols-to-litehttpd/`}>{isZh ? "从 Stock OLS 升级" : "From Stock OLS"}</a>
+            <a href={`${prefix}/migration/lsws-to-litehttpd/`}>{isZh ? "从 LSWS 迁移" : "From LSWS"}</a>
+            <a href={`${prefix}/solutions/wordpress/`}>WordPress</a>
+          </div>
+          <div class="ef-col">
+            <h4>{isZh ? "生态与链接" : "Ecosystem"}</h4>
+            <a href="https://rpms.litehttpd.com/" target="_blank" rel="noopener">{isZh ? "官方包源" : "Package Repo"}</a>
+            <a href="https://github.com/web-casa/litehttpd" target="_blank" rel="noopener">GitHub</a>
+            <a href="https://web.casa" target="_blank" rel="noopener">Web.Casa</a>
+            <a href="https://llstack.com" target="_blank" rel="noopener">LLStack</a>
+            <a href="/logo-preview">{isZh ? "Logo 选型" : "Brand Marks"}</a>
+            <a href={`${prefix}/links/`}>{isZh ? "友情链接" : "Links"}</a>
+          </div>
+        </div>
+
+        <div class="ef-badges">
+          <a href="https://hicyou.com/" target="_blank" rel="noopener"><img src="https://hicyou.com/badge/featured-light.svg" alt="Featured on Hicyou" loading="lazy" /></a>
+          <a href="https://www.aat.ee/" target="_blank" rel="noopener"><img src="https://www.aat.ee/images/badges/top1-light.svg" alt="Featured on AAT" loading="lazy" /></a>
+          <a href="https://www.mf8.biz" target="_blank" rel="noopener"><img src="https://www.mf8.biz/badge/badge_light.svg" alt="Featured on MF8" loading="lazy" /></a>
+          <a href="https://bigkr.com" target="_blank" rel="noopener"><img src="https://bigkr.com/badge/badge_light.svg" alt="Featured on BigKr" loading="lazy" /></a>
+        </div>
+
+        <div class="ef-bottom">
+          <span>&copy; {year} LiteHTTPD · GPLv3</span>
+          <span>{isZh ? "由 " : "Maintained by "}<a href="https://web.casa" target="_blank" rel="noopener">Web.Casa</a></span>
+        </div>
+
+        <div class="ef-wordmark" aria-hidden="true">LiteHTTPD</div>
+      </div>
+    </footer>
+
+    <!-- Floating Copy Toast -->
+    <div class="copy-toast" id="lh-copy-toast" role="status" aria-live="polite" hidden>
+      <span class="toast-dot" aria-hidden="true"></span>
+      <code id="lh-toast-code">curl -fsSL https://rpms.litehttpd.com/setup.sh | sudo bash</code>
+      <span class="toast-ok">{isZh ? "已复制" : "Copied"}</span>
+    </div>
+
+    <script is:inline>
+      (() => {
+        // 1. Dynamic Island menu drawer
+        const menuBtn = document.getElementById("island-menu-btn");
+        const drawer = document.getElementById("island-drawer");
+        menuBtn?.addEventListener("click", () => {
+          const open = menuBtn.getAttribute("aria-expanded") === "true";
+          menuBtn.setAttribute("aria-expanded", String(!open));
+          if (drawer) drawer.hidden = open;
+        });
+        document.addEventListener("click", (e) => {
+          if (!drawer || drawer.hidden) return;
+          if (!e.target.closest(".island-shell")) {
+            menuBtn?.setAttribute("aria-expanded", "false");
+            drawer.hidden = true;
+          }
+        });
+
+        // 2. Theme toggle synced with Starlight localStorage key
+        const themeBtn = document.getElementById("lh-theme-toggle");
+        themeBtn?.addEventListener("click", () => {
+          const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+          document.documentElement.dataset.theme = next;
+          try { localStorage.setItem("starlight-theme", next); } catch {}
+        });
+
+        // 3. Hero copy setup.sh button + floating toast
+        const copyBtn = document.getElementById("hero-copy-setup");
+        const l1 = document.getElementById("hero-copy-label-1");
+        const l2 = document.getElementById("hero-copy-label-2");
+        const toast = document.getElementById("lh-copy-toast");
+        let toastTimer = null;
+        copyBtn?.addEventListener("click", async () => {
+          const cmd = copyBtn.dataset.cmd || "";
+          try {
+            await navigator.clipboard.writeText(cmd);
+            const ok = copyBtn.dataset.copied || "Copied";
+            if (l1) l1.textContent = ok;
+            if (l2) l2.textContent = ok;
+            if (toast) {
+              toast.hidden = false;
+              requestAnimationFrame(() => toast.classList.add("is-show"));
+              if (toastTimer) clearTimeout(toastTimer);
+              toastTimer = setTimeout(() => {
+                toast.classList.remove("is-show");
+                setTimeout(() => { toast.hidden = true; }, 260);
+              }, 2400);
+            }
+          } catch {}
+          setTimeout(() => {
+            const def = copyBtn.dataset.default || "Copy setup.sh";
+            if (l1) l1.textContent = def;
+            if (l2) l2.textContent = def;
+          }, 2200);
+        });
+
+        // 4. Bento studio track selector
+        const trackCap = document.getElementById("b-track-caption");
+        document.querySelectorAll(".b-track-item").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            document.querySelectorAll(".b-track-item").forEach((b) => {
+              b.classList.remove("is-active");
+              b.setAttribute("aria-selected", "false");
+            });
+            btn.classList.add("is-active");
+            btn.setAttribute("aria-selected", "true");
+            if (trackCap) trackCap.textContent = btn.dataset.trackRole || "";
+          });
+        });
+
+        // 5. Ecosystem 12 switcher (bespoke SVG icon + index)
+        const ei = document.getElementById("eco-icon");
+        const eidx = document.getElementById("eco-idx");
+        const en = document.getElementById("eco-name");
+        const es = document.getElementById("eco-sub");
+        const ed = document.getElementById("eco-desc");
+        const eh = document.getElementById("eco-href");
+        document.querySelectorAll(".eco-cell").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            document.querySelectorAll(".eco-cell").forEach((b) => {
+              b.classList.remove("is-active");
+              b.setAttribute("aria-selected", "false");
+            });
+            btn.classList.add("is-active");
+            btn.setAttribute("aria-selected", "true");
+            if (ei) {
+              ei.innerHTML = btn.dataset.svg || "";
+              ei.classList.remove("is-pop");
+              void ei.offsetWidth;
+              ei.classList.add("is-pop");
+            }
+            if (eidx) eidx.textContent = `${btn.dataset.idx || "01"} / 12`;
+            if (en) en.textContent = btn.dataset.name || "";
+            if (es) es.textContent = btn.dataset.sub || "";
+            if (ed) ed.textContent = btn.dataset.desc || "";
+            if (eh) eh.setAttribute("href", btn.dataset.href || "/");
+          });
+        });
+
+        // 6. Scroll reveal + crisp easeOutExpo rolling numbers (reduced-motion safe)
+        const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        if (reduce || !("IntersectionObserver" in window)) {
+          document.querySelectorAll(".reveal").forEach((el) => el.classList.add("is-in"));
+          return;
+        }
+        const revObs = new IntersectionObserver(
+          (entries) => {
+            entries.forEach((entry) => {
+              if (!entry.isIntersecting) return;
+              entry.target.classList.add("is-in");
+              revObs.unobserve(entry.target);
+            });
+          },
+          { threshold: 0.08 }
+        );
+        document.querySelectorAll(".reveal").forEach((el) => revObs.observe(el));
+
+        const numObs = new IntersectionObserver(
+          (entries) => {
+            entries.forEach((entry) => {
+              if (!entry.isIntersecting) return;
+              const el = entry.target;
+              numObs.unobserve(el);
+              const target = Number(el.dataset.countTo);
+              if (!Number.isFinite(target)) return;
+              const comma = el.dataset.format === "comma";
+              const suffix = el.dataset.suffix || "";
+              const start = performance.now();
+              const dur = 380;
+              const tick = (now) => {
+                const p = Math.min(1, (now - start) / dur);
+                const ease = p === 1 ? 1 : 1 - Math.pow(2, -10 * p);
+                const v = Math.round(target * ease);
+                el.textContent = (comma ? v.toLocaleString("en-US") : String(v)) + suffix;
+                if (p < 1) requestAnimationFrame(tick);
+              };
+              requestAnimationFrame(tick);
+            });
+          },
+          { threshold: 0.2 }
+        );
+        document.querySelectorAll("[data-count-to]").forEach((el) => numObs.observe(el));
+      })();
+    </script>
+
+    <style>
+      :root {
+        --bg: #ffffff;
+        --ink: #0e0e0e;
+        --muted: #64645e;
+        --chip: #f3f3f1;
+        --tile: #f6f6f4;
+        --line: rgba(14, 14, 14, 0.08);
+        --accent: #16a34a;
+
+        /* Low-saturation Berlin studio pastels */
+        --lav: #e5deff;
+        --lav-ink: #2c1e6e;
+        --yel: #fff0ad;
+        --yel-ink: #4b3a00;
+        --blue: #d7edff;
+        --blue-ink: #0c3d63;
+        --pink: #fde0ec;
+        --pink-ink: #6a1d42;
+        --grey: #ecece8;
+        --grey-ink: #171715;
+        --green-soft: #dcfce7;
+        --green-ink: #0f4d22;
+
+        --font: "Parkinsans", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+        --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+        --ease: cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
+      :root[data-theme="dark"] {
+        --bg: #0c0d0c;
+        --ink: #f4f4f1;
+        --muted: #989f9a;
+        --chip: #181a18;
+        --tile: #151715;
+        --line: rgba(244, 244, 241, 0.09);
+        --accent: #22c55e;
+
+        --lav: #201a38;
+        --lav-ink: #e5deff;
+        --yel: #2c2611;
+        --yel-ink: #fff0ad;
+        --blue: #122334;
+        --blue-ink: #d7edff;
+        --pink: #2d1824;
+        --pink-ink: #fde0ec;
+        --grey: #181a18;
+        --grey-ink: #f4f4f1;
+        --green-soft: #12281c;
+        --green-ink: #86efac;
+      }
+
+      * { box-sizing: border-box; }
+      html { scroll-behavior: smooth; }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--ink);
+        font-family: var(--font);
+        -webkit-font-smoothing: antialiased;
+        overflow-x: clip;
+      }
+      a { color: inherit; }
+
+      .wrap {
+        max-width: 1400px;
+        margin: 0 auto;
+        padding: 0 clamp(1.1rem, 2.4vw, 2.25rem);
+      }
+
+      /* FLOATING DYNAMIC ISLAND */
+      .island-shell {
+        position: fixed;
+        top: 14px;
+        left: 0;
+        right: 0;
+        z-index: 60;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        pointer-events: none;
+        padding: 0 12px;
+      }
+      .island {
+        pointer-events: auto;
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        background: #0e0e0e;
+        color: #ffffff;
+        padding: 6px 7px 6px 9px;
+        border-radius: 999px;
+        box-shadow: 0 14px 40px rgba(0, 0, 0, 0.16);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+      }
+      .island-brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        text-decoration: none;
+        padding-right: 4px;
+      }
+      .island-mark { width: 26px; height: 26px; display: inline-flex; }
+      .island-mark :global(svg) { width: 26px; height: 26px; }
+      .island-word {
+        font-weight: 700;
+        font-size: 0.92rem;
+        letter-spacing: -0.025em;
+      }
+      .island-dots-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        background: transparent;
+        border: none;
+        padding: 6px 6px;
+        cursor: pointer;
+        border-radius: 999px;
+      }
+      .island-dots-btn span {
+        width: 6px;
+        height: 6px;
+        border-radius: 999px;
+        display: block;
+        transition: transform 0.25s var(--ease);
+      }
+      .island-dots-btn:hover span { transform: scale(1.3); }
+      .d1 { background: #c4b5fd; }
+      .d2 { background: #fde047; }
+      .d3 { background: #f9a8d4; }
+      .d4 { background: #7dd3fc; }
+
+      .island-links-inline {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+      }
+      .island-links-inline a {
+        font-size: 0.78rem;
+        font-weight: 500;
+        color: rgba(255, 255, 255, 0.78);
+        text-decoration: none;
+        padding: 6px 9px;
+        border-radius: 999px;
+        transition: color 0.18s, background 0.18s;
+      }
+      .island-links-inline a:hover {
+        color: #ffffff;
+        background: rgba(255, 255, 255, 0.1);
+      }
+      .island-mini {
+        font-family: var(--font);
+        font-size: 0.74rem;
+        font-weight: 600;
+        color: rgba(255, 255, 255, 0.82);
+        background: rgba(255, 255, 255, 0.1);
+        border: none;
+        width: 28px;
+        height: 28px;
+        border-radius: 999px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        text-decoration: none;
+        cursor: pointer;
+        transition: background 0.18s;
+      }
+      .island-mini:hover { background: rgba(255, 255, 255, 0.2); }
+      .island-cta {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        background: #ffffff;
+        color: #0e0e0e;
+        font-size: 0.8rem;
+        font-weight: 600;
+        padding: 7px 14px;
+        border-radius: 999px;
+        text-decoration: none;
+        transition: transform 0.2s var(--ease);
+      }
+      .island-cta:hover { transform: scale(1.03); }
+      .cta-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: #16a34a;
+      }
+
+      .island-drawer {
+        pointer-events: auto;
+        margin-top: 8px;
+        width: min(360px, calc(100vw - 24px));
+        background: #0e0e0e;
+        color: #ffffff;
+        border-radius: 22px;
+        padding: 10px;
+        box-shadow: 0 24px 60px rgba(0, 0, 0, 0.28);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .island-drawer[hidden] { display: none; }
+      .island-drawer a {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding: 11px 14px;
+        border-radius: 14px;
+        text-decoration: none;
+        font-size: 0.9rem;
+        font-weight: 500;
+        color: #ffffff;
+        transition: background 0.15s;
+      }
+      .island-drawer a:hover { background: rgba(255, 255, 255, 0.09); }
+      .island-drawer a span {
+        font-family: var(--mono);
+        font-size: 0.74rem;
+        color: rgba(255, 255, 255, 0.5);
+      }
+
+      /* TOP CORNERS */
+      .top-corners {
+        position: absolute;
+        top: 20px;
+        left: 0;
+        right: 0;
+        z-index: 20;
+        max-width: 1400px;
+        margin: 0 auto;
+        padding: 0 clamp(1.1rem, 2.4vw, 2.25rem);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        pointer-events: none;
+      }
+      .corner-left,
+      .corner-status {
+        pointer-events: auto;
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .corner-hi {
+        font-weight: 700;
+        font-size: 1.05rem;
+        letter-spacing: -0.025em;
+      }
+      .corner-ver {
+        font-family: var(--mono);
+        font-size: 0.74rem;
+        color: var(--muted);
+      }
+      .corner-status {
+        font-size: 0.78rem;
+        font-weight: 600;
+        background: var(--green-soft);
+        color: var(--green-ink);
+        padding: 7px 14px;
+        border-radius: 999px;
+        text-decoration: none;
+        transition: transform 0.2s var(--ease);
+      }
+      .corner-status:hover { transform: translateY(-1px); }
+      .status-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: #16a34a;
+      }
+
+      /* 1. HERO (calibrated so showcase gallery gently peeks above the fold on 1440x900) */
+      .hero {
+        min-height: clamp(600px, 82dvh, 770px);
+        display: flex;
+        flex-direction: column;
+        justify-content: flex-end;
+        padding-top: 6rem;
+        padding-bottom: 1.85rem;
+      }
+      .hero-inner {
+        width: 100%;
+        display: flex;
+        flex-direction: column;
+        gap: clamp(2.25rem, 5.2vh, 3.8rem);
+      }
+      .hero-stage {
+        display: flex;
+        flex-direction: column;
+        gap: 2.25rem;
+      }
+      .hero-collage {
+        display: flex;
+        align-items: flex-start;
+        gap: 14px;
+      }
+      .hero-emblem-tile {
+        flex-shrink: 0;
+        width: clamp(72px, 10vw, 138px);
+        height: clamp(72px, 10vw, 138px);
+        border-radius: 26px;
+        background: var(--yel);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        transition: transform 0.35s var(--ease);
+      }
+      .hero-emblem-tile:hover { transform: rotate(-3deg) scale(1.03); }
+      .hero-emblem-svg {
+        width: 62%;
+        height: 62%;
+        display: inline-flex;
+      }
+      .hero-emblem-svg :global(svg) {
+        width: 100%;
+        height: 100%;
+      }
+
+      .collage-h1 {
+        margin: 0;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px 10px;
+        font-size: clamp(2.15rem, 5.4vw, 4.95rem);
+        font-weight: 600;
+        line-height: 1.06;
+        letter-spacing: -0.04em;
+      }
+      body[data-lang="zh"] .collage-h1 {
+        font-size: clamp(2rem, 4.8vw, 4.4rem);
+        letter-spacing: -0.025em;
+      }
+      .w-chip {
+        display: inline-flex;
+        align-items: center;
+        background: var(--chip);
+        color: var(--ink);
+        padding: 0.1em 0.28em 0.14em;
+        border-radius: 0.24em;
+      }
+      .w-code {
+        font-family: var(--mono);
+        font-size: 0.86em;
+        font-weight: 600;
+        letter-spacing: -0.03em;
+      }
+      .w-lav { background: var(--lav); color: var(--lav-ink); font-weight: 700; }
+      .w-pink { background: var(--pink); color: var(--pink-ink); font-weight: 700; }
+      .w-yel { background: var(--yel); color: var(--yel-ink); font-weight: 700; }
+
+      .hero-actions-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1.5rem;
+        flex-wrap: wrap;
+      }
+      .hero-micro-note {
+        margin: 0;
+        max-width: 36rem;
+        font-size: 0.94rem;
+        line-height: 1.6;
+        color: var(--muted);
+      }
+      .hero-btns {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      .pill-btn {
+        font-family: var(--font);
+        height: 46px;
+        padding: 0 22px;
+        border-radius: 999px;
+        font-size: 0.9rem;
+        font-weight: 600;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        text-decoration: none;
+        border: none;
+        cursor: pointer;
+        transition: transform 0.22s var(--ease);
+      }
+      .pill-btn:active { transform: scale(0.97); }
+      .pill-dark { background: var(--ink); color: var(--bg); }
+      .pill-light { background: var(--chip); color: var(--ink); }
+      .roll {
+        display: flex;
+        flex-direction: column;
+        height: 1.25em;
+        line-height: 1.25em;
+        overflow: hidden;
+      }
+      .roll span {
+        display: block;
+        transition: transform 0.32s var(--ease);
+      }
+      .pill-btn:hover .roll span { transform: translateY(-100%); }
+
+      .hero-meta-line {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 1rem;
+        padding-top: 1.35rem;
+        border-top: 1px solid var(--line);
+        font-size: 0.82rem;
+      }
+      .hero-meta-line > div {
+        display: flex;
+        align-items: baseline;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      .ml-k { color: var(--muted); }
+      .ml-v { font-weight: 600; color: var(--ink); }
+
+      /* SECTIONS */
+      .sec {
+        padding: clamp(3.5rem, 7vw, 6.25rem) 0;
+      }
+      .sec-gallery {
+        padding-top: 1.25rem;
+      }
+      .sec-head {
+        display: flex;
+        align-items: flex-end;
+        justify-content: space-between;
+        gap: 1.5rem;
+        flex-wrap: wrap;
+        margin-bottom: 2rem;
+      }
+      .big-h2 {
+        margin: 0;
+        font-size: clamp(2.2rem, 5vw, 4.1rem);
+        font-weight: 700;
+        line-height: 1;
+        letter-spacing: -0.04em;
+      }
+      .big-h2 sup {
+        font-family: var(--mono);
+        font-size: 0.28em;
+        font-weight: 600;
+        color: var(--muted);
+        margin-left: 0.35em;
+        vertical-align: top;
+      }
+      .sec-side-p {
+        margin: 0;
+        max-width: 24rem;
+        font-size: 0.92rem;
+        line-height: 1.55;
+        color: var(--muted);
+        text-align: right;
+      }
+
+      /* 2. GALLERY SHOWCASE (2:1 ASYMMETRIC) */
+      .gallery-grid {
+        display: grid;
+        grid-template-columns: 1.42fr 1fr;
+        gap: 14px;
+      }
+      .gal-stack {
+        display: grid;
+        grid-template-rows: 1fr 1fr;
+        gap: 14px;
+      }
+      .gal-card {
+        position: relative;
+        display: block;
+        border-radius: 26px;
+        overflow: hidden;
+        background: var(--tile);
+        text-decoration: none;
+      }
+      .gal-card::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background: linear-gradient(to top, rgba(10, 10, 10, 0.22) 0%, transparent 38%);
+        pointer-events: none;
+        z-index: 1;
+      }
+      .gal-tall { min-height: 620px; }
+      .gal-half { min-height: 303px; }
+      .gal-card img {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        transition: transform 0.7s var(--ease);
+      }
+      .gal-card:hover img { transform: scale(1.038); }
+
+      .gal-top-pills {
+        position: absolute;
+        top: 16px;
+        left: 16px;
+        right: 16px;
+        z-index: 2;
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+        pointer-events: none;
+      }
+      .gal-bottom-pills {
+        position: absolute;
+        bottom: 16px;
+        left: 16px;
+        right: 16px;
+        z-index: 2;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .gal-pill-white {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        background: rgba(255, 255, 255, 0.94);
+        color: #0e0e0e;
+        padding: 9px 15px;
+        border-radius: 999px;
+        font-size: 0.82rem;
+        backdrop-filter: blur(8px);
+        transition: transform 0.3s var(--ease), background 0.2s;
+      }
+      .gal-card:hover .gal-pill-white:first-child {
+        transform: translateY(-2px);
+        background: #ffffff;
+      }
+      .gal-pill-white strong { font-weight: 700; }
+      .gal-pill-white em { font-style: normal; color: #585853; }
+      .gal-pill-metric { font-family: var(--mono); font-size: 0.76rem; font-weight: 600; }
+      .m-dot { width: 7px; height: 7px; border-radius: 999px; background: #16a34a; }
+      .gal-pill-dark {
+        background: rgba(14, 14, 14, 0.72);
+        color: #ffffff;
+        padding: 6px 13px;
+        border-radius: 999px;
+        font-family: var(--mono);
+        font-size: 0.72rem;
+        backdrop-filter: blur(8px);
+      }
+      .gal-pill-yel {
+        background: #fff0ad;
+        color: #4b3a00;
+        padding: 7px 14px;
+        border-radius: 999px;
+        font-size: 0.76rem;
+        font-weight: 600;
+      }
+
+      .big-pill-center {
+        display: flex;
+        justify-content: center;
+        margin-top: 2.5rem;
+      }
+      .giant-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 18px;
+        background: #2b2b29;
+        color: #ffffff;
+        padding: 12px 16px 12px 32px;
+        border-radius: 999px;
+        text-decoration: none;
+        transition: transform 0.3s var(--ease), background 0.2s;
+      }
+      .giant-pill:hover {
+        transform: scale(1.03);
+        background: #0e0e0e;
+      }
+      .giant-pill-text {
+        font-size: clamp(1.3rem, 2.4vw, 1.95rem);
+        font-weight: 700;
+        letter-spacing: -0.03em;
+      }
+      .giant-pill-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        background: rgba(255, 255, 255, 0.14);
+        padding: 8px 14px;
+        border-radius: 999px;
+        font-family: var(--mono);
+        font-size: 0.85rem;
+        font-weight: 600;
+      }
+      .gp-dot { width: 8px; height: 8px; border-radius: 999px; background: #4ade80; }
+
+      /* 3. PASTEL BENTO METRICS WALL */
+      .bento-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 14px;
+      }
+      .b-card {
+        border-radius: 28px;
+        padding: 1.85rem;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        min-height: 270px;
+        gap: 1.5rem;
+      }
+      .b-span2 { grid-column: span 2; }
+      .b-tall {
+        grid-column: 4;
+        grid-row: 1 / span 2;
+        min-height: 554px;
+      }
+      .b-lav { background: var(--lav); color: var(--lav-ink); }
+      .b-yel { background: var(--yel); color: var(--yel-ink); }
+      .b-blue { background: var(--blue); color: var(--blue-ink); }
+      .b-pink { background: var(--pink); color: var(--pink-ink); }
+      .b-grey { background: var(--grey); color: var(--grey-ink); }
+
+      .b-num {
+        font-size: clamp(2.8rem, 5.2vw, 4.75rem);
+        font-weight: 700;
+        line-height: 0.95;
+        letter-spacing: -0.045em;
+        font-variant-numeric: tabular-nums;
+      }
+      .b-pills {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-bottom: 0.85rem;
+      }
+      .b-pills span {
+        background: rgba(255, 255, 255, 0.88);
+        color: #0e0e0e;
+        font-family: var(--mono);
+        font-size: 0.72rem;
+        font-weight: 600;
+        padding: 5px 11px;
+        border-radius: 999px;
+      }
+      :root[data-theme="dark"] .b-pills span {
+        background: rgba(14, 14, 14, 0.55);
+        color: #f4f4f1;
+      }
+      .b-title {
+        margin: 0 0 0.25rem;
+        font-size: 0.98rem;
+        font-weight: 700;
+      }
+      .b-sub {
+        margin: 0;
+        font-size: 0.82rem;
+        opacity: 0.74;
+      }
+      .b-sub a { font-weight: 700; text-decoration: none; border-bottom: 1px solid currentColor; }
+
+      .b-studio-h2 {
+        margin: 0 0 0.65rem;
+        font-size: 1.75rem;
+        line-height: 1.12;
+        letter-spacing: -0.03em;
+      }
+      .b-studio-p {
+        margin: 0;
+        font-size: 0.86rem;
+        line-height: 1.55;
+        opacity: 0.75;
+      }
+      .b-track-list {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .b-track-item {
+        font-family: var(--font);
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 10px 12px;
+        border-radius: 16px;
+        border: none;
+        background: transparent;
+        color: inherit;
+        cursor: pointer;
+        text-align: left;
+        transition: background 0.2s var(--ease);
+      }
+      .b-track-item.is-active,
+      .b-track-item:hover {
+        background: rgba(255, 255, 255, 0.85);
+        color: #0e0e0e;
+      }
+      :root[data-theme="dark"] .b-track-item.is-active,
+      :root[data-theme="dark"] .b-track-item:hover {
+        background: rgba(255, 255, 255, 0.12);
+        color: #ffffff;
+      }
+      .b-track-av {
+        width: 30px;
+        height: 30px;
+        border-radius: 999px;
+        background: #0e0e0e;
+        color: #ffffff;
+        font-family: var(--mono);
+        font-size: 0.68rem;
+        font-weight: 700;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+      }
+      .b-track-name { font-size: 0.94rem; font-weight: 700; }
+      .b-studio-foot {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 0.85rem;
+      }
+      .b-track-caption {
+        margin: 0;
+        font-family: var(--mono);
+        font-size: 0.76rem;
+        line-height: 1.5;
+        opacity: 0.8;
+      }
+      .b-white-pill {
+        background: #ffffff;
+        color: #0e0e0e;
+        padding: 9px 16px;
+        border-radius: 999px;
+        font-size: 0.82rem;
+        font-weight: 700;
+        text-decoration: none;
+      }
+
+      /* 4. FOUR PASTEL FEATURE CARDS */
+      .four-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 14px;
+      }
+      .f-card {
+        border-radius: 26px;
+        padding: 1.65rem;
+        min-height: 300px;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        text-decoration: none;
+        transition: transform 0.32s var(--ease);
+      }
+      .f-card:hover { transform: translateY(-4px); }
+      .f-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .f-icon {
+        width: 36px;
+        height: 36px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .f-icon svg { width: 28px; height: 28px; }
+      .f-pill {
+        background: rgba(255, 255, 255, 0.92);
+        color: #0e0e0e;
+        padding: 7px 13px;
+        border-radius: 999px;
+        font-size: 0.76rem;
+        font-weight: 600;
+        white-space: nowrap;
+      }
+      .f-body h3 {
+        margin: 0 0 0.5rem;
+        font-size: 1.48rem;
+        letter-spacing: -0.03em;
+        line-height: 1.15;
+      }
+      .f-body p {
+        margin: 0;
+        font-size: 0.88rem;
+        line-height: 1.55;
+        opacity: 0.82;
+      }
+
+      /* 5. ECOSYSTEM 12 (LEFT LAVENDER STAGE + RIGHT 4x3 MATRIX) */
+      .eco-layout {
+        display: grid;
+        grid-template-columns: 1fr 1.85fr;
+        gap: 14px;
+      }
+      .eco-stage {
+        border-radius: 28px;
+        padding: 1.65rem;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        min-height: 410px;
+      }
+      .eco-stage-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 0.94rem;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+      }
+      .eco-stage-idx {
+        font-family: var(--mono);
+        font-size: 0.74rem;
+        font-weight: 600;
+        opacity: 0.62;
+      }
+      .eco-stage-visual {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 1.5rem 0;
+      }
+      .eco-stage-icon {
+        width: 112px;
+        height: 112px;
+        border-radius: 30px;
+        background: rgba(255, 255, 255, 0.56);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        box-shadow: 0 18px 40px rgba(44, 30, 110, 0.08);
+        transition: transform 0.35s var(--ease);
+      }
+      :root[data-theme="dark"] .eco-stage-icon {
+        background: rgba(255, 255, 255, 0.08);
+        box-shadow: 0 18px 40px rgba(0, 0, 0, 0.25);
+      }
+      .eco-stage-icon :global(svg) {
+        width: 64px;
+        height: 64px;
+      }
+      .eco-stage-icon.is-pop {
+        animation: ecoPop 0.34s var(--ease);
+      }
+      @keyframes ecoPop {
+        0% { transform: scale(0.88); opacity: 0.4; }
+        100% { transform: scale(1); opacity: 1; }
+      }
+      .eco-stage-bar {
+        background: rgba(255, 255, 255, 0.94);
+        color: #0e0e0e;
+        border-radius: 20px;
+        padding: 1.1rem 1.25rem;
+        display: flex;
+        align-items: flex-end;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      :root[data-theme="dark"] .eco-stage-bar {
+        background: rgba(14, 14, 14, 0.72);
+        color: #f4f4f1;
+      }
+      .eco-stage-bar strong {
+        display: block;
+        font-size: 1.05rem;
+        letter-spacing: -0.02em;
+      }
+      .eco-stage-bar span {
+        display: block;
+        font-family: var(--mono);
+        font-size: 0.72rem;
+        opacity: 0.65;
+        margin: 2px 0 6px;
+      }
+      .eco-stage-bar p {
+        margin: 0;
+        font-size: 0.8rem;
+        line-height: 1.48;
+        opacity: 0.85;
+      }
+      .eco-go-pill {
+        flex-shrink: 0;
+        background: var(--lav);
+        color: var(--lav-ink);
+        padding: 7px 13px;
+        border-radius: 999px;
+        font-size: 0.76rem;
+        font-weight: 700;
+        text-decoration: none;
+        white-space: nowrap;
+      }
+
+      .eco-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 12px;
+      }
+      .eco-cell {
+        font-family: var(--font);
+        background: var(--tile);
+        color: var(--ink);
+        border: none;
+        border-radius: 22px;
+        padding: 1.25rem 1rem;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        cursor: pointer;
+        min-height: 128px;
+        transition: background 0.2s var(--ease), transform 0.2s var(--ease);
+      }
+      .eco-cell:hover { transform: translateY(-2px); }
+      .eco-cell.is-active {
+        background: var(--lav);
+        color: var(--lav-ink);
+      }
+      .eco-cell-ic {
+        width: 34px;
+        height: 34px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        opacity: 0.78;
+        transition: opacity 0.2s, transform 0.25s var(--ease);
+      }
+      .eco-cell-ic :global(svg) {
+        width: 32px;
+        height: 32px;
+      }
+      .eco-cell:hover .eco-cell-ic,
+      .eco-cell.is-active .eco-cell-ic {
+        opacity: 1;
+        transform: scale(1.06);
+      }
+      .eco-cell-n {
+        font-size: 0.84rem;
+        font-weight: 600;
+      }
+
+      /* 6. EDITIONS (PLANS) */
+      .ed-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 16px;
+      }
+      .ed-card {
+        border-radius: 30px;
+        padding: clamp(1.75rem, 3vw, 2.5rem);
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 1.75rem;
+      }
+      .ed-thin { background: var(--tile); color: var(--ink); }
+      .ed-full { background: var(--yel); color: var(--yel-ink); }
+      .ed-title-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .ed-rec {
+        font-family: var(--mono);
+        font-size: 0.72rem;
+        font-weight: 700;
+        padding: 4px 11px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.78);
+        color: #0e0e0e;
+      }
+      .ed-head h3 {
+        margin: 0 0 0.45rem;
+        font-size: 1.7rem;
+        letter-spacing: -0.03em;
+      }
+      .ed-head p {
+        margin: 0;
+        font-size: 0.92rem;
+        opacity: 0.76;
+        max-width: 28rem;
+      }
+      .ed-price span {
+        display: block;
+        font-size: clamp(2.5rem, 4.5vw, 3.6rem);
+        font-weight: 800;
+        letter-spacing: -0.045em;
+        line-height: 1;
+      }
+      .ed-price small {
+        display: block;
+        margin-top: 0.45rem;
+        font-size: 0.82rem;
+        opacity: 0.72;
+      }
+      .ed-list {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 0.72rem;
+        font-size: 0.92rem;
+      }
+      .ed-list li {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .ed-list li::before {
+        content: "";
+        width: 10px;
+        height: 10px;
+        border-radius: 999px;
+        flex-shrink: 0;
+        background: #16a34a;
+      }
+      .ed-full .ed-list li::before {
+        background: #15803d;
+      }
+      :root[data-theme="dark"] .ed-full .ed-list li::before {
+        background: #4ade80;
+      }
+      .ed-specs {
+        display: flex;
+        flex-direction: column;
+        gap: 0.55rem;
+        padding-top: 1rem;
+        border-top: 1px solid rgba(14, 14, 14, 0.08);
+        font-size: 0.84rem;
+      }
+      :root[data-theme="dark"] .ed-specs {
+        border-top-color: rgba(255, 255, 255, 0.1);
+      }
+      .ed-specs > div {
+        display: flex;
+        justify-content: space-between;
+        gap: 1rem;
+      }
+      .ed-specs span { opacity: 0.65; }
+      .ed-specs strong { font-family: var(--mono); font-size: 0.8rem; }
+      .ed-btn {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 9px;
+        height: 52px;
+        border-radius: 16px;
+        font-weight: 700;
+        font-size: 0.94rem;
+        text-decoration: none;
+        transition: transform 0.2s var(--ease), background 0.2s, opacity 0.2s;
+      }
+      .ed-btn:hover { transform: translateY(-1px); }
+      .ed-btn-dark { background: #1c1d1c; color: #ffffff; }
+      .ed-btn-dark:hover { background: #0e0e0e; }
+      :root[data-theme="dark"] .ed-btn-dark { background: #262927; }
+      .ed-btn-gold { background: #18160f; color: #ffffff; }
+      .ed-btn-gold:hover { background: #0c0b07; }
+      :root[data-theme="dark"] .ed-btn-gold { background: #f4f4f1; color: #0e0e0e; }
+      .ed-btn-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+        background: #22c55e;
+        flex-shrink: 0;
+      }
+
+      .ed-foot-bar {
+        margin-top: 14px;
+        background: var(--tile);
+        border-radius: 16px;
+        padding: 1rem 1.35rem;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 1rem;
+        flex-wrap: wrap;
+        font-size: 0.84rem;
+        color: var(--muted);
+      }
+      .ed-foot-bar a {
+        color: var(--ink);
+        font-weight: 700;
+        text-decoration: none;
+        background: var(--bg);
+        padding: 6px 13px;
+        border-radius: 999px;
+      }
+
+      /* 7. EDITORIAL FOOTER */
+      .ed-footer {
+        padding: 4.5rem 0 0;
+        border-top: 1px solid var(--line);
+        overflow: hidden;
+      }
+      .ef-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 2rem;
+        margin-bottom: 2.5rem;
+      }
+      .ef-col h4 {
+        margin: 0 0 0.85rem;
+        font-size: 0.74rem;
+        font-family: var(--mono);
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        color: var(--muted);
+      }
+      .ef-col a {
+        display: block;
+        padding: 0.26rem 0;
+        font-size: 0.9rem;
+        text-decoration: none;
+        color: var(--ink);
+        opacity: 0.8;
+        transition: opacity 0.15s, color 0.15s;
+      }
+      .ef-col a:hover { opacity: 1; color: var(--accent); }
+      .ef-badges {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.65rem;
+        padding: 1.25rem 0;
+        border-top: 1px solid var(--line);
+      }
+      .ef-badges a {
+        display: inline-flex;
+        padding: 3px;
+        border-radius: 8px;
+        background: transparent;
+        transition: transform 0.2s var(--ease), opacity 0.2s;
+      }
+      .ef-badges a:hover { transform: translateY(-1px); }
+      :root[data-theme="dark"] .ef-badges a {
+        background: rgba(255, 255, 255, 0.9);
+        opacity: 0.82;
+      }
+      :root[data-theme="dark"] .ef-badges a:hover { opacity: 1; }
+      .ef-badges img { height: 26px; width: auto; display: block; border-radius: 5px; }
+
+      /* FLOATING COPY TOAST */
+      .copy-toast {
+        position: fixed;
+        bottom: 22px;
+        left: 50%;
+        transform: translateX(-50%) translateY(14px);
+        z-index: 80;
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        background: #0e0e0e;
+        color: #ffffff;
+        padding: 10px 16px;
+        border-radius: 999px;
+        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.28);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        font-size: 0.78rem;
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.24s var(--ease), transform 0.24s var(--ease);
+        max-width: calc(100vw - 24px);
+      }
+      .copy-toast.is-show {
+        opacity: 1;
+        transform: translateX(-50%) translateY(0);
+      }
+      .copy-toast[hidden] { display: none; }
+      .copy-toast code {
+        font-family: var(--mono);
+        font-size: 0.74rem;
+        color: rgba(255, 255, 255, 0.86);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .toast-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: #22c55e;
+        flex-shrink: 0;
+      }
+      .toast-ok {
+        font-weight: 700;
+        color: #86efac;
+        flex-shrink: 0;
+      }
+      .ef-bottom {
+        display: flex;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 0.75rem;
+        padding: 1rem 0 1.25rem;
+        border-top: 1px solid var(--line);
+        font-size: 0.8rem;
+        color: var(--muted);
+      }
+      .ef-bottom a { color: var(--ink); font-weight: 600; text-decoration: none; }
+      .ef-wordmark {
+        font-size: clamp(3.8rem, 15.5vw, 13rem);
+        font-weight: 800;
+        line-height: 0.82;
+        letter-spacing: -0.055em;
+        text-align: center;
+        opacity: 0.065;
+        user-select: none;
+        pointer-events: none;
+        margin: 0.5rem 0 -0.14em;
+        white-space: nowrap;
+      }
+
+      /* SCROLL REVEAL */
+      .reveal {
+        opacity: 0;
+        transform: translateY(24px);
+        transition: opacity 0.75s var(--ease), transform 0.75s var(--ease);
+      }
+      .reveal.is-in {
+        opacity: 1;
+        transform: translateY(0);
+      }
+
+      /* FOCUS RING */
+      :is(a, button):focus-visible {
+        outline: 2.5px solid var(--accent);
+        outline-offset: 2px;
+      }
+
+      /* RESPONSIVE */
+      @media (max-width: 1120px) {
+        .bento-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .b-span2 { grid-column: span 2; }
+        .b-tall { grid-column: span 2; grid-row: auto; min-height: auto; }
+        .four-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .eco-layout { grid-template-columns: 1fr; }
+        .eco-stage { min-height: 300px; }
+      }
+      @media (max-width: 860px) {
+        .top-corners { display: none; }
+        .island-links-inline { display: none; }
+        .gallery-grid { grid-template-columns: 1fr; }
+        .gal-tall { min-height: 420px; }
+        .ed-grid { grid-template-columns: 1fr; }
+        .hero-meta-line { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .sec-side-p { text-align: left; }
+        .ef-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      }
+      @media (max-width: 560px) {
+        .hero { min-height: auto; padding-top: 5.5rem; padding-bottom: 2rem; }
+        .hero-collage { flex-direction: column; }
+        .gal-tall { min-height: 360px; }
+        .gal-half { min-height: 260px; }
+        .gal-pill-white { padding: 7px 12px; font-size: 0.74rem; }
+        .gal-pill-metric { font-size: 0.7rem; }
+        .bento-grid, .four-grid { grid-template-columns: 1fr; }
+        .b-span2, .b-tall { grid-column: span 1; }
+        .eco-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .hero-meta-line { grid-template-columns: 1fr; }
+        .eco-stage-bar { flex-direction: column; align-items: flex-start; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        html { scroll-behavior: auto; }
+        *, *::before, *::after { transition: none !important; animation: none !important; }
+        .reveal { opacity: 1; transform: none; }
+      }
+    </style>
+  </body>
+</html>

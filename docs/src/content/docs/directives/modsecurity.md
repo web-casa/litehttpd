@@ -45,7 +45,7 @@ The following advanced features are available inside OLS server/vhost
 `modsecurity_rules` / `modsecurity_rules_file`:
 
 ### JSON & XML Body Inspection
-```apacheconf
+```apache
 SecRequestBodyAccess On
 SecRequestBodyJsonDepthLimit 512
 SecParseXmlIntoArgs On
@@ -62,7 +62,7 @@ SecRule REQUEST_HEADERS:Content-Type "^(?:application|text)/xml" \
 ### Runtime Target Exclusions (`ctl:ruleRemoveTargetById` / `ctl:ruleRemoveTargetByTag`)
 Instead of turning off the entire WAF for a URI, exclude specific arguments from a single rule or tag:
 
-```apacheconf
+```apache
 # Exclude ARGS:html_body from rule 942100 on /wp-admin/post.php
 # NOTE: ctl:ruleRemoveTargetById accepts a SINGLE rule ID (not a range like 942100-942199).
 # Repeat the ctl action for each rule ID.

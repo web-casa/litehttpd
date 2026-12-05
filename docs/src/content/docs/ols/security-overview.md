@@ -20,7 +20,7 @@ OLS includes several anti-abuse mechanisms configured in `httpd_config.conf`:
 
 ### Per-Client Throttling
 
-```apacheconf
+```apache
 security {
   perClientConnLimit {
     staticReqsPerSec      40
@@ -48,7 +48,7 @@ security {
 
 ### Connection Limits
 
-```apacheconf
+```apache
 tuning {
   maxConnections          10000
   maxSSLConnections       10000
@@ -62,7 +62,7 @@ tuning {
 
 OLS does not enable CGI by default. If needed, restrict it carefully:
 
-```apacheconf
+```apache
 security {
   CGIRLimit {
     maxCGIInstances       20
@@ -107,7 +107,7 @@ When the LiteHTTPD module (`ols_htaccess.so`) is installed, you gain `.htaccess`
 
 ### Authentication and Authorization
 
-```apacheconf
+```apache
 # .htaccess
 <RequireAll>
   Require ip 192.168.1.0/24
@@ -117,7 +117,7 @@ When the LiteHTTPD module (`ols_htaccess.so`) is installed, you gain `.htaccess`
 
 ### Legacy Access Control
 
-```apacheconf
+```apache
 # .htaccess
 Order Deny,Allow
 Deny from all
@@ -128,7 +128,7 @@ Allow from 192.168.1.0/24
 
 Block PHP execution in upload directories:
 
-```apacheconf
+```apache
 # wp-content/uploads/.htaccess
 <FilesMatch "\.php$">
   Require all denied
@@ -137,7 +137,7 @@ Block PHP execution in upload directories:
 
 ### Security Headers via .htaccess
 
-```apacheconf
+```apache
 Header set X-Frame-Options "SAMEORIGIN"
 Header set X-Content-Type-Options "nosniff"
 Header set Strict-Transport-Security "max-age=31536000; includeSubDomains"

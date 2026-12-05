@@ -1,49 +1,25 @@
-# Starlight Starter Kit: Basics
+# LiteHTTPD Documentation & Website (`docs/`)
 
-[![Built with Starlight](https://astro.badg.es/v2/built-with-starlight/tiny.svg)](https://starlight.astro.build)
+Built with [Astro](https://astro.build/) and [Starlight](https://starlight.astro.build/), hosting both English (`/`) and Simplified Chinese (`/zh/`) documentation plus the interactive 8-concept brand logo preview (`/logo-preview`).
 
-```
-pnpm create astro@latest -- --template starlight
-```
+## Requirements
 
-> 🧑‍🚀 **Seasoned astronaut?** Delete this file. Have fun!
+- **Node.js**: `>= 22.12` (tested on Node `24.x`)
+- **Package manager**: `pnpm`
 
-## 🚀 Project Structure
+## Common Commands (run inside `docs/`)
 
-Inside of your Astro + Starlight project, you'll see the following folders and files:
-
-```
-.
-├── public/
-├── src/
-│   ├── assets/
-│   ├── content/
-│   │   └── docs/
-│   └── content.config.ts
-├── astro.config.mjs
-├── package.json
-└── tsconfig.json
+```bash
+pnpm install --frozen-lockfile   # Install dependencies
+pnpm dev                         # Start local dev server (http://localhost:4321)
+pnpm build                       # Production static build + Starlight link validation -> ./dist
+pnpm preview                     # Preview built site locally
 ```
 
-Starlight looks for `.md` or `.mdx` files in the `src/content/docs/` directory. Each file is exposed as a route based on its file name.
+## Switching the Active Brand Logo
 
-Images can be added to `src/assets/` and embedded in Markdown with a relative link.
+All 8 pure-SVG brand marks (`L1`–`L8`) live in `src/data/logos.mjs` and can be compared live at `/logo-preview`. To switch the active logo and regenerate `src/assets/logo-{light,dark}.svg` plus all `public/favicon.*`, `apple-touch-icon.png`, and `web-app-manifest-{192,512}x*.png` assets:
 
-Static assets, like favicons, can be placed in the `public/` directory.
-
-## 🧞 Commands
-
-All commands are run from the root of the project, from a terminal:
-
-| Command                   | Action                                           |
-| :------------------------ | :----------------------------------------------- |
-| `pnpm install`             | Installs dependencies                            |
-| `pnpm dev`             | Starts local dev server at `localhost:4321`      |
-| `pnpm build`           | Build your production site to `./dist/`          |
-| `pnpm preview`         | Preview your build locally, before deploying     |
-| `pnpm astro ...`       | Run CLI commands like `astro add`, `astro check` |
-| `pnpm astro -- --help` | Get help using the Astro CLI                     |
-
-## 👀 Want to learn more?
-
-Check out [Starlight’s docs](https://starlight.astro.build/), read [the Astro documentation](https://docs.astro.build), or jump into the [Astro Discord server](https://astro.build/chat).
+```bash
+node scripts/export-logo-assets.mjs --id L7
+```

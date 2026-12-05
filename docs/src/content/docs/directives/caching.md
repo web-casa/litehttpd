@@ -67,3 +67,20 @@ CacheMaxExpire 3600
 
 Sets `X-LiteSpeed-Cache-Control: public,max-age=3600`, making the page
 cacheable by the OLS public cache without touching application code.
+
+
+### LSCache Plugin & Magento Directives (`CacheLookup`, `LiteMage`)
+
+LiteHTTPD also parses and honors standard LiteSpeed Cache plugin directives directly inside `.htaccess` (including inside `<IfModule LiteSpeed>`):
+
+| Directive | Syntax | Effect |
+| :--- | :--- | :--- |
+| `CacheLookup` *(alias: `CacheEngine`)* | `[public\|private] on\|off` | Controls LSCache lookup for WordPress / Drupal / Joomla plugins |
+| `LiteMage` | `on\|off` | Controls LiteMage full-page cache state for Magento stores |
+
+```apache
+<IfModule LiteSpeed>
+  CacheLookup on
+  LiteMage on
+</IfModule>
+```

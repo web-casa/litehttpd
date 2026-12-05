@@ -11,7 +11,7 @@ description: Frequently asked questions about LiteHTTPD
 
 This applies to all directives: Header, Require, Redirect, RewriteRule, php_value, ExpiresActive, ErrorDocument, etc.
 
-The only exception is **OLS vhost-level rewrite rules** (in `vhconf.conf`), which do require a graceful restart (`lswsctrl restart`). This is needed for WordPress permalink fallback routing — see [Troubleshooting](/getting-started/configuration/#wordpress-permalinks-return-404).
+The only exception is **OLS vhost-level rewrite rules** (in `vhconf.conf`), which do require a graceful restart (`lswsctrl restart`). This is needed for WordPress permalink fallback routing — see [Troubleshooting](/getting-started/configuration/).
 
 ### Can I use different .htaccess files in different directories?
 
@@ -184,10 +184,10 @@ Features include IP detection through proxies (`LSBruteForceXForwardedFor`), CID
 
 | | Full Mode | Thin Mode |
 |-|-----------|-----------|
-| **OLS binary** | Patched (4 patches) | Stock (unmodified) |
-| **Directives** | 80 (all features) | 70+ (no RewriteRule exec, no php_value) |
-| **Install** | `dnf install openlitespeed-litehttpd` | Copy `.so` file |
-| **Best for** | Production, full Apache migration | Quick evaluation, Docker |
+| **OLS binary** | Patched OLS 1.9.5 (3 zero-offset patches) | Stock OLS (>= 1.7.0, unmodified) |
+| **Directives** | 132 `DIR_*` directives (all features) | 132 parsed (no `RewriteRule` exec or `php_value` forwarding; includes native `Options -Indexes` 403) |
+| **Install** | `dnf/apt install openlitespeed-litehttpd` | `dnf/apt install litehttpd` or copy `.so` |
+| **Best for** | Production, full Apache migration | Existing OLS nodes, quick evaluation |
 
 ### Can I install LiteHTTPD alongside stock OLS?
 
@@ -202,6 +202,22 @@ LiteHTTPD doesn't bundle PHP. You can use:
 - **lsphp from LiteSpeed repo** — `dnf install lsphp83` (recommended for OLS)
 - **php-litespeed from Remi** — `dnf install php-litespeed` (if you prefer Remi packages)
 - **Any LSAPI-compatible PHP** — configure the `extProcessor` path in `httpd_config.conf`
+
+### How do I pin or roll back a LiteHTTPD version?
+
+The unified repository at `https://rpms.litehttpd.com/` keeps every published version indexed (EL 8/9/10 RPM and Debian 13 / Ubuntu 26.04 APT across `x86_64` and `aarch64`):
+
+```bash
+# RHEL / AlmaLinux / Rocky
+dnf --showduplicates list openlitespeed-litehttpd litehttpd
+
+# Debian 13 / Ubuntu 26.04 LTS
+apt-cache madison openlitespeed-litehttpd litehttpd
+```
+
+### Can LiteHTTPD front Rust, Node.js, or Python applications?
+
+**Yes.** LiteHTTPD acts as a zero-code-change HTTP/3 + TLS 1.3 + Zstd + 5D edge defense front-door in front of Axum, Actix-web, Rocket, Loco, Node.js, or Python backends via OLS `extprocessor` proxy. See [Rust Applications](/ols/app-rust/), [Node.js](/ols/app-nodejs/), and [Python](/ols/app-python/).
 
 ### How do I switch from CyberPanel / aaPanel / Docker to LiteHTTPD?
 

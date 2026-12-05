@@ -11,7 +11,7 @@ OLS supports load balancing by distributing requests across multiple backend ser
 
 First, define each backend as a separate extprocessor:
 
-```apacheconf
+```apache
 extprocessor backend1 {
   type                    proxy
   address                 192.168.1.11:8080
@@ -47,7 +47,7 @@ extprocessor backend3 {
 
 Create a load balancer extprocessor that references the backends:
 
-```apacheconf
+```apache
 extprocessor lb_pool {
   type                    loadbalancer
   workers                 backend1, backend2, backend3
@@ -67,7 +67,7 @@ extprocessor lb_pool {
 
 Use the load balancer in a context, just like a single proxy backend:
 
-```apacheconf
+```apache
 context / {
   type                    proxy
   handler                 lb_pool
@@ -79,7 +79,7 @@ context / {
 
 Assign different weights to backends by listing them multiple times in the `workers` directive:
 
-```apacheconf
+```apache
 extprocessor lb_weighted {
   type                    loadbalancer
   workers                 backend1, backend1, backend1, backend2, backend3
@@ -124,7 +124,7 @@ OLS performs passive health checking:
 
 Configure `retryTimeout` on each backend:
 
-```apacheconf
+```apache
 extprocessor backend1 {
   type                    proxy
   address                 192.168.1.11:8080
@@ -146,7 +146,7 @@ To remove a backend for maintenance:
 
 ## Complete Example
 
-```apacheconf
+```apache
 # Backend servers
 extprocessor app1 {
   type                    proxy

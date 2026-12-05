@@ -5,7 +5,7 @@ description: LiteHTTPD 模块架构与内部机制
 
 ## 模块概览
 
-LiteHTTPD 是一个 LSIAPI 模块（`litehttpd_htaccess.so`），在请求生命周期的两个阶段挂载到 OpenLiteSpeed。两个版本使用相同的 `.so` 二进制文件：LiteHTTPD-Thin 运行在原生 OLS 上，提供除 RewriteRule 执行和 php_value 传递之外的所有指令。LiteHTTPD-Full 运行在打补丁的 OLS 上（通过 `openlitespeed-litehttpd` RPM），额外支持 RewriteRule 执行、php_value/php_flag、Options -Indexes 403 和 readApacheConf。模块在运行时通过对扩展 LSIAPI 函数指针的 NULL 指针检查来检测补丁可用性。
+LiteHTTPD 采用双轨混合架构：将精简 C11 LSIAPI 模块（`litehttpd_htaccess.so`）与零外部依赖纯 `std` Rust 安全内核（`liblitehttpd_core.a`，**FFI ABI v6**，`catch_unwind` 隔离）静态链接为单一 `.so`。两个版本共用同一模块文件：**LiteHTTPD-Thin** 运行在官方 OLS `>= 1.7.0` 上，支持涵盖 ACL、`Options -Indexes` 403、`AIPolicy`、RFC 9421 `VerifiedBot` 与 5D `BotChallenge` 在内的 132 种 `DIR_*` 指令（不含 `RewriteRule` 执行与 `php_value` 透传）；**LiteHTTPD-Full** 运行在施加 3 个零偏移补丁的 OLS `1.9.5` 上，补齐原生 `RewriteRule` 执行、每请求 `php_value`/`php_flag` 与 `readApacheConf`，并静态编译 `zstd 1.5.7`、`libmodsecurity 3.0.17` 与零 `libxml2.so.2` 依赖的 `admin_php`。模块在运行时通过 ABI 握手检测补丁能力。
 
 ```
 客户端请求
