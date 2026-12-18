@@ -35,6 +35,8 @@ OpenLiteSpeed is fast, free, and lightweight — but stock OLS does not natively
 
 See [Editions](/getting-started/editions/) and [Installation](/getting-started/installation/) to get started on EL 8/9/10 (`x86_64` & `aarch64`) or Debian 13 / Ubuntu 26.04 (`amd64` & `arm64`).
 
-## Project
+## Project & Control Panel Ecosystem
 
-LiteHTTPD is a sub-project of [Web.Casa](https://web.casa), an open-source server control panel. Related project: [LLStack](https://llstack.com).
+LiteHTTPD is a sub-project of [Web.Casa](https://web.casa), an open-source server control panel.
+
+If you want a turnkey, security-first Enterprise Linux (EL 9/10) web hosting panel powered natively by LiteHTTPD, check out **[LLStack v2.0](https://www.llstack.com/)** — featuring pure-Go zero-`sudo` privilege separation, SELinux Enforcing, built-in LiteHTTPD `.htaccess` auditing & LSCache management, local ALTCHA PoW, and native MCP orchestration. See the [Control Panels guide](/ols/control-panels/) for setup details.

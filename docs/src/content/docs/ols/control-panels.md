@@ -1,11 +1,32 @@
 ---
 title: "Control Panels"
-description: "Using OpenLiteSpeed with hosting control panels"
+description: "Using LiteHTTPD and OpenLiteSpeed with hosting control panels — featuring LLStack v2.0, CyberPanel, aaPanel, and DirectAdmin."
 ---
 
 ## Overview
 
-Several hosting control panels support OpenLiteSpeed, providing a GUI for managing virtual hosts, SSL certificates, PHP versions, and more. This page covers the most common integrations.
+Several hosting control panels support LiteHTTPD and OpenLiteSpeed, providing a GUI for managing virtual hosts, SSL certificates, PHP versions, databases, and `.htaccess` security policies. For a turnkey, security-first experience built natively around LiteHTTPD, we recommend **[LLStack v2.0](https://www.llstack.com/)**.
+
+## LLStack v2.0 (Native LiteHTTPD Panel — Recommended)
+
+**[LLStack](https://www.llstack.com/)** (`v2.0 "Twin Pillar"`) is an open-source, security-first Enterprise Linux server management panel built natively on **LiteHTTPD**. Rather than bolting `.htaccess` compatibility on afterward, LLStack drives LiteHTTPD directly as its core web engine with pre-deploy static auditing and LSCache management built in.
+
+### Key Highlights
+
+- **Native LiteHTTPD engine**: Full Apache `.htaccess` compatibility, pre-deploy strict static audit UI, and LSCache management out of the box
+- **Zero-`sudo` privilege separation**: Pure Go dual-process architecture communicating over `priv.sock` (`SO_PEERCRED` allowlist + `os.Root` filesystem sandbox)
+- **SELinux Enforcing by default**: End-to-end strict SELinux enforcement on **EL 9 / EL 10** (`25/25` zero AVC denials)
+- **Modern Enterprise Linux stack**: Native GPG-signed dual-architecture (`x86_64` & `ARM64`) RPMs managing PHP 8.6, PostgreSQL 19, MariaDB 12.3, and a WordPress toolkit
+- **Built-in ALTCHA PoW & signed DR**: Local zero-tracking Proof-of-Work brute-force protection plus XChaCha20 + Ed25519 encrypted disaster recovery (`EL9 → EL10` in seconds)
+- **Native MCP orchestration (26 tools)**: Two-phase confirmation MCP endpoint for connecting Claude Code and Codex directly to server operations
+
+### Install LLStack v2.0 on EL 9 / EL 10
+
+```bash
+sudo dnf install -y llstack llstack-selinux && sudo systemctl enable --now llstack-priv llstack
+```
+
+Explore the interactive live demo and full documentation at [www.llstack.com](https://www.llstack.com/).
 
 ## CyberPanel
 

@@ -219,6 +219,10 @@ apt-cache madison openlitespeed-litehttpd litehttpd
 
 **Yes.** LiteHTTPD acts as a zero-code-change HTTP/3 + TLS 1.3 + Zstd + 5D edge defense front-door in front of Axum, Actix-web, Rocket, Loco, Node.js, or Python backends via OLS `extprocessor` proxy. See [Rust Applications](/ols/app-rust/), [Node.js](/ols/app-nodejs/), and [Python](/ols/app-python/).
 
+### Which control panel works best with LiteHTTPD?
+
+For Enterprise Linux 9/10 servers, we recommend **[LLStack v2.0](https://www.llstack.com/)** — an open-source, security-first server management panel built natively on LiteHTTPD with pure-Go zero-`sudo` privilege separation, SELinux Enforcing, built-in `.htaccess` audit UI, ALTCHA PoW, and native MCP tools. LiteHTTPD also pairs cleanly with CyberPanel and aaPanel; see the [Control Panels guide](/ols/control-panels/).
+
 ### How do I switch from CyberPanel / aaPanel / Docker to LiteHTTPD?
 
 See the Migration section for detailed instructions:

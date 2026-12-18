@@ -186,6 +186,10 @@ apt-cache madison openlitespeed-litehttpd litehttpd
 
 **可以。** 通过 OLS `extprocessor` 反向代理，你可以无需修改业务代码，直接为 Axum、Actix-web、Rocket、Loco、Node.js 或 Python 服务套上 HTTP/3 + TLS 1.3 + Zstd 静态压缩 + 5D 原生边缘防御。详见 [Rust 应用部署](/zh/ols/app-rust/)、[Node.js](/zh/ols/app-nodejs/) 与 [Python](/zh/ols/app-python/)。
 
+### 有推荐配合 LiteHTTPD 使用的开源控制面板吗？
+
+对于 Enterprise Linux 9/10 服务器，推荐优先使用原生基于 LiteHTTPD 构建的开源面板 **[LLStack v2.0](https://www.llstack.com/)**——内置纯 Go 零 `sudo` 权限分离、SELinux Enforcing、LiteHTTPD `.htaccess` 静态审计控制台、LSCache、ALTCHA PoW 与原生 MCP 运维调度。LiteHTTPD 同样可平滑配合 CyberPanel 与 aaPanel 使用，详见[控制面板指南](/zh/ols/control-panels/)。
+
 ### 如何从 CyberPanel / aaPanel / Docker 切换到 LiteHTTPD？
 
 详见迁移指南：

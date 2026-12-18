@@ -378,7 +378,7 @@ index {
 
 LiteHTTPD is a sub-project of [Web.Casa](https://web.casa), an AI-native open source server control panel.
 
-Related project: [LLStack](https://llstack.com) -- a server management platform built on LiteHTTPD.
+Related project: **[LLStack v2.0](https://www.llstack.com/)** -- an open-source, security-first Enterprise Linux 9/10 server management panel built natively on LiteHTTPD (zero-`sudo` pure-Go privilege separation, SELinux Enforcing, built-in `.htaccess` auditing & LSCache, ALTCHA PoW, and 26 native MCP tools).
 
 ## License
 

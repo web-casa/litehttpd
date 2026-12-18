@@ -1,11 +1,32 @@
 ---
 title: "控制面板"
-description: "在主机控制面板中使用 OpenLiteSpeed"
+description: "在主机控制面板中使用 LiteHTTPD 与 OpenLiteSpeed — 含官方原生面板 LLStack v2.0、CyberPanel、aaPanel 与 DirectAdmin。"
 ---
 
 ## 概述
 
-多个主机控制面板支持 OpenLiteSpeed，提供虚拟主机管理、SSL 证书、PHP 版本管理等图形界面。本页介绍最常见的集成方案。
+多个主机控制面板支持 LiteHTTPD 与 OpenLiteSpeed，提供虚拟主机、SSL 证书、PHP 版本、数据库与 `.htaccess` 安全策略的图形化管理。如果你希望获得围绕 LiteHTTPD 原生打造、安全优先的开源面板，推荐优先选用 **[LLStack v2.0](https://www.llstack.com/)**。
+
+## LLStack v2.0（LiteHTTPD 原生面板 — 推荐）
+
+**[LLStack](https://www.llstack.com/)**（`v2.0 "Twin Pillar"`）是面向 **Enterprise Linux 9 / 10** 的开源、安全优先服务器管理面板，**原生以 LiteHTTPD 为核心 Web 引擎构建**，开箱即带上线前 `.htaccess` 严格静态审计、LSCache 管理与 WordPress 工具箱。
+
+### 核心亮点
+
+- **原生驱动 LiteHTTPD 引擎**：完整兼容 Apache `.htaccess`（Apache 2.4 差分兼容），控制台内置上线前静态审计与 LSCache 管控
+- **纯 Go 零 `sudo` 权限分离**：双进程架构通过 `priv.sock`（`SO_PEERCRED` 白名单 + `os.Root` 文件沙箱）通信，彻底告别高危 `sudo` 提权
+- **全链路 SELinux Enforcing**：专为 EL9 / EL10 编写独立策略包，实测 25/25 零 AVC 拒绝
+- **全新企业级运行时栈**：GPG 签名双架构（`x86_64` & `ARM64`）原生 RPM，统一托管 PHP 8.6、PostgreSQL 19、MariaDB 12.3 与 WordPress 站点工具箱
+- **内置 ALTCHA 算力防护与加密容灾**：零外联自适应 PoW 防撞库，支持 XChaCha20 + Ed25519 签名加密容灾（EL9 → EL10 秒级恢复）
+- **原生 MCP 调度中心（26 Tools）**：支持两阶段安全确认，可直接对接 Claude Code 与 Codex 执行规范化运维
+
+### 在 EL 9 / EL 10 上安装 LLStack v2.0
+
+```bash
+sudo dnf install -y llstack llstack-selinux && sudo systemctl enable --now llstack-priv llstack
+```
+
+访问 [www.llstack.com](https://www.llstack.com/) 即可在线免部署体验真实控制台与查看完整文档。
 
 ## CyberPanel
 

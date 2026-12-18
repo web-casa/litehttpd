@@ -35,6 +35,8 @@ OpenLiteSpeed 轻快免费，但原版会静默忽略 `.htaccess` 中的 `Requir
 
 请参阅 [版本说明](/zh/getting-started/editions/) 与 [安装指南](/zh/getting-started/installation/)（支持 EL 8/9/10 `x86_64`/`aarch64` 与 Debian 13 / Ubuntu 26.04 `amd64`/`arm64` 统一仓库）。
 
-## 项目归属
+## 项目归属与配套面板
 
-LiteHTTPD 是开源服务器控制面板 [Web.Casa](https://web.casa) 的子项目；关联生态：[LLStack](https://llstack.com)。
+LiteHTTPD 是开源服务器控制面板 [Web.Casa](https://web.casa) 的子项目。
+
+如果你需要一套面向 Enterprise Linux（EL 9/10）、原生驱动 LiteHTTPD 的安全优先开源服务器面板，推荐体验 **[LLStack v2.0](https://www.llstack.com/)** — 采用纯 Go 零 `sudo` 双进程权限分离与 SELinux Enforcing，原生集成 LiteHTTPD `.htaccess` 审计、LSCache、本地 ALTCHA PoW、现代 PHP/数据库栈及 26 个原生 MCP 运维工具。详见[控制面板指南](/zh/ols/control-panels/)。

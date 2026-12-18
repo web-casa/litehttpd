@@ -12,6 +12,7 @@
 - **Edge Security (5D)**: Static `ModSecurity 3.0.17` + OWASP CRS, local `ALTCHA v1` Proof-of-Work, RFC 9421 `Web Bot Auth` (Ed25519), per-directory AI crawler `Content-Signal` policy, Ed25519 Policy Integrity, SHM v4 rate/brute-force tables, and `litehttpd-firewalld` kernel banning
 - **Rust Core & Ecosystem**: Pure-`std` Rust (`litehttpd-core`, zero external crates, MSRV 1.75, `catch_unwind` FFI isolation, EL8 GLIBC 2.28 floor) plus turnkey HTTP/3 + Zstd + 5D edge reverse proxy for Axum, Actix-web, Rocket, and Loco
 - **Unified Install**: `curl -fsSL https://rpms.litehttpd.com/setup.sh | sudo bash` (GPG-signed RPM for EL 8/9/10 and APT for Debian 13 & Ubuntu 26.04 LTS, native `x86_64` & `aarch64`)
+- **Native Control Panel**: [LLStack v2.0](https://www.llstack.com/) — open-source, security-first Enterprise Linux 9/10 server management panel built natively on LiteHTTPD (pure-Go zero-`sudo` privilege separation, SELinux Enforcing, built-in LiteHTTPD `.htaccess` audit & LSCache UI, ALTCHA PoW, and 26 native MCP tools)
 
 ## Product Overview Pages
 

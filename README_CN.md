@@ -93,7 +93,7 @@ ctest --test-dir build --output-on-failure -j$(nproc)
 
 LiteHTTPD 是 [Web.Casa](https://web.casa) 的子项目，Web.Casa 是一个 AI 原生开源服务器控制面板。
 
-相关项目：[LLStack](https://llstack.com) — 基于 LiteHTTPD 的服务器管理平台。
+关联项目：**[LLStack v2.0](https://www.llstack.com/)** — 面向 Enterprise Linux 9/10、原生基于 LiteHTTPD 构建的安全优先开源服务器管理面板（纯 Go 零 `sudo` 权限分离、SELinux Enforcing、内置 `.htaccess` 审计与 LSCache、ALTCHA PoW 与 26 个原生 MCP 调度工具）。
 
 ## 许可证
 
