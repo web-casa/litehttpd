@@ -1,6 +1,6 @@
 [package]
 name = "litehttpd-audit"
-version = "2.12.2"
+version = "2.13.0"
 edition = "2021"
 description = "Read-only .htaccess compatibility auditor for LiteHTTPD"
 

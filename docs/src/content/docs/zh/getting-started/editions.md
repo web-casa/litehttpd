@@ -54,9 +54,9 @@ LiteHTTPD 提供两个版本，均为免费开源。
 适用于：
 - 完整的 Apache 到 OLS 迁移，90%+ 兼容性
 - 需要 OLS 原生 `RewriteEngine` 与目录级 `php_value`/`php_flag` 的站点
-- 替代 Apache 或 LSWS Enterprise 的生产环境（基于 OLS 1.9.5，内置静态 `zstd 1.5.7` 与 `libmodsecurity 3.0.17`）
+- 替代 Apache 或 LSWS Enterprise 的生产环境（基于 OLS 1.9.6，内置静态 `zstd 1.6.0` 与 `libmodsecurity 3.0.18`）
 
-包含 3 个应用到 OLS 1.9.5 源码的补丁（`Options -Indexes` 403 已由 `litehttpd_htaccess.so` 在两个版本统一执行）：
+包含 3 个应用到 OLS 1.9.6 源码的补丁（`Options -Indexes` 403 已由 `litehttpd_htaccess.so` 在两个版本统一执行）：
 - **Patch 0001**（PHPConfig 与 ABI）：通过 LSIAPI 启用逐请求 `php_value`/`php_flag`、`set_req_header` 与版本化 `litehttpd_get_abi_info()` 握手
 - **Patch 0002**（Rewrite）：启用 OLS 原生 `RewriteEngine` 执行与 `RewriteBase` 覆盖
 - **Patch 0003**（readApacheConf）：OLS 启动时进程内自动转换 Apache `httpd.conf`

@@ -16,10 +16,10 @@ index 562ae09..1837479 100644
  
  /* litehttpd ABI version handshake */
 diff --git a/src/http/rewriteengine.cpp b/src/http/rewriteengine.cpp
-index c510e5b..e6635a4 100644
+index 4f85397..efcaf04 100644
 --- a/src/http/rewriteengine.cpp
 +++ b/src/http/rewriteengine.cpp
-@@ -82,6 +82,11 @@ RewriteEngine::RewriteEngine()
+@@ -86,6 +86,11 @@ RewriteEngine::RewriteEngine()
      , m_lastTestStrLen(0)
      , m_noStat(0)
      , m_stripLen(0)
@@ -31,7 +31,7 @@ index c510e5b..e6635a4 100644
  {
      memset(&m_st, 0, sizeof(m_st));
      memset(m_ruleVec, 0, sizeof(m_ruleVec));
-@@ -563,8 +568,26 @@ int RewriteEngine::getSubstValue(const RewriteSubstItem *pItem,
+@@ -613,8 +618,26 @@ int RewriteEngine::getSubstValue(const RewriteSubstItem *pItem,
      case REF_SCRIPTFILENAME:
          if (m_iScriptLen == -1)
          {
@@ -60,7 +60,7 @@ index c510e5b..e6635a4 100644
          }
          pValue = HttpResourceManager::getGlobalBuf();
          //if ( m_pStrip )
-@@ -574,18 +597,64 @@ int RewriteEngine::getSubstValue(const RewriteSubstItem *pItem,
+@@ -624,18 +647,64 @@ int RewriteEngine::getSubstValue(const RewriteSubstItem *pItem,
          //   return m_iFilePathLen + m_iPathInfoLen;
          return m_iFilePathLen;
      case REF_PATH_INFO:
@@ -129,7 +129,7 @@ index c510e5b..e6635a4 100644
          }
          pValue = (char *)pReq->getOrgReqURL();
          return m_iScriptLen;
-@@ -1442,7 +1511,9 @@ const RewriteRule *RewriteEngine::getNextRule(const RewriteRule *pRule,
+@@ -1492,7 +1561,9 @@ const RewriteRule *RewriteEngine::getNextRule(const RewriteRule *pRule,
  
  int RewriteEngine::processRuleSet(const RewriteRuleList *pRuleList,
                                    HttpSession *pSession,
@@ -140,7 +140,7 @@ index c510e5b..e6635a4 100644
  {
      const RewriteRule *pRule = NULL;
      int loopCount = 0;
-@@ -1458,6 +1529,7 @@ int RewriteEngine::processRuleSet(const RewriteRuleList *pRuleList,
+@@ -1508,6 +1579,7 @@ int RewriteEngine::processRuleSet(const RewriteRuleList *pRuleList,
      HttpReq *pReq = pSession->getReq();
      const AutoStr2 *pBase = NULL;
      AutoStr2    sStrip;
@@ -148,7 +148,7 @@ index c510e5b..e6635a4 100644
      m_rewritten = 0;
      //initialize rewrite engine
      //strip prefix aka. RewriteBase
-@@ -1467,7 +1539,23 @@ int RewriteEngine::processRuleSet(const RewriteRuleList *pRuleList,
+@@ -1517,7 +1589,23 @@ int RewriteEngine::processRuleSet(const RewriteRuleList *pRuleList,
      m_pStrip = m_pBase = NULL;
      m_iScriptLen = -1;
      m_iPathInfoLen = 0;
@@ -173,7 +173,7 @@ index c510e5b..e6635a4 100644
      {
          pBase = m_pContext->getContextURI();
          if ((pBase) &&
-@@ -1529,12 +1617,136 @@ int RewriteEngine::processRuleSet(const RewriteRuleList *pRuleList,
+@@ -1579,12 +1667,136 @@ int RewriteEngine::processRuleSet(const RewriteRuleList *pRuleList,
      m_action   = RULE_ACTION_NONE;
      m_flag     = 0;
      m_statusCode = 0;
@@ -310,7 +310,7 @@ index c510e5b..e6635a4 100644
  //        if (( flag & RULE_FLAG_NOSUBREQ )&&( pReq->isSubReq() > 0 ))
  //            ret = -1;
  //        else
-@@ -1556,8 +1768,85 @@ int RewriteEngine::processRuleSet(const RewriteRuleList *pRuleList,
+@@ -1606,8 +1818,85 @@ int RewriteEngine::processRuleSet(const RewriteRuleList *pRuleList,
              }
              continue;
          }
@@ -396,7 +396,7 @@ index c510e5b..e6635a4 100644
              if (m_logLevel > 5)
                  LS_INFO(pSession,
                          "[REWRITE] Last Rule, stop!");
-@@ -1619,6 +1908,13 @@ NEXT_RULE:
+@@ -1669,6 +1958,13 @@ NEXT_RULE:
              return m_statusCode;
          if (m_rewritten & 2)
          {
@@ -410,7 +410,7 @@ index c510e5b..e6635a4 100644
              //set the final URL and query string
              if (! isAbsoluteURI(m_pSourceURL, m_sourceURLLen))
              {
-@@ -1657,6 +1953,17 @@ NEXT_RULE:
+@@ -1707,6 +2003,17 @@ NEXT_RULE:
              }
              if (m_action == RULE_ACTION_NONE)
              {
@@ -428,7 +428,7 @@ index c510e5b..e6635a4 100644
                  if (!pReq->getRedirects() || pBase)
                  {
                      ret = pReq->saveCurURL();
-@@ -1682,8 +1989,13 @@ NEXT_RULE:
+@@ -1732,8 +2039,13 @@ NEXT_RULE:
                              "[REWRITE] detect external loop redirection with target URL: %s, skip.",
                              m_pSourceURL);
                      m_rewritten = m_statusCode = 0;
@@ -443,7 +443,7 @@ index c510e5b..e6635a4 100644
                      goto NEXT_RULE;
                  }
 diff --git a/src/http/rewriteengine.h b/src/http/rewriteengine.h
-index fdc3354..2d3b792 100644
+index 99ecf40..214fe4a 100644
 --- a/src/http/rewriteengine.h
 +++ b/src/http/rewriteengine.h
 @@ -75,6 +75,11 @@ class RewriteEngine : public TSingleton<RewriteEngine>
@@ -458,9 +458,9 @@ index fdc3354..2d3b792 100644
      int             m_ruleVec[ MAX_REWRITE_MATCH * 3 ];
      int             m_condVec[ MAX_REWRITE_MATCH * 3 ];
  
-@@ -110,9 +115,24 @@ public:
-     static int parseRules(char *&pRules, RewriteRuleList *pRuleList,
-                           const RewriteMapList *pMapList, HttpContext *pContext);
+@@ -116,9 +121,24 @@ public:
+                           const RewriteMapList *pMapList, HttpContext *pContext,
+                           int depth = 0, int inVhRoot = 0);
      int processRuleSet(const RewriteRuleList *pRuleList, HttpSession *pSession,
 -                       const HttpContext *pContext, const HttpContext *pRootContext);
 +                       const HttpContext *pContext, const HttpContext *pRootContext,
@@ -526,7 +526,7 @@ index a4ccd48..1e7ba8a 100644
          }
          else
 diff --git a/src/lsiapi/lsiapilib.cpp b/src/lsiapi/lsiapilib.cpp
-index d58932a..22627ca 100644
+index 8c69c7a..acc4334 100644
 --- a/src/lsiapi/lsiapilib.cpp
 +++ b/src/lsiapi/lsiapilib.cpp
 @@ -65,6 +65,15 @@ int litehttpd_lsiapi_extensions_v1(void)
@@ -545,7 +545,7 @@ index d58932a..22627ca 100644
  
  #include <log4cxx/logger.h>
  #include <lsiapi/envmanager.h>
-@@ -3974,6 +3983,132 @@ void lsiapi_init_server_api()
+@@ -3976,6 +3985,132 @@ void lsiapi_init_server_api()
          return 0;
      };
  
@@ -576,7 +576,7 @@ index d58932a..22627ca 100644
 +            return NULL;
 +        }
 +        char *p = buf;
-+        if (RewriteEngine::parseRules(p, &pHandle->rules, NULL, &tmpCtx) == 0
++        if (RewriteEngine::parseRules(p, &pHandle->rules, NULL, &tmpCtx, 1000, 1) == 0
 +            && pHandle->rules.begin()) {
 +            const AutoStr2 *pParsedBase = tmpCtx.getRewriteBase();
 +            if (pParsedBase && pParsedBase->len() > 0)

@@ -4,11 +4,15 @@
 //! Pure `std` only (zero external crates), MSRV Rust 1.75.0 (`edition = "2021"`).
 //!
 //! Subcommands:
-//!   keygen       Generate a new Ed25519 signing keypair (0600 atomic private key)
-//!   sign         Sign one `.htaccess` file (or a directory tree with `--recursive`)
-//!   verify       Verify `.htaccess` + `.sig` against a keyring (and optional manifest)
-//!   manifest-gen Generate a read-only `policy-manifest.txt` from signed files
-//!   inspect      Display parsed fields of an `LHTSIG-V1` signature file
+//!   keygen            Generate a new Ed25519 signing keypair (0600 atomic private key)
+//!   sign              Sign one `.htaccess` file (or a directory tree with `--recursive`)
+//!   verify            Verify `.htaccess` + `.sig` against a keyring (and optional manifest)
+//!   manifest-gen      Generate a read-only `policy-manifest.txt` from signed files
+//!   inspect           Display parsed fields of an `LHTSIG-V1` signature file
+//!   bot-keygen        Generate an RFC 9421 Web Bot Auth Ed25519 signing keypair
+//!   bot-sign          Generate RFC 9421 Signature / Signature-Input test headers
+//!   bot-verify-bundle Validate a compiled `verified-bots.conf` trust bundle
+//!   vault-touch-stamp Safely touch `<lsws-root>/conf/worker_vault.conf.stamp` (O_NOFOLLOW/futimens)
 //!
 //! Exit codes:
 //!   0  - Success
@@ -16,14 +20,19 @@
 //!   2  - Cryptographic verification or manifest enforcement failure
 
 use std::env;
+#[cfg(unix)]
+use std::ffi::{c_char, c_int, c_uint, c_void, CString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 use litehttpd_core::b64::{decode_strict, encode_base64url_unpadded, encode_standard};
 use litehttpd_core::ed25519;
@@ -62,7 +71,7 @@ const O_NOFOLLOW: i32 = 0o100_000;
 ))]
 const O_NOFOLLOW: i32 = 0o400_000;
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 const O_NOFOLLOW: i32 = 0x0100;
 
 #[cfg(all(
@@ -81,8 +90,75 @@ const O_NOFOLLOW: i32 = 0x0100;
 ))]
 const O_NONBLOCK: i32 = 0o4_000;
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
 const O_NONBLOCK: i32 = 0x0004;
+
+// Linux arch allowlist is intentionally fail-closed so uncalibrated architectures
+// fail at compile time rather than passing wrong kernel fcntl bitmasks.
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+const O_DIRECTORY: i32 = 0o40_000;
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
+))]
+const O_DIRECTORY: i32 = 0o200_000;
+
+#[cfg(target_os = "macos")]
+const O_DIRECTORY: i32 = 0x0010_0000;
+
+#[cfg(target_os = "freebsd")]
+const O_DIRECTORY: i32 = 0x0002_0000;
+
+#[cfg(target_os = "linux")]
+const O_RDONLY: i32 = 0;
+#[cfg(target_os = "linux")]
+const O_WRONLY: i32 = 1;
+#[cfg(target_os = "linux")]
+const O_CREAT: i32 = 0o100;
+#[cfg(target_os = "linux")]
+const O_CLOEXEC: i32 = 0o2_000_000;
+
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+const O_RDONLY: i32 = 0;
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+const O_WRONLY: i32 = 1;
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+const O_CREAT: i32 = 0x0200;
+
+#[cfg(target_os = "macos")]
+const O_CLOEXEC: i32 = 0x0100_0000;
+
+#[cfg(target_os = "freebsd")]
+const O_CLOEXEC: i32 = 0x0010_0000;
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))
+))]
+compile_error!("unsupported Unix target for calibrated O_NOFOLLOW/O_DIRECTORY/O_CLOEXEC constants");
+
+#[cfg(unix)]
+extern "C" {
+    fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+    fn openat(dirfd: c_int, path: *const c_char, oflag: c_int, ...) -> c_int;
+    fn futimens(fd: c_int, times: *const c_void) -> c_int;
+    fn geteuid() -> c_uint;
+}
 
 fn print_usage() {
     eprintln!(
@@ -102,6 +178,7 @@ fn print_usage() {
          \x20                           [--agent-dict] [--authority-only] [--created <ts>] [--expires <ts|+Ns|+Nh>]\n\
          \x20                           [--nonce <str>] [--label <sig1>]\n\
          \x20 litehttpd-policy bot-verify-bundle <verified-bots.conf>\n\
+         \x20 litehttpd-policy vault-touch-stamp [--lsws-root] <lsws-root>\n\
          \x20 litehttpd-policy -V | --version\n"
     );
 }
@@ -1469,6 +1546,187 @@ fn cmd_bot_verify_bundle(args: &[String]) -> i32 {
     }
 }
 
+#[cfg(unix)]
+fn vault_touch_stamp_in_root(
+    lsws_root: &Path,
+    require_root_owner: bool,
+) -> Result<PathBuf, String> {
+    // Strip trailing '/' before open(..., O_NOFOLLOW): on Linux a trailing slash
+    // forces symlink resolution on the final path component despite O_NOFOLLOW.
+    let raw_bytes = lsws_root.as_os_str().as_bytes();
+    if raw_bytes.is_empty() {
+        return Err("lsws-root path is empty".to_string());
+    }
+    let mut trimmed = raw_bytes;
+    while trimmed.len() > 1 && trimmed[trimmed.len() - 1] == b'/' {
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    let root_c =
+        CString::new(trimmed).map_err(|_| "lsws-root contains embedded NUL byte".to_string())?;
+    let root_fd = unsafe {
+        open(
+            root_c.as_ptr(),
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(format!(
+            "open lsws-root '{}' (O_DIRECTORY|O_NOFOLLOW): {}",
+            lsws_root.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let root_file = unsafe { File::from_raw_fd(root_fd) };
+    let root_meta = root_file
+        .metadata()
+        .map_err(|e| format!("fstat lsws-root '{}': {e}", lsws_root.display()))?;
+    if !root_meta.is_dir() {
+        return Err(format!("'{}' is not a directory", lsws_root.display()));
+    }
+    if (root_meta.mode() & 0o022) != 0 {
+        return Err(format!(
+            "refusing group/world-writable lsws-root '{}' (mode {:04o})",
+            lsws_root.display(),
+            root_meta.mode() & 0o7777
+        ));
+    }
+    if require_root_owner && root_meta.uid() != 0 {
+        return Err(format!(
+            "refusing non-root-owned lsws-root '{}' (uid {})",
+            lsws_root.display(),
+            root_meta.uid()
+        ));
+    }
+
+    let conf_c = CString::new("conf").map_err(|_| "invalid conf name".to_string())?;
+    let conf_fd = unsafe {
+        openat(
+            root_file.as_raw_fd(),
+            conf_c.as_ptr(),
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+        )
+    };
+    if conf_fd < 0 {
+        return Err(format!(
+            "openat '{}/conf' (O_DIRECTORY|O_NOFOLLOW): {}",
+            lsws_root.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let conf_file = unsafe { File::from_raw_fd(conf_fd) };
+    let conf_meta = conf_file
+        .metadata()
+        .map_err(|e| format!("fstat '{}/conf': {e}", lsws_root.display()))?;
+    if !conf_meta.is_dir() {
+        return Err(format!("'{}/conf' is not a directory", lsws_root.display()));
+    }
+    if (conf_meta.mode() & 0o022) != 0 {
+        return Err(format!(
+            "refusing group/world-writable '{}/conf' (mode {:04o})",
+            lsws_root.display(),
+            conf_meta.mode() & 0o7777
+        ));
+    }
+    let conf_uid = conf_meta.uid();
+
+    let stamp_c =
+        CString::new("worker_vault.conf.stamp").map_err(|_| "invalid stamp name".to_string())?;
+    let stamp_fd = unsafe {
+        openat(
+            conf_file.as_raw_fd(),
+            stamp_c.as_ptr(),
+            O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+            0o644 as c_uint,
+        )
+    };
+    if stamp_fd < 0 {
+        return Err(format!(
+            "openat '{}/conf/worker_vault.conf.stamp' (O_NOFOLLOW): {}",
+            lsws_root.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let stamp_file = unsafe { File::from_raw_fd(stamp_fd) };
+    let stamp_meta = stamp_file.metadata().map_err(|e| {
+        format!(
+            "fstat '{}/conf/worker_vault.conf.stamp': {e}",
+            lsws_root.display()
+        )
+    })?;
+    if !stamp_meta.is_file() {
+        return Err(format!(
+            "refusing non-regular '{}/conf/worker_vault.conf.stamp'",
+            lsws_root.display()
+        ));
+    }
+    if stamp_meta.nlink() != 1 {
+        return Err(format!(
+            "refusing hardlinked '{}/conf/worker_vault.conf.stamp' (nlink={})",
+            lsws_root.display(),
+            stamp_meta.nlink()
+        ));
+    }
+    if (stamp_meta.mode() & 0o022) != 0 {
+        return Err(format!(
+            "refusing group/world-writable '{}/conf/worker_vault.conf.stamp' (mode {:04o})",
+            lsws_root.display(),
+            stamp_meta.mode() & 0o7777
+        ));
+    }
+    if require_root_owner && stamp_meta.uid() != 0 && stamp_meta.uid() != conf_uid {
+        return Err(format!(
+            "refusing untrusted owner uid={} on '{}/conf/worker_vault.conf.stamp'",
+            stamp_meta.uid(),
+            lsws_root.display()
+        ));
+    }
+
+    let rc = unsafe { futimens(stamp_file.as_raw_fd(), std::ptr::null()) };
+    if rc != 0 {
+        return Err(format!(
+            "futimens '{}/conf/worker_vault.conf.stamp': {}",
+            lsws_root.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    Ok(lsws_root.join("conf").join("worker_vault.conf.stamp"))
+}
+
+#[cfg(not(unix))]
+fn vault_touch_stamp_in_root(
+    _lsws_root: &Path,
+    _require_root_owner: bool,
+) -> Result<PathBuf, String> {
+    Err("vault-touch-stamp is only supported on Unix".to_string())
+}
+
+fn cmd_vault_touch_stamp(args: &[String]) -> i32 {
+    let root_str = match args {
+        [single] if !single.starts_with('-') => single.as_str(),
+        [flag, val] if flag == "--lsws-root" => val.as_str(),
+        _ => {
+            eprintln!("error: vault-touch-stamp expects <lsws-root> or --lsws-root <dir>");
+            return 1;
+        }
+    };
+    #[cfg(unix)]
+    let require_root = unsafe { geteuid() == 0 };
+    #[cfg(not(unix))]
+    let require_root = false;
+
+    match vault_touch_stamp_in_root(Path::new(root_str), require_root) {
+        Ok(stamp) => {
+            println!("OK: touched {}", stamp.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
@@ -1488,6 +1746,7 @@ fn main() {
         "bot-keygen" => cmd_bot_keygen(&args[1..]),
         "bot-sign" => cmd_bot_sign(&args[1..]),
         "bot-verify-bundle" => cmd_bot_verify_bundle(&args[1..]),
+        "vault-touch-stamp" => cmd_vault_touch_stamp(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand '{other}'");
             print_usage();
@@ -1706,6 +1965,75 @@ mod tests {
             cmd_bot_verify_bundle(&[bundle_path.to_string_lossy().into()]),
             0
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_touch_stamp_enforces_nofollow_hardlink_and_mode_guards() {
+        let base = env::temp_dir().join(format!("lht_policy_vault_stamp_{}", process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let conf_dir = base.join("conf");
+        fs::create_dir_all(&conf_dir).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&conf_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Fresh creation + subsequent update succeed
+        let stamp = vault_touch_stamp_in_root(&base, false).unwrap();
+        assert_eq!(stamp, conf_dir.join("worker_vault.conf.stamp"));
+        assert!(stamp.is_file());
+        assert_eq!(fs::metadata(&stamp).unwrap().mode() & 0o022, 0);
+        vault_touch_stamp_in_root(&base, false).unwrap();
+
+        // 2. Symlink at worker_vault.conf.stamp MUST be refused (ELOOP)
+        let victim = base.join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+        fs::remove_file(&stamp).unwrap();
+        std::os::unix::fs::symlink(&victim, &stamp).unwrap();
+        assert!(vault_touch_stamp_in_root(&base, false).is_err());
+
+        // 3. Hardlink at worker_vault.conf.stamp MUST be refused (nlink > 1)
+        fs::remove_file(&stamp).unwrap();
+        fs::hard_link(&victim, &stamp).unwrap();
+        assert!(vault_touch_stamp_in_root(&base, false).is_err());
+
+        // 4. Group-writable stamp MUST be refused
+        fs::remove_file(&stamp).unwrap();
+        fs::write(&stamp, b"").unwrap();
+        fs::set_permissions(&stamp, fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(vault_touch_stamp_in_root(&base, false).is_err());
+        fs::set_permissions(&stamp, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // 5. Group-writable conf/ dir MUST be refused
+        fs::set_permissions(&conf_dir, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(vault_touch_stamp_in_root(&base, false).is_err());
+        fs::set_permissions(&conf_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 6. Symlinked lsws_root (including with trailing '/') MUST be refused
+        let sym_root = env::temp_dir().join(format!("lht_policy_vault_symroot_{}", process::id()));
+        let _ = fs::remove_file(&sym_root);
+        std::os::unix::fs::symlink(&base, &sym_root).unwrap();
+        assert!(vault_touch_stamp_in_root(&sym_root, false).is_err());
+        let sym_root_slash = PathBuf::from(format!("{}/", sym_root.display()));
+        assert!(vault_touch_stamp_in_root(&sym_root_slash, false).is_err());
+        let _ = fs::remove_file(&sym_root);
+
+        // 7. Symlinked conf/ directory MUST be refused
+        let alt_conf = base.join("alt_conf");
+        fs::create_dir_all(&alt_conf).unwrap();
+        fs::set_permissions(&alt_conf, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(&conf_dir).unwrap();
+        std::os::unix::fs::symlink(&alt_conf, &conf_dir).unwrap();
+        assert!(vault_touch_stamp_in_root(&base, false).is_err());
+
+        // 8. require_root_owner = true refuses non-root-owned directory (when run unprivileged)
+        if unsafe { geteuid() != 0 } {
+            let _ = fs::remove_file(&conf_dir);
+            fs::create_dir_all(&conf_dir).unwrap();
+            fs::set_permissions(&conf_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(vault_touch_stamp_in_root(&base, true).is_err());
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

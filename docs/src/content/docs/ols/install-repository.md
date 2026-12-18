@@ -31,7 +31,7 @@ curl -fsSL https://rpms.litehttpd.com/setup.sh | sudo bash
 
 ## Upstream Stock OpenLiteSpeed Repositories (For LiteHTTPD-Thin)
 
-If you prefer stock OpenLiteSpeed (without LiteHTTPD's OLS 1.9.5 patches) and plan to add `litehttpd` (Thin) separately, LiteSpeed maintains upstream repositories below.
+If you prefer stock OpenLiteSpeed (without LiteHTTPD's OLS 1.9.6 patches) and plan to add `litehttpd` (Thin) separately, LiteSpeed maintains upstream repositories below.
 
 ### AlmaLinux / Rocky Linux 9
 

@@ -3,9 +3,9 @@ title: 简介
 description: 了解 LiteHTTPD 的双轨 C11 + Rust 架构如何为 OpenLiteSpeed 带来 132 条 .htaccess 指令与原生边缘防御。
 ---
 
-LiteHTTPD 是面向 [OpenLiteSpeed](https://openlitespeed.org/) 的开源 Apache `.htaccess` 兼容与原生边缘防御引擎，由精简 C11 LSIAPI 模块（`litehttpd_htaccess.so`）、零外部依赖纯 `std` Rust 安全内核（`litehttpd-core`，**ABI v6**），以及 Full 版中针对 OpenLiteSpeed `1.9.5` 的 3 个零偏移补丁共同组成。
+LiteHTTPD 是面向 [OpenLiteSpeed](https://openlitespeed.org/) 的开源 Apache `.htaccess` 兼容与原生边缘防御引擎，由精简 C11 LSIAPI 模块（`litehttpd_htaccess.so`）、零外部依赖纯 `std` Rust 安全内核（`litehttpd-core`，**ABI v6**），以及 Full 版中针对 OpenLiteSpeed `1.9.6` 的 3 个零偏移补丁共同组成。
 
-当前 `v2.12.2` 支持 **132** 种 `DIR_*` 指令类型（解析器、打印器、执行器与生成器 0 缺口），并原生内置 5D `BotChallenge`、ALTCHA v1 PoW、`AIPolicy`、RFC 9421 爬虫验签与 Ed25519 `.htaccess` 防篡改签名。
+当前 `v2.13.0` 支持 **132** 种 `DIR_*` 指令类型（解析器、打印器、执行器与生成器 0 缺口），并原生内置 5D `BotChallenge`、ALTCHA v1 PoW、`AIPolicy`、RFC 9421 爬虫验签与 Ed25519 `.htaccess` 防篡改签名。
 
 ## 为什么选择 LiteHTTPD？
 
@@ -30,7 +30,7 @@ OpenLiteSpeed 轻快免费，但原版会静默忽略 `.htaccess` 中的 `Requir
 
 ## LiteHTTPD-Full 与 LiteHTTPD-Thin
 
-- **LiteHTTPD-Full**（`openlitespeed-litehttpd`，推荐）：打包 `litehttpd_htaccess.so`、6 款运维 CLI 与施加 3 个零偏移补丁的 OpenLiteSpeed `1.9.5`（原生 `RewriteEngine`、`php_value`/`php_flag`、`readApacheConf`），并内置静态 `zstd 1.5.7`、`libmodsecurity 3.0.17` 与静态 `admin_php`。
+- **LiteHTTPD-Full**（`openlitespeed-litehttpd`，推荐）：打包 `litehttpd_htaccess.so`、6 款运维 CLI 与施加 3 个零偏移补丁的 OpenLiteSpeed `1.9.6`（原生 `RewriteEngine`、`php_value`/`php_flag`、`readApacheConf`），并内置静态 `zstd 1.6.0`、`libmodsecurity 3.0.18` 与静态 `admin_php`。
 - **LiteHTTPD-Thin**（`litehttpd`）：面向已有官方 OpenLiteSpeed `>= 1.7.0` 的独立模块与 6 款 CLI，无需替换主二进制，完整支持 ACL、`Options -Indexes`、响应头、认证、缓存、`AIPolicy`、`VerifiedBot` 与 5D `BotChallenge`（不含 `RewriteRule` 与 `php_value` 执行）。
 
 请参阅 [版本说明](/zh/getting-started/editions/) 与 [安装指南](/zh/getting-started/installation/)（支持 EL 8/9/10 `x86_64`/`aarch64` 与 Debian 13 / Ubuntu 26.04 `amd64`/`arm64` 统一仓库）。

@@ -1,6 +1,8 @@
+diff --git a/src/main/CMakeLists.txt b/src/main/CMakeLists.txt
+index 8643a5d..84a7d1e 100644
 --- a/src/main/CMakeLists.txt
 +++ b/src/main/CMakeLists.txt
-@@ -11,6 +11,8 @@
+@@ -14,6 +14,8 @@ SET(main_STAT_SRCS
     httpconfigloader.cpp
     httpserver.cpp
     plainconf.cpp
@@ -9,6 +11,8 @@
     configctx.cpp
     zconfclient.cpp
     zconfmanager.cpp
+diff --git a/src/main/plainconf.cpp b/src/main/plainconf.cpp
+index 1a57cd2..f3300a9 100644
 --- a/src/main/plainconf.cpp
 +++ b/src/main/plainconf.cpp
 @@ -39,6 +39,17 @@
@@ -29,7 +33,7 @@
  #include "mainserverconfig.h"
  
  //#define TEST_OUTPUT_PLAIN_CONF
-@@ -1496,6 +1507,129 @@
+@@ -1499,6 +1510,129 @@ void plainconf::loadConfFile(const char *path)
                  free(pathc);
                  loadConfFile(achBuf);
              }

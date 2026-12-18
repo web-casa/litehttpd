@@ -32,7 +32,7 @@ OLS 非常轻量，在同等负载下可以运行在比 Apache 或 Nginx 更小�
 
 ### 仓库安装（推荐）
 
-这是部署生产级 LiteHTTPD + OpenLiteSpeed 1.9.5 最快的途径。一行命令即可自动接入统一 GPG 签名 RPM / APT 仓库：
+这是部署生产级 LiteHTTPD + OpenLiteSpeed 1.9.6 最快的途径。一行命令即可自动接入统一 GPG 签名 RPM / APT 仓库：
 
 ```bash
 curl -fsSL https://rpms.litehttpd.com/setup.sh | sudo bash

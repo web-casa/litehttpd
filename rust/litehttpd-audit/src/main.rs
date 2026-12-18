@@ -1973,7 +1973,7 @@ fn audit_content_with_inherited(
                         "ModSecurity rule mutations cannot be executed from per-directory .htaccess."
                             .to_string(),
                     suggestion:
-                        "Move to OLS vhost/server ModSecurity rules using ctl:ruleRemoveTargetById=<single-id>;<target> or ctl:ruleRemoveTargetByTag=<tag>;<target> (ModSecurity 3.0.17+)."
+                        "Move to OLS vhost/server ModSecurity rules using ctl:ruleRemoveTargetById=<single-id>;<target> or ctl:ruleRemoveTargetByTag=<tag>;<target> (ModSecurity 3.0.18+)."
                             .to_string(),
                 });
             }

@@ -3,7 +3,7 @@ title: Introduction
 description: What is LiteHTTPD and how its dual-track C11 + Rust architecture powers .htaccess and edge defense on OpenLiteSpeed.
 ---
 
-LiteHTTPD is an open-source Apache `.htaccess` compatibility and native edge-defense engine for [OpenLiteSpeed](https://openlitespeed.org/). It combines a thin C11 LSIAPI module (`litehttpd_htaccess.so`), a zero-external-crate pure-`std` Rust security core (`litehttpd-core`, **ABI v6**), and (in the Full edition) 3 zero-offset patches against OpenLiteSpeed `1.9.5`.
+LiteHTTPD is an open-source Apache `.htaccess` compatibility and native edge-defense engine for [OpenLiteSpeed](https://openlitespeed.org/). It combines a thin C11 LSIAPI module (`litehttpd_htaccess.so`), a zero-external-crate pure-`std` Rust security core (`litehttpd-core`, **ABI v6**), and (in the Full edition) 3 zero-offset patches against OpenLiteSpeed `1.9.6`.
 
 Together, they implement **132** `DIR_*` directive types (0 consistency gaps across parser, printer, executor, and generator) alongside 5D `BotChallenge`, ALTCHA v1 PoW, `AIPolicy`, RFC 9421 Web Bot Auth, and Ed25519 `.htaccess` policy signing.
 
@@ -30,7 +30,7 @@ OpenLiteSpeed is fast, free, and lightweight — but stock OLS does not natively
 
 ## LiteHTTPD-Full vs LiteHTTPD-Thin
 
-- **LiteHTTPD-Full** (`openlitespeed-litehttpd`, recommended): bundles `litehttpd_htaccess.so`, 6 operational CLIs, and OpenLiteSpeed `1.9.5` with 3 zero-offset patches (`php_value`/`php_flag`, native `RewriteEngine`, `readApacheConf`), plus static `zstd 1.5.7`, `libmodsecurity 3.0.17`, and static `admin_php`.
+- **LiteHTTPD-Full** (`openlitespeed-litehttpd`, recommended): bundles `litehttpd_htaccess.so`, 6 operational CLIs, and OpenLiteSpeed `1.9.6` with 3 zero-offset patches (`php_value`/`php_flag`, native `RewriteEngine`, `readApacheConf`), plus static `zstd 1.6.0`, `libmodsecurity 3.0.18`, and static `admin_php`.
 - **LiteHTTPD-Thin** (`litehttpd`): standalone module + 6 CLIs for stock OpenLiteSpeed `>= 1.7.0`. Supports ACLs, `Options -Indexes`, headers, auth, expires, `AIPolicy`, `VerifiedBot`, and 5D `BotChallenge` without replacing the OLS binary (`RewriteRule` and `php_value` execution require Full).
 
 See [Editions](/getting-started/editions/) and [Installation](/getting-started/installation/) to get started on EL 8/9/10 (`x86_64` & `aarch64`) or Debian 13 / Ubuntu 26.04 (`amd64` & `arm64`).

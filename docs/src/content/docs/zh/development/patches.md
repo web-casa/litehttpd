@@ -60,10 +60,10 @@ confconv 解析器源代码作为 Source5-9 打包在 RPM 中，编译进 OLS �
 
 ## 应用补丁
 
-全部 3 个补丁已在 `openlitespeed-litehttpd` RPM 二进制中预先应用并验证（OLS 1.9.5）。手动构建方式：
+全部 3 个补丁已在 `openlitespeed-litehttpd` RPM 二进制中预先应用并验证（OLS 1.9.6）。手动构建方式：
 
 ```bash
-cd /path/to/openlitespeed-1.9.5
+cd /path/to/openlitespeed-1.9.6
 cp /path/to/litehttpd/tools/apacheconf_parser.{c,h} \
    /path/to/litehttpd/tools/ols_config_writer.{c,h} src/main/
 patch -p1 < /path/to/litehttpd/patches/0001-lsiapi-phpconfig.patch

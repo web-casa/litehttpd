@@ -10,8 +10,8 @@ description: "使用 LiteHTTPD 前置代理 Rust Web 服务（Axum、Actix-web�
 在 Rust 服务前置部署 **LiteHTTPD**，可零改动业务代码获得：
 
 - **HTTP/3 (QUIC) + TLS 1.3 0-RTT** 原生接入
-- **静态编译 `zstd 1.5.7` 与 Brotli** 高效压缩 API JSON 与前端静态文件
-- **原生 5D 边缘防御**（ModSecurity 3.0.17 WAF、ALTCHA PoW、RFC 9421 Web Bot Auth、AI 爬虫 `Content-Signal`、SHM v4 限流及 `litehttpd-firewalld` 自动封禁），恶意流量在抵达 Tokio Worker 前即被拦截
+- **静态编译 `zstd 1.6.0` 与 Brotli** 高效压缩 API JSON 与前端静态文件
+- **原生 5D 边缘防御**（ModSecurity 3.0.18 WAF、ALTCHA PoW、RFC 9421 Web Bot Auth、AI 爬虫 `Content-Signal`、SHM v4 限流及 `litehttpd-firewalld` 自动封禁），恶意流量在抵达 Tokio Worker 前即被拦截
 - **目录级 `.htaccess` 治理**，热更新安全响应头、缓存策略与 IP 白名单，无需重新编译 Rust 业务
 
 ---

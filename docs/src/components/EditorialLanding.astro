@@ -72,10 +72,10 @@ const ecosystem = [
   {
     id: "ols",
     name: "OpenLiteSpeed",
-    sub: isZh ? "上游引擎 · 1.9.5 零偏移补丁" : "Core · OLS 1.9.5 Patched",
+    sub: isZh ? "上游引擎 · 1.9.6 零偏移补丁" : "Core · OLS 1.9.6 Patched",
     desc: isZh
-      ? "基于 OLS 1.9.5 仅 3 个零偏移补丁，内置静态 zstd 1.5.7、ModSecurity 3.0.17 与静态 admin_php。"
-      : "3 zero-offset patches on OLS 1.9.5 with static zstd 1.5.7, ModSecurity 3.0.17 & static admin_php.",
+      ? "基于 OLS 1.9.6 仅 3 个零偏移补丁，内置静态 zstd 1.6.0、ModSecurity 3.0.18 与静态 admin_php。"
+      : "3 zero-offset patches on OLS 1.9.6 with static zstd 1.6.0, ModSecurity 3.0.18 & static admin_php.",
     href: `${prefix}/getting-started/editions/`,
     svg: `<svg viewBox="0 0 40 40" fill="none"><circle cx="20" cy="20" r="14.5" stroke="currentColor" stroke-width="2"/><path d="M21.5 10L13.5 21.5H20L18.5 30L26.5 18.5H20L21.5 10Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>`,
   },
@@ -157,8 +157,8 @@ const tracks = [
   {
     id: "ols",
     badge: "OLS",
-    name: isZh ? "OLS 1.9.5 零偏移补丁" : "OLS 1.9.5 Minimal Patches",
-    role: isZh ? "仅 3 补丁 · 静态 zstd 1.5.7 + ModSec 3.0.17" : "3 patches · static zstd 1.5.7 + ModSec 3.0.17",
+    name: isZh ? "OLS 1.9.6 零偏移补丁" : "OLS 1.9.6 Minimal Patches",
+    role: isZh ? "仅 3 补丁 · 静态 zstd 1.6.0 + ModSec 3.0.18" : "3 patches · static zstd 1.6.0 + ModSec 3.0.18",
   },
 ];
 ---
@@ -169,10 +169,10 @@ const tracks = [
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{title}</title>
     <meta name="description" content={description} />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2.12.2" />
-    <link rel="icon" type="image/png" href="/favicon-96x96.png?v=2.12.2" sizes="96x96" />
-    <link rel="shortcut icon" href="/favicon.ico?v=2.12.2" />
-    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=2.12.2" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2.13.0" />
+    <link rel="icon" type="image/png" href="/favicon-96x96.png?v=2.13.0" sizes="96x96" />
+    <link rel="shortcut icon" href="/favicon.ico?v=2.13.0" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=2.13.0" />
     <link rel="manifest" href="/site.webmanifest" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -248,11 +248,11 @@ const tracks = [
     <div class="top-corners">
       <div class="corner-left">
         <span class="corner-hi">{isZh ? "开源 · GPLv3" : "Open Source"}</span>
-        <span class="corner-ver">v2.12.2</span>
+        <span class="corner-ver">v2.13.0</span>
       </div>
       <a href={`${prefix}/getting-started/installation/`} class="corner-status">
         <span class="status-dot" aria-hidden="true"></span>
-        <span>{isZh ? "OLS 1.9.5 · 双架构 RPM & APT 已上线" : "OLS 1.9.5 · Dual-Arch RPM & APT Live"}</span>
+        <span>{isZh ? "OLS 1.9.6 · 双架构 RPM & APT 已上线" : "OLS 1.9.6 · Dual-Arch RPM & APT Live"}</span>
       </a>
     </div>
 
@@ -325,7 +325,7 @@ const tracks = [
         <div class="hero-meta-line">
           <div>
             <span class="ml-k">{isZh ? "版本" : "Engine"}</span>
-            <span class="ml-v">LiteHTTPD v2.12.2 · OLS 1.9.5</span>
+            <span class="ml-v">LiteHTTPD v2.13.0 · OLS 1.9.6</span>
           </div>
           <div>
             <span class="ml-k">{isZh ? "指令一致性" : "Conformance"}</span>
@@ -439,7 +439,7 @@ const tracks = [
                   <span>{isZh ? "重写与核心 79" : "Rewrite & Core 79"}</span>
                 </div>
                 <p class="b-title">{isZh ? "已验证 .htaccess 指令类型" : "Verified .htaccess directive types"}</p>
-                <p class="b-sub">{isZh ? "v2.12.2 · 解析/执行/打印 0 缺口" : "v2.12.2 · 0 gaps across parser & executors"}</p>
+                <p class="b-sub">{isZh ? "v2.13.0 · 解析/执行/打印 0 缺口" : "v2.13.0 · 0 gaps across parser & executors"}</p>
               </div>
             </div>
 
@@ -691,16 +691,16 @@ const tracks = [
                   <h3>LiteHTTPD-Full</h3>
                   <span class="ed-rec">{isZh ? "推荐" : "Recommended"}</span>
                 </div>
-                <p>{isZh ? "打补丁的 OLS 1.9.5 完整发行版，直接替代 Apache / LSWS。" : "Complete patched OLS 1.9.5 distribution replacing Apache or LSWS."}</p>
+                <p>{isZh ? "打补丁的 OLS 1.9.6 完整发行版，直接替代 Apache / LSWS。" : "Complete patched OLS 1.9.6 distribution replacing Apache or LSWS."}</p>
               </div>
               <div class="ed-price">
                 <span>$0</span>
-                <small>{isZh ? "OLS 1.9.5 + 绑定模块 + 6 款 CLI · GPLv3" : "OLS 1.9.5 + Bundled Module + 6 CLIs · GPLv3"}</small>
+                <small>{isZh ? "OLS 1.9.6 + 绑定模块 + 6 款 CLI · GPLv3" : "OLS 1.9.6 + Bundled Module + 6 CLIs · GPLv3"}</small>
               </div>
               <ul class="ed-list">
                 <li>{isZh ? "全部 132 种 DIR_* 指令（含原生 RewriteEngine 与 php_value）" : "All 132 DIR_* directives incl. native RewriteEngine & php_value"}</li>
                 <li>{isZh ? "3 个零偏移 OLS 补丁 + readApacheConf 启动转换" : "3 zero-offset OLS patches + readApacheConf startup loader"}</li>
-                <li>{isZh ? "静态编译 zstd 1.5.7、ModSecurity 3.0.17 与静态 admin_php" : "Static zstd 1.5.7, ModSecurity 3.0.17 & static admin_php"}</li>
+                <li>{isZh ? "静态编译 zstd 1.6.0、ModSecurity 3.0.18 与静态 admin_php" : "Static zstd 1.6.0, ModSecurity 3.0.18 & static admin_php"}</li>
                 <li>{isZh ? "统一 RPM (EL 8–10) + GPG 签名 APT (Deb 13 / Ubu 26.04)" : "Unified RPM (EL 8–10) & signed APT (Deb 13 / Ubu 26.04)"}</li>
               </ul>
               <div class="ed-specs">

@@ -184,7 +184,7 @@ Features include IP detection through proxies (`LSBruteForceXForwardedFor`), CID
 
 | | Full Mode | Thin Mode |
 |-|-----------|-----------|
-| **OLS binary** | Patched OLS 1.9.5 (3 zero-offset patches) | Stock OLS (>= 1.7.0, unmodified) |
+| **OLS binary** | Patched OLS 1.9.6 (3 zero-offset patches) | Stock OLS (>= 1.7.0, unmodified) |
 | **Directives** | 132 `DIR_*` directives (all features) | 132 parsed (no `RewriteRule` exec or `php_value` forwarding; includes native `Options -Indexes` 403) |
 | **Install** | `dnf/apt install openlitespeed-litehttpd` | `dnf/apt install litehttpd` or copy `.so` |
 | **Best for** | Production, full Apache migration | Existing OLS nodes, quick evaluation |

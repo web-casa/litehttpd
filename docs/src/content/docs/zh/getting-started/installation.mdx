@@ -5,9 +5,9 @@ description: 通过统一 GPG 签名 RPM & APT 官方源（原生 x86_64 & aarch
 
 import { Tabs, TabItem, Steps } from '@astrojs/starlight/components';
 
-## 安装 LiteHTTPD（v2.12.2 / OLS 1.9.5）
+## 安装 LiteHTTPD（v2.13.0 / OLS 1.9.6）
 
-**LiteHTTPD-Full**（`openlitespeed-litehttpd`）是默认推荐版本，内置打补丁的 OpenLiteSpeed 1.9.5（静态 `zstd 1.5.7`、`libmodsecurity 3.0.17`、静态 `admin_php`）、`litehttpd_htaccess.so` 模块及全部 **6 款运维 CLI**（`litehttpd-explain`、`litehttpd-audit`、`litehttpd-policy`、`litehttpd-firewalld`、`litehttpd-confconv`、`litehttpd-update-verified-bots`）。
+**LiteHTTPD-Full**（`openlitespeed-litehttpd`）是默认推荐版本，内置打补丁的 OpenLiteSpeed 1.9.6（静态 `zstd 1.6.0`、`libmodsecurity 3.0.18`、静态 `admin_php`）、`litehttpd_htaccess.so` 模块及全部 **6 款运维 CLI**（`litehttpd-explain`、`litehttpd-audit`、`litehttpd-policy`、`litehttpd-firewalld`、`litehttpd-confconv`、`litehttpd-update-verified-bots`）。
 
 ### 支持平台
 
@@ -48,28 +48,28 @@ import { Tabs, TabItem, Steps } from '@astrojs/starlight/components';
 跨发行版 Tarball（`glibc >= 2.28`），提供原生 `x86_64` 与 `aarch64` 构建。可从 [rpms.litehttpd.com](https://rpms.litehttpd.com/)（附签名 `SHA256SUMS.asc`）或 GitHub Release 下载。
 
 <Steps>
-1. **全新安装**（完整打补丁 OLS 1.9.5 + 绑定模块 + 6 款 CLI）：
+1. **全新安装**（完整打补丁 OLS 1.9.6 + 绑定模块 + 6 款 CLI）：
    ```bash
    ARCH="$(uname -m)"
-   curl -LO "https://rpms.litehttpd.com/openlitespeed-litehttpd-1.9.5-${ARCH}-linux.tgz"
-   tar xzf "openlitespeed-litehttpd-1.9.5-${ARCH}-linux.tgz"
-   cd openlitespeed-litehttpd-1.9.5 && sudo ./install.sh
+   curl -LO "https://rpms.litehttpd.com/openlitespeed-litehttpd-1.9.6-${ARCH}-linux.tgz"
+   tar xzf "openlitespeed-litehttpd-1.9.6-${ARCH}-linux.tgz"
+   cd openlitespeed-litehttpd-1.9.6 && sudo ./install.sh
    ```
 
 2. **已有官方 OpenLiteSpeed 叠加安装**：
-   - **完整功能覆盖包**（需与已装 OLS `1.9.5` 版本一致，自动备份原二进制）：
+   - **完整功能覆盖包**（需与已装 OLS `1.9.6` 版本一致，自动备份原二进制）：
      ```bash
      ARCH="$(uname -m)"
-     curl -LO "https://rpms.litehttpd.com/litehttpd-ols-patch-1.9.5-${ARCH}-linux.tgz"
-     tar xzf "litehttpd-ols-patch-1.9.5-${ARCH}-linux.tgz"
-     cd litehttpd-ols-patch-1.9.5 && sudo ./install.sh
+     curl -LO "https://rpms.litehttpd.com/litehttpd-ols-patch-1.9.6-${ARCH}-linux.tgz"
+     tar xzf "litehttpd-ols-patch-1.9.6-${ARCH}-linux.tgz"
+     cd litehttpd-ols-patch-1.9.6 && sudo ./install.sh
      ```
    - **仅安装模块**（兼容任意 OLS `>= 1.7.0`，不替换主程序，`RewriteRule`/`php_value` 仅解析不执行）：
      ```bash
      ARCH="$(uname -m)"
-     curl -LO "https://rpms.litehttpd.com/litehttpd-module-2.12.2-${ARCH}-linux.tgz"
-     tar xzf "litehttpd-module-2.12.2-${ARCH}-linux.tgz"
-     cd litehttpd-module-2.12.2 && sudo ./install.sh
+     curl -LO "https://rpms.litehttpd.com/litehttpd-module-2.13.0-${ARCH}-linux.tgz"
+     tar xzf "litehttpd-module-2.13.0-${ARCH}-linux.tgz"
+     cd litehttpd-module-2.13.0 && sudo ./install.sh
      ```
 
 3. 重启 OLS：
@@ -91,9 +91,9 @@ import { Tabs, TabItem, Steps } from '@astrojs/starlight/components';
    sudo apt install -y cmake g++ cargo rustc libcrypt-dev libpcre2-dev
    ```
 
-2. 克隆 OpenLiteSpeed `v1.9.5`，应用 3 个零偏移补丁并编译：
+2. 克隆 OpenLiteSpeed `v1.9.6`，应用 3 个零偏移补丁并编译：
    ```bash
-   git clone --branch v1.9.5 https://github.com/litespeedtech/openlitespeed.git
+   git clone --branch v1.9.6 https://github.com/litespeedtech/openlitespeed.git
    cd openlitespeed
    cp /path/to/litehttpd/tools/apacheconf_parser.{c,h} \
       /path/to/litehttpd/tools/ols_config_writer.{c,h} src/main/
@@ -114,6 +114,11 @@ import { Tabs, TabItem, Steps } from '@astrojs/starlight/components';
 
 </TabItem>
 </Tabs>
+
+## OLS 1.9.6 Worker 权限隔离（`workerUser lswrkr` 与 `workerVault`）
+
+- **专用 `lswrkr` Worker 账号**：全新安装 `openlitespeed-litehttpd` 的 RPM、DEB 与全量 Tarball 会自动创建非特权系统账号 `lswrkr` 并启用 `workerUser lswrkr`，同时保留 `group`（`nogroup`/`nobody`）以确保 `/run/litehttpd` 与 `litehttpd-firewalld` 正常连通；从 `v2.12.x` 升级时保留原有 `httpd_config.conf` 并提前建好 `lswrkr` 供按需启用。
+- **可选 `workerVault 1` 沙箱**：默认关闭（`workerVault 0`）。LiteHTTPD 在 `/usr/local/lsws/conf/worker_vault.conf` 中仅预置**逐文件**公开信任根（`/etc/litehttpd/verified-bots.conf` 与 `/etc/litehttpd/policy-pubkeys.txt`）的 `copy-try` 规则，绝不复制 `/etc/litehttpd` 整个目录，杜绝 Ed25519 签名私钥（`*.key`）进入 worker 沙箱。启用 `workerVault 1` 后，运行 `litehttpd-update-verified-bots` 会自动触碰 `conf/worker_vault.conf.stamp`，随后执行完整冷重启（`/usr/local/lsws/bin/lswsctrl fullrestart` 或 `stop && start`——普通 `restart` 仅为平滑重载，不会重建沙箱）即可刷新沙箱视图。
 
 ## LiteHTTPD-Thin（仅独立模块）
 

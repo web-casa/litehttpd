@@ -1,11 +1,11 @@
 ---
 title: ModSecurity Bridge
-description: Per-directory WAF control with SecRuleEngine and ModSecurity 3.0.17 capabilities on OpenLiteSpeed 1.9.5
+description: Per-directory WAF control with SecRuleEngine and ModSecurity 3.0.18 capabilities on OpenLiteSpeed 1.9.6
 ---
 
 `SecRuleEngine` in `.htaccess` gives per-directory ModSecurity control —
 a LiteSpeed Enterprise feature that stock OpenLiteSpeed lacks. LiteHTTPD
-bridges it to the OLS `mod_security` module (`libmodsecurity 3.0.17` on OLS 1.9.5).
+bridges it to the OLS `mod_security` module (`libmodsecurity 3.0.18` on OLS 1.9.6).
 
 ## `.htaccess` Directives
 
@@ -38,9 +38,18 @@ Merging follows Apache per-directory semantics: the deepest
 `SecRuleEngine` in the directory chain wins (a child `On` overrides a
 parent `Off`).
 
-## ModSecurity 3.0.17 Capabilities (Server / VHost Rules)
+## ModSecurity 3.0.18 Capabilities & Upgrade Notes (Server / VHost Rules)
 
-LiteHTTPD-Full bundles **`libmodsecurity 3.0.17`** on OpenLiteSpeed 1.9.5.
+LiteHTTPD-Full bundles **`libmodsecurity 3.0.18`** (fixing 18 upstream security advisories, with `libinjection v4.0.3`) on OpenLiteSpeed 1.9.6.
+
+:::caution[ModSecurity 3.0.18 Breaking Defaults]
+When upgrading from `3.0.17` (`v2.12.x`) to `3.0.18` (`v2.13.0+`), review these upstream security-driven behavior changes:
+- **Default body limits are now enforced**: unset `SecRequestBodyLimit` defaults to `134217728` (128 MiB), unset `SecResponseBodyLimit` defaults to `524288` (512 KiB; set `0` for unlimited), and unset `SecRequestBodyLimitAction` / `SecResponseBodyLimitAction` defaults to `Reject`.
+- **Phase 2 & Phase 4 always run**: Phase 2 rules now run even with `SecRequestBodyAccess Off`, and Phase 4 rules run on every response even with `SecResponseBodyAccess Off` (matching ModSecurity v2 — OWASP CRS anomaly blocking such as rule `949110` now fires on sites that previously skipped these phases).
+- **`.htaccess SecRuleEngine DetectionOnly`**: Because LiteHTTPD bridges `DetectionOnly` as `On`, sites relying on `DetectionOnly` in `.htaccess` will see Phase 2/4 detections actively block. Use vhost-level `SecRuleEngine DetectionOnly` when audit-only mode is required.
+- **Strict multipart parsing & scoped regex exclusions**: Multipart parsing halts on the first invalid part header (`REQBODY_ERROR`, rule `200002`), and regex target exclusions (`!ARGS:/re/`) only apply to the explicitly named collection.
+:::
+
 The following advanced features are available inside OLS server/vhost
 `modsecurity_rules` / `modsecurity_rules_file`:
 
@@ -81,13 +90,13 @@ SecRule REQUEST_URI "@beginsWith /api/webhook" \
 | `SecRuleEngine Off` (per-directory bypass) | Supported (requires OLS `modsecurity on`) | Supported |
 | `SecRuleEngine DetectionOnly` | Treated as `On` (fail-safe) | Supported (`SecRuleEngine DetectionOnly` / `ctl:ruleEngine=DetectionOnly`) |
 | `modsecurity always` tri-state (OLS 1.9.5+) | Cannot bypass (`modsecurity=off` env ignored) | Supported (`off` / `on` / `always`) |
-| JSON / XML body parsing (`SecRequestBodyJsonDepthLimit`, `SecParseXmlIntoArgs`) | Not applicable | Supported (libmodsecurity 3.0.17) |
-| `ctl:ruleRemoveTargetById` (single ID) / `ByTag` | Not bridged (use `litehttpd-audit` to detect) | Supported (libmodsecurity 3.0.17) |
+| JSON / XML body parsing (`SecRequestBodyJsonDepthLimit`, `SecParseXmlIntoArgs`) | Not applicable | Supported (libmodsecurity 3.0.18) |
+| `ctl:ruleRemoveTargetById` (single ID) / `ByTag` | Not bridged (use `litehttpd-audit` to detect) | Supported (libmodsecurity 3.0.18) |
 | `SecRuleRemoveById` | Not bridged | Supported in server/vhost rule files |
 
 ## Verified behaviour
 
-Against OLS 1.9.5 with libmodsecurity 3.0.17:
+Against OLS 1.9.6 with libmodsecurity 3.0.18:
 
 | Request / Config | Result |
 |------------------|--------|

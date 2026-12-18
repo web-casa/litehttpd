@@ -11,7 +11,7 @@ name: E2E (OLS container)
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  # Upstream drift smoke check only — not a substitute for pinned OLS 1.9.5 release acceptance.
+  # Upstream drift smoke check only — not a substitute for pinned OLS 1.9.6 release acceptance.
   OLS_IMAGE: litespeedtech/openlitespeed:latest
   CT: ols-e2e
 

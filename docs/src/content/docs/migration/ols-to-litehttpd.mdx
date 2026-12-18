@@ -50,7 +50,7 @@ Stock OLS only handles a small subset of `.htaccess` directives (primarily `Rewr
 </Steps>
 
 The RPM automatically (on fresh install only):
-- Replaces the OLS binary with the patched OLS 1.9.5 version (3 patches + static `zstd 1.5.7` + `libmodsecurity 3.0.17`)
+- Replaces the OLS binary with the patched OLS 1.9.6 version (3 patches + static `zstd 1.6.0` + `libmodsecurity 3.0.18`)
 - Installs `litehttpd_htaccess.so` to `/usr/local/lsws/modules/`
 - Adds the module block to `httpd_config.conf`
 - Enables rewrite in the Example vhost
@@ -102,7 +102,7 @@ You can upgrade to Full later by installing the RPM.
 1. Clone OLS, apply patches, and build:
 
    ```bash
-   git clone --branch v1.9.5 https://github.com/litespeedtech/openlitespeed.git
+   git clone --branch v1.9.6 https://github.com/litespeedtech/openlitespeed.git
    cd openlitespeed
    cp /path/to/litehttpd/tools/apacheconf_parser.{c,h} \
       /path/to/litehttpd/tools/ols_config_writer.{c,h} src/main/

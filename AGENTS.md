@@ -20,7 +20,7 @@ security/tooling components:
   into `litehttpd_htaccess.so` across `include/litehttpd_rs.h`.
 - **`firewalld/` & `rust/litehttpd-audit/` (Rust binaries)**: Independent
   operational daemon (`litehttpd-firewalld`) and CLI tools (`litehttpd-audit`).
-- **`patches/` (C++ patches against OLS 1.9.5)**: Minimal, zero-fuzz,
+- **`patches/` (C++ patches against OLS 1.9.6)**: Minimal, zero-fuzz,
   zero-offset patches (`0001-lsiapi-phpconfig.patch`,
   `0002-lsiapi-rewrite.patch`, `0003-readapacheconf.patch`).
 - **`packaging/`, `scripts/`, `.github/workflows/`**: Offline-safe RPM specs
@@ -39,7 +39,7 @@ record the rationale in the implementation plan or PR description.
 | **Primary responsibility** | Untrusted input parsing (`.htaccess`, HTTP bodies, JSON, Base64, cookies, `ap_expr`, ESI streams), crypto/HMAC/PoW, protocol state machines, standalone daemons & CLIs | LSIAPI hot-path hook dispatch, OLS `ls_shmhash` / `LSI_DATA_HTTP` memory ownership, thin POSIX/LSIAPI I/O wrappers, OLS server patches |
 | **FFI boundary shape** | Coarse-grained calls (1 call per request/chunk/parse) with flat caller-owned buffers | Fine-grained per-header/per-token calls into `g_api->*` or OLS C++ structs |
 | **Memory & panic risk** | High risk of buffer overflows, integer overflows, OOB reads, or parser crashes on attacker-controlled bytes | Simple bounded structs or direct OLS kernel/engine API bindings |
-| **Compatibility / ABI** | Zero dependency on OLS internal C++ ABI; pure byte/buffer contract | Direct coupling to OLS 1.9.5 headers (`ls.h`) or `dlsym` native APIs |
+| **Compatibility / ABI** | Zero dependency on OLS internal C++ ABI; pure byte/buffer contract | Direct coupling to OLS 1.9.6 headers (`ls.h`) or `dlsym` native APIs |
 
 ### Mandatory FFI Boundary Rules (`include/litehttpd_rs.h`)
 1. **Caller-owned buffers only**: Never pass heap ownership across the C/Rust
@@ -119,7 +119,7 @@ rules without exception:
      hedging + `SO_LINGER(1, 0)` RST cleanup for dynamic ESI on 2-worker hosts).
    - Avoid large stack frames (>8 KB) in hook handlers; use bounded heap buffers
      or static limits.
-4. **OLS patch hygiene**: `patches/0001-0003` target pinned OLS 1.9.5 with zero
+4. **OLS patch hygiene**: `patches/0001-0003` target pinned OLS 1.9.6 with zero
    fuzz and zero offset (`bash tests/check_patches.sh`). Keep patch surface
    minimal.
 5. **Zero compiler warnings**: New C code must compile cleanly with
@@ -178,6 +178,6 @@ use indented `printf "%s\n"` lines instead.
     `docs/rpm-build-lessons.md`, `target/`, `build/`, `node_modules/`, `dist/`,
     `out/`) enter `public-repo/litehttpd`.
 - **RPM EVR monotonicity**: When releasing a new LiteHTTPD patch version on the
-  same OLS version (e.g., `2.6.0` -> `2.6.1` on OLS `1.9.5`), bump
-  `Release:` in `packaging/openlitespeed-litehttpd.spec` (`2.litehttpd` ->
-  `3.litehttpd`) so `dnf upgrade` recognizes the update cleanly.
+  same OLS version (e.g., `2.13.0` -> `2.13.1` on OLS `1.9.6`), bump
+  `Release:` in `packaging/openlitespeed-litehttpd.spec` (`1.litehttpd` ->
+  `2.litehttpd`) so `dnf upgrade` recognizes the update cleanly.

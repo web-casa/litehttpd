@@ -5,7 +5,7 @@
 %global _lto_cflags %{nil}
 
 Name:           litehttpd
-Version:        2.12.2
+Version:        2.13.0
 Release:        1%{?dist}
 Summary:        Apache .htaccess compatibility module for OpenLiteSpeed
 
@@ -199,6 +199,14 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Fri Dec 18 2026 LiteHTTPD <noreply@litehttpd.com> - 2.13.0-1
+- Release LiteHTTPD 2.13.0 (OpenLiteSpeed 1.9.6 & Full Upstream Security Refresh):
+  - Aligned standalone module and CLI release with LiteHTTPD 2.13.0 / OLS 1.9.6
+  - Added automatic OLS 1.9.6 worker_vault.conf.stamp refresh in
+    litehttpd-update-verified-bots when workerVault 1 is enabled
+  - Updated ModSecurity bridge DetectionOnly warning and litehttpd-audit
+    guidance for libmodsecurity 3.0.18 breaking defaults (Phase 2/4 & body limits)
+
 * Sat Dec 05 2026 LiteHTTPD <noreply@litehttpd.com> - 2.12.2-1
 - Release LiteHTTPD 2.12.2:
   - Expanded standalone module RPM builds to native EL 8/9/10 x86_64 and aarch64

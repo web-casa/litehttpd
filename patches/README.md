@@ -1,6 +1,6 @@
 # OLS Custom Binary Patches
 
-Minimal patches for OpenLiteSpeed **1.9.5** to enable features that cannot be
+Minimal patches for OpenLiteSpeed **1.9.6** to enable features that cannot be
 implemented via stock OLS's public LSIAPI module interface alone.
 
 ## Why Custom OLS?
@@ -26,7 +26,7 @@ runtime via `litehttpd_get_abi_info()` (see `docs/specs/abi-handshake.md`):
 | Patch | Purpose |
 |-------|---------|
 | `0001-lsiapi-phpconfig.patch` | Exports `litehttpd_get_abi_info()` (plus legacy `litehttpd_lsiapi_extensions_v1()`), adds per-request `HttpReq::m_pReqPHPConfig` (zero cross-request pollution), `set_php_config_value`/`flag`/`get`, and `set_req_header` |
-| `0002-lsiapi-rewrite.patch` | Adds `parse_rewrite_rules`/`exec_rewrite_rules`/`free_rewrite_rules`, `RewriteEngine::getStatusCode()`, `RewriteBase` override support, and sets `LITEHTTPD_FEAT_REWRITE` |
+| `0002-lsiapi-rewrite.patch` | Adds `parse_rewrite_rules`/`exec_rewrite_rules`/`free_rewrite_rules`, `RewriteEngine::getStatusCode()`, `RewriteBase` override support, defense-in-depth `RewriteFile` rejection (`depth=1000, inVhRoot=1`), and sets `LITEHTTPD_FEAT_REWRITE` |
 | `0003-readapacheconf.patch` | Integrates `readApacheConf` into `plainconf.cpp` (heap-allocated `ap_config_t`, `portmap=` applied after `ap_parse_config()`) |
 
 > **Note**: `0004-autoindex-403.patch` has been removed. `Options -Indexes`
@@ -34,21 +34,21 @@ runtime via `litehttpd_get_abi_info()` (see `docs/specs/abi-handshake.md`):
 > and custom OLS with full `AllowOverride Indexes`, directory inheritance,
 > `<If>`, and `Options None` support.
 
-## Applying (OpenLiteSpeed 1.9.5)
+## Applying (OpenLiteSpeed 1.9.6)
 
 ```bash
-cd /path/to/openlitespeed-1.9.5
+cd /path/to/openlitespeed-1.9.6
 # Required by patch 0003:
 cp /path/to/litehttpd/tools/apacheconf_parser.{c,h} \
    /path/to/litehttpd/tools/ols_config_writer.{c,h} src/main/
 
-patch -p1 < /path/to/litehttpd/patches/0001-lsiapi-phpconfig.patch
-patch -p1 < /path/to/litehttpd/patches/0002-lsiapi-rewrite.patch
-patch -p1 < /path/to/litehttpd/patches/0003-readapacheconf.patch
+patch -p1 --fuzz=0 < /path/to/litehttpd/patches/0001-lsiapi-phpconfig.patch
+patch -p1 --fuzz=0 < /path/to/litehttpd/patches/0002-lsiapi-rewrite.patch
+patch -p1 --fuzz=0 < /path/to/litehttpd/patches/0003-readapacheconf.patch
 ```
 
 ## Verifying Patches Against OLS Source
 
 ```bash
-OLS_SOURCE_DIR=/path/to/openlitespeed-1.9.5 bash tests/check_patches.sh
+OLS_SOURCE_DIR=/path/to/openlitespeed-1.9.6 bash tests/check_patches.sh
 ```

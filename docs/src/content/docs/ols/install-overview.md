@@ -32,7 +32,7 @@ OLS is lightweight and can run on smaller instances than Apache or Nginx for equ
 
 ### Repository Install (Recommended)
 
-The fastest path to a production LiteHTTPD + OpenLiteSpeed 1.9.5 server. Run the unified setup script to configure the GPG-signed RPM or APT repository automatically:
+The fastest path to a production LiteHTTPD + OpenLiteSpeed 1.9.6 server. Run the unified setup script to configure the GPG-signed RPM or APT repository automatically:
 
 ```bash
 curl -fsSL https://rpms.litehttpd.com/setup.sh | sudo bash

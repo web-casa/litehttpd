@@ -1,27 +1,38 @@
-%global ols_version  1.9.5
-%global litehttpd_version 2.12.2
+%global ols_version  1.9.6
+%global litehttpd_version 2.13.0
 %global install_dir  /usr/local/lsws
-%global third_party_commit 2f45015407c5c4baa5bbe30d7a37c2f82ec050a3
+%global third_party_commit 0ef87715ec57d67d01964cb45e21532b0c97a12b
 %global php_version 7.4.33
 %global lsapi_version 8.1
 %global php_src_sha256 5a2337996f07c8a097e03d46263b5c98d2c8e355227756351421003bea8f463e
 %global lsapi_src_sha256 aa79814b939a0877d83910e11d21255a801842f0fca0796fde970774f41c296e
 %global psol_version 1.11.33.4
 %global boringssl_commit 8b43ff0f72137b31b23d482f0b2344186d797b03
+%global zlib_commit 99623ef7097352da7993ba614161fd6a311e046e
+%global zlib_sha256 f0d590dd90243a12f551ee13359bf6c634249c55b316fa2b7dbecabe7ae9a904
 %global libaio_sha256 2c44d1c5fd0d43752287c9ae1eb9c023f04ef848ea8d4aafa46e9aedb678200b
 %global pcre_sha256 4e6ce03e0336e8b4a3d6c2b70b1c5e18590a5673a98186da90d4f33c23defc09
-%global pcre2_sha256 0e138387df7835d7403b8351e2226c1377da804e0737db0e071b48f07c9d12ee
+%global pcre2_version 10.50
+%global pcre2_sha256 6b82c13aec938cc8187e31d067277160ebd2262524c3ecd2dbf392511d623e4d
 %global psol_sha256 97408b04bf7395ab34d7b5baed95ae3dc928746213ca02590773b66a7697a7dc
-%global libxml2_sha256 78262a6e7ac170d6528ebfe2efccdf220191a5af6a6cd61ea4a9a9a5042c7a07
+%global libxml2_version 2.15.4
+%global libxml2_sha256 98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821
 %global yajl_sha256 3fb73364a5a30efe615046d07e6db9d09fd2b41c763c5f7d3bfb121cd5c5ac5a
+%global expat_tag R_2_11_0
+%global expat_commit bbdb35e85b68284cb20ad8876c56e9b80175babb
+%global ip2loc_tag 8.7.0
+%global ip2loc_commit e0ecd2216fb8d373fa1b3a687051100379c9f600
+%global maxminddb_tag 1.14.1
+%global maxminddb_commit 4a3d17a621c0ebcb81498fd34d313f67fd940ab5
 %global curl_tag curl-7_88_1
 %global lmdb_commit 0c8b94738866b1ba7ffac27287fd6cab83f2ade4
-%global zstd_version 1.5.7
-%global zstd_sha256 eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
-%global modsec_version 3.0.17
-%global modsec_commit 1925753989ccce977cdaae417b55c9726c7cf02c
+%global libbcrypt_commit 55ff64349dec3012cfbbb1c4f92d4dbd46920213
+%global zstd_version 1.6.0
+%global zstd_sha256 2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8
+%global modsec_version 3.0.18
+%global modsec_commit 98f35453fc7e555bf7e2a1ed663e4b908bbada55
 %global modsec_python_commit bc625d5bb0bac6a64bcce8dc9902208612399348
-%global modsec_libinjection_commit 211782219663f889f471650150df12b623c5766e
+%global modsec_libinjection_commit 40946c5c6a0800a6d6c77d829635e66a6353a934
 %global modsec_mbedtls_commit 0fe989b6b514192783c469039edd325fd0989806
 %global modsec_mbedtls_framework_commit dff9da04438d712f7647fd995bc90fadd0c0e2ce
 %global modsec_tf_psa_crypto_commit 29160dd877d29658279fd683b2ae57b320ddcf09
@@ -35,7 +46,7 @@
 
 Name:           openlitespeed-litehttpd
 Version:        %{ols_version}
-Release:        11.litehttpd%{?dist}
+Release:        1.litehttpd%{?dist}
 Summary:        OpenLiteSpeed with LiteHTTPD patches (fully static, like official)
 AutoReqProv:    no
 
@@ -68,12 +79,13 @@ Source13:       third-party-deps-src.tar.gz
 # so the full RPM/tgz does not ship upstream's aarch64 GLIBC_2.29 binary.
 BuildRequires:  gcc
 BuildRequires:  gcc-c++
-BuildRequires:  cmake >= 3.14
+BuildRequires:  cmake >= 3.17
 BuildRequires:  make
 BuildRequires:  bison
 BuildRequires:  autoconf
 BuildRequires:  automake
 BuildRequires:  libtool
+BuildRequires:  pkgconfig
 BuildRequires:  binutils
 BuildRequires:  which
 BuildRequires:  git
@@ -126,16 +138,28 @@ cp %{SOURCE5} src/main/
 cp %{SOURCE6} src/main/
 cp %{SOURCE7} src/main/
 cp %{SOURCE8} src/main/
-# Apply patches
-patch -p1 < %{SOURCE1}
-patch -p1 < %{SOURCE2}
-patch -p1 < %{SOURCE3}
+# Apply patches with strict zero-fuzz / zero-offset enforcement
+for patch_src in %{SOURCE1} %{SOURCE2} %{SOURCE3}; do
+    patch_out="$(patch -p1 --fuzz=0 --no-backup-if-mismatch < "$patch_src" 2>&1)" || {
+        echo "FATAL: patch failed: $patch_src" >&2
+        echo "$patch_out" >&2
+        exit 1
+    }
+    echo "$patch_out"
+    if printf '%s\n' "$patch_out" | grep -Eiq 'offset|fuzz'; then
+        echo "FATAL: patch had non-zero offset or fuzz: $patch_src" >&2
+        exit 1
+    fi
+done
 
 # Source-level guard: a strings check can prove symbols exist, but not that the
 # added control flow is correct. The rewrite patch must reject null/empty text,
-# enforce the size limit, and then continue to parse valid rule text.
+# enforce the size limit, block RewriteFile via depth=1000/inVhRoot=1, and then
+# continue to parse valid rule text.
 grep -q "HttpContext tmpCtx;" src/lsiapi/lsiapilib.cpp || \
     { echo "FATAL: rewrite patch missing parseRules context"; exit 1; }
+grep -q "RewriteEngine::parseRules(p, &pHandle->rules, NULL, &tmpCtx, 1000, 1)" src/lsiapi/lsiapilib.cpp || \
+    { echo "FATAL: rewrite patch missing RewriteFile depth/inVhRoot confinement"; exit 1; }
 grep -q "text_len > 1024 \\* 1024" src/lsiapi/lsiapilib.cpp || \
     { echo "FATAL: rewrite patch missing parse input limit"; exit 1; }
 if awk '/if \(!rules_text \|\| text_len <= 0\)/ { getline n; if (n ~ /if \(text_len > 1024 \* 1024\)/) bad = 1 } END { exit bad ? 0 : 1 }' src/lsiapi/lsiapilib.cpp; then
@@ -217,20 +241,8 @@ cd third-party/script/
     # divergent-branch errors before they check out their pinned tag. Fetching
     # tags is enough for those scripts and does not mutate the checkout.
     sed -i -e 's/^[[:space:]]*git pull[[:space:]]*$/git fetch --tags --force || true/' ./build_*.sh
-    # build_expat.sh always clones libexpat, but libexpat is already present
-    # when build_ols.sh initializes third-party submodules. Reuse the pinned
-    # submodule checkout and fetch tags so its later checkout works.
-    sed -i -e 's#^git clone https://github.com/libexpat/libexpat.git$#[ -d libexpat/.git ] || [ -f libexpat/.git ] || git clone https://github.com/libexpat/libexpat.git#' \
-        -e '/^cd libexpat$/a git fetch --tags --force || true' ./build_expat.sh
     # Fresh udns checkouts do not have a Makefile until configure runs.
     sed -i -e 's/^[[:space:]]*make clean[[:space:]]*$/make clean || true/' ./build_udns.sh
-    # build_lmdb declares the GitHub LMDB mirror as the desired remote but
-    # clones the full OpenLDAP repository and then checks out a non-existent
-    # master branch. Use the mirror's mdb.master branch shallowly.
-    sed -i \
-        -e 's#git clone https://git.openldap.org/openldap/openldap.git lmdb#git clone --depth 1 --branch mdb.master https://github.com/LMDB/lmdb.git lmdb#' \
-        -e 's#git checkout master#git checkout --force mdb.master#' \
-        ./build_lmdb.sh
 
     cat > ./build_zlib.sh <<'BUILD_ZLIB_SH'
 #!/bin/sh
@@ -242,12 +254,15 @@ PREFIX="$(pwd)"
 mkdir -p "$PREFIX/src"
 cd "$PREFIX/src"
 
+ZLIB_COMMIT="%{zlib_commit}"
 if [ -n "${LITEHTTPD_TP_DEPS_CACHE:-}" ]; then
     rm -rf zlib
-    tar xzf "$LITEHTTPD_TP_DEPS_CACHE/zlib-e3dc0a85b7032e98380dec011bc8f2c2ee0d8fca.tar.gz"
-    mv zlib-e3dc0a85b7032e98380dec011bc8f2c2ee0d8fca zlib
+    echo "%{zlib_sha256}  $LITEHTTPD_TP_DEPS_CACHE/zlib-${ZLIB_COMMIT}.tar.gz" | sha256sum -c -
+    tar xzf "$LITEHTTPD_TP_DEPS_CACHE/zlib-${ZLIB_COMMIT}.tar.gz"
+    mv "zlib-${ZLIB_COMMIT}" zlib
 elif [ ! -d "zlib" ]; then
     git clone https://github.com/madler/zlib.git
+    git -C zlib checkout --force "$ZLIB_COMMIT"
 fi
 
 cd zlib
@@ -268,8 +283,8 @@ cd "$PREFIX/src"
 
 if [ -n "${LITEHTTPD_TP_DEPS_CACHE:-}" ]; then
     rm -rf libbcrypt
-    tar xzf "$LITEHTTPD_TP_DEPS_CACHE/libbcrypt-55ff64349dec3012cfbbb1c4f92d4dbd46920213.tar.gz"
-    mv libbcrypt-55ff64349dec3012cfbbb1c4f92d4dbd46920213 libbcrypt
+    tar xzf "$LITEHTTPD_TP_DEPS_CACHE/libbcrypt-%{libbcrypt_commit}.tar.gz"
+    mv "libbcrypt-%{libbcrypt_commit}" libbcrypt
 elif [ ! -d "libbcrypt" ]; then
     git clone https://github.com/litespeedtech/libbcrypt.git
 fi
@@ -350,7 +365,7 @@ PREFIX="$(pwd)"
 mkdir -p "$PREFIX/src"
 cd "$PREFIX/src"
 
-PACKAGE=pcre2-10.45
+PACKAGE=pcre2-%{pcre2_version}
 rm -rf "$PACKAGE"
 if [ -n "${LITEHTTPD_TP_DEPS_CACHE:-}" ]; then
     cp "$LITEHTTPD_TP_DEPS_CACHE/$PACKAGE.tar.gz" "$PACKAGE.tar.gz"
@@ -424,12 +439,12 @@ PREFIX="$(pwd)"
 mkdir -p "$PREFIX/src"
 cd "$PREFIX/src"
 
-VERSION=2.15.3
+VERSION=%{libxml2_version}
 if [ ! -e "libxml2-$VERSION" ]; then
     if [ -n "${LITEHTTPD_TP_DEPS_CACHE:-}" ]; then
         cp "$LITEHTTPD_TP_DEPS_CACHE/libxml2-$VERSION.tar.xz" .
     else
-        wget "https://download.gnome.org/sources/libxml2/2.15/libxml2-$VERSION.tar.xz"
+        wget "https://download.gnome.org/sources/libxml2/${VERSION%.*}/libxml2-$VERSION.tar.xz"
     fi
     echo "%{libxml2_sha256}  libxml2-$VERSION.tar.xz" | sha256sum -c -
     tar xJf "libxml2-$VERSION.tar.xz"
@@ -496,7 +511,10 @@ fi
 cd libexpat
 if [ -z "${LITEHTTPD_TP_DEPS_CACHE:-}" ]; then
     git fetch --tags --force || true
-    git checkout R_2_2_9
+    git checkout %{expat_tag}
+else
+    expat_head="$(git rev-parse HEAD)"
+    [ "$expat_head" = "%{expat_commit}" ] || { echo "FATAL: libexpat submodule commit mismatch: $expat_head (expected %{expat_commit})" >&2; exit 1; }
 fi
 cd expat
 
@@ -527,11 +545,14 @@ cd src/ip2loc
 if [ -z "${LITEHTTPD_TP_DEPS_CACHE:-}" ]; then
     git reset --hard
     git fetch --tags --force || true
-    git checkout 8.6.1
+    git checkout %{ip2loc_tag}
+else
+    ip2loc_head="$(git rev-parse HEAD)"
+    [ "$ip2loc_head" = "%{ip2loc_commit}" ] || { echo "FATAL: ip2loc submodule commit mismatch: $ip2loc_head (expected %{ip2loc_commit})" >&2; exit 1; }
 fi
 
 autoreconf -i -v --force
-./configure --prefix="$PREFIX" -enable-shared=no
+./configure --prefix="$PREFIX" --disable-shared
 make install
 BUILD_IP2LOC_SH
     chmod +x ./build_ip2loc.sh
@@ -548,11 +569,14 @@ cd src/libmaxminddb
 if [ -z "${LITEHTTPD_TP_DEPS_CACHE:-}" ]; then
     git reset --hard
     git fetch --tags --force || true
-    git checkout 1.12.2
+    git checkout %{maxminddb_tag}
+else
+    mmdb_head="$(git rev-parse HEAD)"
+    [ "$mmdb_head" = "%{maxminddb_commit}" ] || { echo "FATAL: libmaxminddb submodule commit mismatch: $mmdb_head (expected %{maxminddb_commit})" >&2; exit 1; }
 fi
 
 ./bootstrap
-CPPFLAGS="-I../include" ./configure --disable-tests --prefix="$PREFIX" -enable-shared=no --disable-binaries
+CPPFLAGS="-I../include" ./configure --disable-tests --prefix="$PREFIX" --disable-shared --disable-binaries
 make install
 cp src/libmaxminddb.la "$PREFIX/lib"
 cp include/maxminddb_config.h "$PREFIX/include"
@@ -572,8 +596,8 @@ cd "$PREFIX/src"
 REMOTE_URL='https://github.com/LMDB/lmdb.git'
 if [ -n "${LITEHTTPD_TP_DEPS_CACHE:-}" ]; then
     rm -rf lmdb
-    tar xzf "$LITEHTTPD_TP_DEPS_CACHE/lmdb-0c8b94738866b1ba7ffac27287fd6cab83f2ade4.tar.gz"
-    mv lmdb-0c8b94738866b1ba7ffac27287fd6cab83f2ade4 lmdb
+    tar xzf "$LITEHTTPD_TP_DEPS_CACHE/lmdb-%{lmdb_commit}.tar.gz"
+    mv "lmdb-%{lmdb_commit}" lmdb
 else
     if [ -d "lmdb" ]; then
         CUR_REMOTE=$(git config --file=./lmdb/.git/config --get remote.origin.url)
@@ -743,9 +767,8 @@ PREFIX="$(pwd)"
 mkdir -p "$PREFIX/src" "$PREFIX/lib" "$PREFIX/include"
 cd "$PREFIX/src"
 
-# boringssl rev pinned by litespeedtech/third-party 2f450154 (their
-# build_bssl.sh checks out 8b43ff0; the older 9fc1c33 no longer matches
-# the third-party bssl_lstls.patch and fails to compile)
+# boringssl rev pinned by litespeedtech/third-party %{third_party_commit} (their
+# build_bssl.sh still anchors 8b43ff0; bssl_lstls.patch is coupled to it)
 BSSL_COMMIT=%{boringssl_commit}
 if [ -n "${LITEHTTPD_TP_DEPS_CACHE:-}" ]; then
     rm -rf boringssl
@@ -804,8 +827,8 @@ BUILD_BSSL_SH
     chmod +x ./build_bssl.sh
 
     # Build static libzstd.a from pinned zstd %{zstd_version} source (Decision 2A / Z1)
-    # so OLS 1.9.5 ships Accept-Encoding: zstd with zero dynamic libzstd.so dependency.
-    # Uses classic out-of-source cmake + make (compatible with CMake 3.10+ / EL8 cmake3).
+    # so OLS %{ols_version} ships Accept-Encoding: zstd with zero dynamic libzstd.so dependency.
+    # Uses classic out-of-source cmake + make (compatible with CMake 3.10+ / EL8 cmake).
     cat > ./build_zstd.sh <<'BUILD_ZSTD_SH'
 #!/bin/sh
 set -eu
@@ -945,7 +968,7 @@ sed -i 's/^\([[:space:]]*\)prepareLinux[[:space:]]*$/\1echo "prepareLinux skippe
 grep -q 'prepareLinux skipped for rpmbuild' build.sh || { echo "FATAL: prepareLinux skip sed failed"; exit 1; }
 
 # 5. Disable cmake GIT_SUBMODULE (tarball is not a git repo) and hard-pin
-# static zstd 1.5.7 from third-party so FindZstd.cmake never falls back to host libs.
+# static zstd %{zstd_version} from third-party so FindZstd.cmake never falls back to host libs.
 MOD_LUA_HITS=$(grep -c -- '-DMOD_LUA=\$MOD_LUA' build.sh || true)
 [ "$MOD_LUA_HITS" -eq 1 ] || { echo "FATAL: expected exactly 1 -DMOD_LUA=\$MOD_LUA line in build.sh, got $MOD_LUA_HITS"; exit 1; }
 sed -i 's|-DMOD_LUA=\$MOD_LUA|-DMOD_LUA=$MOD_LUA -DGIT_SUBMODULE=OFF -DWITH_ZSTD=ON -DZSTD_INCLUDE_DIR=%{_builddir}/third-party/include -DZSTD_LIBRARY=%{_builddir}/third-party/lib/libzstd.a|' build.sh
@@ -1007,7 +1030,7 @@ if [ "$PATCH_CHECK" -lt 1 ]; then
 fi
 
 # Mandatory static Zstd gate (runs unconditionally even after build.sh fallback)
-echo "=== Verifying static Zstd 1.5.7 linkage ==="
+echo "=== Verifying static Zstd %{zstd_version} linkage ==="
 [ -f build/CMakeCache.txt ] || { echo "FATAL: build/CMakeCache.txt missing"; exit 1; }
 grep -Eq '^WITH_ZSTD:(STRING|UNINITIALIZED)=ON$' build/CMakeCache.txt || \
     { echo "FATAL: CMakeCache WITH_ZSTD is not ON"; grep -i zstd build/CMakeCache.txt || true; exit 1; }
@@ -1088,6 +1111,13 @@ for art in $SAVE_DIR/litehttpd_htaccess.so $SAVE_DIR/litehttpd-explain; do
         exit 1
     fi
 done
+# Verify litehttpd_htaccess.so does not re-export static PCRE2 symbols (PCRE2 10.50 contract)
+command -v nm >/dev/null 2>&1 || { echo "FATAL: nm (binutils) required to verify zero PCRE2 symbol re-exports" >&2; exit 1; }
+if nm -D --defined-only "$SAVE_DIR/litehttpd_htaccess.so" | grep -Eq '[[:space:]]pcre2_'; then
+    echo "FATAL: litehttpd_htaccess.so unexpectedly re-exports static PCRE2 symbols!" >&2
+    nm -D --defined-only "$SAVE_DIR/litehttpd_htaccess.so" | grep -E '[[:space:]]pcre2_' | head -n 20 >&2
+    exit 1
+fi
 # Verify EL8 glibc 2.28 ceiling on all compiled LiteHTTPD binaries/libs
 for bin in $SAVE_DIR/litehttpd_htaccess.so $SAVE_DIR/litehttpd-confconv \
            $SAVE_DIR/litehttpd-explain $SAVE_DIR/litehttpd-audit \
@@ -1155,6 +1185,8 @@ for generated_functions in dist/functions.sh functions.sh; do
         -e 's#^[[:space:]]*yum -y install libatomic[[:space:]]*$#            echo "libatomic install skipped for rpmbuild"#' \
         -e 's#^[[:space:]]*apt -y install libatomic1[[:space:]]*$#            echo "libatomic1 install skipped for rpmbuild"#' \
         -e 's#^[[:space:]]*\$LSWS_HOME/admin/misc/rc-inst.sh[[:space:]]*$#                echo "service registration skipped for rpmbuild"#' \
+        -e 's#^[[:space:]]*create_lswrkr[[:space:]]*$#        echo "lswrkr creation deferred to RPM %pre (hermetic rpmbuild)"#' \
+        -e 's#^[[:space:]]*disable_worker_user[[:space:]]*$#            echo "keeping workerUser lswrkr active for target host (%pre creates lswrkr)"#' \
         "$generated_functions"
 done
 side_effect_check_files=
@@ -1162,9 +1194,9 @@ for side_effect_check_file in install.sh dist/install.sh dist/_in.sh dist/functi
     [ -f "$side_effect_check_file" ] && side_effect_check_files="$side_effect_check_files $side_effect_check_file"
 done
 if [ -n "$side_effect_check_files" ] && \
-    grep -RInE 'cyberpanel\.sh/\?ip|^[[:space:]]*(yum -y install (libxcrypt-compat libnsl|libatomic)|apt -y install libatomic1|yum install -y libnsl)[[:space:]]*$|lscmctl[[:space:]]+--update-lib|^[[:space:]]*\$LSWS_HOME/admin/misc/rc-inst\.sh[[:space:]]*$' \
+    grep -RInE 'cyberpanel\.sh/\?ip|^[[:space:]]*(yum -y install (libxcrypt-compat libnsl|libatomic)|apt -y install libatomic1|yum install -y libnsl)[[:space:]]*$|lscmctl[[:space:]]+--update-lib|^[[:space:]]*\$LSWS_HOME/admin/misc/rc-inst\.sh[[:space:]]*$|^[[:space:]]*create_lswrkr[[:space:]]*$' \
         $side_effect_check_files; then
-    echo "FATAL: rpmbuild-host network/package/service side effect patch failed"
+    echo "FATAL: rpmbuild-host network/package/service/user side effect patch failed"
     exit 1
 fi
 
@@ -1362,6 +1394,34 @@ rm -f %{buildroot}%{install_dir}/adminpasswd
 # fcgi-bin/lsphp5.
 rm -rf %{buildroot}%{install_dir}/phpbuild
 
+# Deterministic OLS 1.9.6 workerUser / workerVault defaults & per-file public trust root rules.
+# NEVER copy the whole /etc/litehttpd directory into worker_vault.conf (private *.key files may live there).
+STAGED_CONF=%{buildroot}%{install_dir}/conf/httpd_config.conf
+STAGED_VAULT=%{buildroot}%{install_dir}/conf/worker_vault.conf
+STAGED_CGID_ALLOW=%{buildroot}%{install_dir}/admin/cgid/conf/root_exec_allow.conf
+[ -f "$STAGED_CONF" ] || { echo "FATAL: staged httpd_config.conf missing"; exit 1; }
+grep -Eq '^[[:space:]]*workerUser[[:space:]]+lswrkr([[:space:]]|$)' "$STAGED_CONF" || \
+    { echo "FATAL: staged httpd_config.conf missing active workerUser lswrkr"; exit 1; }
+grep -Eq '^[[:space:]]*workerVault[[:space:]]+0([[:space:]]|$)' "$STAGED_CONF" || \
+    { echo "FATAL: staged httpd_config.conf missing workerVault 0"; exit 1; }
+[ -f "$STAGED_VAULT" ] || { echo "FATAL: staged conf/worker_vault.conf missing"; exit 1; }
+[ -f "$STAGED_CGID_ALLOW" ] || { echo "FATAL: staged admin/cgid/conf/root_exec_allow.conf missing"; exit 1; }
+chmod 0644 "$STAGED_VAULT"
+chmod 0644 "$STAGED_CGID_ALLOW"
+if ! grep -Eq '^[[:space:]]*/etc/litehttpd/verified-bots\.conf[[:space:]]+/etc/litehttpd/verified-bots\.conf[[:space:]]+copy-try([[:space:]]|$)' "$STAGED_VAULT"; then
+    cat >> "$STAGED_VAULT" <<'LHTVAULT'
+
+# LiteHTTPD public trust roots (per-file copy-try only; NEVER copy /etc/litehttpd
+# directory because Ed25519 signing private keys (*.key) must never enter worker vaults).
+/etc/litehttpd/verified-bots.conf /etc/litehttpd/verified-bots.conf copy-try
+LHTVAULT
+fi
+if ! grep -Eq '^[[:space:]]*/etc/litehttpd/policy-pubkeys\.txt[[:space:]]+/etc/litehttpd/policy-pubkeys\.txt[[:space:]]+copy-try([[:space:]]|$)' "$STAGED_VAULT"; then
+    cat >> "$STAGED_VAULT" <<'LHTVAULT'
+/etc/litehttpd/policy-pubkeys.txt  /etc/litehttpd/policy-pubkeys.txt  copy-try
+LHTVAULT
+fi
+
 P1=$(strings %{buildroot}%{install_dir}/bin/openlitespeed | grep -c "set_php_config_value")
 P2=$(strings %{buildroot}%{install_dir}/bin/openlitespeed | grep -c "parse_rewrite_rules")
 P3=$(strings %{buildroot}%{install_dir}/bin/openlitespeed | grep -c "readApacheConf")
@@ -1373,22 +1433,109 @@ echo "=== Final binary verification: P1=$P1 P2=$P2 P3=$P3 ==="
 getent group lsadm > /dev/null || groupadd -r lsadm
 lsadm_gid=$(getent group lsadm 2>/dev/null | awk -F : '{ print $3; }')
 getent passwd lsadm > /dev/null || \
-    useradd -g ${lsadm_gid:-lsadm} -d / -r -s /sbin/nologin -c "lsadm" lsadm >/dev/null 2>&1
-getent group nogroup > /dev/null || groupadd -r nogroup
+    useradd -g "${lsadm_gid:-lsadm}" -d / -r -s /sbin/nologin -c "lsadm" lsadm >/dev/null 2>&1 || \
+    useradd -g "${lsadm_gid:-lsadm}" -d / -r -s /usr/sbin/nologin -c "lsadm" lsadm >/dev/null 2>&1
+if ! getent group lsadm >/dev/null 2>&1 || ! getent passwd lsadm >/dev/null 2>&1; then
+    echo "ERROR: failed to provision required WebAdmin account 'lsadm'" >&2
+    exit 1
+fi
+getent group nogroup > /dev/null || groupadd -r nogroup || true
+# Dedicated unprivileged worker account required by OLS 1.9.6+ workerUser lswrkr.
+getent group lswrkr > /dev/null || groupadd -r lswrkr
+lswrkr_gid=$(getent group lswrkr 2>/dev/null | awk -F : '{ print $3; }')
+getent passwd lswrkr > /dev/null || \
+    useradd -g "${lswrkr_gid:-lswrkr}" -d / -r -M -s /sbin/nologin -c "lswrkr" lswrkr >/dev/null 2>&1 || \
+    useradd -g "${lswrkr_gid:-lswrkr}" -d / -r -M -s /usr/sbin/nologin -c "lswrkr" lswrkr >/dev/null 2>&1
+lswrkr_uid=$(id -u lswrkr 2>/dev/null || true)
+lsadm_uid=$(id -u lsadm 2>/dev/null || true)
+nobody_uid=$(id -u nobody 2>/dev/null || true)
+if ! getent group lswrkr >/dev/null 2>&1 || [ -z "$lswrkr_uid" ] || [ "$lswrkr_uid" -le 10 ] || \
+   [ "$lswrkr_uid" = "$lsadm_uid" ] || [ "$lswrkr_uid" = "$nobody_uid" ]; then
+    echo "ERROR: failed to provision valid unprivileged worker account 'lswrkr' (uid=${lswrkr_uid:-missing}; OLS 1.9.6 requires uid > 10 distinct from nobody and lsadm)" >&2
+    exit 1
+fi
 exit 0
 
 %post
 %systemd_post lshttpd.service
 
+# ── Resolve user / group / workerUser from httpd_config.conf ──
+CONF=%{install_dir}/conf/httpd_config.conf
+VHCONF=%{install_dir}/conf/vhosts/Example/vhconf.conf
+WS_USER=$(awk '$1=="user"{print $2; exit}' "$CONF" 2>/dev/null || true)
+WS_GROUP=$(awk '$1=="group"{print $2; exit}' "$CONF" 2>/dev/null || true)
+WRK_USER=$(awk '$1=="workerUser"{print $2; exit}' "$CONF" 2>/dev/null || true)
+WS_USER=${WS_USER:-nobody}
+WS_GROUP=${WS_GROUP:-nogroup}
+if ! getent passwd "$WS_USER" >/dev/null 2>&1; then
+    WS_USER=nobody
+fi
+if ! getent group "$WS_GROUP" >/dev/null 2>&1; then
+    if getent group nogroup >/dev/null 2>&1; then
+        WS_GROUP=nogroup
+    elif getent group nobody >/dev/null 2>&1; then
+        WS_GROUP=nobody
+    else
+        WS_GROUP=root
+    fi
+fi
+if [ -z "$WRK_USER" ] || ! getent passwd "$WRK_USER" >/dev/null 2>&1; then
+    WRK_USER="$WS_USER"
+fi
+
+# ── Least-privilege ownership matrix (aligned with OLS 1.9.6 fixServerDirs) ──
+# Keep bin/, modules/, admin/fcgi-bin/, fcgi-bin/, and root_exec_allow.conf
+# root-owned so WebAdmin (lsadm) or workers cannot overwrite privileged binaries.
+# Use -h/-RP and symlink checks; NEVER run root chmod on tmp/ocspcache during
+# upgrades (tmp/ is worker-owned; OLS 1.9.6 fixServerDirs repairs tmp/ocspcache
+# safely at startup using openat(O_NOFOLLOW) + fchown/fchmod).
+chown -h root:root %{install_dir} 2>/dev/null || true
+if [ ! -L %{install_dir}/admin/cgid/conf/root_exec_allow.conf ] && \
+   [ -f %{install_dir}/admin/cgid/conf/root_exec_allow.conf ]; then
+    chown -h root:root %{install_dir}/admin/cgid/conf/root_exec_allow.conf 2>/dev/null || true
+    chmod 0644 %{install_dir}/admin/cgid/conf/root_exec_allow.conf 2>/dev/null || true
+fi
+if [ "${1:-0}" -eq 1 ] && [ ! -L %{install_dir}/conf ] && \
+   [ ! -L %{install_dir}/conf/worker_vault.conf ] && [ -f %{install_dir}/conf/worker_vault.conf ]; then
+    chmod 0644 %{install_dir}/conf/worker_vault.conf 2>/dev/null || true
+fi
+for dir in %{install_dir}/conf %{install_dir}/admin/conf %{install_dir}/admin/tmp \
+           %{install_dir}/DEFAULT/conf %{install_dir}/Example/conf; do
+    [ ! -L "$dir" ] && [ -d "$dir" ] && chown -RP lsadm:lsadm "$dir" 2>/dev/null || true
+done
+# Keep conf/worker_vault.conf root-owned (OLS master policy file; chown -h never follows symlinks).
+if [ ! -L %{install_dir}/conf/worker_vault.conf ] && [ -f %{install_dir}/conf/worker_vault.conf ]; then
+    chown -h root:root %{install_dir}/conf/worker_vault.conf 2>/dev/null || true
+fi
+for dir in %{install_dir}/logs %{install_dir}/admin/logs; do
+    if [ ! -L "$dir" ] && [ -d "$dir" ]; then
+        chown -h root:"$WS_GROUP" "$dir" 2>/dev/null || true
+        chmod 0750 "$dir" 2>/dev/null || true
+    fi
+done
+if [ ! -L %{install_dir}/cachedata ] && [ -d %{install_dir}/cachedata ]; then
+    chown -RP "${WS_USER}:${WS_GROUP}" %{install_dir}/cachedata 2>/dev/null || true
+    chmod 0755 %{install_dir}/cachedata 2>/dev/null || true
+fi
+if [ "${1:-0}" -eq 1 ] && [ ! -L %{install_dir}/tmp ] && \
+   [ ! -L %{install_dir}/tmp/ocspcache ] && [ -d %{install_dir}/tmp/ocspcache ]; then
+    chmod 0700 %{install_dir}/tmp/ocspcache 2>/dev/null || true
+fi
+for dir in %{install_dir}/tmp %{install_dir}/autoupdate; do
+    if [ ! -L "$dir" ] && [ -d "$dir" ]; then
+        chown -RP "${WRK_USER}:${WS_GROUP}" "$dir" 2>/dev/null || true
+        chmod 0755 "$dir" 2>/dev/null || true
+    fi
+done
+for dir in %{install_dir}/admin/cgid %{install_dir}/admin/tmp; do
+    [ ! -L "$dir" ] && [ -d "$dir" ] && chgrp -h "$WS_GROUP" "$dir" 2>/dev/null || true
+done
+
 # ── BotChallenge runtime dir (Scheme A1) ──
 # Create /run/litehttpd as 0750 root:<worker_group> (tmpfiles.d covers reboots).
 # OLS master init / rotate-botsecret.sh provisions the 0640 secret inside.
 BCDIR=/run/litehttpd
-BCGROUP=$(awk '$1=="group"{print $2; exit}' %{install_dir}/conf/httpd_config.conf 2>/dev/null)
-BCGROUP=${BCGROUP:-nogroup}
-if ! getent group "$BCGROUP" >/dev/null 2>&1; then
-    getent group nobody >/dev/null 2>&1 && BCGROUP=nobody || BCGROUP=root
-fi
+BCGROUP="$WS_GROUP"
 if [ "$BCGROUP" != "nogroup" ] && [ -d /etc/tmpfiles.d ]; then
     cat > /etc/tmpfiles.d/litehttpd.conf <<TMPF 2>/dev/null || true
 d $BCDIR 0750 root $BCGROUP -
@@ -1408,8 +1555,6 @@ fi
 # ── LiteHTTPD post-install tuning ──
 # Strategy: only run on fresh install ($1==1) with grep guards for idempotency.
 # On upgrade, user's config is preserved by %config(noreplace).
-CONF=%{install_dir}/conf/httpd_config.conf
-VHCONF=%{install_dir}/conf/vhosts/Example/vhconf.conf
 
 # Only run on fresh install ($1 == 1), not upgrade.
 # On upgrade, user's config is preserved by %config(noreplace).
@@ -1468,7 +1613,9 @@ fi
 %license GPL.txt
 %dir %{install_dir}
 %config(noreplace) %{install_dir}/conf/httpd_config.conf
+%config(noreplace) %{install_dir}/conf/worker_vault.conf
 %config(noreplace) %{install_dir}/conf/vhosts/
+%config(noreplace) %{install_dir}/admin/cgid/conf/root_exec_allow.conf
 %{install_dir}/*
 %{_bindir}/litehttpd-confconv
 %{_bindir}/litehttpd-explain
@@ -1483,6 +1630,21 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Fri Dec 18 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.6-1.litehttpd
+- LiteHTTPD 2.13.0 on OpenLiteSpeed 1.9.6 (Full Upstream Security & Dependency Refresh):
+  - Rebased OpenLiteSpeed to v1.9.6 (lsquic v4.12.1, dedicated workerUser lswrkr,
+    opt-in workerVault sandbox, Open Directory Cache, CGI root_exec_allow.conf,
+    RewriteFile depth/vhRoot confinement, zero-fuzz/zero-offset patches 0001-0003)
+  - Upgraded static libmodsecurity to v3.0.18 (18 security advisories + libinjection v4.0.3),
+    static zstd to v1.6.0 (CVE-2026-124851), static PCRE2 to v10.50 (5+ GHSAs, zero
+    symbol re-export), static zlib to v1.4 (CVE-2026-85091), static libxml2 to v2.15.4
+    (CVE-2026-86138/86139/86140), and litespeedtech/third-party to 0ef87715ec
+    (libexpat 2.11.0, libmaxminddb 1.14.1, ip2loc 8.7.0, udns GCC fix; BoringSSL kept
+    at pinned 8b43ff0f)
+  - Added lswrkr worker account provisioning, unified least-privilege directory ownership
+    matrix across RPM/DEB/Tarball, per-file public trust root rules in worker_vault.conf,
+    and automatic worker_vault.conf.stamp touch in litehttpd-update-verified-bots
+
 * Sat Dec 05 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.5-11.litehttpd
 - LiteHTTPD 2.12.2 on OpenLiteSpeed 1.9.5 (Unified RPM + APT Distribution & Native Dual-Arch):
   - Published native x86_64 and aarch64 packages across EL 8/9/10, Debian 13 (trixie),

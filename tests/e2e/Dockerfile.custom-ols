@@ -17,7 +17,7 @@ ARG OLS_RUNTIME_IMAGE=litespeedtech/openlitespeed:1.9.1-lsphp82
 
 FROM ${RPM_BASE_IMAGE} AS ols-builder
 
-ARG OLS_VERSION=1.9.5
+ARG OLS_VERSION=1.9.6
 ARG RPM_DIST=.el8
 ARG OLS_BUILD_JOBS=2
 ARG OLS_RPM_BUILD_MODE=build
@@ -36,7 +36,7 @@ RUN set -eux; \
     if command -v dnf >/dev/null 2>&1; then \
       dnf -y --setopt=install_weak_deps=False install \
         rpm-build gcc gcc-c++ cmake make bison autoconf automake libtool \
-        systemd-rpm-macros which git wget ca-certificates clang patch perl \
+        pkgconf-pkg-config systemd-rpm-macros which git wget ca-certificates clang patch perl \
         golang cargo rust tar gzip findutils binutils libcap-devel libaio-devel \
         expat-devel libxml2-devel zlib-devel libstdc++-devel libxcrypt-devel; \
       extra_repos=""; \
@@ -50,7 +50,7 @@ RUN set -eux; \
     else \
       yum -y --setopt=install_weak_deps=False install \
         rpm-build gcc gcc-c++ cmake3 make bison autoconf automake libtool \
-        systemd-rpm-macros which git wget ca-certificates clang patch perl \
+        pkgconf-pkg-config systemd-rpm-macros which git wget ca-certificates clang patch perl \
         cargo rust tar gzip findutils binutils libcap-devel libaio-devel expat-devel \
         libxml2-devel zlib-devel libstdc++-devel libxcrypt-devel; \
       extra_repos=""; \

@@ -60,10 +60,10 @@ The confconv parser sources are bundled as Source5-9 in the RPM and compiled int
 
 ## Applying Patches
 
-All 3 patches are pre-applied and verified in the `openlitespeed-litehttpd` RPM binary (OLS 1.9.5). For manual builds:
+All 3 patches are pre-applied and verified in the `openlitespeed-litehttpd` RPM binary (OLS 1.9.6). For manual builds:
 
 ```bash
-cd /path/to/openlitespeed-1.9.5
+cd /path/to/openlitespeed-1.9.6
 cp /path/to/litehttpd/tools/apacheconf_parser.{c,h} \
    /path/to/litehttpd/tools/ols_config_writer.{c,h} src/main/
 patch -p1 < /path/to/litehttpd/patches/0001-lsiapi-phpconfig.patch

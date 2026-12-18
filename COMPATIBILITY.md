@@ -1,8 +1,8 @@
 # LiteHTTPD (OLS .htaccess 模块) 兼容性报告
 
-> 基于 LiteHTTPD **v2.12.0**（OpenLiteSpeed 1.9.5 补丁版 + 原版 OLS Thin 模式）与真实 Apache 2.4 差分一致性套件的实测结果。
+> 基于 LiteHTTPD **v2.13.0**（OpenLiteSpeed 1.9.6 补丁版 + 原版 OLS Thin 模式）与真实 Apache 2.4 差分一致性套件的实测结果。
 > 完整实时记分板见 [**COMPATIBILITY_SCOREBOARD.md**](COMPATIBILITY_SCOREBOARD.md)（每次 CI 自动对真实 Apache 2.4 与 OLS 跑 51 项差分验证并阻断回归）。
-> 更新日期：2026-11-30
+> 更新日期：2026-12-18
 
 ---
 
@@ -11,8 +11,8 @@
 | 项目 | 结果 |
 |------|------|
 | 真 Apache 2.4 差分一致性记分板 | **9/9 指令家族全部通过**（`shared`: **44/47** 完全一致 + **3** 项已建档有意差异，**0** 失败；`litehttpd_only`: **4/4** 通过，详见 [COMPATIBILITY_SCOREBOARD.md](COMPATIBILITY_SCOREBOARD.md)） |
-| C/C++ 单元 / 属性 / 兼容 / Confconv / Explain 测试 | 1,338/1,338 通过（Debug + ASan/LSan/UBSan） |
-| Pure-`std` Rust 单元 / 变异模糊 / UDS 集成测试 | 128/128 通过（`litehttpd-core` 62 + `litehttpd-audit` 13 + `litehttpd-policy` 2 + `litehttpd-firewalld` 51）+ 1,000 组 OpenSSL 3.5.5 Ed25519 互操作差分测试 |
+| C/C++ 单元 / 属性 / 兼容 / Confconv / Explain 测试 | 1,386/1,386 通过（Debug + ASan/LSan/UBSan） |
+| Pure-`std` Rust 单元 / 变异模糊 / UDS 集成测试 | 136/136 通过（`litehttpd-core` 65 + `litehttpd-audit` 16 + `litehttpd-policy` 4 + `litehttpd-firewalld` 51）+ 1,000 组 OpenSSL 3.5.5 Ed25519 互操作差分测试 |
 | 跨语言 Clang libFuzzer 套件 | 9 目标全通过（`fuzz_parser`, `fuzz_cidr`, `fuzz_redirect`, `fuzz_rewrite_native`, `fuzz_header`, `fuzz_rust_ffi`, `fuzz_policysig`, `fuzz_aipolicy`, `fuzz_webbotauth`），CI `fuzz-smoke` 阻断门禁 |
 | 真实 OLS 容器 E2E 套件 | `E2E-1` – `E2E-15`（含 v2.12.0 RFC 9421 Web Bot Auth + `LHTvb4` 防重放 + `BOT_SCORE` + `AIPolicyVerify` + CL8 指标、v2.11.0 目录级 `AIPolicy` + Ed25519 `litehttpd-policy` 签名、v2.10.0 `Require expr`/`<RequireNone>`/`AuthGroupFile`/`RedirectPermanent`/`Header edit`/`litehttpd-explain`、真实 `nftables` CIDR、5D BotChallenge/HTTPS ALTCHA v1、动态 Chunked ESI、SHM Metrics、`[QSD]`、`litehttpd-audit`） |
 | WordPress 生态插件验证 | LiteSpeed Cache 7.7、WP-Optimize 4.5.0、W3 Total Cache 2.9.1、All In One WP Security 5.4.6、Sucuri Security、Wordfence、Yoast SEO、Rank Math SEO、Redirection、Safe Redirect Manager、ShortPixel、EWWW |
@@ -20,7 +20,7 @@
 
 ---
 
-## 一、模块支持的 .htaccess 指令（共 130 种 `DIR_*` 指令类型）
+## 一、模块支持的 .htaccess 指令（共 132 种 `DIR_*` 指令类型）
 
 ### 响应头控制
 | 指令 | 兼容状态 | 说明 |
@@ -107,8 +107,8 @@
 | `RewriteMap` | 每目录 `.htaccess` 执行外部映射存在安全风险 | 在 OLS vhost 原生 `rewrite` 块配置 |
 | `<Directory>` / `<Location>` / `<VirtualHost>` | Apache 规范即禁止在 `.htaccess` 中使用 | 迁移到 OLS vhost 配置，或改用 `<Files>`/`<FilesMatch>`/`<If>` |
 | `FileETag None` | OLS 原生管理 ETag 生成 | 由 OLS 服务器层或前端 CDN 控制 |
-| `AddOutputFilterByType DEFLATE` / `BrotliCompressionQuality` | OLS 使用原生压缩引擎（含静态 Zstd 1.5.7 / Brotli / Gzip） | 在 `httpd_config.conf` 配置 `enableGzipCompress`、`enableBrCompress`、`enableZstdCompress` |
-| `SecRule` / `SecRuleRemoveById` / `SecRuleRemoveByTag` | ModSecurity 规则变更仅允许在服务器/vhost 层执行 | 使用 OLS vhost ModSecurity 规则与 `ctl:ruleRemoveTargetById`（libmodsecurity 3.0.17+） |
+| `AddOutputFilterByType DEFLATE` / `BrotliCompressionQuality` | OLS 使用原生压缩引擎（含静态 Zstd 1.6.0 / Brotli / Gzip） | 在 `httpd_config.conf` 配置 `enableGzipCompress`、`enableBrCompress`、`enableZstdCompress` |
+| `SecRule` / `SecRuleRemoveById` / `SecRuleRemoveByTag` | ModSecurity 规则变更仅允许在服务器/vhost 层执行 | 使用 OLS vhost ModSecurity 规则与 `ctl:ruleRemoveTargetById`（libmodsecurity 3.0.18+） |
 | `BotChallengeSensitivity` | 刻意不提供黑盒 0-100 灵敏度旋钮 | 使用 `BotChallengeMode on-demand` 与正交显式阈值（`RateLimit` / `BotChallengeFailLimit` / `BotChallengeConnLimit` / `[E=verifycaptcha]`） |
 
 > 使用 `litehttpd-audit --format text /path/to/site` 可在迁移前自动扫描整个站点目录并输出逐行修复建议。
@@ -396,7 +396,7 @@ OLS 原生管理 ETag 生成，`FileETag None` 和 `Header unset ETag` 对 OLS �
 ### 5. Rewrite 指令执行模式（Full vs Thin）
 
 自 v2.x 起，`RewriteEngine`、`RewriteRule`、`RewriteCond`、`RewriteBase`、`RewriteOptions` 均由 LiteHTTPD 支持：
-- **LiteHTTPD-Full**（带 `0002-lsiapi-rewrite.patch` 的 OLS 1.9.5）：自动识别 ABI 标记并走 OLS 原生 rewrite fast-path。
+- **LiteHTTPD-Full**（带 `0002-lsiapi-rewrite.patch` 的 OLS 1.9.6）：自动识别 ABI 标记并走 OLS 原生 rewrite fast-path。
 - **LiteHTTPD-Thin**（原版 OLS）：由模块内置的 PCRE2 重写引擎直接执行（v2.9.0 已支持 Apache 2.4 `[QSD]` 优先语义与链式 `path`/`query` 原子同步）。
 
 ### 6. `<FilesMatch>` 对 PHP 与静态文件的 ACL 保护
@@ -998,7 +998,7 @@ litehttpd-explain --root /var/www/vhosts/my-site/html --uri /api/orders --expect
 ### 10.4 生产环境部署建议
 
 1. 迁移前使用 `litehttpd-audit --strict` 扫描站点 `.htaccess`，提前定位不支持的 server-scope 指令、未闭合容器、越界参数与安全隐患（如 `Options +Indexes`、Web 根目录内的 `.htpasswd`）。
-2. 优先选用 **LiteHTTPD-Full**（`openlitespeed-litehttpd` RPM）以获得 OLS 原生 `RewriteEngine`、逐请求 `php_value`、静态 `zstd 1.5.7` 与 `libmodsecurity 3.0.17`。
+2. 优先选用 **LiteHTTPD-Full**（`openlitespeed-litehttpd` RPM/DEB）以获得 OLS 1.9.6 原生 `RewriteEngine`、逐请求 `php_value`、静态 `zstd 1.6.0` 与 `libmodsecurity 3.0.18`。
 3. 如需内核级抗爆破与网段封禁，启用 `litehttpd-firewalld.service` 并配置 `LITEHTTPD_FW_PROTECTED_IPS`（支持单 IP 与规范化 CIDR）以及可选的回环 `LITEHTTPD_METRICS_LISTEN=127.0.0.1:9199`。
 
 ---
@@ -1007,9 +1007,9 @@ litehttpd-explain --root /var/www/vhosts/my-site/html --uri /api/orders --expect
 
 ### 11.1 性能对比
 
-基于 Linode 4C/8G、AlmaLinux 9、WordPress + PHP 8.3 实测：
+基于 Linode 4C/8G、AlmaLinux 9、WordPress + PHP 8.3 实测（性能基线采集自 OLS 1.9.5，OLS 1.9.6 尚未重采基准）：
 
-| 指标 | Apache 2.4 | LiteHTTPD-Full (OLS 1.9.5) | 原版 OLS |
+| 指标 | Apache 2.4 | LiteHTTPD-Full (OLS 1.9.5 基线) | 原版 OLS |
 |------|-----------|---------------------------|----------|
 | 静态文件 RPS | 23,909 | **58,891** | 63,140 |
 | PHP RPS | 274 | **292** | 258 |

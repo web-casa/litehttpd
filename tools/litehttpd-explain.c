@@ -62,7 +62,7 @@
 #include <unistd.h>
 
 #ifndef LITEHTTPD_VERSION_STR
-#define LITEHTTPD_VERSION_STR "2.12.2"
+#define LITEHTTPD_VERSION_STR "2.13.0"
 #endif
 
 #define EXPLAIN_MAX_STAGE_EVENTS 512

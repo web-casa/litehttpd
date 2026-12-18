@@ -1,18 +1,18 @@
 ---
 title: Compatibility Results
-description: Apache .htaccess compatibility results across 4 web engines and LiteHTTPD v2.12.2 (132 directives)
+description: Apache .htaccess compatibility results across 4 web engines and LiteHTTPD v2.13.0 (132 directives)
 ---
 
-## Current Release Coverage (LiteHTTPD v2.12.2 / OLS 1.9.5)
+## Current Release Coverage (LiteHTTPD v2.13.0 / OLS 1.9.6)
 
-LiteHTTPD **v2.12.2** builds on OpenLiteSpeed **1.9.5** with **132 registered `DIR_*` directives**, zero pipeline gaps (`tests/check_consistency.sh` = `0` gaps), and pure-`std` Rust parsers for `.htaccess`, `ap_expr`, ESI streams, and cryptographic edge defense.
+LiteHTTPD **v2.13.0** builds on OpenLiteSpeed **1.9.6** with **132 registered `DIR_*` directives**, zero pipeline gaps (`tests/check_consistency.sh` = `0` gaps), and pure-`std` Rust parsers for `.htaccess`, `ap_expr`, ESI streams, and cryptographic edge defense.
 
-| Capability Area | LiteHTTPD-Full (v2.12.2) | LiteHTTPD-Thin | Stock OLS 1.9.5 |
+| Capability Area | LiteHTTPD-Full (v2.13.0) | LiteHTTPD-Thin | Stock OLS 1.9.6 |
 |---|---|---|---|
 | Registered Apache directives | **132 (`DIR_*`)** | 116 (LSIAPI hooks) | Rewrite subset only |
 | `Require` / `FilesMatch` / `.htpasswd` ACL | Native fail-closed 403 | Native fail-closed 403 | Ignored (returns 200) |
 | `Options -Indexes` | Native 403 in-module | Native 403 in-module | Requires global vhost config |
-| `RewriteEngine` / `RewriteCond` / `RewriteRule` | Native via OLS 1.9.5 patch | Delegated to OLS | Partial subset |
+| `RewriteEngine` / `RewriteCond` / `RewriteRule` | Native via OLS 1.9.6 patch | Delegated to OLS | Partial subset |
 | Per-directory `php_value` / `php_flag` | Native via LSIAPI patch | Not supported | Ignored |
 | `Header`, `Expires`, `LSCache`, `ESI` | Native | Native | Partial |
 | 5D Edge Defense (ModSec, ALTCHA, RFC 9421, AI Policy) | Native C11 + Rust | Native C11 + Rust | Not built-in |

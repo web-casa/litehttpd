@@ -5,9 +5,9 @@ description: Install LiteHTTPD via unified GPG-signed RPM & APT repositories (x8
 
 import { Tabs, TabItem, Steps } from '@astrojs/starlight/components';
 
-## LiteHTTPD Installation (v2.12.2 / OLS 1.9.5)
+## LiteHTTPD Installation (v2.13.0 / OLS 1.9.6)
 
-**LiteHTTPD-Full** (`openlitespeed-litehttpd`) is the default and recommended edition. It bundles the patched OpenLiteSpeed 1.9.5 binary (static `zstd 1.5.7`, `libmodsecurity 3.0.17`, static `admin_php`), `litehttpd_htaccess.so`, and all **6 operational CLIs** (`litehttpd-explain`, `litehttpd-audit`, `litehttpd-policy`, `litehttpd-firewalld`, `litehttpd-confconv`, `litehttpd-update-verified-bots`).
+**LiteHTTPD-Full** (`openlitespeed-litehttpd`) is the default and recommended edition. It bundles the patched OpenLiteSpeed 1.9.6 binary (static `zstd 1.6.0`, `libmodsecurity 3.0.18`, static `admin_php`), `litehttpd_htaccess.so`, and all **6 operational CLIs** (`litehttpd-explain`, `litehttpd-audit`, `litehttpd-policy`, `litehttpd-firewalld`, `litehttpd-confconv`, `litehttpd-update-verified-bots`).
 
 ### Supported Platforms
 
@@ -48,28 +48,28 @@ import { Tabs, TabItem, Steps } from '@astrojs/starlight/components';
 Distro-independent tarballs (`glibc >= 2.28`) are built natively for both `x86_64` and `aarch64`. Download from [rpms.litehttpd.com](https://rpms.litehttpd.com/) (with signed `SHA256SUMS.asc`) or GitHub Releases.
 
 <Steps>
-1. **Fresh install** (complete patched OLS 1.9.5 + bundled module + CLIs):
+1. **Fresh install** (complete patched OLS 1.9.6 + bundled module + CLIs):
    ```bash
    ARCH="$(uname -m)"
-   curl -LO "https://rpms.litehttpd.com/openlitespeed-litehttpd-1.9.5-${ARCH}-linux.tgz"
-   tar xzf "openlitespeed-litehttpd-1.9.5-${ARCH}-linux.tgz"
-   cd openlitespeed-litehttpd-1.9.5 && sudo ./install.sh
+   curl -LO "https://rpms.litehttpd.com/openlitespeed-litehttpd-1.9.6-${ARCH}-linux.tgz"
+   tar xzf "openlitespeed-litehttpd-1.9.6-${ARCH}-linux.tgz"
+   cd openlitespeed-litehttpd-1.9.6 && sudo ./install.sh
    ```
 
 2. **Overlay on existing official OpenLiteSpeed**:
-   - **Full features** (same OLS version `1.9.5`; backs up and replaces the binary + installs module):
+   - **Full features** (same OLS version `1.9.6`; backs up and replaces the binary + installs module):
      ```bash
      ARCH="$(uname -m)"
-     curl -LO "https://rpms.litehttpd.com/litehttpd-ols-patch-1.9.5-${ARCH}-linux.tgz"
-     tar xzf "litehttpd-ols-patch-1.9.5-${ARCH}-linux.tgz"
-     cd litehttpd-ols-patch-1.9.5 && sudo ./install.sh
+     curl -LO "https://rpms.litehttpd.com/litehttpd-ols-patch-1.9.6-${ARCH}-linux.tgz"
+     tar xzf "litehttpd-ols-patch-1.9.6-${ARCH}-linux.tgz"
+     cd litehttpd-ols-patch-1.9.6 && sudo ./install.sh
      ```
    - **Module only** (works on any OLS `>= 1.7.0`; `RewriteRule`/`php_value` are parsed but not executed):
      ```bash
      ARCH="$(uname -m)"
-     curl -LO "https://rpms.litehttpd.com/litehttpd-module-2.12.2-${ARCH}-linux.tgz"
-     tar xzf "litehttpd-module-2.12.2-${ARCH}-linux.tgz"
-     cd litehttpd-module-2.12.2 && sudo ./install.sh
+     curl -LO "https://rpms.litehttpd.com/litehttpd-module-2.13.0-${ARCH}-linux.tgz"
+     tar xzf "litehttpd-module-2.13.0-${ARCH}-linux.tgz"
+     cd litehttpd-module-2.13.0 && sudo ./install.sh
      ```
 
 3. Restart OLS:
@@ -91,9 +91,9 @@ Distro-independent tarballs (`glibc >= 2.28`) are built natively for both `x86_6
    sudo apt install -y cmake g++ cargo rustc libcrypt-dev libpcre2-dev
    ```
 
-2. Clone OpenLiteSpeed `v1.9.5`, apply the 3 zero-offset patches, and build:
+2. Clone OpenLiteSpeed `v1.9.6`, apply the 3 zero-offset patches, and build:
    ```bash
-   git clone --branch v1.9.5 https://github.com/litespeedtech/openlitespeed.git
+   git clone --branch v1.9.6 https://github.com/litespeedtech/openlitespeed.git
    cd openlitespeed
    cp /path/to/litehttpd/tools/apacheconf_parser.{c,h} \
       /path/to/litehttpd/tools/ols_config_writer.{c,h} src/main/
@@ -114,6 +114,11 @@ Distro-independent tarballs (`glibc >= 2.28`) are built natively for both `x86_6
 
 </TabItem>
 </Tabs>
+
+## OLS 1.9.6 Worker Isolation (`workerUser lswrkr` & `workerVault`)
+
+- **Dedicated `lswrkr` Worker Account**: Fresh `openlitespeed-litehttpd` RPM, DEB, and full tarball installs automatically provision the unprivileged `lswrkr` account and keep `workerUser lswrkr` enabled while preserving `group` membership (`nogroup`/`nobody`) for `/run/litehttpd` and `litehttpd-firewalld`. Upgrades from `v2.12.x` preserve your existing `httpd_config.conf` while still creating `lswrkr` so you can opt in anytime.
+- **Opt-In `workerVault 1` Sandbox**: Disabled by default (`workerVault 0`). LiteHTTPD ships per-file read-only `copy-try` entries in `/usr/local/lsws/conf/worker_vault.conf` **only** for public trust roots (`/etc/litehttpd/verified-bots.conf` and `/etc/litehttpd/policy-pubkeys.txt`) — never the `/etc/litehttpd` directory, ensuring Ed25519 signing private keys (`*.key`) never enter worker vaults. Whenever `litehttpd-update-verified-bots` updates the bundle with `workerVault 1` enabled, it automatically touches `/usr/local/lsws/conf/worker_vault.conf.stamp`; run a full cold restart (`/usr/local/lsws/bin/lswsctrl fullrestart` or `stop && start` — plain `restart` is a graceful reload and does not rebuild the vault) to refresh the vault snapshot.
 
 ## LiteHTTPD-Thin (Standalone Module Only)
 

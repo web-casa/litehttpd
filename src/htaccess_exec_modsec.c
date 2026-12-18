@@ -43,7 +43,8 @@ int exec_modsec_bridge(lsi_session_t *session, const htaccess_directive_t *direc
         if (strcasecmp(effective->value, "detectiononly") == 0) {
             lsi_log(session, LSI_LOG_WARN,
                     "[htaccess] SecRuleEngine DetectionOnly is not supported "
-                    "by the OLS bridge; treating as On (rules enforced)");
+                    "by the OLS bridge; treating as On (rules enforced; note "
+                    "ModSecurity 3.0.18+ runs Phase 2/4 rules even with body access Off)");
         }
         /* If an earlier hook/vhost already set modsecurity=off on this session,
          * explicitly re-enable it via modsecurity=on; otherwise leave env

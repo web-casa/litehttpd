@@ -41,7 +41,7 @@ systemctl restart lsws
 RPM 安装 Full 模式：打补丁的 OLS 二进制 + `litehttpd_htaccess.so` 模块 + 自动配置。RPM 使用 `Conflicts: openlitespeed` 替换原版包。
 
 RPM 在首次安装时自动：
-- 将 OLS 二进制替换为打补丁的 OLS 1.9.5 版本（3 个 patch + 静态 `zstd 1.5.7` + `libmodsecurity 3.0.17`）
+- 将 OLS 二进制替换为打补丁的 OLS 1.9.6 版本（3 个 patch + 静态 `zstd 1.6.0` + `libmodsecurity 3.0.18`）
 - 安装 `litehttpd_htaccess.so` 到 `/usr/local/lsws/modules/`
 - 在 `httpd_config.conf` 中添加模块配置
 - 在 Example vhost 中启用 rewrite
@@ -80,7 +80,7 @@ Thin 模式限制：
 
 ```bash
 # 克隆 OLS，应用补丁，构建
-git clone --branch v1.9.5 https://github.com/litespeedtech/openlitespeed.git
+git clone --branch v1.9.6 https://github.com/litespeedtech/openlitespeed.git
 cd openlitespeed
 cp /path/to/litehttpd/tools/apacheconf_parser.{c,h} \
    /path/to/litehttpd/tools/ols_config_writer.{c,h} src/main/

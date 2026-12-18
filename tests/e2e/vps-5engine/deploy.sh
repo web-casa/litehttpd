@@ -60,11 +60,11 @@ ok "Apache on :80"
 step "Building Patched OLS (3 patches)... This takes ~5 minutes"
 $SSH 'set -euo pipefail
 cd /tmp
-if [ -d ols-patched ] && ! grep -q "Project(openlitespeed VERSION 1.9.5)" ols-patched/CMakeLists.txt 2>/dev/null; then
+if [ -d ols-patched ] && ! grep -q "Project(openlitespeed VERSION 1.9.6)" ols-patched/CMakeLists.txt 2>/dev/null; then
   rm -rf ols-patched
 fi
 if [ ! -d ols-patched ]; then
-  git clone --depth 1 --recurse-submodules --branch v1.9.5 \
+  git clone --depth 1 --recurse-submodules --branch v1.9.6 \
     https://github.com/litespeedtech/openlitespeed.git ols-patched
 fi
 cd ols-patched
@@ -87,8 +87,8 @@ step "Installing Patched OLS on :8088..."
 $SSH 'cd /tmp
 # Install stock OLS first (creates directory structure)
 if [ ! -f /usr/local/lsws/bin/openlitespeed ]; then
-  wget -q https://openlitespeed.org/packages/openlitespeed-1.9.5.tgz
-  tar xzf openlitespeed-1.9.5.tgz
+  wget -q https://openlitespeed.org/packages/openlitespeed-1.9.6.tgz
+  tar xzf openlitespeed-1.9.6.tgz
   cd openlitespeed && bash install.sh 2>&1 | tail -3
 fi
 

@@ -10,8 +10,8 @@ Rust web frameworks such as **Axum**, **Actix-web**, **Rocket**, and **Loco** ex
 Placing **LiteHTTPD** in front of your Rust binary gives you:
 
 - **HTTP/3 (QUIC) + TLS 1.3 0-RTT** termination with zero Rust code changes
-- **Static `zstd 1.5.7` & Brotli** compression for JSON APIs and frontend assets
-- **5D native edge defense** (ModSecurity 3.0.17 WAF, ALTCHA PoW, RFC 9421 Web Bot Auth, AI crawler `Content-Signal`, SHM v4 rate limiting, and `litehttpd-firewalld` auto-banning) before requests ever reach Tokio workers
+- **Static `zstd 1.6.0` & Brotli** compression for JSON APIs and frontend assets
+- **5D native edge defense** (ModSecurity 3.0.18 WAF, ALTCHA PoW, RFC 9421 Web Bot Auth, AI crawler `Content-Signal`, SHM v4 rate limiting, and `litehttpd-firewalld` auto-banning) before requests ever reach Tokio workers
 - **Per-directory `.htaccess` rules** for security headers, CORS, cache control, and IP allowlists
 
 ---

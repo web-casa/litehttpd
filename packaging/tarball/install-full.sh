@@ -67,28 +67,48 @@ ensure_runtime_deps() {
 
 ensure_runtime_deps
 
-# This package installs a COMPLETE patched OpenLiteSpeed. If one is already
-# installed, prefer the overlay package (it preserves your config). Only
-# overwrite when FORCE=1, and back up the existing tree first.
+# Read-only target preflight BEFORE modifying system accounts or $PREFIX.
+if [ -e "$PREFIX" ] && [ "${FORCE:-0}" != "1" ]; then
+    echo "ERROR: $PREFIX already exists." >&2
+    echo "  - To patch an existing OpenLiteSpeed in place, use the overlay" >&2
+    echo "    package (litehttpd-ols-patch-*.tgz) — it keeps your config." >&2
+    echo "  - To replace it with this full build, re-run with FORCE=1" >&2
+    echo "    (the existing tree will be backed up)." >&2
+    exit 1
+fi
+
+# ── Service accounts (matches RPM %pre / DEB preinst; validate BEFORE moving $PREFIX) ──
+getent group lsadm >/dev/null 2>&1 || groupadd -r lsadm
+lsadm_gid="$(getent group lsadm 2>/dev/null | awk -F: '{print $3}' || true)"
+getent passwd lsadm >/dev/null 2>&1 || \
+    useradd -g "${lsadm_gid:-lsadm}" -d / -r -s /usr/sbin/nologin -c lsadm lsadm >/dev/null 2>&1 || \
+    useradd -g "${lsadm_gid:-lsadm}" -d / -r -s /sbin/nologin -c lsadm lsadm >/dev/null 2>&1
+if ! getent group lsadm >/dev/null 2>&1 || ! getent passwd lsadm >/dev/null 2>&1; then
+    echo "ERROR: failed to provision required WebAdmin account 'lsadm'" >&2
+    exit 1
+fi
+getent group nogroup >/dev/null 2>&1 || groupadd -r nogroup || true
+# Dedicated unprivileged worker account required by OLS 1.9.6+ workerUser lswrkr.
+getent group lswrkr >/dev/null 2>&1 || groupadd -r lswrkr
+lswrkr_gid="$(getent group lswrkr 2>/dev/null | awk -F: '{print $3}' || true)"
+getent passwd lswrkr >/dev/null 2>&1 || \
+    useradd -g "${lswrkr_gid:-lswrkr}" -d / -r -M -s /usr/sbin/nologin -c lswrkr lswrkr >/dev/null 2>&1 || \
+    useradd -g "${lswrkr_gid:-lswrkr}" -d / -r -M -s /sbin/nologin -c lswrkr lswrkr >/dev/null 2>&1
+lswrkr_uid="$(id -u lswrkr 2>/dev/null || true)"
+lsadm_uid="$(id -u lsadm 2>/dev/null || true)"
+nobody_uid="$(id -u nobody 2>/dev/null || true)"
+if ! getent group lswrkr >/dev/null 2>&1 || [ -z "$lswrkr_uid" ] || [ "$lswrkr_uid" -le 10 ] || \
+   [ "$lswrkr_uid" = "$lsadm_uid" ] || [ "$lswrkr_uid" = "$nobody_uid" ]; then
+    echo "ERROR: failed to provision valid unprivileged worker account 'lswrkr' (uid=${lswrkr_uid:-missing}; OLS 1.9.6 requires uid > 10 distinct from nobody and lsadm)" >&2
+    exit 1
+fi
+
+# Back up any existing installation only after accounts are validated.
 if [ -e "$PREFIX" ]; then
-    if [ "${FORCE:-0}" != "1" ]; then
-        echo "ERROR: $PREFIX already exists." >&2
-        echo "  - To patch an existing OpenLiteSpeed in place, use the overlay" >&2
-        echo "    package (litehttpd-ols-patch-*.tgz) — it keeps your config." >&2
-        echo "  - To replace it with this full build, re-run with FORCE=1" >&2
-        echo "    (the existing tree will be backed up)." >&2
-        exit 1
-    fi
     BAK="${PREFIX}.bak.$(date +%Y%m%d%H%M%S)"
     echo "FORCE=1: moving existing $PREFIX -> $BAK"
     mv "$PREFIX" "$BAK"
 fi
-
-# ── Service account (matches the RPM's %pre) ──
-getent group lsadm >/dev/null 2>&1 || groupadd -r lsadm
-getent passwd lsadm >/dev/null 2>&1 || \
-    useradd -g lsadm -d / -r -s /sbin/nologin -c lsadm lsadm >/dev/null 2>&1 || true
-getent group nogroup >/dev/null 2>&1 || groupadd -r nogroup || true
 
 # ── Copy the install tree ──
 mkdir -p "$PREFIX"
@@ -110,7 +130,93 @@ if [ -f "$VHCONF" ]; then
     sed -i '/indexFiles/{ /index\.php/!s/indexFiles.*/indexFiles index.php, index.html/ }' "$VHCONF" || true
 fi
 
-chown -R lsadm:lsadm "$PREFIX" 2>/dev/null || true
+# ── Least-privilege ownership matrix (aligned with OLS 1.9.6 fixServerDirs & DEB/RPM) ──
+# NEVER chown bin/, modules/, admin/fcgi-bin/, fcgi-bin/, or root_exec_allow.conf
+# to lsadm: systemd starts lswsctrl as root, so writable binaries would allow
+# lsadm -> root privilege escalation.
+WS_USER="$(awk '$1=="user"{print $2; exit}' "$CONF" 2>/dev/null || true)"
+WS_GROUP="$(awk '$1=="group"{print $2; exit}' "$CONF" 2>/dev/null || true)"
+WRK_USER="$(awk '$1=="workerUser"{print $2; exit}' "$CONF" 2>/dev/null || true)"
+WS_USER="${WS_USER:-nobody}"
+WS_GROUP="${WS_GROUP:-nogroup}"
+if ! getent passwd "$WS_USER" >/dev/null 2>&1; then
+    WS_USER="nobody"
+fi
+if ! getent group "$WS_GROUP" >/dev/null 2>&1; then
+    if getent group nogroup >/dev/null 2>&1; then
+        WS_GROUP="nogroup"
+    elif getent group nobody >/dev/null 2>&1; then
+        WS_GROUP="nobody"
+    else
+        WS_GROUP="root"
+    fi
+    # Cross-distro tarball (built on EL8 with `group nobody`) on Debian/Ubuntu (`nogroup`):
+    # update httpd_config.conf so OLS 1.9.6 starts out of the box.
+    if [ -f "$CONF" ]; then
+        sed -i -E "s|^([[:space:]]*group[[:space:]]+)[^[:space:]]+|\\1${WS_GROUP}|" "$CONF"
+    fi
+fi
+if [ -z "$WRK_USER" ] || ! getent passwd "$WRK_USER" >/dev/null 2>&1; then
+    WRK_USER="$WS_USER"
+fi
+
+chown -h root:root "$PREFIX"
+for dir in "$PREFIX/bin" "$PREFIX/modules" "$PREFIX/admin/fcgi-bin" "$PREFIX/fcgi-bin"; do
+    [ ! -L "$dir" ] && [ -d "$dir" ] && chown -RP root:root "$dir"
+done
+if [ ! -L "$PREFIX/admin/cgid/conf/root_exec_allow.conf" ] && \
+   [ -f "$PREFIX/admin/cgid/conf/root_exec_allow.conf" ]; then
+    chown -h root:root "$PREFIX/admin/cgid/conf/root_exec_allow.conf"
+    chmod 0644 "$PREFIX/admin/cgid/conf/root_exec_allow.conf"
+fi
+if [ ! -L "$PREFIX/conf" ] && [ ! -L "$PREFIX/conf/worker_vault.conf" ] && \
+   [ -f "$PREFIX/conf/worker_vault.conf" ]; then
+    chmod 0644 "$PREFIX/conf/worker_vault.conf"
+fi
+for dir in "$PREFIX/conf" "$PREFIX/admin/conf" "$PREFIX/admin/tmp" \
+           "$PREFIX/DEFAULT/conf" "$PREFIX/Example/conf"; do
+    [ ! -L "$dir" ] && [ -d "$dir" ] && chown -RP lsadm:lsadm "$dir"
+done
+# Keep conf/worker_vault.conf root-owned (OLS master policy file).
+if [ ! -L "$PREFIX/conf/worker_vault.conf" ] && [ -f "$PREFIX/conf/worker_vault.conf" ]; then
+    chown -h root:root "$PREFIX/conf/worker_vault.conf"
+fi
+for dir in "$PREFIX/logs" "$PREFIX/admin/logs"; do
+    if [ ! -L "$dir" ] && [ -d "$dir" ]; then
+        chown -h "root:${WS_GROUP}" "$dir"
+        chmod 0750 "$dir"
+    fi
+done
+if [ ! -L "$PREFIX/cachedata" ] && [ -d "$PREFIX/cachedata" ]; then
+    chown -RP "${WS_USER}:${WS_GROUP}" "$PREFIX/cachedata"
+    chmod 0755 "$PREFIX/cachedata"
+fi
+if [ ! -L "$PREFIX/tmp" ] && [ ! -L "$PREFIX/tmp/ocspcache" ] && [ -d "$PREFIX/tmp/ocspcache" ]; then
+    chmod 0700 "$PREFIX/tmp/ocspcache"
+fi
+for dir in "$PREFIX/tmp" "$PREFIX/autoupdate"; do
+    if [ ! -L "$dir" ] && [ -d "$dir" ]; then
+        chown -RP "${WRK_USER}:${WS_GROUP}" "$dir"
+        chmod 0755 "$dir"
+    fi
+done
+for dir in "$PREFIX/admin/cgid" "$PREFIX/admin/tmp"; do
+    [ ! -L "$dir" ] && [ -d "$dir" ] && chgrp -h "$WS_GROUP" "$dir"
+done
+
+# Self-check least-privilege invariant before returning success.
+[ "$(stat -c %U:%G "$PREFIX/bin/openlitespeed")" = "root:root" ] || {
+    echo "ERROR: $PREFIX/bin/openlitespeed must be root:root" >&2
+    exit 1
+}
+[ "$(stat -c %U:%G "$PREFIX/modules/litehttpd_htaccess.so")" = "root:root" ] || {
+    echo "ERROR: $PREFIX/modules/litehttpd_htaccess.so must be root:root" >&2
+    exit 1
+}
+if [ -f "$CONF" ] && [ "$(stat -c %U:%G "$CONF")" != "lsadm:lsadm" ]; then
+    echo "ERROR: $CONF must be lsadm:lsadm" >&2
+    exit 1
+fi
 
 # ── systemd unit (optional, only if systemd is present) ──
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
@@ -141,15 +247,7 @@ fi
 # Root owns /run/litehttpd (0750 root:<worker_group>); OLS master init or
 # tools/rotate-botsecret.sh provisions the 0640 secret so workers are read-only.
 BCDIR=/run/litehttpd
-BCGROUP=$(awk '$1=="group"{print $2; exit}' "$PREFIX/conf/httpd_config.conf" 2>/dev/null || true)
-BCGROUP=${BCGROUP:-nogroup}
-if ! getent group "$BCGROUP" >/dev/null 2>&1; then
-    if getent group nobody >/dev/null 2>&1; then
-        BCGROUP=nobody
-    else
-        BCGROUP=root
-    fi
-fi
+BCGROUP="$WS_GROUP"
 if [ ! -L "$BCDIR" ]; then
     install -d -m 0750 -o root -g "$BCGROUP" "$BCDIR"
     chown root:"$BCGROUP" "$BCDIR" 2>/dev/null || true

@@ -54,12 +54,12 @@ tuning {
 
 ## Static Zstd Compression (`.lzs`) on OLS 1.9.5+
 
-LiteHTTPD-Full links static `libzstd 1.5.7` (`-DWITH_ZSTD=ON`, zero runtime `libzstd.so` dependency) and configures Zstd static auto-compression on fresh RPM installs:
+LiteHTTPD-Full links static `libzstd 1.6.0` (`-DWITH_ZSTD=ON`, zero runtime `libzstd.so` dependency) and configures Zstd static auto-compression on fresh RPM installs:
 
 - **Cache file format**: OLS stores auto-compressed Zstd static files with the `.lzs` extension inside `gzipCacheDir` (defaults to OLS `swappingDir`).
 - **Critical default**: Upstream OLS defaults `zstdAutoUpdateStatic` to `0`. Unless `zstdAutoUpdateStatic 1` is present in `tuning {}`, OLS will not automatically generate `.lzs` files on first request.
 - **VHost toggle**: Inside a virtual host, ensure `enableZstd 1` is not disabled if you override compression per vhost.
-- **Current limitation**: OpenLiteSpeed 1.9.5 supports **static** Zstd (`.lzs`) responses. Streaming Zstd compression for dynamic (PHP/proxy) responses is not yet implemented in upstream OLS 1.9.5 — dynamic responses continue to use Brotli (`br`) or Gzip (`gzip`).
+- **Current limitation**: OpenLiteSpeed 1.9.6 supports **static** Zstd (`.lzs`) responses. Streaming Zstd compression for dynamic (PHP/proxy) responses is not yet implemented in upstream OLS 1.9.6 — dynamic responses continue to use Brotli (`br`) or Gzip (`gzip`).
 
 ## Compression Levels
 

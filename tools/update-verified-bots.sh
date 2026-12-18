@@ -358,3 +358,33 @@ chmod 0644 "$TMP_BUNDLE"
 mv -f "$TMP_BUNDLE" "$OUT_FILE"
 TMP_BUNDLE=""
 echo "updated: $OUT_FILE (mode 0644)"
+
+# OLS 1.9.6+ workerVault caches copied /etc files across starts until
+# conf/worker_vault.conf.stamp is touched and OLS undergoes a full cold restart
+# (`lswsctrl fullrestart` or `lswsctrl stop && lswsctrl start`; plain `restart`
+# is a graceful reload and does not rebuild the vault).
+# Only touch the live stamp when writing to the production bundle path
+# (/etc/litehttpd/verified-bots.conf), and delegate to litehttpd-policy
+# (openat + O_NOFOLLOW + fstat + futimens) under umask 022 so root never
+# suffers a symlink/hardlink TOCTOU inside lsadm-owned conf/.
+LSWS_ROOT="${LSWS_HOME:-/usr/local/lsws}"
+LSWS_ROOT="${LSWS_ROOT%/}"
+VAULT_STAMP="${LSWS_ROOT}/conf/worker_vault.conf.stamp"
+HTTPD_CONF="${LSWS_ROOT}/conf/httpd_config.conf"
+if [ "$CUR_UID" -eq 0 ] && [ "$OUT_FILE" = "/etc/litehttpd/verified-bots.conf" ] && \
+   [ -n "$LSWS_ROOT" ] && [ ! -L "$LSWS_ROOT" ] && [ -d "$LSWS_ROOT" ] && \
+   [ ! -L "${LSWS_ROOT}/conf" ] && [ -d "${LSWS_ROOT}/conf" ]; then
+    vault_trigger=""
+    if [ ! -L "$HTTPD_CONF" ] && [ -f "$HTTPD_CONF" ] && grep -Eq '^[[:space:]]*workerVault[[:space:]]+1([[:space:]]|$)' "$HTTPD_CONF"; then
+        vault_trigger="workerVault 1 configured"
+    elif [ ! -L "$VAULT_STAMP" ] && [ -f "$VAULT_STAMP" ]; then
+        vault_trigger="existing worker_vault.conf.stamp detected"
+    fi
+    if [ -n "$vault_trigger" ]; then
+        if stamp_err="$( (umask 022 && "$POLICY_BIN" vault-touch-stamp "$LSWS_ROOT") 2>&1 >/dev/null )"; then
+            echo "notice: ${vault_trigger}; touched $VAULT_STAMP — run '${LSWS_ROOT}/bin/lswsctrl fullrestart' (or stop && start) to refresh worker sandbox"
+        else
+            echo "warning: ${vault_trigger}, but failed to safely touch $VAULT_STAMP: ${stamp_err}" >&2
+        fi
+    fi
+fi

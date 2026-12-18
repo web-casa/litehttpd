@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     golang autoconf libtool pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-ARG OLS_VERSION=1.9.5
+ARG OLS_VERSION=1.9.6
 RUN git clone --depth 1 --recurse-submodules --branch v${OLS_VERSION} \
     https://github.com/litespeedtech/openlitespeed.git /tmp/openlitespeed-${OLS_VERSION}
 

@@ -1,18 +1,18 @@
 ---
 title: 兼容性测试结果
-description: 4 种引擎的 .htaccess 兼容性横向测试与 LiteHTTPD v2.12.2（132 条指令）覆盖说明
+description: 4 种引擎的 .htaccess 兼容性横向测试与 LiteHTTPD v2.13.0（132 条指令）覆盖说明
 ---
 
-## 当前版本覆盖能力（LiteHTTPD v2.12.2 / OLS 1.9.5）
+## 当前版本覆盖能力（LiteHTTPD v2.13.0 / OLS 1.9.6）
 
-LiteHTTPD **v2.12.2** 基于 OpenLiteSpeed **1.9.5**，已注册 **132 条 `DIR_*` 原生指令**（`tests/check_consistency.sh` 管线缺口为 `0`），并通过纯 `std` Rust 解析器承接 `.htaccess`、`ap_expr`、ESI 流与密码学边缘防御。
+LiteHTTPD **v2.13.0** 基于 OpenLiteSpeed **1.9.6**，已注册 **132 条 `DIR_*` 原生指令**（`tests/check_consistency.sh` 管线缺口为 `0`），并通过纯 `std` Rust 解析器承接 `.htaccess`、`ap_expr`、ESI 流与密码学边缘防御。
 
-| 能力维度 | LiteHTTPD-Full (v2.12.2) | LiteHTTPD-Thin | 原版 OLS 1.9.5 |
+| 能力维度 | LiteHTTPD-Full (v2.13.0) | LiteHTTPD-Thin | 原版 OLS 1.9.6 |
 |---|---|---|---|
 | 已注册 Apache 指令 | **132 条（`DIR_*`）** | 116 条（LSIAPI 钩子） | 仅 Rewrite 子集 |
 | `Require` / `FilesMatch` / `.htpasswd` 鉴权 | 原生故障闭合 403 | 原生故障闭合 403 | 静默忽略（返回 200） |
 | `Options -Indexes` 禁止列目录 | 模块内原生 403 | 模块内原生 403 | 需全局 vhost 手动配置 |
-| `RewriteEngine` / `RewriteCond` / `RewriteRule` | 经 OLS 1.9.5 补丁原生执行 | 交由 OLS 处理 | 仅部分子集 |
+| `RewriteEngine` / `RewriteCond` / `RewriteRule` | 经 OLS 1.9.6 补丁原生执行 | 交由 OLS 处理 | 仅部分子集 |
 | 目录级 `php_value` / `php_flag` | 经 LSIAPI 补丁原生生效 | 不支持 | 静默忽略 |
 | `Header`、`Expires`、`LSCache`、`ESI` | 原生支持 | 原生支持 | 部分支持 |
 | 5D 边缘防御（ModSec / ALTCHA / RFC 9421 / AI 策略） | 原生 C11 + Rust | 原生 C11 + Rust | 无内置 |

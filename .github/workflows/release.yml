@@ -208,10 +208,12 @@ jobs:
 
           Apply in order: `patch -p1 < 0001-*.patch && patch -p1 < 0002-*.patch && patch -p1 < 0003-*.patch`
 
-          ### Requirements
-          - OpenLiteSpeed >= 1.7.0
-          - Full OLS RPMs/tarballs are built on EL8 and require glibc >= 2.28
-          - For `php_value`/`php_flag` + `RewriteRule`: install `openlitespeed-litehttpd` RPM or apply both patches
+          ### Requirements & Upgrade Notes (v2.13.0 / OLS 1.9.6)
+          - OpenLiteSpeed >= 1.7.0 (Full edition ships patched OpenLiteSpeed 1.9.6 with `lsquic v4.12.1`, static `zstd 1.6.0`, static `libmodsecurity 3.0.18`, static `PCRE2 10.50`, static `zlib 1.4`, static `libxml2 2.15.4`, and static `admin_php`)
+          - Full OLS RPMs/DEBs/tarballs are built on EL8 and require glibc >= 2.28
+          - **OLS 1.9.6 `workerUser lswrkr` & `workerVault`**: Fresh packages provision `lswrkr` automatically; upgrades preserve existing `httpd_config.conf`. If you opt into `workerVault 1`, public trust roots (`/etc/litehttpd/verified-bots.conf`, `/etc/litehttpd/policy-pubkeys.txt`) are copied per-file (never private `*.key` files) and `litehttpd-update-verified-bots` auto-touches `conf/worker_vault.conf.stamp`.
+          - **ModSecurity 3.0.18 breaking defaults**: Unset `SecRequestBodyLimit` now defaults to 128 MiB, unset `SecResponseBodyLimit` defaults to 512 KiB (`0` = unlimited), default limit action is `Reject`, and Phase 2/4 rules run even when body access is `Off`. Review custom WAF rules before upgrading.
+          - For `php_value`/`php_flag` + `RewriteRule`: install `openlitespeed-litehttpd` RPM/DEB or apply both patches
           NOTES
           awk -v v="$VERSION" '{ gsub(/__VERSION__/, v); print }' /tmp/notes.md > /tmp/notes.rendered.md
           mv /tmp/notes.rendered.md /tmp/notes.md
@@ -443,17 +445,17 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Validate patch and release target
-        run: bash tests/check_patches.sh
-
       - name: Download OLS source
         run: |
           git config --global http.version HTTP/1.1 || true
           git config --global http.lowSpeedLimit 32768 || true
           git config --global http.lowSpeedTime 120 || true
-          git clone --depth 1 --recurse-submodules --shallow-submodules --branch v1.9.5 \
+          git clone --depth 1 --recurse-submodules --shallow-submodules --branch v1.9.6 \
             https://github.com/litespeedtech/openlitespeed.git /tmp/ols-src
-          cd /tmp/ols-src && tar czf /tmp/v1.9.5.tar.gz --exclude=.git --transform="flags=r;s,^\.,openlitespeed-1.9.5," .
+          cd /tmp/ols-src && tar czf /tmp/v1.9.6.tar.gz --exclude=.git --transform="flags=r;s,^\.,openlitespeed-1.9.6," .
+
+      - name: Validate patch and release target (0-fuzz, 0-offset against OLS v1.9.6)
+        run: OLS_SOURCE_DIR=/tmp/ols-src bash tests/check_patches.sh
 
       - name: Create module source tarball
         run: |
@@ -475,7 +477,7 @@ jobs:
           mkdir -p output
           docker run --rm \
             -v ${{ github.workspace }}:/src:ro \
-            -v /tmp/v1.9.5.tar.gz:/tmp/v1.9.5.tar.gz:ro \
+            -v /tmp/v1.9.6.tar.gz:/tmp/v1.9.6.tar.gz:ro \
             -v /tmp/litehttpd-module-src.tar.gz:/tmp/litehttpd-module-src.tar.gz:ro \
             -v /tmp/third-party-src.tar.gz:/tmp/third-party-src.tar.gz:ro \
             -v /tmp/third-party-deps-src.tar.gz:/tmp/third-party-deps-src.tar.gz:ro \
@@ -502,7 +504,7 @@ jobs:
                   echo "WARNING: glibc versionlock failed — binary may require newer glibc"
                 fi
                 dnf -y install rpm-build gcc gcc-c++ cmake make bison autoconf automake libtool \
-                  systemd-rpm-macros which git wget clang patch perl golang cargo rust binutils \
+                  pkgconf-pkg-config systemd-rpm-macros which git wget clang patch perl golang cargo rust binutils \
                   libcap-devel libaio-devel expat-devel libxml2-devel zlib-devel \
                   libstdc++-devel libxcrypt-devel 2>&1 | tail -2
                 extra_repos=""
@@ -514,7 +516,7 @@ jobs:
                 dnf -y ${extra_repos} install libstdc++-static 2>&1 | tail -2
               else
                 yum -y install rpm-build gcc gcc-c++ cmake3 make bison autoconf automake libtool \
-                  systemd-rpm-macros which git wget clang patch perl cargo rust binutils \
+                  pkgconf-pkg-config systemd-rpm-macros which git wget clang patch perl cargo rust binutils \
                   libcap-devel libaio-devel expat-devel libxml2-devel zlib-devel \
                   libstdc++-devel libxcrypt-devel 2>&1 | tail -2
                 extra_repos=""
@@ -530,7 +532,7 @@ jobs:
 
               cmake --version
               mkdir -p /root/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
-              cp /tmp/v1.9.5.tar.gz /root/rpmbuild/SOURCES/
+              cp /tmp/v1.9.6.tar.gz /root/rpmbuild/SOURCES/
               cp /src/patches/0001-lsiapi-phpconfig.patch /root/rpmbuild/SOURCES/
               cp /src/patches/0002-lsiapi-rewrite.patch /root/rpmbuild/SOURCES/
               cp /src/patches/0003-readapacheconf.patch /root/rpmbuild/SOURCES/

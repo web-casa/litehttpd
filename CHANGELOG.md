@@ -2,6 +2,35 @@
 
 All notable changes to litehttpd will be documented in this file.
 
+## [2.13.0] - 2026-12-18
+
+Full upstream runtime and static-dependency security refresh on **OpenLiteSpeed `1.9.6`**:
+
+### Upgraded Upstream Stack (LiteHTTPD-Full)
+- **OpenLiteSpeed `1.9.5 → 1.9.6`** (with bundled **`lsquic v4.12.1`**, fixing `GHSA-q722-vjxp-8wwg`, `GHSA-hgqg-pxfp-29g6`, `GHSA-453c-qxm5-97cv`):
+  - Dedicated unprivileged worker account (`workerUser lswrkr`), opt-in mount-namespace worker sandbox (`workerVault` + `conf/worker_vault.conf`), Open Directory Cache (`ls_odc`), CGI root-execution allowlist (`admin/cgid/conf/root_exec_allow.conf`), ACME P-384 / non-wildcard DNS-01 fixes, `RewriteFile` depth/vhRoot confinement, and `lsiapilib.cpp` X509 client-cert leak fix.
+  - Rebased all 3 patches (`patches/0001–0003`) to **zero fuzz, zero offset** against `v1.9.6`; `0002-lsiapi-rewrite.patch` now passes `depth=1000, inVhRoot=1` to `RewriteEngine::parseRules()` to unconditionally block `RewriteFile` before `ConfigCtx` or filesystem access.
+- **ModSecurity v3 (`libmodsecurity`) `3.0.17 → 3.0.18`** (plus submodule `libinjection` → `v4.0.3`):
+  - Incorporates **18 upstream security advisories** (including `GHSA-36c5-qm92-2fc5`, `GHSA-chwp-3pfw-qxhq`, `GHSA-7hxp-rxw5-4wmh`, `GHSA-67wx-88wj-22fj`, `GHSA-qf32-9h56-9jp3`, `GHSA-q794-hcfq-9599`, `GHSA-2h3m-xwfc-8qw3`, `GHSA-367x-ppw2-2mrv`, `GHSA-xf4x-wc54-3v5x`, `GHSA-j87m-vm3f-93p4`).
+  - **Upgrade Notice (Breaking Defaults)**: Unset `SecRequestBodyLimit` now defaults to `134217728` (128 MiB), unset `SecResponseBodyLimit` defaults to `524288` (512 KiB; `0` = unlimited), default limit action is `Reject`, Phase 2/4 rules now run even when request/response body access is `Off`, and multipart parsing halts on the first invalid part header (`REQBODY_ERROR`).
+- **Static Core Dependencies**:
+  - **zstd `1.5.7 → 1.6.0`**: fixes `CVE-2026-124851` (uninitialized memory exposure on malformed streaming decompression) plus 8 OOB/UAF/MT fixes.
+  - **PCRE2 `10.45 → 10.50`**: fixes 5+ security advisories (`GHSA-xp6h-2mfg-88g9`, etc.) and suppresses static PCRE2 symbol re-export from `litehttpd_htaccess.so` (verified via `nm -D` gate).
+  - **zlib `e3dc0a85 → v1.4`**: fixes `CVE-2026-85091` (non-blocking `gzwrite()` buffer overflow) and `TOB-ZLIB-009`.
+  - **libxml2 `2.15.3 → 2.15.4`**: fixes `CVE-2026-86138`, `CVE-2026-86139`, `CVE-2026-86140`, `xmlregexp` OOB read, and `xmlIO`/`XPointer` overflow checks (statically linked into `admin_php` + `mod_security.so`).
+  - **`litespeedtech/third-party` `2f45015407 → 0ef87715ec`**: updates `libexpat` (`2.11.0`), `libmaxminddb` (`1.14.1`), `ip2loc` (`8.7.0`), and `udns` GCC compatibility (`BoringSSL` intentionally stays pinned at `8b43ff0f` to match `bssl_lstls.patch` and `lsquic v4.12.1`).
+
+### Security & Packaging Hardening
+- **OLS `1.9.6` `workerUser lswrkr` & Unified Least-Privilege Matrix**:
+  - Provisioned `lswrkr` account idempotently in RPM `%pre`, DEB `preinst`, and `packaging/tarball/install-full.sh`.
+  - Fixed `packaging/tarball/install-full.sh` recursive `chown -R lsadm:lsadm` privilege escalation risk; aligned RPM `%post`, DEB `postinst`, and tarball installer with OLS `1.9.6` `fixServerDirs()` (`bin/`/`modules/`/`admin/fcgi-bin/`/`root_exec_allow.conf` stay `root:root`, `tmp`/`autoupdate` owned by `WRK_USER:WS_GROUP`, `tmp/ocspcache` `0700`, `cachedata` `WS_USER:WS_GROUP`).
+  - Neutralized build-host `create_lswrkr` side effects during `%install` for hermetic RPM builds and protected `conf/worker_vault.conf` + `admin/cgid/conf/root_exec_allow.conf` via `%config(noreplace)` and DEB `conffiles`.
+- **Safe `workerVault` Public Trust Root Rules & Automatic Stamp Touch**:
+  - Pre-seeded per-file `copy-try` entries ONLY for `/etc/litehttpd/verified-bots.conf` and `/etc/litehttpd/policy-pubkeys.txt` in `worker_vault.conf` (never copying the `/etc/litehttpd` directory, preventing any `*.key` private signing keys from entering worker vaults).
+  - Updated `litehttpd-update-verified-bots` (`tools/update-verified-bots.sh`) to automatically touch `${LSWS_HOME}/conf/worker_vault.conf.stamp` when `workerVault 1` is detected.
+- **Blocking CI 0-Fuzz Patch Gate**:
+  - Reordered `.github/workflows/release.yml` to run `OLS_SOURCE_DIR=/tmp/ols-src bash tests/check_patches.sh` after cloning `v1.9.6`, upgraded RPM `%prep` to `--fuzz=0` with offset/fuzz rejection, and expanded stale-pin guards across spec, source-cache, and Debian scripts.
+
 ## [2.12.2] - 2026-12-05
 
 Unified multi-version RPM + APT package distribution platform and native dual-arch (`x86_64` + `aarch64`) release on OpenLiteSpeed `1.9.5`:

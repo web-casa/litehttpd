@@ -1,0 +1,3 @@
+# Preserve canonical unified-diff single-space blank context lines in patch files
+# without tripping `git diff --check` trailing-whitespace warnings.
+patches/*.patch -whitespace

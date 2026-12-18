@@ -54,9 +54,9 @@ Limitations:
 Best for:
 - Full Apache-to-OLS migration with 90%+ compatibility
 - Sites needing OLS native `RewriteEngine` execution and per-request `php_value`/`php_flag`
-- Production hosting replacing Apache or LSWS Enterprise (ships OLS 1.9.5 with static `zstd 1.5.7` and `libmodsecurity 3.0.17`)
+- Production hosting replacing Apache or LSWS Enterprise (ships OLS 1.9.6 with static `zstd 1.6.0` and `libmodsecurity 3.0.18`)
 
-Includes 3 patches applied to OLS 1.9.5 source (`Options -Indexes` 403 is enforced directly inside `litehttpd_htaccess.so` on both editions):
+Includes 3 patches applied to OLS 1.9.6 source (`Options -Indexes` 403 is enforced directly inside `litehttpd_htaccess.so` on both editions):
 - **Patch 0001** (PHPConfig & ABI): Per-request `php_value`/`php_flag`, `set_req_header`, and versioned `litehttpd_get_abi_info()` handshake
 - **Patch 0002** (Rewrite): Enables OLS native `RewriteEngine` execution via LSIAPI with `RewriteBase` override
 - **Patch 0003** (readApacheConf): Auto-converts Apache `httpd.conf` in-process at OLS startup
