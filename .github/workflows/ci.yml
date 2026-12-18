@@ -165,11 +165,18 @@ jobs:
       - name: Start OpenLiteSpeed container with litehttpd_htaccess.so
         run: |
           docker run -d --name lht-conf-ols -p 127.0.0.1:18081:80 litespeedtech/openlitespeed:latest
+          ols_ready=0
           for i in $(seq 1 30); do
-            docker exec lht-conf-ols /usr/local/lsws/bin/lswsctrl status 2>/dev/null | grep -q running && break
+            if status_out="$(docker exec lht-conf-ols /usr/local/lsws/bin/lswsctrl status 2>/dev/null)" \
+              && printf '%s\n' "$status_out" | grep -Eq 'is running with PID [0-9]+' \
+              && curl -s -o /dev/null -m 2 http://127.0.0.1:18081/; then
+              ols_ready=1
+              break
+            fi
             sleep 1
           done
-          docker exec lht-conf-ols /usr/local/lsws/bin/lswsctrl status | grep running
+          [ "$ols_ready" -eq 1 ] || { echo "FATAL: OLS container failed to become ready" >&2; docker logs lht-conf-ols >&2 || true; exit 1; }
+          docker exec lht-conf-ols /usr/local/lsws/bin/lswsctrl status | grep -Eq 'is running with PID [0-9]+'
           docker cp build/litehttpd_htaccess.so lht-conf-ols:/usr/local/lsws/modules/litehttpd_htaccess.so
           docker cp /tmp/lht-conf/ols-docroot/_conformance lht-conf-ols:/var/www/vhosts/localhost/html/_conformance
           docker cp lht-conf-ols:/usr/local/lsws/conf/templates/docker.conf /tmp/lht-conf/docker.conf
@@ -189,7 +196,17 @@ jobs:
             install -d -m 0750 -o root -g nogroup /run/litehttpd
             printf "\nmodule litehttpd_htaccess {\n  ls_enabled 1\n}\n" >> /usr/local/lsws/conf/httpd_config.conf
             /usr/local/lsws/bin/lswsctrl restart'
-          sleep 3
+          ols_reloaded=0
+          for i in $(seq 1 20); do
+            if status_out="$(docker exec lht-conf-ols /usr/local/lsws/bin/lswsctrl status 2>/dev/null)" \
+              && printf '%s\n' "$status_out" | grep -Eq 'is running with PID [0-9]+' \
+              && curl -s -o /dev/null -m 2 http://127.0.0.1:18081/; then
+              ols_reloaded=1
+              break
+            fi
+            sleep 1
+          done
+          [ "$ols_reloaded" -eq 1 ] || { echo "FATAL: OLS failed to reload with litehttpd_htaccess" >&2; docker exec lht-conf-ols tail -n 50 /usr/local/lsws/logs/error.log >&2 || true; exit 1; }
           docker exec lht-conf-ols sh -c '! grep -q "Failed to load module \[litehttpd_htaccess\]" /usr/local/lsws/logs/error.log'
 
       - name: Run blocking differential conformance suite and verify scoreboard sync

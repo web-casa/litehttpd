@@ -54,11 +54,18 @@ jobs:
       - name: Start OLS container
         run: |
           docker run -d --cap-add=NET_ADMIN --name "$CT" -p 8080:80 -p 8443:443 "$OLS_IMAGE"
+          ols_ready=0
           for i in $(seq 1 30); do
-            docker exec "$CT" /usr/local/lsws/bin/lswsctrl status 2>/dev/null | grep -q running && break
+            if status_out="$(docker exec "$CT" /usr/local/lsws/bin/lswsctrl status 2>/dev/null)" \
+              && printf '%s\n' "$status_out" | grep -Eq 'is running with PID [0-9]+' \
+              && curl -s -o /dev/null -m 2 http://127.0.0.1:8080/; then
+              ols_ready=1
+              break
+            fi
             sleep 2
           done
-          docker exec "$CT" /usr/local/lsws/bin/lswsctrl status | grep running
+          [ "$ols_ready" -eq 1 ] || { echo "FATAL: OLS container failed to become ready" >&2; docker logs "$CT" >&2 || true; exit 1; }
+          docker exec "$CT" /usr/local/lsws/bin/lswsctrl status | grep -Eq 'is running with PID [0-9]+'
 
       - name: Install nftables in container
         run: |
@@ -643,9 +650,15 @@ jobs:
           '
           # Restart firewalld and verify CIDR restore without duplicate nft drop rules
           FWD_PID=$(docker exec "$CT" pidof litehttpd-firewalld)
-          docker exec "$CT" sh -eu -c "kill -TERM $FWD_PID; sleep 1"
+          docker exec "$CT" sh -eu -c "kill -TERM $FWD_PID; for _ in \$(seq 1 25); do kill -0 $FWD_PID 2>/dev/null || break; sleep 0.2; done"
           docker exec -d "$CT" sh -c 'LITEHTTPD_METRICS_LISTEN=127.0.0.1:9199 /usr/local/bin/litehttpd-firewalld > /tmp/fwd_v29.log 2>&1'
-          sleep 2
+          for i in $(seq 1 15); do
+            if docker exec "$CT" sh -eu -c 'grep -q "metrics HTTP listening on http://127.0.0.1:9199/metrics" /tmp/fwd_v29.log && test -S /run/litehttpd-firewalld/firewall.sock'; then
+              break
+            fi
+            sleep 1
+          done
+          docker exec "$CT" sh -eu -c 'grep -q "metrics HTTP listening on http://127.0.0.1:9199/metrics" /tmp/fwd_v29.log && test -S /run/litehttpd-firewalld/firewall.sock'
           C4_CNT=$(docker exec "$CT" nft list chain inet litehttpd input | grep -c '@blocked4_cidr' || true)
           [ "$C4_CNT" -eq 1 ]
           # Unban both CIDRs cleanly
@@ -847,7 +860,7 @@ jobs:
               --domain e2e-prod \
               --root /var/www/vhosts/localhost/html \
               /var/www/vhosts/localhost/html/v211/sig/.htaccess'
-          curl -fsS -m 5 http://127.0.0.1:9199/metrics | grep -q 'litehttpd_ai_policy_payment_total [1-9]'
+          docker exec "$CT" curl -fsS -m 5 http://127.0.0.1:9199/metrics | grep -q 'litehttpd_ai_policy_payment_total [1-9]'
           echo "E2E-14 passed: live v2.11.0 AIPolicy + Ed25519 litehttpd-policy + CL7 metrics OK"
 
       # ── Check 15: v2.12.0 RFC 9421 Web Bot Auth, Nonce Replay, BOT_SCORE & AIPolicyVerify ──
@@ -961,7 +974,7 @@ jobs:
           echo "$CURL_HDR" | grep -qi '^x-suspicious-client: 1$'
 
           # 6. Verify Cacheline 8 Prometheus metrics via litehttpd-firewalld /metrics
-          METRICS_OUT=$(curl -fsS -m 5 http://127.0.0.1:9199/metrics)
+          METRICS_OUT=$(docker exec "$CT" curl -fsS -m 5 http://127.0.0.1:9199/metrics)
           echo "$METRICS_OUT" | grep -q 'litehttpd_verified_bot_rfc9421_total [1-9]'
           echo "$METRICS_OUT" | grep -q 'litehttpd_verified_bot_spoofed_total [1-9]'
           echo "$METRICS_OUT" | grep -q 'litehttpd_verified_bot_replay_blocked_total [1-9]'
@@ -970,4 +983,4 @@ jobs:
       - name: Collect evidence on failure
         if: failure()
         run: |
-          docker exec "$CT" sh -c 'tail -50 /usr/local/lsws/logs/error.log; cat /tmp/fwd.log 2>/dev/null' || true
+          docker exec "$CT" sh -c 'tail -50 /usr/local/lsws/logs/error.log; echo "=== /tmp/fwd.log ==="; cat /tmp/fwd.log 2>/dev/null; echo "=== /tmp/fwd_v29.log ==="; cat /tmp/fwd_v29.log 2>/dev/null' || true
