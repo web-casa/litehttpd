@@ -1,13 +1,31 @@
 ---
 title: Benchmark Results
-description: Reproducible benchmarks of LiteHTTPD v2.14.2 (OLS 1.9.6) vs Apache 2.4, Nginx, and Stock OLS 1.9.6 — CPU-pinned microbenchmarks, Static Zstd 1.6.0, 5D Edge Defense, TLS 1.3 PQC, and 5-Engine WordPress 7.2 + WooCommerce 11.4.1 Heavy Benchmark
+description: Reproducible benchmarks of LiteHTTPD v3.0.0 (OLS 1.9.6) vs v2.14.2, Apache 2.4, Nginx, and Stock OLS 1.9.6 — zero-copy dir_plan_t speedup, CPU-pinned microbenchmarks, Static Zstd 1.6.0, 5D Edge Defense, TLS 1.3 PQC, and 5-Engine WordPress 7.2 + WooCommerce 11.4.1 Heavy Benchmark
 ---
 
 :::note
-Microbenchmarks (Sections 1–4) were measured on **LiteHTTPD v2.14.0 (Full edition)** built on **OpenLiteSpeed 1.9.6** (3 zero-offset patches, static `libzstd 1.6.0`, `libmodsecurity 3.0.18`, `PCRE2 10.50`, `BoringSSL 0.20260713.0`, `lsquic 4.12.1`) using strict CPU core isolation, 5-round × 20-second `wrk` medians, and a zero-error gate. The full-stack **5-engine WordPress 7.2 + WooCommerce 11.4.1 heavy benchmark** (Section 5) was measured on signed **LiteHTTPD v2.14.2 (`1.9.6-4.litehttpd.el9`)** across dual isolated KVMs (~7.85M total requests, 0% errors).
+**Section 1** presents the **`v3.0.0` zero-copy `dir_plan_t` & short-TTL stat cache** apples-to-apples speedup vs `v2.14.2` and Stock OLS `1.9.6` on CPU-pinned Rocky Linux 9 (`2 OLS physical cores vs 4 wrk cores`, `wrk -t4 -c64 -d10s`, 3-round median, 0 errors). Historical microbenchmarks (**Sections 2–5**, `v2.14.0`) and the full-stack **5-engine WordPress 7.2 + WooCommerce 11.4.1 heavy benchmark** (**Section 6**, `v2.14.2`) are preserved below for comparison.
 :::
 
-## Test Environment & Methodology
+## 1. LiteHTTPD `v3.0.0` Zero-Copy `dir_plan_t` & Short-TTL Cache Speedup
+
+Measured apples-to-apples on CPU-pinned **Rocky Linux 9** (**2 physical OLS cores vs 4 `wrk` cores**, `wrk -t4 -c64 -d10s`, **3-round median**, **0 errors**). Stock OLS `1.9.6` (no `.htaccess`) baseline: **`87,482.9 RPS`** · P50 **`0.440 ms`** · P99 **`19.51 ms`** · **`165.7%` CPU**.
+
+| Scenario | `v2.14.2` | `v3.0.0` (`TTL=0`) | **`v3.0.0` (`TTL=1000` default)** | Key Gain vs `v2.14.2` |
+| :--- | :--- | :--- | :--- | :--- |
+| **No `.htaccess`** | `35,594.3 RPS` (P50 `1.040 ms`) | `58,741.4 RPS` (`+65.0%`) | **`67,287.2 RPS`** (P50 **`0.557 ms`**) | **`+89.0%` throughput** (**`76.9%`** of raw Stock OLS!) |
+| **50-line 3-level `.htaccess`** | `16,144.7 RPS` (P50 `2.470 ms`) | `23,399.4 RPS` (`+44.9%`) | **`24,569.2 RPS`** (P50 **`1.640 ms`**) | **`+52.2%` throughput** |
+| **200-line WP 3-level `.htaccess`** | `6,060.7 RPS` (P50 `11.770 ms`, P99 `48.71 ms`) | `11,356.2 RPS` (`+87.4%`) | **`11,636.0 RPS`** (P50 **`3.630 ms`**, P99 **`30.48 ms`**) | **`+92.0%` throughput**, P50 **`-69.2%`**, P99 **`-37.4%`** |
+
+### Tuning `HTACCESS_STAT_CACHE_TTL_MS` & Instant Invalidation
+
+- **`HTACCESS_STAT_CACHE_TTL_MS`** (default **`1000`**, clamped to **`0..5000` ms**): Controls the bounded per-worker short-TTL stat & negative cache for directory lookups (protected by `openat(O_PATH|O_NOFOLLOW|O_DIRECTORY)` symlink containment).
+- Setting **`HTACCESS_STAT_CACHE_TTL_MS=0`** disables the short-TTL stat cache for strict per-request filesystem re-checks while **preserving the full zero-copy `dir_plan_t` speedup** (`+65.0%` no-`.htaccess`, `+44.9%` 50-line, `+87.4%` 200-line WP).
+- **Instant cross-process invalidation**: Saves performed via `litehttpd-admin` (or any caller bumping the atomic `policy_epoch` in `/run/litehttpd/metrics.shm` Cacheline 9, `LHT_METRICS_FEAT_CL9 = 1 << 3`) invalidate cached plans immediately without waiting for the TTL window to expire or restarting OLS.
+
+---
+
+## Test Environment & Methodology (`v2.14.0` Historical Baseline)
 
 | Item | Specification |
 | :--- | :--- |
@@ -19,7 +37,7 @@ Microbenchmarks (Sections 1–4) were measured on **LiteHTTPD v2.14.0 (Full edit
 
 ---
 
-## 1. Core HTTP & `.htaccess` Throughput, Tail Latency & Memory (5 × 20s Median)
+## 2. Core HTTP & `.htaccess` Throughput, Tail Latency & Memory (5 × 20s Median, `v2.14.0`)
 
 | Scenario | Apache 2.4 (`mpm_event`) | **LiteHTTPD-Full `v2.14.0`** | Stock OLS `1.9.6` | Key Takeaway |
 | :--- | :--- | :--- | :--- | :--- |
@@ -43,7 +61,7 @@ Microbenchmarks (Sections 1–4) were measured on **LiteHTTPD v2.14.0 (Full edit
 
 ---
 
-## 2. Static Compression Matrix: Zstd `1.6.0` (`.lzs`) vs Brotli vs Gzip
+## 3. Static Compression Matrix: Zstd `1.6.0` (`.lzs`) vs Brotli vs Gzip
 
 Measured on LiteHTTPD-Full `v2.14.0` serving a deterministic **64 KB realistic JavaScript bundle** (`65,536 B`, 4 pinned workers vs 4 pinned `wrk` threads, 5 × 20s median):
 
@@ -58,7 +76,7 @@ Static Zstd `1.6.0` achieves the **lowest median latency (`0.740 ms`)** and cuts
 
 ---
 
-## 3. Native 5D Edge Defense Throughput (LiteHTTPD-Full `v2.14.0`)
+## 4. Native 5D Edge Defense Throughput (LiteHTTPD-Full `v2.14.0`)
 
 | Defense Gate | Response Status | Median Throughput | P50 Latency | P99 Latency | Peak RSS |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -69,7 +87,7 @@ Even while rejecting abusive traffic at over **50,000+ req/s** in-process, LiteH
 
 ---
 
-## 4. TLS 1.3 Post-Quantum (`X25519MLKEM768`) vs Classical (`X25519`) Handshakes
+## 5. TLS 1.3 Post-Quantum (`X25519MLKEM768`) vs Classical (`X25519`) Handshakes
 
 Measured against LiteHTTPD-Full `v2.14.0` (`BoringSSL 0.20260713.0`, TLS 1.3, session resumption disabled to isolate pure fresh key-exchange cost) using a compiled OpenSSL `3.5.10` `libssl` client (1,000 sequential handshakes + 4-thread 10s concurrent saturation, 0 errors):
 
@@ -82,7 +100,7 @@ Post-quantum hybrid key exchange adds just **`+0.225 ms` (225 µs)** on fresh ha
 
 ---
 
-## 5. Full-Stack WordPress 7.2 + WooCommerce 11.4.1 Five-Engine Heavy Benchmark (`v2.14.2`)
+## 6. Full-Stack WordPress 7.2 + WooCommerce 11.4.1 Five-Engine Heavy Benchmark (`v2.14.2`)
 
 Measured across **dual isolated AlmaLinux 9 KVMs** (SUT: `4 vCPU Intel Xeon E-2288G / 12 GiB RAM`; independent LoadGen: `4 vCPU / 4 GiB RAM / k6 v2.4.0`, mean LoadGen CPU `13.7%–16.4%`, peak `≤ 55.8%`). Before each engine leg, the MariaDB `10.5.29` database (4 GiB InnoDB BP), WordPress site tree, page caches, and Redis `6.2.24` (512 MiB object cache) were restored from an identical read-only golden snapshot.
 

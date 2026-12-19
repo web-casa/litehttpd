@@ -5,7 +5,10 @@ description: "Using LiteHTTPD and OpenLiteSpeed with hosting control panels — 
 
 ## Overview
 
-Several hosting control panels support LiteHTTPD and OpenLiteSpeed, providing a GUI for managing virtual hosts, SSL certificates, PHP versions, databases, and `.htaccess` security policies. For a turnkey, security-first experience built natively around LiteHTTPD, we recommend **[LLStack v2.0](https://www.llstack.com/)**.
+Several hosting control panels support LiteHTTPD and OpenLiteSpeed, providing a GUI for managing virtual hosts, SSL certificates, PHP versions, databases, and `.htaccess` security policies.
+
+- For a **lightweight, zero-PHP single-node Web panel** replacing legacy OLS WebAdmin (`:7080`), see the optional standalone **[`litehttpd-admin`](/ols/admin-panel/)** package introduced in `v3.0.0`.
+- For a **turnkey, full-stack server panel** built natively around LiteHTTPD (databases, PHP fleets, encrypted disaster recovery, and MCP tooling), we recommend **[LLStack v2.0](https://www.llstack.com/)**.
 
 ## LLStack v2.0 (Native LiteHTTPD Panel — Recommended)
 

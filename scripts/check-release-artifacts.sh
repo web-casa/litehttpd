@@ -16,6 +16,7 @@ else
 fi
 OLS_SPEC="$ROOT/packaging/openlitespeed-litehttpd.spec"
 MODULE_SPEC="$ROOT/packaging/litehttpd.spec"
+ADMIN_SPEC="$ROOT/packaging/litehttpd-admin.spec"
 
 usage() {
     cat <<'USAGE'
@@ -159,7 +160,7 @@ validate_rpm_metadata() {
     local expected_version="$3"
     local expected_dist="$4"
     local expected_arch="$5"
-    local base rpm_metadata rpm_name rpm_version rpm_release rpm_arch
+    local base rpm_metadata rpm_name rpm_version rpm_release rpm_arch rpm_contents
 
     base="$(basename "$rpm_file")"
     rpm_metadata="$(rpm -qp --queryformat '%{NAME} %{VERSION} %{RELEASE} %{ARCH}\n' "$rpm_file")" ||
@@ -177,7 +178,8 @@ validate_rpm_metadata() {
         *) die "RPM release missing .$expected_dist: $base has $rpm_release" ;;
     esac
 
-    if rpm -qpl "$rpm_file" | grep -Eq '(/adminpasswd$|/phpbuild(/|$))'; then
+    rpm_contents="$(rpm -qpl "$rpm_file")" || die "cannot list RPM contents: $base"
+    if printf '%s\n' "$rpm_contents" | grep -Eq '(/adminpasswd$|/phpbuild(/|$))'; then
         die "RPM contains build-time secret or phpbuild tree: $base"
     fi
 }
@@ -204,15 +206,15 @@ validate_elf_arch() {
 validate_tgz() {
     local tgz_file="$1"
     local expected_arch="${2:-}"
-    local base tmp_extract elf_candidate
+    local base tmp_extract elf_candidate tgz_contents
 
     base="$(basename "$tgz_file")"
-    tar tzf "$tgz_file" >/dev/null
-    if tar tzf "$tgz_file" | grep -Eq '(^|/)adminpasswd$|(^|/)phpbuild(/|$)'; then
+    tgz_contents="$(tar tzf "$tgz_file")" || die "cannot list tarball contents: $base"
+    if printf '%s\n' "$tgz_contents" | grep -Eq '(^|/)adminpasswd$|(^|/)phpbuild(/|$)'; then
         die "tarball contains build-time secret or phpbuild tree: $base"
     fi
     if [ -n "$expected_arch" ] && have_tool readelf; then
-        elf_candidate="$(tar tzf "$tgz_file" | grep -E '(^|/)(lsws/bin/openlitespeed|openlitespeed|litehttpd_htaccess\.so)$' | head -1 || true)"
+        elf_candidate="$(printf '%s\n' "$tgz_contents" | grep -E '(^|/)(lsws/bin/openlitespeed|openlitespeed|litehttpd_htaccess\.so)$' | head -1 || true)"
         if [ -n "$elf_candidate" ]; then
             tmp_extract="$(mktemp -d)"
             tar xzf "$tgz_file" -C "$tmp_extract" "$elf_candidate"
@@ -227,7 +229,7 @@ validate_deb_metadata() {
     local expected_name="$2"
     local expected_version="$3"
     local expected_arch="$4"
-    local base deb_name deb_version deb_arch deb_conflicts deb_provides deb_depends
+    local base deb_name deb_version deb_arch deb_conflicts deb_provides deb_depends deb_contents
 
     base="$(basename "$deb_file")"
     deb_name="$(dpkg-deb -f "$deb_file" Package)" || die "cannot read DEB Package: $base"
@@ -236,6 +238,7 @@ validate_deb_metadata() {
     deb_conflicts="$(dpkg-deb -f "$deb_file" Conflicts)"
     deb_provides="$(dpkg-deb -f "$deb_file" Provides)"
     deb_depends="$(dpkg-deb -f "$deb_file" Depends)"
+    deb_contents="$(dpkg-deb -c "$deb_file")" || die "cannot list DEB contents: $base"
 
     [ "$deb_name" = "$expected_name" ] || \
         die "DEB name mismatch: $base has $deb_name, expected $expected_name"
@@ -260,9 +263,16 @@ validate_deb_metadata() {
             die "module DEB missing Depends: openlitespeed ($base)"
         printf '%s\n' "$deb_conflicts" | grep -Fq "openlitespeed-litehttpd" || \
             die "module DEB missing Conflicts: openlitespeed-litehttpd ($base)"
+    elif [ "$expected_name" = "litehttpd-admin" ]; then
+        printf '%s\n' "$deb_contents" | grep -Fq "usr/bin/litehttpd-admin" || \
+            die "admin DEB missing usr/bin/litehttpd-admin ($base)"
+        printf '%s\n' "$deb_contents" | grep -Fq "usr/lib/systemd/system/litehttpd-admin.service" || \
+            die "admin DEB missing litehttpd-admin.service ($base)"
+        printf '%s\n' "$deb_contents" | grep -Fq "etc/litehttpd/admin.json" || \
+            die "admin DEB missing etc/litehttpd/admin.json ($base)"
     fi
 
-    if dpkg-deb -c "$deb_file" | grep -Eq '(^|/)(adminpasswd|phpbuild(/|$)|admin/conf/(htpasswd|webadmin\.crt|webadmin\.key|jcryption_keypair)$)'; then
+    if printf '%s\n' "$deb_contents" | grep -Eq '(^|/)(adminpasswd|phpbuild(/|$)|admin/conf/(htpasswd|webadmin\.crt|webadmin\.key|jcryption_keypair)$)'; then
         die "DEB contains build-time secret or phpbuild tree: $base"
     fi
 }
@@ -277,10 +287,14 @@ expected_ols_version="$(spec_global_value ols_version "$OLS_SPEC")"
 expected_ols_release="$(spec_release_base "$OLS_SPEC")"
 expected_module_version="$(spec_version "$MODULE_SPEC")"
 expected_module_release="$(spec_release_base "$MODULE_SPEC")"
+expected_admin_version="$(spec_version "$ADMIN_SPEC")"
+expected_admin_release="$(spec_release_base "$ADMIN_SPEC")"
 [ -n "$expected_ols_version" ] || die "could not read OLS version from $OLS_SPEC"
 [ -n "$expected_ols_release" ] || die "could not read OLS release from $OLS_SPEC"
 [ -n "$expected_module_version" ] || die "could not read module version from $MODULE_SPEC"
 [ -n "$expected_module_release" ] || die "could not read module release from $MODULE_SPEC"
+[ -n "$expected_admin_version" ] || die "could not read admin version from $ADMIN_SPEC"
+[ -n "$expected_admin_release" ] || die "could not read admin release from $ADMIN_SPEC"
 
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "$tmpdir"' EXIT
@@ -315,7 +329,7 @@ echo "========================================"
 echo " Release Artifact Matrix Check"
 echo "========================================"
 echo "Artifacts:  $ARTIFACT_DIR"
-echo "Expected:   OpenLiteSpeed $expected_ols_version, litehttpd $expected_module_version"
+echo "Expected:   OpenLiteSpeed $expected_ols_version, litehttpd $expected_module_version, litehttpd-admin $expected_admin_version"
 echo "Strict:     $REQUIRE_FULL"
 
 echo "--- Module .so matrix ---"
@@ -348,6 +362,17 @@ for dist in el8 el9 el10; do
         rpm_file="$(first_match "$pattern")"
         [ -n "$rpm_file" ] || continue
         validate_rpm_metadata "$rpm_file" litehttpd "$expected_module_version" "$dist" "$arch"
+    done
+done
+
+echo "--- Admin RPM matrix ---"
+for dist in el8 el9 el10; do
+    for arch in "${RELEASE_ARCHES[@]}"; do
+        pattern="litehttpd-admin-${expected_admin_version}-*.${dist}.${arch}.rpm"
+        mark_present_or_missing "$pattern" "litehttpd-admin RPM ${dist}/${arch}"
+        rpm_file="$(first_match "$pattern")"
+        [ -n "$rpm_file" ] || continue
+        validate_rpm_metadata "$rpm_file" litehttpd-admin "$expected_admin_version" "$dist" "$arch"
     done
 done
 
@@ -389,6 +414,18 @@ if [ "$EXPECT_DEB" = "1" ]; then
             validate_deb_metadata "$deb_file" litehttpd "$expected_deb_ver" "$arch"
         done
     done
+
+    echo "--- Admin DEB matrix (deb13 / ubuntu2604, amd64 / arm64) ---"
+    for dist in deb13 ubuntu2604; do
+        for arch in amd64 arm64; do
+            expected_deb_ver="${expected_admin_version}-${expected_admin_release}+${dist}"
+            name="litehttpd-admin_${expected_deb_ver}_${arch}.deb"
+            mark_present_or_missing "$name" "litehttpd-admin DEB ${dist}/${arch}"
+            deb_file="$(first_match "$name")"
+            [ -n "$deb_file" ] || continue
+            validate_deb_metadata "$deb_file" litehttpd-admin "$expected_deb_ver" "$arch"
+        done
+    done
 fi
 
 echo "--- Unexpected artifact scan ---"
@@ -416,6 +453,12 @@ while IFS= read -r artifact_file; do
         litehttpd-"${expected_module_version}"-*.el8.aarch64.rpm | \
         litehttpd-"${expected_module_version}"-*.el9.aarch64.rpm | \
         litehttpd-"${expected_module_version}"-*.el10.aarch64.rpm | \
+        litehttpd-admin-"${expected_admin_version}"-*.el8.x86_64.rpm | \
+        litehttpd-admin-"${expected_admin_version}"-*.el9.x86_64.rpm | \
+        litehttpd-admin-"${expected_admin_version}"-*.el10.x86_64.rpm | \
+        litehttpd-admin-"${expected_admin_version}"-*.el8.aarch64.rpm | \
+        litehttpd-admin-"${expected_admin_version}"-*.el9.aarch64.rpm | \
+        litehttpd-admin-"${expected_admin_version}"-*.el10.aarch64.rpm | \
         openlitespeed-litehttpd-"${expected_ols_version}"-x86_64-linux.tgz | \
         litehttpd-ols-patch-"${expected_ols_version}"-x86_64-linux.tgz | \
         litehttpd-module-"${expected_module_version}"-x86_64-linux.tgz | \
@@ -430,7 +473,11 @@ while IFS= read -r artifact_file; do
         litehttpd_"${expected_module_version}"-"${expected_module_release}"+deb13_amd64.deb | \
         litehttpd_"${expected_module_version}"-"${expected_module_release}"+deb13_arm64.deb | \
         litehttpd_"${expected_module_version}"-"${expected_module_release}"+ubuntu2604_amd64.deb | \
-        litehttpd_"${expected_module_version}"-"${expected_module_release}"+ubuntu2604_arm64.deb)
+        litehttpd_"${expected_module_version}"-"${expected_module_release}"+ubuntu2604_arm64.deb | \
+        litehttpd-admin_"${expected_admin_version}"-"${expected_admin_release}"+deb13_amd64.deb | \
+        litehttpd-admin_"${expected_admin_version}"-"${expected_admin_release}"+deb13_arm64.deb | \
+        litehttpd-admin_"${expected_admin_version}"-"${expected_admin_release}"+ubuntu2604_amd64.deb | \
+        litehttpd-admin_"${expected_admin_version}"-"${expected_admin_release}"+ubuntu2604_arm64.deb)
             if [ "$EXPECT_DEB" != "1" ]; then
                 handle_unexpected_artifact "$base"
             fi

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
@@ -28,7 +28,8 @@ pub const LHT_METRICS_STRUCT_SIZE: usize = 4096;
 pub const LHT_METRICS_FEAT_CL6: u32 = 1 << 0;
 pub const LHT_METRICS_FEAT_CL7: u32 = 1 << 1;
 pub const LHT_METRICS_FEAT_CL8: u32 = 1 << 2;
-const SHM_COUNTER_COUNT: usize = 51;
+pub const LHT_METRICS_FEAT_CL9: u32 = 1 << 3;
+const SHM_COUNTER_COUNT: usize = 55;
 
 pub const MAX_METRICS_HTTP_CONNS: usize = 8;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_millis(500);
@@ -174,6 +175,12 @@ pub struct ShmMetrics {
     pub verified_bot_sig_failed_total: u64,
     pub verified_bot_replay_blocked_total: u64,
     pub bot_score_high_total: u64,
+
+    // Cacheline 9 (576..640, valid iff feature_flags & LHT_METRICS_FEAT_CL9 != 0)
+    pub policy_epoch: u64,
+    pub dir_plan_hits_total: u64,
+    pub stat_cache_hits_total: u64,
+    pub stat_cache_neg_hits_total: u64,
 }
 
 impl ShmMetrics {
@@ -187,6 +194,10 @@ impl ShmMetrics {
 
     pub fn has_cl8(&self) -> bool {
         (self.feature_flags & LHT_METRICS_FEAT_CL8) != 0
+    }
+
+    pub fn has_cl9(&self) -> bool {
+        (self.feature_flags & LHT_METRICS_FEAT_CL9) != 0
     }
 
     fn as_counter_array(&self) -> [u64; SHM_COUNTER_COUNT] {
@@ -242,6 +253,10 @@ impl ShmMetrics {
             self.verified_bot_sig_failed_total,
             self.verified_bot_replay_blocked_total,
             self.bot_score_high_total,
+            self.policy_epoch,
+            self.dir_plan_hits_total,
+            self.stat_cache_hits_total,
+            self.stat_cache_neg_hits_total,
         ]
     }
 
@@ -303,6 +318,10 @@ impl ShmMetrics {
         self.verified_bot_sig_failed_total = c[48];
         self.verified_bot_replay_blocked_total = c[49];
         self.bot_score_high_total = c[50];
+        self.policy_epoch = c[51];
+        self.dir_plan_hits_total = c[52];
+        self.stat_cache_hits_total = c[53];
+        self.stat_cache_neg_hits_total = c[54];
     }
 }
 
@@ -355,6 +374,7 @@ pub fn parse_shm_bytes(buf: &[u8; LHT_METRICS_STRUCT_SIZE]) -> Option<ShmMetrics
     let has_cl6 = (feature_flags & LHT_METRICS_FEAT_CL6) != 0;
     let has_cl7 = (feature_flags & LHT_METRICS_FEAT_CL7) != 0;
     let has_cl8 = (feature_flags & LHT_METRICS_FEAT_CL8) != 0;
+    let has_cl9 = (feature_flags & LHT_METRICS_FEAT_CL9) != 0;
 
     Some(ShmMetrics {
         generation,
@@ -419,6 +439,11 @@ pub fn parse_shm_bytes(buf: &[u8; LHT_METRICS_STRUCT_SIZE]) -> Option<ShmMetrics
         verified_bot_sig_failed_total: if has_cl8 { read_u64_ne(buf, 536) } else { 0 },
         verified_bot_replay_blocked_total: if has_cl8 { read_u64_ne(buf, 544) } else { 0 },
         bot_score_high_total: if has_cl8 { read_u64_ne(buf, 552) } else { 0 },
+
+        policy_epoch: if has_cl9 { read_u64_ne(buf, 576) } else { 0 },
+        dir_plan_hits_total: if has_cl9 { read_u64_ne(buf, 584) } else { 0 },
+        stat_cache_hits_total: if has_cl9 { read_u64_ne(buf, 592) } else { 0 },
+        stat_cache_neg_hits_total: if has_cl9 { read_u64_ne(buf, 600) } else { 0 },
     })
 }
 
@@ -938,6 +963,32 @@ pub fn render_prometheus(shm: Option<&ShmMetrics>, fw: &FirewalldAggregateSnapsh
                 s.bot_score_high_total,
             );
         }
+        if s.has_cl9() {
+            push_metric_gauge(
+                &mut out,
+                "litehttpd_policy_epoch",
+                "Cross-process policy cache invalidation epoch (atomic CL9 counter).",
+                s.policy_epoch,
+            );
+            push_metric_counter(
+                &mut out,
+                "litehttpd_dir_plan_hits_total",
+                "Total immutable dir_plan_t cache and early-to-main handoff hits.",
+                s.dir_plan_hits_total,
+            );
+            push_metric_counter(
+                &mut out,
+                "litehttpd_stat_cache_hits_total",
+                "Total short-TTL positive stat cache hits.",
+                s.stat_cache_hits_total,
+            );
+            push_metric_counter(
+                &mut out,
+                "litehttpd_stat_cache_neg_hits_total",
+                "Total short-TTL negative (all-level ENOENT) stat cache hits.",
+                s.stat_cache_neg_hits_total,
+            );
+        }
     }
 
     push_metric_gauge(
@@ -1022,7 +1073,8 @@ pub fn render_json(shm: Option<&ShmMetrics>, fw: &FirewalldAggregateSnapshot) ->
              \"firewalld_notify_errors\":{},\
              \"policy_integrity\":{{\"sig_verified\":{},\"sig_failed\":{},\"parse_errors\":{},\"lkg_fallback\":{}}},\
              \"ai_policy\":{{\"allowed\":{},\"denied\":{},\"payment\":{},\"challenged\":{}}},\
-             \"verified_bot\":{{\"rfc9421\":{},\"cidr\":{},\"spoofed\":{},\"sig_failed\":{},\"replay_blocked\":{},\"bot_score_high\":{}}}}}",
+             \"verified_bot\":{{\"rfc9421\":{},\"cidr\":{},\"spoofed\":{},\"sig_failed\":{},\"replay_blocked\":{},\"bot_score_high\":{}}},\
+             \"dir_plan\":{{\"policy_epoch\":{},\"hits\":{},\"stat_cache_hits\":{},\"stat_cache_neg_hits\":{}}}}}",
             s.generation,
             s.started_at,
             s.feature_flags,
@@ -1076,7 +1128,11 @@ pub fn render_json(shm: Option<&ShmMetrics>, fw: &FirewalldAggregateSnapshot) ->
             s.verified_bot_spoofed_total,
             s.verified_bot_sig_failed_total,
             s.verified_bot_replay_blocked_total,
-            s.bot_score_high_total
+            s.bot_score_high_total,
+            s.policy_epoch,
+            s.dir_plan_hits_total,
+            s.stat_cache_hits_total,
+            s.stat_cache_neg_hits_total
         ),
         None => "{\"available\":false,\"generation\":0,\"started_at\":0,\"feature_flags\":0}".to_string(),
     };
@@ -1147,11 +1203,17 @@ struct ParsedHttpReq {
 }
 
 fn read_and_parse_http_request(stream: &mut TcpStream) -> Result<ParsedHttpReq, HttpParseError> {
+    let deadline = Instant::now() + HTTP_IO_TIMEOUT;
     let mut raw = Vec::with_capacity(512);
     let mut tmp = [0u8; 512];
     let mut header_end: Option<usize> = None;
 
     while raw.len() <= HTTP_MAX_HEADER_BYTES {
+        let remaining = match deadline.checked_duration_since(Instant::now()) {
+            Some(d) if !d.is_zero() => d,
+            _ => return Err(HttpParseError::BadRequest),
+        };
+        let _ = stream.set_read_timeout(Some(remaining));
         match stream.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => {
@@ -1851,5 +1913,82 @@ mod tests {
 
         let json_v212 = render_json(Some(&m_v212), &FirewalldAggregateSnapshot::default());
         assert!(json_v212.contains("\"verified_bot\":{\"rfc9421\":21,\"cidr\":34,\"spoofed\":5,\"sig_failed\":3,\"replay_blocked\":2,\"bot_score_high\":13}"));
+    }
+
+    #[test]
+    fn rolling_upgrade_feature_flags_gates_cacheline_9() {
+        let mut page = [0u8; LHT_METRICS_STRUCT_SIZE];
+        page[0..4].copy_from_slice(&LHT_METRICS_MAGIC.to_ne_bytes());
+        page[4..8].copy_from_slice(&LHT_METRICS_VERSION.to_ne_bytes());
+        page[8..12].copy_from_slice(&(LHT_METRICS_STRUCT_SIZE as u32).to_ne_bytes());
+        page[12..16].copy_from_slice(&5u32.to_ne_bytes());
+        page[16..24].copy_from_slice(&1700000300u64.to_ne_bytes());
+        let pre_cl9 = LHT_METRICS_FEAT_CL6 | LHT_METRICS_FEAT_CL7 | LHT_METRICS_FEAT_CL8;
+        page[24..28].copy_from_slice(&pre_cl9.to_ne_bytes());
+        // Garbage in CL9 before CL9 bit is advertised must be ignored.
+        page[576..584].copy_from_slice(&0xCAFE_BABE_DEAD_BEEFu64.to_ne_bytes());
+        page[584..592].copy_from_slice(&999u64.to_ne_bytes());
+
+        let m_old = parse_shm_bytes(&page).unwrap();
+        assert!(!m_old.has_cl9());
+        assert_eq!(m_old.policy_epoch, 0);
+        assert_eq!(m_old.dir_plan_hits_total, 0);
+        let prom_old = render_prometheus(Some(&m_old), &FirewalldAggregateSnapshot::default());
+        assert!(!prom_old.contains("litehttpd_policy_epoch"));
+        assert!(!prom_old.contains("litehttpd_dir_plan_hits_total"));
+
+        let feats = pre_cl9 | LHT_METRICS_FEAT_CL9;
+        page[24..28].copy_from_slice(&feats.to_ne_bytes());
+        page[576..584].copy_from_slice(&7u64.to_ne_bytes());
+        page[584..592].copy_from_slice(&123u64.to_ne_bytes());
+        page[592..600].copy_from_slice(&45u64.to_ne_bytes());
+        page[600..608].copy_from_slice(&12u64.to_ne_bytes());
+
+        let m_v3 = parse_shm_bytes(&page).unwrap();
+        assert!(m_v3.has_cl9());
+        assert_eq!(m_v3.policy_epoch, 7);
+        assert_eq!(m_v3.dir_plan_hits_total, 123);
+        assert_eq!(m_v3.stat_cache_hits_total, 45);
+        assert_eq!(m_v3.stat_cache_neg_hits_total, 12);
+
+        let prom_v3 = render_prometheus(Some(&m_v3), &FirewalldAggregateSnapshot::default());
+        assert!(prom_v3.contains("litehttpd_policy_epoch 7"));
+        assert!(prom_v3.contains("litehttpd_dir_plan_hits_total 123"));
+        assert!(prom_v3.contains("litehttpd_stat_cache_hits_total 45"));
+        assert!(prom_v3.contains("litehttpd_stat_cache_neg_hits_total 12"));
+
+        let json_v3 = render_json(Some(&m_v3), &FirewalldAggregateSnapshot::default());
+        assert!(json_v3.contains("\"dir_plan\":{\"policy_epoch\":7,\"hits\":123,\"stat_cache_hits\":45,\"stat_cache_neg_hits\":12}"));
+    }
+
+    #[test]
+    fn http_header_read_enforces_total_deadline_against_slow_drip() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let client_thread = std::thread::spawn(move || {
+            if let Ok(mut client) = TcpStream::connect(addr) {
+                for _ in 0..10 {
+                    if client.write_all(b"G").is_err() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+            }
+        });
+
+        let (mut server_stream, _) = listener.accept().expect("accept");
+        let _ = server_stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
+        let start = Instant::now();
+        let res = read_and_parse_http_request(&mut server_stream);
+        let elapsed = start.elapsed();
+        drop(server_stream);
+        let _ = client_thread.join();
+
+        assert!(matches!(res, Err(HttpParseError::BadRequest)));
+        assert!(
+            elapsed < Duration::from_millis(950),
+            "slow-drip header read exceeded total deadline: {:?}",
+            elapsed
+        );
     }
 }

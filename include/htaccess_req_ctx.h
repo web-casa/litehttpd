@@ -19,6 +19,7 @@
 #include "htaccess_exec_verified_bot.h"
 #include "ls.h"
 #include <stdlib.h>
+#include <sys/types.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -42,6 +43,20 @@ typedef struct {
 
 #define HTACCESS_EARLY_CACHE_KEY_SLOTS 8
 #define HTACCESS_BF_COUNTED_SLOTS 12
+#define HTACCESS_IF_LATCH_INLINE 128
+#define HTACCESS_EARLY_URI_INLINE 256
+#define HTACCESS_EARLY_ROOT_INLINE 128
+#define HTACCESS_EARLY_TDIR_INLINE 256
+
+#ifndef LHT_INTERNAL
+#if defined(__GNUC__) || defined(__clang__)
+#define LHT_INTERNAL __attribute__((visibility("hidden")))
+#else
+#define LHT_INTERNAL
+#endif
+#endif
+
+struct htaccess_dir_plan_s;
 
 typedef struct {
     char name[32];
@@ -135,6 +150,35 @@ typedef struct htaccess_req_ctx_s {
     signed char ai_envs_exported; /* 1 = AIPolicy env vars exported on this session */
     uint8_t uri_map_ended_on_dir; /* 1 = URI_MAP finished on a directory URI (vhost indexFiles) */
     char *uri_map_tdir;           /* Directory path at end of URI_MAP when uri_map_ended_on_dir=1 */
+
+    /* v3.0.0 immutable refcounted dir_plan_t ownership (NEVER freed via directives_free) */
+    const struct htaccess_dir_plan_s *plan;
+    const struct htaccess_dir_plan_s *early_plan;
+    uint32_t uri_map_gen;
+    uint32_t early_uri_map_gen;
+    uint64_t early_policy_epoch;
+    uint64_t early_ctx_hash;
+    uint8_t early_handoff_valid;
+    char early_uri_inline[HTACCESS_EARLY_URI_INLINE];
+    char *early_uri_heap;
+    int early_uri_len;
+    char early_doc_root_inline[HTACCESS_EARLY_ROOT_INLINE];
+    char *early_doc_root_heap;
+    int early_doc_root_len;
+    char early_tdir_inline[HTACCESS_EARLY_TDIR_INLINE];
+    char *early_tdir_heap;
+    int early_tdir_len;
+    uint8_t early_tdir_has_stat;
+    signed char early_is_dir_hint; /* 0=non-dir, 1=dir, -1=unknown */
+    dev_t early_tdir_dev;
+    ino_t early_tdir_ino;
+
+    /* v3.0.0 per-request <If>/<ElseIf>/<Else> latch slots (128 inline + overflow heap) */
+    signed char if_latched_inline[HTACCESS_IF_LATCH_INLINE];
+    signed char *if_latched_heap;
+    uint32_t if_latched_cap;
+    uint32_t if_latched_count;
+    const void *if_latched_plan;
 } htaccess_req_ctx_t;
 
 void htaccess_req_ctx_set_uri_map_tdir(htaccess_req_ctx_t *ctx, char *tdir);
@@ -197,6 +241,42 @@ void htaccess_req_ctx_reset_for_uri_map(htaccess_req_ctx_t *ctx);
  * Passing NULL clears the stored list without disturbing `esi_enabled`.
  */
 void htaccess_req_ctx_set_directives(htaccess_req_ctx_t *ctx, htaccess_directive_t *dirs);
+
+/**
+ * v3.0.0 refcounted plan ownership, Early->Main handoff snapshot, and
+ * per-request <If> latch helpers (all LHT_INTERNAL to keep .so exports frozen).
+ */
+LHT_INTERNAL void htaccess_req_ctx_set_plan(htaccess_req_ctx_t *ctx,
+                                            const struct htaccess_dir_plan_s *plan);
+LHT_INTERNAL void htaccess_req_ctx_set_plan_adopt(htaccess_req_ctx_t *ctx,
+                                                  const struct htaccess_dir_plan_s *plan);
+LHT_INTERNAL void htaccess_req_ctx_clear_early_handoff(htaccess_req_ctx_t *ctx);
+LHT_INTERNAL int htaccess_req_ctx_store_early_handoff(htaccess_req_ctx_t *ctx,
+                                                      const struct htaccess_dir_plan_s *plan,
+                                                      const char *raw_uri, int raw_uri_len,
+                                                      const char *doc_root, int doc_root_len,
+                                                      const char *resolved_tdir, int tdir_len,
+                                                      uint64_t ctx_hash, uint64_t policy_epoch);
+LHT_INTERNAL int htaccess_req_ctx_store_early_handoff_ex(
+    htaccess_req_ctx_t *ctx, const struct htaccess_dir_plan_s *plan, const char *raw_uri,
+    int raw_uri_len, const char *doc_root, int doc_root_len, const char *resolved_tdir,
+    int tdir_len, uint64_t ctx_hash, uint64_t policy_epoch, const struct stat *opt_tdir_st,
+    int has_opt_tdir_st, int is_dir_hint);
+LHT_INTERNAL const struct htaccess_dir_plan_s *
+htaccess_req_ctx_take_early_plan_if_match(htaccess_req_ctx_t *ctx, const char *raw_uri,
+                                          int raw_uri_len, const char *doc_root, int doc_root_len,
+                                          uint64_t ctx_hash, uint64_t policy_epoch, char *out_tdir,
+                                          size_t out_tdir_cap, int *out_tdir_len);
+LHT_INTERNAL const struct htaccess_dir_plan_s *htaccess_req_ctx_take_early_plan_if_match_ex(
+    htaccess_req_ctx_t *ctx, const char *raw_uri, int raw_uri_len, const char *doc_root,
+    int doc_root_len, uint64_t ctx_hash, uint64_t policy_epoch, char *out_tdir, size_t out_tdir_cap,
+    int *out_tdir_len, int *out_is_dir_hint);
+LHT_INTERNAL int htaccess_req_ctx_if_latch_reset(htaccess_req_ctx_t *ctx,
+                                                 const struct htaccess_dir_plan_s *plan);
+LHT_INTERNAL signed char htaccess_req_ctx_if_latch_get(const htaccess_req_ctx_t *ctx,
+                                                       const htaccess_directive_t *d);
+LHT_INTERNAL int htaccess_req_ctx_if_latch_set(htaccess_req_ctx_t *ctx,
+                                               const htaccess_directive_t *d, signed char val);
 
 /**
  * Release and clear `ctx->esi_ctx` (used on EOF, RCVD safety net, or reset).

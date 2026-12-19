@@ -1829,6 +1829,16 @@ TEST(Track40LscacheBridge, CodexReviewGrammarOptOutAndAllowOverride)
 
 TEST(Phase2Security, ThirdPassCodexCacheEsiRewriteInvariants)
 {
+    struct ScopedTtlOff {
+        ScopedTtlOff()
+        {
+            setenv("HTACCESS_STAT_CACHE_TTL_MS", "0", 1);
+        }
+        ~ScopedTtlOff()
+        {
+            unsetenv("HTACCESS_STAT_CACHE_TTL_MS");
+        }
+    } ttl_off;
     mock_lsiapi::reset_global_state();
     ASSERT_EQ(litehttpd_htaccess.init_pf(&litehttpd_htaccess), LSI_OK);
 
@@ -2041,6 +2051,16 @@ TEST(Phase2Security, ThirdPassCodexCacheEsiRewriteInvariants)
 
 TEST(Phase2Security, FourthPassCodexCachePrivacyRewriteAndHeaderInvariants)
 {
+    struct ScopedTtlOff {
+        ScopedTtlOff()
+        {
+            setenv("HTACCESS_STAT_CACHE_TTL_MS", "0", 1);
+        }
+        ~ScopedTtlOff()
+        {
+            unsetenv("HTACCESS_STAT_CACHE_TTL_MS");
+        }
+    } ttl_off;
     mock_lsiapi::reset_global_state();
     ASSERT_EQ(litehttpd_htaccess.init_pf(&litehttpd_htaccess), LSI_OK);
 
@@ -2272,6 +2292,16 @@ TEST(Phase2Security, FourthPassCodexCachePrivacyRewriteAndHeaderInvariants)
 
 TEST(Phase2Security, FifthPassCodexCacheOptoutIfDepAndRewriteFlags)
 {
+    struct ScopedTtlOff {
+        ScopedTtlOff()
+        {
+            setenv("HTACCESS_STAT_CACHE_TTL_MS", "0", 1);
+        }
+        ~ScopedTtlOff()
+        {
+            unsetenv("HTACCESS_STAT_CACHE_TTL_MS");
+        }
+    } ttl_off;
     mock_lsiapi::reset_global_state();
     ASSERT_EQ(litehttpd_htaccess.init_pf(&litehttpd_htaccess), LSI_OK);
 
@@ -3324,6 +3354,16 @@ TEST(Phase2Security, NextcloudLoginReferrerPolicyPathInfoVsPrettyUrl)
 
 TEST(Phase2Security, CrossDirRewriteDestinationCacheConditionsVetoEarlyLookup)
 {
+    struct ScopedTtlOff {
+        ScopedTtlOff()
+        {
+            setenv("HTACCESS_STAT_CACHE_TTL_MS", "0", 1);
+        }
+        ~ScopedTtlOff()
+        {
+            unsetenv("HTACCESS_STAT_CACHE_TTL_MS");
+        }
+    } ttl_off;
     mock_lsiapi::reset_global_state();
     ASSERT_EQ(litehttpd_htaccess.init_pf(&litehttpd_htaccess), LSI_OK);
 

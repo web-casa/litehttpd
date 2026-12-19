@@ -669,4 +669,88 @@ TEST_F(AbiHandshakeTest, RespHeaderByNameJoinsBeyond32IovecsAnd4KiBWithoutTrunca
     EXPECT_EQ(lsi_session_set_php_ini(sess, "auto_prepend_file", "/var/www/waf.php", 0), -1);
 }
 
+TEST_F(AbiHandshakeTest, NullVhostSkipsVhostDependentReqVarCalls)
+{
+    int dummy = 0;
+    auto *sess = reinterpret_cast<lsi_session_t *>(&dummy);
+
+    static int g_var_by_id_calls = 0;
+    static int g_file_path_calls = 0;
+    static int g_mapped_ctx_calls = 0;
+    g_var_by_id_calls = 0;
+    g_file_path_calls = 0;
+    g_mapped_ctx_calls = 0;
+
+    auto *orig_get_req_vhost = api_.get_req_vhost;
+    auto *orig_get_req_var_by_id = api_.get_req_var_by_id;
+    auto *orig_get_file_path_by_uri = api_.get_file_path_by_uri;
+    auto *orig_get_mapped_context_uri = api_.get_mapped_context_uri;
+
+    api_.get_req_vhost = [](const lsi_session_t *) -> const void * { return nullptr; };
+    api_.get_req_var_by_id = [](const lsi_session_t *, int, char *buf, int cap) -> int {
+        g_var_by_id_calls++;
+        if (buf && cap > 0)
+            buf[0] = '\0';
+        return 0;
+    };
+    api_.get_file_path_by_uri = [](const lsi_session_t *, const char *, int, char *, int) -> int {
+        g_file_path_calls++;
+        return 0;
+    };
+    api_.get_mapped_context_uri = [](const lsi_session_t *, int *len) -> const char * {
+        g_mapped_ctx_calls++;
+        if (len)
+            *len = 0;
+        return nullptr;
+    };
+
+    int dr_len = -1;
+    EXPECT_EQ(lsi_session_get_doc_root(sess, &dr_len), nullptr);
+    EXPECT_EQ(dr_len, 0);
+    EXPECT_EQ(g_var_by_id_calls, 0);
+
+    char sf_buf[64];
+    sf_buf[0] = 'x';
+    EXPECT_EQ(lsi_session_get_script_filename(sess, sf_buf, sizeof(sf_buf)), -1);
+    EXPECT_EQ(sf_buf[0], '\0');
+    EXPECT_EQ(g_var_by_id_calls, 0);
+
+    char path_buf[64];
+    EXPECT_EQ(lsi_session_get_file_path_by_uri(sess, "/index.php", 10, path_buf, sizeof(path_buf)),
+              -1);
+    EXPECT_EQ(g_file_path_calls, 0);
+    EXPECT_EQ(g_mapped_ctx_calls, 0);
+
+    /* Non-NULL vhost continues to call get_req_var_by_id normally. */
+    api_.get_req_vhost = [](const lsi_session_t *) -> const void * {
+        static const int kDummyVhost = 1;
+        return &kDummyVhost;
+    };
+    api_.get_req_var_by_id = [](const lsi_session_t *, int var_id, char *buf, int cap) -> int {
+        g_var_by_id_calls++;
+        const char *val = (var_id == LSI_VAR_DOC_ROOT) ? "/var/www/html" : "/var/www/html/a.php";
+        int n = static_cast<int>(std::strlen(val));
+        if (n >= cap)
+            n = cap - 1;
+        std::memcpy(buf, val, static_cast<size_t>(n));
+        buf[n] = '\0';
+        return n;
+    };
+    dr_len = 0;
+    const char *dr = lsi_session_get_doc_root(sess, &dr_len);
+    ASSERT_NE(dr, nullptr);
+    EXPECT_STREQ(dr, "/var/www/html");
+    EXPECT_EQ(dr_len, 13);
+    EXPECT_EQ(g_var_by_id_calls, 1);
+
+    EXPECT_EQ(lsi_session_get_script_filename(sess, sf_buf, sizeof(sf_buf)), 19);
+    EXPECT_STREQ(sf_buf, "/var/www/html/a.php");
+    EXPECT_EQ(g_var_by_id_calls, 2);
+
+    api_.get_req_vhost = orig_get_req_vhost;
+    api_.get_req_var_by_id = orig_get_req_var_by_id;
+    api_.get_file_path_by_uri = orig_get_file_path_by_uri;
+    api_.get_mapped_context_uri = orig_get_mapped_context_uri;
+}
+
 } // namespace

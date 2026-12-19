@@ -20,6 +20,9 @@ security/tooling components:
   into `litehttpd_htaccess.so` across `include/litehttpd_rs.h`.
 - **`firewalld/` & `rust/litehttpd-audit/` (Rust binaries)**: Independent
   operational daemon (`litehttpd-firewalld`) and CLI tools (`litehttpd-audit`).
+- **`admin/` (Go `1.27.5` pure-stdlib daemon + Svelte `5` / Vite `8` UI)**:
+  Zero-PHP standalone HTTPS/UDS control panel (`litehttpd-admin`), packaged as
+  an independent optional RPM/DEB package.
 - **`patches/` (C++ patches against OLS 1.9.6)**: Minimal, zero-fuzz,
   zero-offset patches (`0001-lsiapi-phpconfig.patch`,
   `0002-lsiapi-rewrite.patch`, `0003-readapacheconf.patch`).
@@ -101,6 +104,25 @@ rules without exception:
 
 ---
 
+## 3.5. Hard Go (`admin/`) & Frontend (`admin/web/`) Contract
+
+1. **Pure Go `1.27.5` stdlib only (`admin/go.mod` MUST have zero `require` lines)**:
+   - Zero third-party Go modules so offline RPM/DEB builds succeed with
+     `GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0`.
+   - Import `_ "time/tzdata"` in `cmd/litehttpd-admin` for minimal containers.
+   - Never invoke `sh -c` / shell interpolation; use fixed compile-time binary
+     allowlists via `exec.CommandContext(ctx, absPath, fixedArgs...)`.
+   - Keep `CGO_ENABLED=1 go test -race ./...` and `CGO_ENABLED=0 go build -tags release_webui`
+     as separate verification steps (race detector requires CGO).
+2. **Svelte 5 + Vite 8 UI source-only in Git**:
+   - Never commit `admin/web/node_modules/`, `admin/web/dist/`,
+     `admin/internal/webui/dist/`, `admin/bin/`, or runtime secrets (`*.token`,
+     `*.key`, `*.pem`).
+   - Release builds MUST compile with `-tags release_webui` and inject a
+     SHA256-verified prebuilt UI tarball (rejecting placeholder UI at compile time).
+
+---
+
 ## 4. C11, OLS & Security Engineering Rules
 
 1. **Append-only directives**: New entries in `include/htaccess_directive.h`
@@ -156,6 +178,9 @@ bash scripts/check-release-metadata.sh --tag vX.Y.Z
 
 # 4. GitHub Actions workflow YAML validation (catches column-0 heredoc bugs!)
 python3 -c 'import glob, yaml; [yaml.safe_load(open(p)) for p in sorted(glob.glob(".github/workflows/*.yml"))]'
+
+# 5. Go litehttpd-admin quality gate (stdlib guard, gofmt -s, vet, archcheck, golangci-lint, race + coverage >= 70%)
+bash scripts/quality-go.sh blocking   # or: full (adds govulncheck + multi-arch static release builds)
 ```
 
 When touching Rust crates, CMake, or RPM specs, also verify inside real

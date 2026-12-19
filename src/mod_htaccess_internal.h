@@ -13,6 +13,7 @@
 #include "htaccess_shm.h"
 #include "htaccess_dirwalker.h"
 #include "htaccess_directive.h"
+#include "htaccess_dir_plan.h"
 #include "htaccess_exec_acl.h"
 #include "htaccess_exec_aipolicy.h"
 #include "htaccess_exec_verified_bot.h"
@@ -82,6 +83,22 @@ typedef struct {
     char tok_buf[4096];
 } early_hop_scratch_t;
 
+typedef struct {
+    char target_dir[PATH_MAX];
+    char resolved_target[PATH_MAX];
+    char dr_nul[PATH_MAX];
+    char parent[PATH_MAX];
+    char resolved_parent[PATH_MAX];
+    char decoded[4096];
+    early_hop_scratch_t hop;
+    unsigned char is_heap; /* 0 = TLS slot, 1 = nested heap allocation */
+} lht_worker_scratch_t;
+
+/* Reentrant stack-disciplined worker scratch arena (NEVER store on rctx). */
+LHT_INTERNAL lht_worker_scratch_t *lht_scratch_acquire(void);
+LHT_INTERNAL void lht_scratch_release(lht_worker_scratch_t *scratch);
+LHT_INTERNAL void lht_scratch_thread_cleanup(void);
+
 /* Module descriptor (defined in mod_htaccess.c, referenced for body suppression) */
 extern lsi_module_t MNAME;
 
@@ -97,8 +114,11 @@ LHT_INTERNAL int on_send_resp_body_drop_hook(lsi_param_t *param);
 LHT_INTERNAL const char *dirs_top_rewrite_base(const htaccess_directive_t *dirs);
 LHT_INTERNAL void inspect_session_cache_env(lsi_session_t *session, int *out_esi, int *out_optout);
 LHT_INTERNAL void req_cache_clear(lsi_session_t *session);
-LHT_INTERNAL htaccess_directive_t *req_cache_get(lsi_session_t *session);
+LHT_INTERNAL const htaccess_directive_t *req_cache_get(lsi_session_t *session);
+LHT_INTERNAL const htaccess_dir_plan_t *req_cache_get_plan(lsi_session_t *session);
 LHT_INTERNAL int req_cache_store_or_deny(lsi_session_t *session, htaccess_directive_t *dirs);
+LHT_INTERNAL int req_cache_store_plan_or_deny(lsi_session_t *session,
+                                              const htaccess_dir_plan_t *plan);
 LHT_INTERNAL int response_is_local_lscache_hit(lsi_session_t *session);
 LHT_INTERNAL int uri_is_ols_autoindex(lsi_session_t *session, const char *uri, int uri_len,
                                       const char *dec, int dec_len);
@@ -112,11 +132,26 @@ LHT_INTERNAL int on_rcvd_resp_header(lsi_session_t *session);
 LHT_INTERNAL int on_send_resp_header(lsi_session_t *session);
 
 /* mod_htaccess_helpers.c internal helpers */
+typedef struct {
+    struct stat tdir_st;
+    const char *resolved_doc_root; /* Borrowed from TLS root cache for current call only */
+    int has_tdir_st;
+    int verified_no_symlinks;
+    int is_dir; /* 0=definitely non-dir, 1=definitely dir, -1=unknown */
+} lht_tdir_info_t;
+
 LHT_INTERNAL int apply_default_charset(lsi_session_t *session, const htaccess_directive_t *dir);
 LHT_INTERNAL int bot_challenge_scope_changed(const htaccess_directive_t *prev,
                                              const htaccess_directive_t *cur);
 LHT_INTERNAL char *build_target_dir(const char *doc_root, int doc_root_len, const char *uri,
                                     int uri_len);
+LHT_INTERNAL int build_target_dir_buf(const char *doc_root, int doc_root_len, const char *uri,
+                                      int uri_len, char *out_buf, size_t out_cap,
+                                      lht_worker_scratch_t *scratch);
+LHT_INTERNAL int build_target_dir_buf_ex(const char *doc_root, int doc_root_len, const char *uri,
+                                         int uri_len, char *out_buf, size_t out_cap,
+                                         lht_worker_scratch_t *scratch, lht_tdir_info_t *info_out,
+                                         int want_tdir_st);
 LHT_INTERNAL int check_php_path_info_cached(lsi_session_t *session, const char *doc_root,
                                             int doc_root_len, const char *uri, int uri_len,
                                             int *cached_php_pi);
@@ -187,8 +222,8 @@ LHT_INTERNAL int eval_scope_acl_and_auth(lsi_session_t *session,
                                          const char *client_ip, const auth_cfg_t *parent_auth_cfg,
                                          int *auth_failed_out);
 LHT_INTERNAL int eval_scope_cond_env(lsi_session_t *session, htaccess_req_ctx_t *rctx,
-                                     htaccess_directive_t *directives, const char *uri, int uri_len,
-                                     const char *decoded, int di);
+                                     const htaccess_directive_t *directives, const char *uri,
+                                     int uri_len, const char *decoded, int di);
 LHT_INTERNAL int exec_if_child_request(lsi_session_t *session, const htaccess_directive_t *child);
 LHT_INTERNAL int exec_if_child_response(lsi_session_t *session, const htaccess_directive_t *child);
 LHT_INTERNAL const htaccess_directive_t *

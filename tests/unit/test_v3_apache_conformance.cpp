@@ -667,6 +667,37 @@ TEST(V3AllowOverrideList, UnionExactSpellingFailClosedAndTrace)
         EXPECT_EQ(dirs, nullptr);
     }
 
+    /* Case D: AllowOverride None + AllowOverrideList Require with parent Require ip
+     * and child disallowed <RequireAll> — filtering MUST happen BEFORE merge so
+     * child <RequireAll> cannot strip parent's allowed Require ip (fail-open). */
+    {
+        ScopedTmpTree t3;
+        std::string child = t3.mkdir_rel("child");
+        t3.write_file(".htaccess", "Require ip 10.0.0.0/8\n");
+        t3.write_file("child/.htaccess", "<RequireAll>\n"
+                                         "  Require all granted\n"
+                                         "</RequireAll>\n");
+
+        MockSession s_deny;
+        s_deny.set_doc_root(t3.root());
+        s_deny.add_env_var("HTACCESS_ALLOW_OVERRIDE", "None");
+        s_deny.add_env_var("HTACCESS_ALLOW_OVERRIDE_LIST", "Require");
+
+        int err = 0;
+        auto *dirs = htaccess_dirwalk_ex(s_deny.handle(), t3.root().c_str(), child.c_str(), &err);
+        ASSERT_EQ(err, 0);
+        ASSERT_NE(dirs, nullptr);
+        EXPECT_EQ(dirs->type, DIR_REQUIRE_IP);
+        EXPECT_EQ(exec_require_with_auth(s_deny.handle(), dirs, "192.0.2.1", nullptr, nullptr),
+                  LSI_ERROR);
+        EXPECT_EQ(s_deny.get_status_code(), 403);
+
+        MockSession s_allow;
+        EXPECT_EQ(exec_require_with_auth(s_allow.handle(), dirs, "10.0.0.5", nullptr, nullptr),
+                  LSI_OK);
+        htaccess_directives_free(dirs);
+    }
+
     htaccess_cache_destroy();
 }
 

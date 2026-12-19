@@ -20,6 +20,7 @@ MANIFEST_DIR="${RELEASE_VERSION_MANIFEST_DIR:-}"
 TARGET_FILES=(
     "packaging/openlitespeed-litehttpd.spec"
     "packaging/litehttpd.spec"
+    "packaging/litehttpd-admin.spec"
     "firewalld/Cargo.toml"
     "firewalld/Cargo.lock"
     "rust/litehttpd-core/Cargo.toml"
@@ -231,6 +232,11 @@ apply_version_update() {
         s/^(Version:[ \t]+)\Q$ENV{OLD_VERSION}\E\b/${1}$ENV{NEW_VERSION}/m
             or die "litehttpd.spec Version not found\n";
     ' "$base_dir/packaging/litehttpd.spec"
+
+    OLD_VERSION="$old_version" NEW_VERSION="$new_version" perl -0pi -e '
+        s/^(Version:[ \t]+)\Q$ENV{OLD_VERSION}\E\b/${1}$ENV{NEW_VERSION}/m
+            or die "litehttpd-admin.spec Version not found\n";
+    ' "$base_dir/packaging/litehttpd-admin.spec"
 
     for cargo_file in \
         "$base_dir/firewalld/Cargo.toml" \

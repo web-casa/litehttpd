@@ -41,26 +41,52 @@ LHT_INTERNAL int on_http_begin(lsi_session_t *session)
     if (!uri || uri_len <= 0)
         return LSI_OK;
 
-    /* Try cached directives from URI_MAP phase first */
-    htaccess_directive_t *directives = req_cache_get(session);
-    int owned = 0;
+    /* Try cached plan/directives from URI_MAP phase first */
+    const htaccess_dir_plan_t *plan = req_cache_get_plan(session);
+    const htaccess_directive_t *directives = plan ? plan->directives : req_cache_get(session);
+    int owned_plan = 0;
 
-    if (!directives) {
-        char *target_dir = build_target_dir(doc_root, doc_root_len, uri, uri_len);
-        if (!target_dir)
+    if (plan && !(plan->feature_mask & LHT_FEAT_ERROR_DOC))
+        return LSI_OK;
+
+    if (!plan && !directives) {
+        lht_worker_scratch_t *sc = lht_scratch_acquire();
+        if (!sc)
             return LSI_OK;
-        int dw_err = 0;
-        directives = htaccess_dirwalk_ex(session, doc_root, target_dir, &dw_err);
-        free(target_dir);
-        if (dw_err) {
-            htaccess_directives_free(directives);
+        lht_tdir_info_t tdir_info;
+        int tlen = build_target_dir_buf_ex(doc_root, doc_root_len, uri, uri_len, sc->target_dir,
+                                           sizeof(sc->target_dir), sc, &tdir_info, 0);
+        if (tlen < 0) {
+            lht_scratch_release(sc);
             return LSI_OK;
         }
-        owned = 1;
+        int dw_err = 0;
+        plan = htaccess_dirwalk_plan_get_ex(session, doc_root, sc->target_dir,
+                                            tdir_info.resolved_doc_root,
+                                            tdir_info.verified_no_symlinks, &dw_err);
+        lht_scratch_release(sc);
+        if (dw_err || !plan) {
+            htaccess_dir_plan_release(plan);
+            return LSI_OK;
+        }
+        owned_plan = 1;
+        if (!(plan->feature_mask & LHT_FEAT_ERROR_DOC)) {
+            htaccess_dir_plan_release(plan);
+            return LSI_OK;
+        }
+        directives = plan->directives;
     }
 
-    if (!directives)
+    if (!directives) {
+        if (owned_plan)
+            htaccess_dir_plan_release(plan);
         return LSI_OK;
+    }
+
+    const void *prev_plan_ctx = NULL;
+    htre_sidecar_lookup_fn prev_plan_fn = NULL;
+    if (plan)
+        htaccess_active_plan_push(plan, &prev_plan_ctx, &prev_plan_fn);
 
     /* Scan for ErrorDocument with matching status code and safe local path.
      * On internal redirect, reset per-session LSI_DATA_HTTP context so the
@@ -151,20 +177,26 @@ LHT_INTERNAL int on_http_begin(lsi_session_t *session)
     if (redirect_target) {
         htaccess_req_ctx_t *rctx = htaccess_req_ctx_get(session, 0);
         if (rctx && rctx->setenvif_snaps && htaccess_env_snap_restore(session, rctx) != 0) {
-            if (owned)
-                htaccess_directives_free(directives);
+            if (plan)
+                htaccess_active_plan_pop(prev_plan_ctx, prev_plan_fn);
+            if (owned_plan)
+                htaccess_dir_plan_release(plan);
             return LSI_OK;
         }
         int val_len = (int)strlen(redirect_target);
         if (lsi_session_set_uri_internal(session, redirect_target, val_len) != LSI_OK) {
-            if (owned)
-                htaccess_directives_free(directives);
+            if (plan)
+                htaccess_active_plan_pop(prev_plan_ctx, prev_plan_fn);
+            if (owned_plan)
+                htaccess_dir_plan_release(plan);
             return LSI_OK;
         }
         lsi_log(session, LSI_LOG_DEBUG, "mod_htaccess: ErrorDocument %d -> %s (internal redirect)",
                 current_status, redirect_target);
-        if (owned) {
-            htaccess_directives_free(directives);
+        if (plan)
+            htaccess_active_plan_pop(prev_plan_ctx, prev_plan_fn);
+        if (owned_plan) {
+            htaccess_dir_plan_release(plan);
         } else if (rctx) {
             /* Invalidate stale URI's cached directives/ESI/shadow before error page renders */
             htaccess_req_ctx_reset_for_uri_map(rctx);
@@ -172,8 +204,10 @@ LHT_INTERNAL int on_http_begin(lsi_session_t *session)
         return LSI_OK;
     }
 
-    if (owned)
-        htaccess_directives_free(directives);
+    if (plan)
+        htaccess_active_plan_pop(prev_plan_ctx, prev_plan_fn);
+    if (owned_plan)
+        htaccess_dir_plan_release(plan);
     return LSI_OK;
 }
 
@@ -204,7 +238,8 @@ static void capture_upstream_lscache_policy(lsi_session_t *session, htaccess_req
         if (rctx)
             rctx->esi_cache_veto = 1;
     }
-    if (cache_bridge_value_is_optout(xcc_pre, (size_t)xcc_pre_len)) {
+    if (cache_bridge_value_has_malformed_quote(xcc_pre, (size_t)xcc_pre_len) ||
+        cache_bridge_value_is_optout(xcc_pre, (size_t)xcc_pre_len)) {
         if (out_pre_optout)
             *out_pre_optout = 1;
         if (rctx)
@@ -427,53 +462,65 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                          (doc_root && doc_root_len > 0 &&
                           uri_is_dir_on_disk(session, doc_root, doc_root_len, uri, uri_len, NULL)));
         if (!still_dir) {
-            char *dec = (char *)malloc(4096);
-            if (!dec) {
+            lht_worker_scratch_t *auth_sc = lht_scratch_acquire();
+            if (!auth_sc) {
                 free(orig_tdir);
                 lsi_session_set_status(session, 500);
                 lsi_session_end_resp(session);
                 return LSI_DENY;
             }
+            char *dec = auth_sc->decoded;
             int dec_len = 0;
-            if (early_decode_uri_plain(uri, uri_len, dec, 4096, &dec_len) != 0) {
+            if (early_decode_uri_plain(uri, uri_len, dec, (int)sizeof(auth_sc->decoded),
+                                       &dec_len) != 0) {
                 free(orig_tdir);
-                free(dec);
+                lht_scratch_release(auth_sc);
                 lsi_session_set_status(session, 400);
                 lsi_session_end_resp(session);
                 return LSI_DENY;
             }
             if (uri_has_dot_ht_segment(uri, uri_len) || uri_has_dot_ht_segment(dec, dec_len)) {
                 free(orig_tdir);
-                free(dec);
+                lht_scratch_release(auth_sc);
                 lsi_session_set_status(session, 403);
                 lsi_session_end_resp(session);
                 return LSI_DENY;
             }
             if (!doc_root || doc_root_len <= 0) {
                 free(orig_tdir);
-                free(dec);
+                lht_scratch_release(auth_sc);
                 lsi_session_set_status(session, 500);
                 lsi_session_end_resp(session);
                 return LSI_DENY;
             }
 
-            char *tdir = build_target_dir(doc_root, doc_root_len, uri, uri_len);
-            char *dec_tdir = build_target_dir(doc_root, doc_root_len, dec, dec_len);
-            if (!tdir || !dec_tdir) {
+            char *tdir = auth_sc->target_dir;
+            int tdir_len =
+                build_target_dir_buf(doc_root, doc_root_len, uri, uri_len, auth_sc->target_dir,
+                                     sizeof(auth_sc->target_dir), auth_sc);
+            lht_worker_scratch_t *dec_sc = lht_scratch_acquire();
+            if (tdir_len < 0 || !dec_sc) {
+                lht_scratch_release(dec_sc);
                 free(orig_tdir);
-                free(tdir);
-                free(dec_tdir);
-                free(dec);
+                lht_scratch_release(auth_sc);
                 lsi_session_set_status(session, 500);
                 lsi_session_end_resp(session);
                 return LSI_DENY;
             }
-            if (strcmp(dec_tdir, tdir) != 0) {
-                free(tdir);
-                tdir = dec_tdir;
-            } else {
-                free(dec_tdir);
+            int dec_tdir_len =
+                build_target_dir_buf(doc_root, doc_root_len, dec, dec_len, dec_sc->target_dir,
+                                     sizeof(dec_sc->target_dir), dec_sc);
+            if (dec_tdir_len < 0) {
+                lht_scratch_release(dec_sc);
+                free(orig_tdir);
+                lht_scratch_release(auth_sc);
+                lsi_session_set_status(session, 500);
+                lsi_session_end_resp(session);
+                return LSI_DENY;
             }
+            if (strcmp(dec_sc->target_dir, tdir) != 0)
+                memcpy(tdir, dec_sc->target_dir, (size_t)dec_tdir_len + 1u);
+            lht_scratch_release(dec_sc);
 
             int entered_subdir = (!orig_tdir || strcmp(tdir, orig_tdir) != 0);
 
@@ -491,8 +538,7 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                 lsi_log(session, LSI_LOG_DEBUG,
                         "mod_htaccess: autoindex handler denied by Options -Indexes");
                 free(orig_tdir);
-                free(tdir);
-                free(dec);
+                lht_scratch_release(auth_sc);
                 req_cache_clear(session);
                 lsi_session_set_status(session, 403);
                 lsi_session_end_resp(session);
@@ -502,34 +548,46 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
             free(orig_tdir);
             orig_tdir = NULL;
 
-            htaccess_directive_t *prev_dirs = req_cache_get(session);
-            htaccess_directive_t *dirs = prev_dirs;
-            int dirs_owned = 0;
-            if (!dirs || entered_subdir) {
+            const htaccess_dir_plan_t *prev_plan = req_cache_get_plan(session);
+            if (prev_plan)
+                htaccess_dir_plan_retain(prev_plan);
+            const htaccess_directive_t *prev_dirs =
+                prev_plan ? prev_plan->directives : req_cache_get(session);
+            const htaccess_dir_plan_t *dirs_plan = prev_plan;
+            const htaccess_directive_t *dirs = prev_dirs;
+            int dirs_plan_owned = 0;
+            int auth_ret = LSI_OK;
+            int auth_push_active = 0;
+            const void *auth_prev_ctx = NULL;
+            htre_sidecar_lookup_fn auth_prev_fn = NULL;
+
+            if ((!prev_plan && !dirs) || entered_subdir) {
                 int dw_err = 0;
-                dirs = htaccess_dirwalk_ex(session, doc_root, tdir, &dw_err);
+                dirs_plan = htaccess_dirwalk_plan_get(session, doc_root, tdir, &dw_err);
                 if (dw_err != 0) {
-                    htaccess_directives_free(dirs);
-                    free(tdir);
-                    free(dec);
+                    htaccess_dir_plan_release(dirs_plan);
+                    dirs_plan = NULL;
                     lsi_session_set_status(session, 500);
                     lsi_session_end_resp(session);
-                    return LSI_DENY;
+                    auth_ret = LSI_DENY;
+                    goto auth_subdir_done;
                 }
-                dirs_owned = 1;
+                dirs = dirs_plan ? dirs_plan->directives : NULL;
+                dirs_plan_owned = 1;
+            }
+            if (dirs_plan) {
+                htaccess_active_plan_push(dirs_plan, &auth_prev_ctx, &auth_prev_fn);
+                auth_push_active = 1;
             }
             int custom_vhost_index = !uri_filename_is_common_index(uri, uri_len) ||
                                      !uri_filename_is_common_index(dec, dec_len);
             if (entered_subdir || custom_vhost_index) {
                 rctx->rewrite_cache_veto = 1;
                 if (cache_bridge_apply_veto_env(session, 1) != 0) {
-                    if (dirs_owned)
-                        htaccess_directives_free(dirs);
-                    free(tdir);
-                    free(dec);
                     lsi_session_set_status(session, 500);
                     lsi_session_end_resp(session);
-                    return LSI_DENY;
+                    auth_ret = LSI_DENY;
+                    goto auth_subdir_done;
                 }
             }
 
@@ -544,42 +602,40 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                 lsi_log(session, LSI_LOG_INFO,
                         "mod_htaccess: blocked PHP vhost index in restricted scope: %.*s", uri_len,
                         uri);
-                if (dirs_owned)
-                    htaccess_directives_free(dirs);
-                free(tdir);
-                free(dec);
                 lsi_session_set_status(session, 403);
                 lsi_session_end_resp(session);
-                return LSI_DENY;
+                auth_ret = LSI_DENY;
+                goto auth_subdir_done;
             }
 
             if (!dirs) {
                 if (entered_subdir) {
                     if (htaccess_env_snap_restore(session, rctx) != 0 ||
                         cache_bridge_apply_veto_env(session, 1) != 0) {
-                        free(tdir);
-                        free(dec);
                         lsi_session_set_status(session, 500);
                         lsi_session_end_resp(session);
-                        return LSI_DENY;
+                        auth_ret = LSI_DENY;
+                        goto auth_subdir_done;
                     }
                     if (rctx->vb_envs_exported)
                         clear_verified_bot_session_envs(session, rctx);
                     if (rctx->ai_envs_exported)
                         clear_ai_policy_session_envs(session, rctx);
-                    req_cache_clear(session);
+                    if (dirs_plan_owned && dirs_plan) {
+                        auth_ret = req_cache_store_plan_or_deny(session, dirs_plan);
+                        dirs_plan = NULL;
+                        dirs_plan_owned = 0;
+                        goto auth_subdir_done;
+                    } else {
+                        req_cache_clear(session);
+                    }
                 }
-                free(tdir);
-                free(dec);
             } else {
                 if (htaccess_env_snap_restore(session, rctx) != 0) {
-                    if (dirs_owned)
-                        htaccess_directives_free(dirs);
-                    free(tdir);
-                    free(dec);
                     lsi_session_set_status(session, 500);
                     lsi_session_end_resp(session);
-                    return LSI_DENY;
+                    auth_ret = LSI_DENY;
+                    goto auth_subdir_done;
                 }
 
                 int dest_ai_active = 0;
@@ -602,17 +658,14 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                             rctx->ai_self_responded = 1;
                             rctx->ai_headers_applied = 1;
                             rctx->vb_eval.headers_applied = 1;
-                            if (dirs_owned)
-                                htaccess_directives_free(dirs);
-                            free(tdir);
-                            free(dec);
                             lsi_session_set_status(session, 500);
                             lsi_session_set_resp_header(session, "Cache-Control", 13,
                                                         "private, no-store", 17);
                             lsi_session_set_resp_header(session, "X-LiteSpeed-Cache-Control", 25,
                                                         "no-cache", 8);
                             lsi_session_end_resp(session);
-                            return LSI_DENY;
+                            auth_ret = LSI_DENY;
+                            goto auth_subdir_done;
                         }
                         rctx->vb_envs_exported = 1;
                     } else if (rctx->vb_eval.active || rctx->vb_envs_exported) {
@@ -625,17 +678,14 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                                                        &rctx->ai_eval) != 0) {
                             rctx->ai_self_responded = 1;
                             rctx->ai_headers_applied = 1;
-                            if (dirs_owned)
-                                htaccess_directives_free(dirs);
-                            free(tdir);
-                            free(dec);
                             lsi_session_set_status(session, 500);
                             lsi_session_set_resp_header(session, "Cache-Control", 13,
                                                         "private, no-store", 17);
                             lsi_session_set_resp_header(session, "X-LiteSpeed-Cache-Control", 25,
                                                         "no-cache", 8);
                             lsi_session_end_resp(session);
-                            return LSI_DENY;
+                            auth_ret = LSI_DENY;
+                            goto auth_subdir_done;
                         }
                         rctx->ai_envs_exported = 1;
                     } else if (rctx->ai_eval.active || rctx->ai_envs_exported) {
@@ -643,14 +693,12 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                     }
                 }
 
-                if (eval_scope_cond_env(session, rctx, dirs, uri, uri_len, dec, dec_len) != 0) {
-                    if (dirs_owned)
-                        htaccess_directives_free(dirs);
-                    free(tdir);
-                    free(dec);
+                if ((dirs_plan && htaccess_req_ctx_if_latch_reset(rctx, dirs_plan) != 0) ||
+                    eval_scope_cond_env(session, rctx, dirs, uri, uri_len, dec, dec_len) != 0) {
                     lsi_session_set_status(session, 500);
                     lsi_session_end_resp(session);
-                    return LSI_DENY;
+                    auth_ret = LSI_DENY;
+                    goto auth_subdir_done;
                 }
 
                 int ip_len = 0;
@@ -664,20 +712,14 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                                             &auth_failed)) {
                     if (auth_failed && client_ip && ip_len > 0)
                         exec_brute_force(session, dirs, client_ip, BF_COUNT_ALWAYS);
-                    if (dirs_owned)
-                        htaccess_directives_free(dirs);
-                    free(tdir);
-                    free(dec);
                     lsi_session_end_resp(session);
-                    return LSI_DENY;
+                    auth_ret = LSI_DENY;
+                    goto auth_subdir_done;
                 }
                 if (eval_files_acl_gates(session, uri, uri_len, dec, dec_len, client_ip, ip_len,
                                          dirs, &top_auth_cfg) != 0) {
-                    if (dirs_owned)
-                        htaccess_directives_free(dirs);
-                    free(tdir);
-                    free(dec);
-                    return LSI_DENY;
+                    auth_ret = LSI_DENY;
+                    goto auth_subdir_done;
                 }
                 for (const htaccess_directive_t *d = dirs; d; d = d->next) {
                     if ((d->type == DIR_LIMIT || d->type == DIR_LIMIT_EXCEPT) && http_method &&
@@ -687,12 +729,9 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                                                  &top_auth_cfg, &lim_auth)) {
                             if (lim_auth && client_ip && ip_len > 0)
                                 exec_brute_force(session, dirs, client_ip, BF_COUNT_ALWAYS);
-                            if (dirs_owned)
-                                htaccess_directives_free(dirs);
-                            free(tdir);
-                            free(dec);
                             lsi_session_end_resp(session);
-                            return LSI_DENY;
+                            auth_ret = LSI_DENY;
+                            goto auth_subdir_done;
                         }
                     }
                 }
@@ -708,7 +747,7 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                                 break;
                             }
                         }
-                        if (!has_acl && scan->data.if_block.req_latched == 0) {
+                        if (!has_acl && htaccess_req_ctx_if_latch_get(rctx, scan) == 0) {
                             const htaccess_directive_t *c = scan->next;
                             while (c && (c->type == DIR_ELSEIF || c->type == DIR_ELSE))
                                 c = c->next;
@@ -720,13 +759,10 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                         const htaccess_directive_t *chosen =
                             select_req_if_branch(session, scan, &after, &if_err);
                         if (if_err) {
-                            if (dirs_owned)
-                                htaccess_directives_free(dirs);
-                            free(tdir);
-                            free(dec);
                             lsi_session_set_status(session, 500);
                             lsi_session_end_resp(session);
-                            return LSI_DENY;
+                            auth_ret = LSI_DENY;
+                            goto auth_subdir_done;
                         }
                         if (chosen) {
                             int if_auth = 0;
@@ -734,12 +770,9 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                                                      client_ip, &top_auth_cfg, &if_auth)) {
                                 if (if_auth && client_ip && ip_len > 0)
                                     exec_brute_force(session, dirs, client_ip, BF_COUNT_ALWAYS);
-                                if (dirs_owned)
-                                    htaccess_directives_free(dirs);
-                                free(tdir);
-                                free(dec);
                                 lsi_session_end_resp(session);
-                                return LSI_DENY;
+                                auth_ret = LSI_DENY;
+                                goto auth_subdir_done;
                             }
                         }
                         scan = after;
@@ -756,13 +789,10 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                 if (auth_follow < 0 &&
                     (request_path_uses_symlink(doc_root, doc_root_len, uri, uri_len) ||
                      request_path_uses_symlink(doc_root, doc_root_len, dec, dec_len))) {
-                    if (dirs_owned)
-                        htaccess_directives_free(dirs);
-                    free(tdir);
-                    free(dec);
                     lsi_session_set_status(session, 403);
                     lsi_session_end_resp(session);
-                    return LSI_DENY;
+                    auth_ret = LSI_DENY;
+                    goto auth_subdir_done;
                 }
 
                 int auth_rl_chal = 0;
@@ -771,24 +801,18 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                         if (d->type == DIR_RATE_LIMIT && !ratelimit_present_in_prev(prev_dirs, d)) {
                             int rl_rc = exec_ratelimit_scoped(session, d, dirs);
                             if (rl_rc == RL_THROTTLED || rl_rc == RL_BANNED) {
-                                if (dirs_owned)
-                                    htaccess_directives_free(dirs);
-                                free(tdir);
-                                free(dec);
-                                return LSI_DENY;
+                                auth_ret = LSI_DENY;
+                                goto auth_subdir_done;
                             }
                             if (rl_rc == RL_CHALLENGE_REQUIRED) {
                                 auth_rl_chal = 1;
                                 continue;
                             }
                             if (rl_rc != LSI_OK) {
-                                if (dirs_owned)
-                                    htaccess_directives_free(dirs);
-                                free(tdir);
-                                free(dec);
                                 lsi_session_set_status(session, 403);
                                 lsi_session_end_resp(session);
-                                return LSI_DENY;
+                                auth_ret = LSI_DENY;
+                                goto auth_subdir_done;
                             }
                         }
                     }
@@ -799,11 +823,8 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                 if (client_ip && ip_len > 0) {
                     int bf_rc = exec_brute_force(session, dirs, client_ip, BF_COUNT_POST);
                     if (bf_rc == LSI_ERROR) {
-                        if (dirs_owned)
-                            htaccess_directives_free(dirs);
-                        free(tdir);
-                        free(dec);
-                        return LSI_DENY;
+                        auth_ret = LSI_DENY;
+                        goto auth_subdir_done;
                     }
                     if (bf_rc == BF_CHALLENGE_REQUIRED) {
                         auth_bf_chal = 1;
@@ -819,12 +840,9 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                     if (ai_rc == AI_POLICY_RC_DENY) {
                         rctx->ai_self_responded = 1;
                         rctx->ai_headers_applied = 1;
-                        if (dirs_owned)
-                            htaccess_directives_free(dirs);
-                        free(tdir);
-                        free(dec);
                         lsi_session_end_resp(session);
-                        return LSI_DENY;
+                        auth_ret = LSI_DENY;
+                        goto auth_subdir_done;
                     }
                     if (ai_rc == AI_POLICY_RC_CHALLENGE)
                         auth_ai_chal = 1;
@@ -851,34 +869,25 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                                 lsi_session_set_resp_header(session, "X-LiteSpeed-Cache-Control",
                                                             25, "no-cache", 8);
                             }
-                            if (dirs_owned)
-                                htaccess_directives_free(dirs);
-                            free(tdir);
-                            free(dec);
                             lsi_session_set_status(session, 403);
                             if (auth_bf_drop)
                                 lsi_session_add_resp_header(session, "Connection", 10, "close", 5);
                             lsi_session_end_resp(session);
-                            return LSI_DENY;
+                            auth_ret = LSI_DENY;
+                            goto auth_subdir_done;
                         }
                         if (auth_rl_chal) {
-                            if (dirs_owned)
-                                htaccess_directives_free(dirs);
-                            free(tdir);
-                            free(dec);
                             lsi_session_set_status(session, 429);
                             lsi_session_end_resp(session);
-                            return LSI_DENY;
+                            auth_ret = LSI_DENY;
+                            goto auth_subdir_done;
                         }
                     }
                     if (bc_rc == BC_ALTCHA_WAIT_BODY) {
-                        if (dirs_owned)
-                            htaccess_directives_free(dirs);
-                        free(tdir);
-                        free(dec);
                         lsi_session_set_status(session, 403);
                         lsi_session_end_resp(session);
-                        return LSI_DENY;
+                        auth_ret = LSI_DENY;
+                        goto auth_subdir_done;
                     }
                     if (bc_rc == BC_CHALLENGE || bc_rc == BC_REDIRECT || bc_rc == BC_DENY) {
                         if (auth_ai_chal) {
@@ -889,11 +898,8 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                             if (bc_rc == BC_DENY)
                                 rctx->ai_self_responded = 1;
                         }
-                        if (dirs_owned)
-                            htaccess_directives_free(dirs);
-                        free(tdir);
-                        free(dec);
-                        return LSI_DENY;
+                        auth_ret = LSI_DENY;
+                        goto auth_subdir_done;
                     }
                 }
 
@@ -904,9 +910,12 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                     else if (d->type == DIR_REDIRECT_MATCH)
                         redir_rc = exec_redirect_match(session, d);
                     if (redir_rc > 0) {
-                        free(tdir);
-                        free(dec);
-                        return dirs_owned ? req_cache_store_or_deny(session, dirs) : LSI_OK;
+                        if (dirs_plan_owned) {
+                            auth_ret = req_cache_store_plan_or_deny(session, dirs_plan);
+                            dirs_plan = NULL;
+                            dirs_plan_owned = 0;
+                        }
+                        goto auth_subdir_done;
                     }
                 }
 
@@ -914,13 +923,10 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                 for (const htaccess_directive_t *d = dirs; d; d = d->next) {
                     if (d->type == DIR_SETENV) {
                         if (exec_setenv(session, d) != LSI_OK) {
-                            if (dirs_owned)
-                                htaccess_directives_free(dirs);
-                            free(tdir);
-                            free(dec);
                             lsi_session_set_status(session, 500);
                             lsi_session_end_resp(session);
-                            return LSI_DENY;
+                            auth_ret = LSI_DENY;
+                            goto auth_subdir_done;
                         }
                     } else if (entered_subdir) {
                         if (d->type == DIR_PHP_VALUE || d->type == DIR_PHP_FLAG ||
@@ -935,13 +941,10 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                             else
                                 php_rc = exec_php_admin_flag(session, d);
                             if (php_rc != LSI_OK) {
-                                if (dirs_owned)
-                                    htaccess_directives_free(dirs);
-                                free(tdir);
-                                free(dec);
                                 lsi_session_set_status(session, 500);
                                 lsi_session_end_resp(session);
-                                return LSI_DENY;
+                                auth_ret = LSI_DENY;
+                                goto auth_subdir_done;
                             }
                         } else if (d->type == DIR_REQUEST_HEADER_SET ||
                                    d->type == DIR_REQUEST_HEADER_UNSET) {
@@ -961,18 +964,18 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                     if (scan->type == DIR_IF) {
                         int term = eval_if_chain(session, &scan, exec_if_child_request);
                         if (term < 0) {
-                            if (dirs_owned)
-                                htaccess_directives_free(dirs);
-                            free(tdir);
-                            free(dec);
                             lsi_session_set_status(session, 500);
                             lsi_session_end_resp(session);
-                            return LSI_DENY;
+                            auth_ret = LSI_DENY;
+                            goto auth_subdir_done;
                         }
                         if (term > 0) {
-                            free(tdir);
-                            free(dec);
-                            return dirs_owned ? req_cache_store_or_deny(session, dirs) : LSI_OK;
+                            if (dirs_plan_owned) {
+                                auth_ret = req_cache_store_plan_or_deny(session, dirs_plan);
+                                dirs_plan = NULL;
+                                dirs_plan_owned = 0;
+                            }
+                            goto auth_subdir_done;
                         }
                     } else {
                         scan = scan->next;
@@ -982,44 +985,42 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                 if (sub_new_rw) {
                     int sub_rw = exec_rewrite_rules(session, dirs);
                     if (sub_rw >= 400 && sub_rw <= 599) {
-                        if (dirs_owned)
-                            htaccess_directives_free(dirs);
-                        free(tdir);
-                        free(dec);
                         lsi_session_set_status(session, sub_rw);
                         lsi_session_end_resp(session);
-                        return LSI_DENY;
+                        auth_ret = LSI_DENY;
+                        goto auth_subdir_done;
                     }
                     if (sub_rw >= 300 && sub_rw <= 399) {
-                        free(tdir);
-                        free(dec);
-                        return dirs_owned ? req_cache_store_or_deny(session, dirs) : LSI_OK;
+                        if (dirs_plan_owned) {
+                            auth_ret = req_cache_store_plan_or_deny(session, dirs_plan);
+                            dirs_plan = NULL;
+                            dirs_plan_owned = 0;
+                        }
+                        goto auth_subdir_done;
                     }
                     bc_gate_input_t late_in = {BC_PHASE_LATE, 0, 0, 0, 0};
                     int late_rc = exec_bot_challenge_gate(session, dirs, tdir, &late_in);
                     if (late_rc == BC_ALTCHA_WAIT_BODY) {
-                        if (dirs_owned)
-                            htaccess_directives_free(dirs);
-                        free(tdir);
-                        free(dec);
                         lsi_session_set_status(session, 403);
                         lsi_session_end_resp(session);
-                        return LSI_DENY;
+                        auth_ret = LSI_DENY;
+                        goto auth_subdir_done;
                     }
                     if (late_rc == BC_CHALLENGE || late_rc == BC_REDIRECT || late_rc == BC_DENY) {
-                        if (dirs_owned)
-                            htaccess_directives_free(dirs);
-                        free(tdir);
-                        free(dec);
-                        return LSI_DENY;
+                        auth_ret = LSI_DENY;
+                        goto auth_subdir_done;
                     }
                 }
 
-                free(tdir);
-                free(dec);
-                if (dirs_owned) {
-                    if (req_cache_store_or_deny(session, dirs) != LSI_OK)
-                        return LSI_DENY;
+                if (dirs_plan_owned) {
+                    if (req_cache_store_plan_or_deny(session, dirs_plan) != LSI_OK) {
+                        dirs_plan = NULL;
+                        dirs_plan_owned = 0;
+                        auth_ret = LSI_DENY;
+                        goto auth_subdir_done;
+                    }
+                    dirs_plan = NULL;
+                    dirs_plan_owned = 0;
                 } else {
                     cache_bridge_state_t auth_st;
                     htaccess_collect_cache_state_active(session, dirs, &auth_st);
@@ -1033,11 +1034,26 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                         if (cache_bridge_apply_veto_env(session, 1) != 0) {
                             lsi_session_set_status(session, 500);
                             lsi_session_end_resp(session);
-                            return LSI_DENY;
+                            auth_ret = LSI_DENY;
+                            goto auth_subdir_done;
                         }
                     }
                 }
             }
+
+        auth_subdir_done:
+            if (auth_push_active)
+                htaccess_active_plan_pop(auth_prev_ctx, auth_prev_fn);
+            if (dirs_plan_owned && dirs_plan) {
+                if (rctx && rctx->if_latched_plan == dirs_plan)
+                    (void)htaccess_req_ctx_if_latch_reset(rctx, NULL);
+                htaccess_dir_plan_release(dirs_plan);
+            }
+            if (prev_plan)
+                htaccess_dir_plan_release(prev_plan);
+            lht_scratch_release(auth_sc);
+            if (auth_ret != LSI_OK)
+                return auth_ret;
         } else {
             /* When mod_cache got an LSCache HIT at URI_MAP -10, OLS assigns
              * handler type "module" and skips HSPS_FILE_MAP (leaving URI on the
@@ -1085,7 +1101,7 @@ LHT_INTERNAL int on_rcvd_resp_header(lsi_session_t *session)
         return LSI_OK;
 
     htaccess_req_ctx_t *rctx = htaccess_req_ctx_get(session, 0);
-    if (rctx)
+    if (rctx && rctx->nogzip_state != 0 && !rctx->nogzip_committed)
         (void)htaccess_env_commit_nogzip(session, rctx);
     int cache_hit = response_is_local_lscache_hit(session);
 
@@ -1111,36 +1127,53 @@ LHT_INTERNAL int on_rcvd_resp_header(lsi_session_t *session)
         }
     }
 
-    htaccess_directive_t *directives = req_cache_get(session);
-    int owned = 0;
+    const htaccess_dir_plan_t *plan = rctx ? rctx->plan : NULL;
+    const htaccess_directive_t *directives =
+        plan ? plan->directives : (rctx ? rctx->directives : NULL);
+    int owned_plan = 0;
 
-    if (!directives) {
+    if (!plan && !directives) {
         int doc_root_len = 0;
         const char *doc_root = lsi_session_get_doc_root(session, &doc_root_len);
         int uri_len = 0;
         const char *uri = lsi_session_get_uri(session, &uri_len);
         if (doc_root && doc_root_len > 0 && uri && uri_len > 0) {
-            char *target_dir = build_target_dir(doc_root, doc_root_len, uri, uri_len);
-            if (target_dir) {
+            lht_worker_scratch_t *sc = lht_scratch_acquire();
+            lht_tdir_info_t tdir_info;
+            int tlen =
+                sc ? build_target_dir_buf_ex(doc_root, doc_root_len, uri, uri_len, sc->target_dir,
+                                             sizeof(sc->target_dir), sc, &tdir_info, 0)
+                   : -1;
+            if (sc && tlen >= 0) {
                 int dw_err = 0;
-                directives = htaccess_dirwalk_ex(session, doc_root, target_dir, &dw_err);
-                free(target_dir);
+                plan = htaccess_dirwalk_plan_get_ex(session, doc_root, sc->target_dir,
+                                                    tdir_info.resolved_doc_root,
+                                                    tdir_info.verified_no_symlinks, &dw_err);
                 if (dw_err) {
-                    htaccess_directives_free(directives);
-                    directives = NULL;
+                    htaccess_dir_plan_release(plan);
+                    plan = NULL;
                     pre_optout = 1;
                     if (rctx)
                         rctx->upstream_cache_veto = 1;
-                } else {
-                    owned = 1;
+                } else if (plan) {
+                    owned_plan = 1;
+                    directives = plan->directives;
                 }
             } else {
                 pre_optout = 1;
                 if (rctx)
                     rctx->upstream_cache_veto = 1;
             }
+            lht_scratch_release(sc);
         }
     }
+
+    uint64_t fm = plan ? plan->feature_mask : ~0ULL;
+    int has_rcvd_dirs = (directives && (fm & LHT_FEAT_RCVD_RESP_ANY));
+    const void *prev_plan_ctx = NULL;
+    htre_sidecar_lookup_fn prev_plan_fn = NULL;
+    if (plan && has_rcvd_dirs)
+        htaccess_active_plan_push(plan, &prev_plan_ctx, &prev_plan_fn);
 
     cache_bridge_state_t active_state;
     cache_bridge_state_init(&active_state);
@@ -1149,13 +1182,14 @@ LHT_INTERNAL int on_rcvd_resp_header(lsi_session_t *session)
     htaccess_cc_snapshot_t orig_cc;
     int has_orig_cc_snap = 0;
 
-    if (directives) {
-        htaccess_collect_cache_state_active(session, directives, &active_state);
+    if (has_rcvd_dirs) {
+        if (fm & (LHT_FEAT_CACHE | LHT_FEAT_ESI | LHT_FEAT_IF))
+            htaccess_collect_cache_state_active(session, directives, &active_state);
         if (rctx) {
             rctx->esi_enabled = active_state.esi_enable_on ? 1 : 0;
             rctx->esi_resolved = 1;
         }
-        if (!pre_optout && !(rctx && rctx->rewrite_cache_veto)) {
+        if ((fm & LHT_FEAT_REWRITE) && !pre_optout && !(rctx && rctx->rewrite_cache_veto)) {
             if (rewrite_native_inspect_cache_optout(session, directives,
                                                     dirs_top_rewrite_base(directives))) {
                 pre_optout = 1;
@@ -1188,17 +1222,19 @@ LHT_INTERNAL int on_rcvd_resp_header(lsi_session_t *session)
             if (snap_ok) {
                 /* Resolve Cache-Control edits across top-level/<Files>/<FilesMatch>/<If> BEFORE
                  * cache_bridge_exec_state evaluates post-override Cache-Control preconditions. */
-                htaccess_apply_cache_headers_active(session, directives,
-                                                    HTACCESS_CACHE_WALK_HDR_CACHE_CONTROL);
-                if (!pre_optout && !upstream_cc_optout &&
+                if (fm & (LHT_FEAT_HEADER | LHT_FEAT_IF | LHT_FEAT_FILES | LHT_FEAT_FILES_MATCH))
+                    htaccess_apply_cache_headers_active(session, directives,
+                                                        HTACCESS_CACHE_WALK_HDR_CACHE_CONTROL);
+                if ((fm & (LHT_FEAT_CACHE | LHT_FEAT_ESI)) && !pre_optout && !upstream_cc_optout &&
                     !(rctx && (rctx->rewrite_cache_veto || rctx->upstream_cache_veto))) {
                     cache_bridge_exec_state(session, &active_state);
                 }
                 /* Apply mod_cache X-LiteSpeed-* Header overrides across
                  * top-level/<Files>/<FilesMatch>/<If> BEFORE OLS mod_cache::createEntry
                  * (LSI_HOOK_LAST + 1). X-LiteSpeed-Cache stays at send time. */
-                htaccess_apply_cache_headers_active(session, directives,
-                                                    HTACCESS_CACHE_WALK_HDR_LITESPEED);
+                if (fm & (LHT_FEAT_HEADER | LHT_FEAT_IF | LHT_FEAT_FILES | LHT_FEAT_FILES_MATCH))
+                    htaccess_apply_cache_headers_active(session, directives,
+                                                        HTACCESS_CACHE_WALK_HDR_LITESPEED);
             }
         }
         if (rctx) {
@@ -1209,6 +1245,10 @@ LHT_INTERNAL int on_rcvd_resp_header(lsi_session_t *session)
                 rctx->rcvd_cache_headers_applied = 1;
         }
     } else if (!cache_hit) {
+        if (directives && rctx) {
+            rctx->esi_enabled = 0;
+            rctx->esi_resolved = 1;
+        }
         upstream_private = htaccess_response_cache_control_is_private(session);
         upstream_cc_optout = htaccess_response_cache_control_vetoes_store(session, NULL);
         if (rctx) {
@@ -1219,25 +1259,40 @@ LHT_INTERNAL int on_rcvd_resp_header(lsi_session_t *session)
         }
     }
 
-    int resp_cc_optout = cache_hit ? 0
-                                   : htaccess_response_cache_control_vetoes_store(
-                                         session, directives ? &active_state : NULL);
-    int guard_rc = enforce_lscache_esi_and_vb_guard(
-        session, rctx, directives, 1, directives ? &active_state : NULL, upstream_esi,
-        pre_optout || upstream_cc_optout || resp_cc_optout);
+    int resp_cc_optout = 0;
+    if (!cache_hit) {
+        resp_cc_optout = has_rcvd_dirs
+                             ? htaccess_response_cache_control_vetoes_store(session, &active_state)
+                             : upstream_cc_optout;
+    }
+    int guard_rc = 0;
+    int needs_guard = has_rcvd_dirs || cache_hit || upstream_esi || pre_optout ||
+                      upstream_cc_optout || resp_cc_optout ||
+                      (rctx && (rctx->vb_response_lock || rctx->vb_eval.active ||
+                                rctx->ai_eval.vary_sig_headers || rctx->esi_enabled ||
+                                rctx->esi_cache_veto || rctx->rewrite_cache_veto ||
+                                rctx->upstream_cache_veto || rctx->upstream_private_lock));
+    if (needs_guard) {
+        guard_rc = enforce_lscache_esi_and_vb_guard(
+            session, rctx, has_rcvd_dirs ? directives : NULL, 1, directives ? &active_state : NULL,
+            upstream_esi, pre_optout || upstream_cc_optout || resp_cc_optout);
+    }
 
     int restore_rc = 0;
     if (has_orig_cc_snap) {
-        int vb_locked = (rctx && (rctx->vb_response_lock || rctx->vb_eval.active ||
-                                  rctx->ai_eval.vary_sig_headers)) ||
-                        (directives && verified_bot_is_active(directives));
+        int vb_locked =
+            (rctx &&
+             (rctx->vb_response_lock || rctx->vb_eval.active || rctx->ai_eval.vary_sig_headers)) ||
+            (directives && (fm & LHT_FEAT_VERIFIED_BOT) && verified_bot_is_active(directives));
         restore_rc =
             htaccess_cc_snapshot_restore_and_free(session, &orig_cc, guard_rc == 0 && !vb_locked);
         exec_header_reset_shadow_session(session);
     }
 
-    if (owned && directives)
-        htaccess_directives_free(directives);
+    if (plan && has_rcvd_dirs)
+        htaccess_active_plan_pop(prev_plan_ctx, prev_plan_fn);
+    if (owned_plan && plan)
+        htaccess_dir_plan_release(plan);
 
     if (guard_rc != 0 || restore_rc != 0) {
         if (rctx) {
@@ -1275,23 +1330,32 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
     /* v2.6.0: Opt-in HTTP 401/403/404 response error trigger tracking +
      * X-LiteHTTPD-Challenge diagnostic header. Runs before directive lookup
      * so upstream/static 404s are always recorded and 200 OK incurs zero SHM writes. */
-    {
-        htaccess_req_ctx_t *rctx_resp = htaccess_req_ctx_get(session, 0);
-        if (rctx_resp) {
+    htaccess_req_ctx_t *rctx_resp = htaccess_req_ctx_get(session, 0);
+    if (rctx_resp) {
+        if (rctx_resp->nogzip_state != 0 && !rctx_resp->nogzip_committed)
             (void)htaccess_env_commit_nogzip(session, rctx_resp);
-            if (rctx_resp->challenge_fail_limit > 0 && !rctx_resp->challenge_self_denied &&
-                rctx_resp->challenge_ip_key[0]) {
-                int st = lsi_session_get_status(session);
-                if (st == 401 || st == 403 || st == 404) {
-                    (void)shm_atomic_http_fail_inc(rctx_resp->challenge_ip_key, time(NULL),
-                                                   rctx_resp->challenge_fail_window, NULL);
-                }
+        if (rctx_resp->challenge_fail_limit > 0 && !rctx_resp->challenge_self_denied &&
+            rctx_resp->challenge_ip_key[0]) {
+            int st = lsi_session_get_status(session);
+            if (st == 401 || st == 403 || st == 404) {
+                (void)shm_atomic_http_fail_inc(rctx_resp->challenge_ip_key, time(NULL),
+                                               rctx_resp->challenge_fail_window, NULL);
             }
-            if (rctx_resp->challenge_debug_reason[0]) {
-                lsi_session_set_resp_header(session, "X-LiteHTTPD-Challenge", 21,
-                                            rctx_resp->challenge_debug_reason,
-                                            (int)strlen(rctx_resp->challenge_debug_reason));
-            }
+        }
+        if (rctx_resp->challenge_debug_reason[0]) {
+            lsi_session_set_resp_header(session, "X-LiteHTTPD-Challenge", 21,
+                                        rctx_resp->challenge_debug_reason,
+                                        (int)strlen(rctx_resp->challenge_debug_reason));
+        }
+        if (rctx_resp->plan && !(rctx_resp->plan->feature_mask & LHT_FEAT_SEND_RESP_ANY) &&
+            !rctx_resp->vb_response_lock && !rctx_resp->vb_eval.active &&
+            !rctx_resp->ai_eval.vary_sig_headers && !rctx_resp->rewrite_cache_veto &&
+            !rctx_resp->esi_cache_veto && !rctx_resp->upstream_cache_veto &&
+            !rctx_resp->upstream_private_lock) {
+            if (rctx_resp->hdr_shadow.count > 0)
+                htaccess_hdr_shadow_reset(&rctx_resp->hdr_shadow);
+            htaccess_req_ctx_set_plan(rctx_resp, NULL);
+            return LSI_OK;
         }
     }
 
@@ -1301,27 +1365,58 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
         return LSI_OK;
 
     /* Reset per-session Header shadow table before response-phase Header pass */
-    exec_header_reset_shadow_session(session);
+    if (rctx_resp && rctx_resp->hdr_shadow.count > 0)
+        htaccess_hdr_shadow_reset(&rctx_resp->hdr_shadow);
 
-    /* Try cached directives from URI_MAP phase first (per-session LSI_DATA_HTTP) */
-    htaccess_directive_t *directives = req_cache_get(session);
-    int cached = (directives != NULL);
+    /* Try cached plan/directives from URI_MAP phase first (per-session LSI_DATA_HTTP) */
+    const htaccess_dir_plan_t *plan = rctx_resp ? rctx_resp->plan : NULL;
+    const htaccess_directive_t *directives =
+        plan ? plan->directives : (rctx_resp ? rctx_resp->directives : NULL);
+    int cached = (plan != NULL || directives != NULL);
+    int owned_plan = 0;
 
-    if (!directives) {
+    if (!plan && !directives) {
         int doc_root_len = 0;
         const char *doc_root = lsi_session_get_doc_root(session, &doc_root_len);
         if (!doc_root || doc_root_len <= 0)
             return LSI_OK;
 
-        /* Cache miss — build target dir and do full dirwalk */
-        char *target_dir = build_target_dir(doc_root, doc_root_len, uri, uri_len);
-        if (!target_dir)
+        /* Cache miss — build target dir and fetch plan */
+        lht_worker_scratch_t *sc = lht_scratch_acquire();
+        if (!sc)
             return LSI_OK;
+        lht_tdir_info_t tdir_info;
+        int tlen = build_target_dir_buf_ex(doc_root, doc_root_len, uri, uri_len, sc->target_dir,
+                                           sizeof(sc->target_dir), sc, &tdir_info, 0);
+        if (tlen < 0) {
+            lht_scratch_release(sc);
+            return LSI_OK;
+        }
         int dw_err = 0;
-        directives = htaccess_dirwalk_ex(session, doc_root, target_dir, &dw_err);
-        free(target_dir);
+        plan = htaccess_dirwalk_plan_get_ex(session, doc_root, sc->target_dir,
+                                            tdir_info.resolved_doc_root,
+                                            tdir_info.verified_no_symlinks, &dw_err);
+        lht_scratch_release(sc);
         if (dw_err) {
-            htaccess_directives_free(directives);
+            htaccess_dir_plan_release(plan);
+            return LSI_OK;
+        }
+        owned_plan = (plan != NULL);
+        directives = plan ? plan->directives : NULL;
+    }
+
+    uint64_t fm = plan ? plan->feature_mask : ~0ULL;
+    if (plan && !(fm & LHT_FEAT_SEND_RESP_ANY)) {
+        int has_lock =
+            rctx_resp && (rctx_resp->vb_response_lock || rctx_resp->vb_eval.active ||
+                          rctx_resp->ai_eval.vary_sig_headers || rctx_resp->rewrite_cache_veto ||
+                          rctx_resp->esi_cache_veto || rctx_resp->upstream_cache_veto ||
+                          rctx_resp->upstream_private_lock);
+        if (!has_lock) {
+            if (cached)
+                req_cache_clear(session);
+            else if (owned_plan)
+                htaccess_dir_plan_release(plan);
             return LSI_OK;
         }
     }
@@ -1330,6 +1425,7 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
         /* Preserve VerifiedBot & LSCache veto response guards even if an internal rewrite
          * transitioned into a directory with zero directives! */
         htaccess_req_ctx_t *rctx_vb_empty = htaccess_req_ctx_get(session, 0);
+        int empty_ret = LSI_OK;
         if (rctx_vb_empty && rctx_vb_empty->vb_response_lock) {
             if (exec_verified_bot_apply_resp_headers(session, &rctx_vb_empty->vb_eval) != 0) {
                 rctx_vb_empty->drop_resp_body = 1;
@@ -1339,27 +1435,65 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
                 lsi_session_set_resp_header(session, "X-LiteSpeed-Cache-Control", 25, "no-cache",
                                             8);
                 int sup_rc = lsi_session_suppress_resp_body(session, &MNAME);
-                return (sup_rc == 0) ? LSI_OK : LSI_ERROR;
+                empty_ret = (sup_rc == 0) ? LSI_OK : LSI_ERROR;
+                goto send_resp_empty_out;
             }
         }
-        if (rctx_vb_empty && (rctx_vb_empty->rewrite_cache_veto || rctx_vb_empty->esi_cache_veto)) {
+        if (rctx_vb_empty &&
+            (rctx_vb_empty->rewrite_cache_veto || rctx_vb_empty->esi_cache_veto ||
+             rctx_vb_empty->upstream_cache_veto || rctx_vb_empty->upstream_private_lock)) {
             if (enforce_lscache_esi_and_vb_guard(session, rctx_vb_empty, NULL, 0, NULL, 0, 0) !=
                 0) {
                 rctx_vb_empty->drop_resp_body = 1;
                 rctx_vb_empty->ai_self_responded = 1;
                 lsi_session_set_status(session, 500);
                 int sup_rc = lsi_session_suppress_resp_body(session, &MNAME);
-                return (sup_rc == 0) ? LSI_OK : LSI_ERROR;
+                empty_ret = (sup_rc == 0) ? LSI_OK : LSI_ERROR;
             }
         }
-        return LSI_OK;
+    send_resp_empty_out:
+        if (cached)
+            req_cache_clear(session);
+        else if (owned_plan)
+            htaccess_dir_plan_release(plan);
+        return empty_ret;
+    }
+
+    int send_ret = LSI_OK;
+    int latch_bound_uncached = 0;
+    const void *prev_plan_ctx = NULL;
+    htre_sidecar_lookup_fn prev_plan_fn = NULL;
+    if (plan)
+        htaccess_active_plan_push(plan, &prev_plan_ctx, &prev_plan_fn);
+
+    /* Ensure per-request <If> latch storage is bound whenever a frozen plan contains <If>.
+     * Preserve existing latches when response phase executes the same dir_plan_t already
+     * evaluated in request phase (only reset if unbound or plan pointer/count changed). */
+    if (plan && (fm & LHT_FEAT_IF)) {
+        htaccess_req_ctx_t *rctx_if = htaccess_req_ctx_get(session, 1);
+        int need_latch_bind = !rctx_if || rctx_if->if_latched_plan != plan ||
+                              rctx_if->if_latched_count != plan->if_node_count;
+        if (!rctx_if || (need_latch_bind && htaccess_req_ctx_if_latch_reset(rctx_if, plan) != 0)) {
+            if (rctx_if) {
+                rctx_if->drop_resp_body = 1;
+                rctx_if->ai_self_responded = 1;
+            }
+            lsi_session_set_status(session, 500);
+            lsi_session_set_resp_header(session, "Cache-Control", 13, "private, no-store", 17);
+            lsi_session_set_resp_header(session, "X-LiteSpeed-Cache-Control", 25, "no-cache", 8);
+            int sup_rc = lsi_session_suppress_resp_body(session, &MNAME);
+            send_ret = (sup_rc == 0) ? LSI_OK : LSI_ERROR;
+            goto send_resp_out;
+        }
+        if (!cached && need_latch_bind)
+            latch_bound_uncached = 1;
     }
 
     /* Extract filename for FilesMatch */
     const char *filename = htaccess_extract_filename(uri, uri_len);
 
     /* (a0-vb) VerifiedBot anti-cache-poisoning response headers & fail-closed guard. */
-    if (verified_bot_is_active(directives)) {
+    if ((fm & LHT_FEAT_VERIFIED_BOT) && verified_bot_is_active(directives)) {
         htaccess_req_ctx_t *rctx_vb = htaccess_req_ctx_get(session, 0);
         if (!rctx_vb || !rctx_vb->vb_eval.active || rctx_vb->vb_eval.eval_error) {
             if (rctx_vb) {
@@ -1371,11 +1505,8 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
             lsi_session_set_resp_header(session, "Cache-Control", 13, "private, no-store", 17);
             lsi_session_set_resp_header(session, "X-LiteSpeed-Cache-Control", 25, "no-cache", 8);
             int sup_rc = lsi_session_suppress_resp_body(session, &MNAME);
-            if (cached)
-                req_cache_clear(session);
-            else
-                htaccess_directives_free(directives);
-            return (sup_rc == 0) ? LSI_OK : LSI_ERROR;
+            send_ret = (sup_rc == 0) ? LSI_OK : LSI_ERROR;
+            goto send_resp_out;
         }
         (void)exec_verified_bot_apply_resp_headers(session, &rctx_vb->vb_eval);
     }
@@ -1385,7 +1516,7 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
      * explicit Header directives so operators can still intentionally override.
      * Fails closed (HTTP 500 + body suppression) if AIPolicy directives are in scope
      * without a completed URI_MAP evaluation context or if evaluation errored. */
-    if (ai_policy_has_any_directive(directives)) {
+    if ((fm & LHT_FEAT_AI_POLICY) && ai_policy_has_any_directive(directives)) {
         htaccess_req_ctx_t *rctx_ai = htaccess_req_ctx_get(session, 0);
         if (!rctx_ai || !rctx_ai->ai_eval.active || rctx_ai->ai_eval.eval_error) {
             if (rctx_ai) {
@@ -1397,11 +1528,8 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
             lsi_session_set_resp_header(session, "Cache-Control", 13, "private, no-store", 17);
             lsi_session_set_resp_header(session, "X-LiteSpeed-Cache-Control", 25, "no-cache", 8);
             int sup_rc = lsi_session_suppress_resp_body(session, &MNAME);
-            if (cached)
-                req_cache_clear(session);
-            else
-                htaccess_directives_free(directives);
-            return (sup_rc == 0) ? LSI_OK : LSI_ERROR;
+            send_ret = (sup_rc == 0) ? LSI_OK : LSI_ERROR;
+            goto send_resp_out;
         }
         if (!rctx_ai->ai_headers_applied) {
             exec_ai_policy_apply_resp_headers(session, &rctx_ai->ai_eval);
@@ -1417,6 +1545,7 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
     int send_upstream_esi = 0;
     int send_pre_cc_optout = 0;
     cache_bridge_state_t send_active_state;
+    cache_bridge_state_init(&send_active_state);
     int has_send_active_state = 0;
     {
         htaccess_req_ctx_t *rctx_cb = htaccess_req_ctx_get(session, 1);
@@ -1425,7 +1554,8 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
             rctx_cb->local_cache_hit = 1;
         }
         if ((!rctx_cb || !rctx_cb->cache_bridge_applied) && !send_cache_hit) {
-            htaccess_collect_cache_state_active(session, directives, &send_active_state);
+            if (fm & (LHT_FEAT_CACHE | LHT_FEAT_ESI | LHT_FEAT_IF))
+                htaccess_collect_cache_state_active(session, directives, &send_active_state);
             has_send_active_state = 1;
             capture_upstream_lscache_policy(session, rctx_cb, &send_upstream_esi,
                                             &send_pre_cc_optout);
@@ -1436,39 +1566,48 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
                 if (rctx_cb)
                     rctx_cb->upstream_cache_veto = 1;
             }
-            if (!send_pre_cc_optout && !(rctx_cb && rctx_cb->rewrite_cache_veto) &&
+            if ((fm & LHT_FEAT_REWRITE) && !send_pre_cc_optout &&
+                !(rctx_cb && rctx_cb->rewrite_cache_veto) &&
                 rewrite_native_inspect_cache_optout(session, directives,
                                                     dirs_top_rewrite_base(directives))) {
                 send_pre_cc_optout = 1;
                 if (rctx_cb)
                     rctx_cb->rewrite_cache_veto = 1;
             }
-            htaccess_cc_snapshot_t send_orig_cc = {0};
-            if (htaccess_cc_snapshot_capture(session, &send_orig_cc) == 0) {
-                htaccess_apply_cache_headers_active(session, directives,
-                                                    HTACCESS_CACHE_WALK_HDR_CACHE_CONTROL);
-                if (!send_pre_cc_optout &&
-                    !(rctx_cb && (rctx_cb->rewrite_cache_veto || rctx_cb->upstream_cache_veto))) {
-                    cache_bridge_exec_state(session, &send_active_state);
-                }
-                htaccess_apply_cache_headers_active(session, directives,
-                                                    HTACCESS_CACHE_WALK_HDR_LITESPEED);
-                if (htaccess_cc_snapshot_restore_and_free(session, &send_orig_cc, 1) != 0) {
+            if (fm & (LHT_FEAT_CACHE | LHT_FEAT_ESI | LHT_FEAT_HEADER | LHT_FEAT_IF |
+                      LHT_FEAT_FILES | LHT_FEAT_FILES_MATCH)) {
+                htaccess_cc_snapshot_t send_orig_cc = {0};
+                if (htaccess_cc_snapshot_capture(session, &send_orig_cc) == 0) {
+                    if (fm &
+                        (LHT_FEAT_HEADER | LHT_FEAT_IF | LHT_FEAT_FILES | LHT_FEAT_FILES_MATCH))
+                        htaccess_apply_cache_headers_active(session, directives,
+                                                            HTACCESS_CACHE_WALK_HDR_CACHE_CONTROL);
+                    if ((fm & (LHT_FEAT_CACHE | LHT_FEAT_ESI)) && !send_pre_cc_optout &&
+                        !(rctx_cb &&
+                          (rctx_cb->rewrite_cache_veto || rctx_cb->upstream_cache_veto))) {
+                        cache_bridge_exec_state(session, &send_active_state);
+                    }
+                    if (fm &
+                        (LHT_FEAT_HEADER | LHT_FEAT_IF | LHT_FEAT_FILES | LHT_FEAT_FILES_MATCH))
+                        htaccess_apply_cache_headers_active(session, directives,
+                                                            HTACCESS_CACHE_WALK_HDR_LITESPEED);
+                    if (htaccess_cc_snapshot_restore_and_free(session, &send_orig_cc, 1) != 0) {
+                        send_pre_cc_optout = 1;
+                        if (rctx_cb) {
+                            rctx_cb->upstream_cache_veto = 1;
+                            rctx_cb->upstream_private_lock = 1;
+                        }
+                    }
+                } else {
                     send_pre_cc_optout = 1;
                     if (rctx_cb) {
                         rctx_cb->upstream_cache_veto = 1;
                         rctx_cb->upstream_private_lock = 1;
                     }
+                    htaccess_cc_snapshot_restore_and_free(session, &send_orig_cc, 0);
                 }
-            } else {
-                send_pre_cc_optout = 1;
-                if (rctx_cb) {
-                    rctx_cb->upstream_cache_veto = 1;
-                    rctx_cb->upstream_private_lock = 1;
-                }
-                htaccess_cc_snapshot_restore_and_free(session, &send_orig_cc, 0);
+                exec_header_reset_shadow_session(session);
             }
-            exec_header_reset_shadow_session(session);
             if (rctx_cb) {
                 rctx_cb->cache_bridge_applied = 1;
                 rctx_cb->rcvd_cache_headers_applied = 1;
@@ -1479,133 +1618,137 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
     /* (a) Response Header directives (RequestHeader now in request-phase hook) */
     htaccess_req_ctx_t *rctx_hdr = htaccess_req_ctx_get(session, 0);
     const htaccess_directive_t *dir;
-    for (dir = directives; dir != NULL; dir = dir->next) {
-        int hdr_rc = LSI_OK;
-        const char *type_name = directive_type_str(dir->type);
-        if (!htaccess_is_header_directive(dir->type))
-            continue;
-        if (cache_bridge_should_skip_send_header(
-                rctx_hdr ? rctx_hdr->rcvd_cache_headers_applied : 0,
-                send_cache_hit || (rctx_hdr && rctx_hdr->local_cache_hit), dir->name)) {
-            continue;
+    if (fm & LHT_FEAT_HEADER) {
+        for (dir = directives; dir != NULL; dir = dir->next) {
+            int hdr_rc = LSI_OK;
+            const char *type_name = directive_type_str(dir->type);
+            if (!htaccess_is_header_directive(dir->type))
+                continue;
+            if (cache_bridge_should_skip_send_header(
+                    rctx_hdr ? rctx_hdr->rcvd_cache_headers_applied : 0,
+                    send_cache_hit || (rctx_hdr && rctx_hdr->local_cache_hit), dir->name)) {
+                continue;
+            }
+            hdr_rc = exec_header(session, dir);
+            if (hdr_rc == LSI_OK)
+                log_directive_ok(session, dir, type_name);
+            else
+                log_directive_fail(session, dir, type_name, "header error");
         }
-        hdr_rc = exec_header(session, dir);
-        if (hdr_rc == LSI_OK)
-            log_directive_ok(session, dir, type_name);
-        else
-            log_directive_fail(session, dir, type_name, "header error");
     }
 
     /* (a2) Files blocks — glob & segment filename match */
-    for (dir = directives; dir != NULL; dir = dir->next) {
-        if (dir->type == DIR_FILES && dir->name) {
-            if (htaccess_uri_matches_files_pattern(dir->name, uri, uri_len)) {
-                if (eval_directive_list_with_if(session, dir->data.files.children,
-                                                exec_if_child_response) < 0) {
-                    htaccess_req_ctx_t *rctx_f_err = htaccess_req_ctx_get(session, 0);
-                    if (rctx_f_err) {
-                        rctx_f_err->drop_resp_body = 1;
-                        rctx_f_err->ai_self_responded = 1;
+    if (fm & LHT_FEAT_FILES) {
+        for (dir = directives; dir != NULL; dir = dir->next) {
+            if (dir->type == DIR_FILES && dir->name) {
+                if (htaccess_uri_matches_files_pattern(dir->name, uri, uri_len)) {
+                    if (eval_directive_list_with_if(session, dir->data.files.children,
+                                                    exec_if_child_response) < 0) {
+                        htaccess_req_ctx_t *rctx_f_err = htaccess_req_ctx_get(session, 0);
+                        if (rctx_f_err) {
+                            rctx_f_err->drop_resp_body = 1;
+                            rctx_f_err->ai_self_responded = 1;
+                        }
+                        lsi_session_set_status(session, 500);
+                        lsi_session_set_resp_header(session, "Cache-Control", 13,
+                                                    "private, no-store", 17);
+                        lsi_session_set_resp_header(session, "X-LiteSpeed-Cache-Control", 25,
+                                                    "no-cache", 8);
+                        int sup_rc = lsi_session_suppress_resp_body(session, &MNAME);
+                        send_ret = (sup_rc == 0) ? LSI_OK : LSI_ERROR;
+                        goto send_resp_out;
                     }
-                    lsi_session_set_status(session, 500);
-                    lsi_session_set_resp_header(session, "Cache-Control", 13, "private, no-store",
-                                                17);
-                    lsi_session_set_resp_header(session, "X-LiteSpeed-Cache-Control", 25,
-                                                "no-cache", 8);
-                    int sup_rc = lsi_session_suppress_resp_body(session, &MNAME);
-                    if (cached)
-                        req_cache_clear(session);
-                    else
-                        htaccess_directives_free(directives);
-                    return (sup_rc == 0) ? LSI_OK : LSI_ERROR;
                 }
             }
         }
     }
 
     /* (b) FilesMatch conditional blocks */
-    for (dir = directives; dir != NULL; dir = dir->next) {
-        if (dir->type != DIR_FILES_MATCH)
-            continue;
-        int fm_rc = exec_files_match(session, dir, filename);
-        if (fm_rc > 0) {
-            log_directive_ok(session, dir, "FilesMatch");
-            /* Nested If chains already executed inside exec_files_match
-             * in original directive order via dispatch_child */
-        } else if (fm_rc < 0) {
-            log_directive_fail(session, dir, "FilesMatch", "pattern match error");
+    if (fm & LHT_FEAT_FILES_MATCH) {
+        for (dir = directives; dir != NULL; dir = dir->next) {
+            if (dir->type != DIR_FILES_MATCH)
+                continue;
+            int fm_rc = exec_files_match(session, dir, filename);
+            if (fm_rc > 0) {
+                log_directive_ok(session, dir, "FilesMatch");
+                /* Nested If chains already executed inside exec_files_match
+                 * in original directive order via dispatch_child */
+            } else if (fm_rc < 0) {
+                log_directive_fail(session, dir, "FilesMatch", "pattern match error");
+            }
+            /* fm_rc == 0: no match, skip */
         }
-        /* fm_rc == 0: no match, skip */
     }
 
     /* (c) AddType / ForceType / AddEncoding / AddCharset
      * Must run BEFORE Expires so ExpiresByType matches the correct MIME type */
-
-    /* (c0) DefaultType — set Content-Type only if none exists yet */
-    for (dir = directives; dir != NULL; dir = dir->next) {
-        if (dir->type == DIR_DEFAULT_TYPE && dir->value) {
-            int ct_len = 0;
-            const char *ct = lsi_session_get_resp_content_type(session, &ct_len);
-            if (!ct || ct_len == 0) {
-                lsi_session_set_resp_content_type(session, dir->value, (int)strlen(dir->value));
-                log_directive_ok(session, dir, "DefaultType");
+    if (fm & LHT_FEAT_MIME) {
+        /* (c0) DefaultType — set Content-Type only if none exists yet */
+        for (dir = directives; dir != NULL; dir = dir->next) {
+            if (dir->type == DIR_DEFAULT_TYPE && dir->value) {
+                int ct_len = 0;
+                const char *ct = lsi_session_get_resp_content_type(session, &ct_len);
+                if (!ct || ct_len == 0) {
+                    lsi_session_set_resp_content_type(session, dir->value, (int)strlen(dir->value));
+                    log_directive_ok(session, dir, "DefaultType");
+                }
+                break; /* singleton */
             }
-            break; /* singleton */
         }
-    }
 
-    /* (c1) RemoveType — clear Content-Type for matched extensions.
-     * Runs BEFORE AddType so subdirectory RemoveType cancels parent AddType. */
-    for (dir = directives; dir != NULL; dir = dir->next) {
-        if (dir->type == DIR_REMOVE_TYPE && dir->value && filename) {
-            const char *dot = strrchr(filename, '.');
-            if (dot) {
-                char *exts_copy = strdup(dir->value);
-                if (exts_copy) {
-                    char *saveptr = NULL;
-                    char *ext = strtok_r(exts_copy, " \t", &saveptr);
-                    while (ext) {
-                        /* Normalize: compare with or without leading dot */
-                        const char *cmp = ext;
-                        if (cmp[0] == '.')
-                            cmp++;
-                        if (dot[1] && strcasecmp(dot + 1, cmp) == 0) {
-                            lsi_session_remove_resp_header(session, "Content-Type", 12);
-                            log_directive_ok(session, dir, "RemoveType");
-                            break;
+        /* (c1) RemoveType — clear Content-Type for matched extensions.
+         * Runs BEFORE AddType so subdirectory RemoveType cancels parent AddType. */
+        for (dir = directives; dir != NULL; dir = dir->next) {
+            if (dir->type == DIR_REMOVE_TYPE && dir->value && filename) {
+                const char *dot = strrchr(filename, '.');
+                if (dot) {
+                    char *exts_copy = strdup(dir->value);
+                    if (exts_copy) {
+                        char *saveptr = NULL;
+                        char *ext = strtok_r(exts_copy, " \t", &saveptr);
+                        while (ext) {
+                            /* Normalize: compare with or without leading dot */
+                            const char *cmp = ext;
+                            if (cmp[0] == '.')
+                                cmp++;
+                            if (dot[1] && strcasecmp(dot + 1, cmp) == 0) {
+                                lsi_session_remove_resp_header(session, "Content-Type", 12);
+                                log_directive_ok(session, dir, "RemoveType");
+                                break;
+                            }
+                            ext = strtok_r(NULL, " \t", &saveptr);
                         }
-                        ext = strtok_r(NULL, " \t", &saveptr);
+                        free(exts_copy);
                     }
-                    free(exts_copy);
                 }
             }
         }
-    }
 
-    /* (c2) AddType / ForceType / AddEncoding / AddCharset */
-    for (dir = directives; dir != NULL; dir = dir->next) {
-        switch (dir->type) {
-        case DIR_ADD_TYPE:
-            exec_add_type(session, dir, filename);
-            break;
-        case DIR_FORCE_TYPE:
-            exec_force_type(session, dir);
-            break;
-        case DIR_ADD_ENCODING:
-            exec_add_encoding(session, dir, filename);
-            break;
-        case DIR_ADD_CHARSET:
-            exec_add_charset(session, dir, filename);
-            break;
-        default:
-            break;
+        /* (c2) AddType / ForceType / AddEncoding / AddCharset */
+        for (dir = directives; dir != NULL; dir = dir->next) {
+            switch (dir->type) {
+            case DIR_ADD_TYPE:
+                exec_add_type(session, dir, filename);
+                break;
+            case DIR_FORCE_TYPE:
+                exec_force_type(session, dir);
+                break;
+            case DIR_ADD_ENCODING:
+                exec_add_encoding(session, dir, filename);
+                break;
+            case DIR_ADD_CHARSET:
+                exec_add_charset(session, dir, filename);
+                break;
+            default:
+                break;
+            }
         }
     }
 
     /* (d) If/ElseIf/Else conditional blocks — response-phase children.
      * Must run BEFORE AddDefaultCharset and Expires so ForceType/DefaultType
      * inside <If> blocks take effect before AddDefaultCharset & ExpiresByType. */
-    {
+    if (fm & LHT_FEAT_IF) {
         const htaccess_directive_t *scan = directives;
         while (scan) {
             if (scan->type == DIR_IF) {
@@ -1621,11 +1764,8 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
                     lsi_session_set_resp_header(session, "X-LiteSpeed-Cache-Control", 25,
                                                 "no-cache", 8);
                     int sup_rc = lsi_session_suppress_resp_body(session, &MNAME);
-                    if (cached)
-                        req_cache_clear(session);
-                    else
-                        htaccess_directives_free(directives);
-                    return (sup_rc == 0) ? LSI_OK : LSI_ERROR;
+                    send_ret = (sup_rc == 0) ? LSI_OK : LSI_ERROR;
+                    goto send_resp_out;
                 }
             } else {
                 scan = scan->next;
@@ -1636,7 +1776,7 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
     /* (d2) AddDefaultCharset — unified Apache scope resolution across top-level,
      * matching <Files>, <FilesMatch>, and <If>/<ElseIf>/<Else> (last matching
      * directive wins, including explicit `Off` overriding an outer charset). */
-    {
+    if (fm & LHT_FEAT_MIME) {
         const htaccess_directive_t *effective_adc = NULL;
         if (resolve_effective_default_charset(session, directives, uri, uri_len, filename,
                                               &effective_adc) < 0) {
@@ -1649,11 +1789,8 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
             lsi_session_set_resp_header(session, "Cache-Control", 13, "private, no-store", 17);
             lsi_session_set_resp_header(session, "X-LiteSpeed-Cache-Control", 25, "no-cache", 8);
             int sup_rc = lsi_session_suppress_resp_body(session, &MNAME);
-            if (cached)
-                req_cache_clear(session);
-            else
-                htaccess_directives_free(directives);
-            return (sup_rc == 0) ? LSI_OK : LSI_ERROR;
+            send_ret = (sup_rc == 0) ? LSI_OK : LSI_ERROR;
+            goto send_resp_out;
         }
         if (effective_adc && apply_default_charset(session, effective_adc))
             log_directive_ok(session, effective_adc, "AddDefaultCharset");
@@ -1664,31 +1801,35 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
     int ct_iov_len = 0;
     const char *content_type = NULL;
     char ct_buf[256];
-    if (g_api && g_api->get_resp_header) {
-        /* Try dedicated Content-Type API first for OLS engine types */
-        struct iovec ct_iov[1];
-        int ct_count = g_api->get_resp_header((const lsi_session_t *)session,
-                                              LSI_RSPHDR_CONTENT_TYPE, NULL, 0, ct_iov, 1);
-        if (ct_count > 0 && ct_iov[0].iov_len > 0) {
-            /* iov data is NOT null-terminated — copy to buffer */
-            ct_iov_len = (int)ct_iov[0].iov_len;
-            if (ct_iov_len >= (int)sizeof(ct_buf))
-                ct_iov_len = (int)sizeof(ct_buf) - 1;
-            memcpy(ct_buf, ct_iov[0].iov_base, ct_iov_len);
-            ct_buf[ct_iov_len] = '\0';
-            content_type = ct_buf;
+    htaccess_req_ctx_t *rctx_fin = htaccess_req_ctx_get(session, 0);
+    if ((fm & (LHT_FEAT_EXPIRES | LHT_FEAT_ESI | LHT_FEAT_CACHE)) ||
+        (rctx_fin && rctx_fin->esi_enabled)) {
+        if (g_api && g_api->get_resp_header) {
+            /* Try dedicated Content-Type API first for OLS engine types */
+            struct iovec ct_iov[1];
+            int ct_count = g_api->get_resp_header((const lsi_session_t *)session,
+                                                  LSI_RSPHDR_CONTENT_TYPE, NULL, 0, ct_iov, 1);
+            if (ct_count > 0 && ct_iov[0].iov_len > 0) {
+                /* iov data is NOT null-terminated — copy to buffer */
+                ct_iov_len = (int)ct_iov[0].iov_len;
+                if (ct_iov_len >= (int)sizeof(ct_buf))
+                    ct_iov_len = (int)sizeof(ct_buf) - 1;
+                memcpy(ct_buf, ct_iov[0].iov_base, ct_iov_len);
+                ct_buf[ct_iov_len] = '\0';
+                content_type = ct_buf;
+            }
         }
+        if (!content_type)
+            content_type = lsi_session_get_resp_content_type(session, &ct_iov_len);
+        if (!content_type)
+            content_type = "application/octet-stream";
     }
-    if (!content_type)
-        content_type = lsi_session_get_resp_content_type(session, &ct_iov_len);
-    if (!content_type)
-        content_type = "application/octet-stream";
 
     /* If ESI filtering will rewrite this HTML response body, remove any
      * upstream/static Content-Length so OLS switches cleanly to chunked
      * framing instead of truncating or hanging keep-alive connections. */
-    htaccess_req_ctx_t *rctx_fin = htaccess_req_ctx_get(session, 0);
-    if (resolve_esi_enabled(session, rctx_fin, directives)) {
+    if (((fm & (LHT_FEAT_ESI | LHT_FEAT_CACHE)) || (rctx_fin && rctx_fin->esi_enabled)) &&
+        resolve_esi_enabled(session, rctx_fin, directives)) {
         int ce_len = 0;
         const char *ce =
             lsi_session_get_resp_header_by_name(session, "Content-Encoding", 16, &ce_len);
@@ -1699,11 +1840,8 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
             }
             lsi_session_set_status(session, 500);
             int sup_rc = lsi_session_suppress_resp_body(session, &MNAME);
-            if (cached)
-                req_cache_clear(session);
-            else
-                htaccess_directives_free(directives);
-            return (sup_rc == 0) ? LSI_OK : LSI_ERROR;
+            send_ret = (sup_rc == 0) ? LSI_OK : LSI_ERROR;
+            goto send_resp_out;
         }
         int ct_len_check = ct_iov_len > 0 ? ct_iov_len : (int)strlen(content_type);
         if (esi_should_process(content_type, ct_len_check, ce, ce_len)) {
@@ -1711,7 +1849,8 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
         }
     }
 
-    exec_expires(session, directives, content_type);
+    if (fm & LHT_FEAT_EXPIRES)
+        exec_expires(session, directives, content_type);
 
     /* Post-directive & post-Expires/CacheEnable anti-cache-poisoning lock:
      * Header unset/set Vary, Header set Cache-Control, Expires*, or CacheEnable
@@ -1737,17 +1876,15 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
                 lsi_session_set_resp_header(session, "X-LiteSpeed-Cache-Control", 25, "no-cache",
                                             8);
                 int sup_rc = lsi_session_suppress_resp_body(session, &MNAME);
-                if (cached)
-                    req_cache_clear(session);
-                else
-                    htaccess_directives_free(directives);
-                return (sup_rc == 0) ? LSI_OK : LSI_ERROR;
+                send_ret = (sup_rc == 0) ? LSI_OK : LSI_ERROR;
+                goto send_resp_out;
             }
         }
         int send_cc_optout = 0;
         if (!send_cache_hit) {
             if (!has_send_active_state) {
-                htaccess_collect_cache_state_active(session, directives, &send_active_state);
+                if (fm & (LHT_FEAT_CACHE | LHT_FEAT_ESI | LHT_FEAT_IF))
+                    htaccess_collect_cache_state_active(session, directives, &send_active_state);
                 has_send_active_state = 1;
             }
             send_cc_optout = send_pre_cc_optout || htaccess_response_cache_control_vetoes_store(
@@ -1762,18 +1899,15 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
             }
             lsi_session_set_status(session, 500);
             int sup_rc = lsi_session_suppress_resp_body(session, &MNAME);
-            if (cached)
-                req_cache_clear(session);
-            else
-                htaccess_directives_free(directives);
-            return (sup_rc == 0) ? LSI_OK : LSI_ERROR;
+            send_ret = (sup_rc == 0) ? LSI_OK : LSI_ERROR;
+            goto send_resp_out;
         }
     }
 
     /* (f) ErrorDocument directives.
      * Skip when AIPolicy already emitted a machine-readable 402/403 JSON + RSL
      * Link response so ErrorDocument 402/403 cannot overwrite status or body. */
-    {
+    if (fm & LHT_FEAT_ERROR_DOC) {
         htaccess_req_ctx_t *rctx_ed = htaccess_req_ctx_get(session, 0);
         if (!rctx_ed || !rctx_ed->ai_self_responded) {
             for (dir = directives; dir != NULL; dir = dir->next) {
@@ -1790,24 +1924,35 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
     }
 
     /* (g) AddHandler / SetHandler / RemoveHandler / Action (no-op stubs) */
-    for (dir = directives; dir != NULL; dir = dir->next) {
-        if (dir->type == DIR_ADD_HANDLER)
-            exec_add_handler(session, dir);
-        else if (dir->type == DIR_SET_HANDLER)
-            exec_set_handler(session, dir);
-        else if (dir->type == DIR_REMOVE_HANDLER)
-            lsi_log(session, LSI_LOG_DEBUG,
-                    "mod_htaccess: RemoveHandler parsed but OLS uses scriptHandler config (no-op)");
-        else if (dir->type == DIR_ACTION)
-            lsi_log(session, LSI_LOG_DEBUG,
-                    "mod_htaccess: Action directive not supported by OLS (no-op)");
+    if (fm & LHT_FEAT_HANDLER) {
+        for (dir = directives; dir != NULL; dir = dir->next) {
+            if (dir->type == DIR_ADD_HANDLER)
+                exec_add_handler(session, dir);
+            else if (dir->type == DIR_SET_HANDLER)
+                exec_set_handler(session, dir);
+            else if (dir->type == DIR_REMOVE_HANDLER)
+                lsi_log(session, LSI_LOG_DEBUG,
+                        "mod_htaccess: RemoveHandler parsed but OLS uses scriptHandler config "
+                        "(no-op)");
+            else if (dir->type == DIR_ACTION)
+                lsi_log(session, LSI_LOG_DEBUG,
+                        "mod_htaccess: Action directive not supported by OLS (no-op)");
+        }
     }
 
+send_resp_out:
+    if (latch_bound_uncached) {
+        htaccess_req_ctx_t *rctx_clr = htaccess_req_ctx_get(session, 0);
+        if (rctx_clr && rctx_clr->if_latched_plan == plan)
+            (void)htaccess_req_ctx_if_latch_reset(rctx_clr, NULL);
+    }
+    if (plan)
+        htaccess_active_plan_pop(prev_plan_ctx, prev_plan_fn);
     /* Free directives — if from per-request ctx, clear directives (preserving
-     * ctx->esi_enabled and ctx->esi_ctx for body filter hooks); else free directly */
+     * ctx->esi_enabled and ctx->esi_ctx for body filter hooks); else release plan */
     if (cached)
         req_cache_clear(session);
-    else
-        htaccess_directives_free(directives);
-    return LSI_OK;
+    else if (owned_plan)
+        htaccess_dir_plan_release(plan);
+    return send_ret;
 }

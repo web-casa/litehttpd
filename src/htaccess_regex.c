@@ -42,6 +42,8 @@ typedef struct {
 #define HTRE_MAX_TAGS 12
 static __thread htre_cache_t g_caches[HTRE_MAX_TAGS];
 static __thread int g_init_done = 0;
+static __thread const void *g_sidecar_ctx = NULL;
+static __thread htre_sidecar_lookup_fn g_sidecar_fn = NULL;
 
 static void htre_init_once(void)
 {
@@ -73,34 +75,21 @@ static void htre_free_one(htre_regex_t *re)
     free(re);
 }
 
-htre_regex_t *htre_get_cached(int tag, const char *pattern, int flags, char *errbuf, size_t errlen)
+LHT_INTERNAL htre_regex_t *htre_compile_owned(const char *pattern, int flags, char *errbuf,
+                                              size_t errlen)
 {
-    if (tag < 0 || tag >= HTRE_MAX_TAGS || !pattern)
+    if (!pattern)
         return NULL;
-    htre_init_once();
-    htre_cache_t *c = &g_caches[tag];
-
     if (strlen(pattern) > HTRE_PAT_MAX) {
         if (errbuf && errlen)
             snprintf(errbuf, errlen, "pattern exceeds %d bytes", HTRE_PAT_MAX);
         return NULL;
     }
 
-    uint64_t h = fnv1a(pattern) ^ (uint32_t)flags;
-    for (size_t i = 0; i < HTRE_CACHE_SLOTS; i++) {
-        htre_regex_t *re = c->slots[i];
-        if (re && re->hash == h && re->flags == (uint32_t)flags &&
-            strcmp(re->pattern, pattern) == 0) {
-            re->used = ++c->clock;
-            return re;
-        }
-    }
-
-    /* compile */
     int errcode = 0;
     PCRE2_SIZE erroff = 0;
-    uint32_t pflags = PCRE2_DOTALL; /* Apache rewrite semantics: '.' matches NL */
-    if (flags & 0x1)                /* HTRE_ICASE */
+    uint32_t pflags = (flags & HTRE_NO_DOTALL) ? 0u : PCRE2_DOTALL;
+    if (flags & HTRE_ICASE)
         pflags |= PCRE2_CASELESS;
 
     pcre2_code *code =
@@ -110,6 +99,9 @@ htre_regex_t *htre_get_cached(int tag, const char *pattern, int flags, char *err
             pcre2_get_error_message(errcode, (PCRE2_UCHAR *)errbuf, errlen);
         return NULL;
     }
+
+    if (flags & HTRE_JIT)
+        (void)pcre2_jit_compile(code, PCRE2_JIT_COMPLETE);
 
     pcre2_match_context *mctx = pcre2_match_context_create(NULL);
     if (!mctx) {
@@ -132,8 +124,78 @@ htre_regex_t *htre_get_cached(int tag, const char *pattern, int flags, char *err
         htre_free_one(re);
         return NULL;
     }
-    re->flags = flags;
-    re->hash = h;
+    re->flags = (uint32_t)flags;
+    re->hash = fnv1a(pattern) ^ (uint32_t)flags;
+    re->used = 0;
+    return re;
+}
+
+LHT_INTERNAL void htre_free_owned(htre_regex_t *re)
+{
+    htre_free_one(re);
+}
+
+LHT_INTERNAL void htre_sidecar_push(const void *ctx, htre_sidecar_lookup_fn fn,
+                                    const void **out_prev_ctx, htre_sidecar_lookup_fn *out_prev_fn)
+{
+    if (out_prev_ctx)
+        *out_prev_ctx = g_sidecar_ctx;
+    if (out_prev_fn)
+        *out_prev_fn = g_sidecar_fn;
+    g_sidecar_ctx = ctx;
+    g_sidecar_fn = fn;
+}
+
+LHT_INTERNAL void htre_sidecar_pop(const void *prev_ctx, htre_sidecar_lookup_fn prev_fn)
+{
+    g_sidecar_ctx = prev_ctx;
+    g_sidecar_fn = prev_fn;
+}
+
+LHT_INTERNAL const void *htre_sidecar_current(void)
+{
+    return g_sidecar_ctx;
+}
+
+htre_regex_t *htre_get_cached(int tag, const char *pattern, int flags, char *errbuf, size_t errlen)
+{
+    if (tag < 0 || tag >= HTRE_MAX_TAGS || !pattern)
+        return NULL;
+    if (strlen(pattern) > HTRE_PAT_MAX) {
+        if (errbuf && errlen)
+            snprintf(errbuf, errlen, "pattern exceeds %d bytes", HTRE_PAT_MAX);
+        return NULL;
+    }
+
+    if (g_sidecar_fn && g_sidecar_ctx) {
+        int compile_failed = 0;
+        const htre_regex_t *side =
+            g_sidecar_fn(g_sidecar_ctx, tag, pattern, flags, &compile_failed);
+        if (compile_failed) {
+            if (errbuf && errlen)
+                snprintf(errbuf, errlen, "pattern compile failed");
+            return NULL;
+        }
+        if (side)
+            return (htre_regex_t *)side;
+    }
+
+    htre_init_once();
+    htre_cache_t *c = &g_caches[tag];
+
+    uint64_t h = fnv1a(pattern) ^ (uint32_t)flags;
+    for (size_t i = 0; i < HTRE_CACHE_SLOTS; i++) {
+        htre_regex_t *re = c->slots[i];
+        if (re && re->hash == h && re->flags == (uint32_t)flags &&
+            strcmp(re->pattern, pattern) == 0) {
+            re->used = ++c->clock;
+            return re;
+        }
+    }
+
+    htre_regex_t *re = htre_compile_owned(pattern, flags, errbuf, errlen);
+    if (!re)
+        return NULL;
     re->used = ++c->clock;
 
     /* insert with simple LRU eviction */

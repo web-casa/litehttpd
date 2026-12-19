@@ -10,6 +10,7 @@ OUT_DIR="${RPM_REPO_DRY_RUN_DIR:-/tmp/litehttpd-rpm-repo-dry-run}"
 REQUIRE_FULL_MATRIX="${REPO_REQUIRE_FULL_MATRIX:-0}"
 OLS_SPEC="$ROOT/packaging/openlitespeed-litehttpd.spec"
 MODULE_SPEC="$ROOT/packaging/litehttpd.spec"
+ADMIN_SPEC="$ROOT/packaging/litehttpd-admin.spec"
 
 usage() {
     cat <<'USAGE'
@@ -141,8 +142,10 @@ bash -n "$ROOT/packaging/generate-index.sh"
 
 expected_ols_version="$(spec_global_value ols_version "$OLS_SPEC")"
 expected_module_version="$(spec_version "$MODULE_SPEC")"
+expected_admin_version="$(spec_version "$ADMIN_SPEC")"
 [ -n "$expected_ols_version" ] || die "could not read OLS version from $OLS_SPEC"
 [ -n "$expected_module_version" ] || die "could not read module version from $MODULE_SPEC"
+[ -n "$expected_admin_version" ] || die "could not read admin version from $ADMIN_SPEC"
 RELEASE_ARCHES=(x86_64 aarch64)
 
 rm -rf "$OUT_DIR"
@@ -182,7 +185,7 @@ echo "========================================"
 echo "Artifacts: $OUT_DIR/artifacts"
 echo "RPMs:      $rpm_count"
 echo "Tarballs:  $tgz_count"
-echo "Expected:  openlitespeed-litehttpd $expected_ols_version, litehttpd $expected_module_version"
+echo "Expected:  openlitespeed-litehttpd $expected_ols_version, litehttpd $expected_module_version, litehttpd-admin $expected_admin_version"
 
 while IFS= read -r rpm_file; do
     base="$(basename "$rpm_file")"
@@ -211,6 +214,12 @@ while IFS= read -r rpm_file; do
                 die "litehttpd version mismatch: $base has $rpm_version, expected $expected_module_version"
             [ "$(rpm_dist "$base")" != "unknown" ] ||
                 die "standalone litehttpd module RPM missing supported EL dist tag: $base"
+            ;;
+        litehttpd-admin)
+            [ "$rpm_version" = "$expected_admin_version" ] ||
+                die "litehttpd-admin version mismatch: $base has $rpm_version, expected $expected_admin_version"
+            [ "$(rpm_dist "$base")" != "unknown" ] ||
+                die "litehttpd-admin RPM missing supported EL dist tag: $base"
             ;;
         *)
             die "unexpected RPM package name in metadata: $base has $rpm_name"
@@ -294,14 +303,18 @@ for dist in el8 el9 el10; do
         copy_matching "$OUT_DIR/repo-staging" "litehttpd-*.$dist.$arch.rpm" "$rpm_dir"
 
         ols_slot_count="$(find "$rpm_dir" -maxdepth 1 -type f -name "openlitespeed-litehttpd-*.$dist.$arch.rpm" | wc -l | tr -d ' ')"
-        module_slot_count="$(find "$rpm_dir" -maxdepth 1 -type f -name "litehttpd-*.$dist.$arch.rpm" | wc -l | tr -d ' ')"
-        slot_count=$((ols_slot_count + module_slot_count))
+        module_slot_count="$(find "$rpm_dir" -maxdepth 1 -type f -name "litehttpd-[0-9]*.$dist.$arch.rpm" | wc -l | tr -d ' ')"
+        admin_slot_count="$(find "$rpm_dir" -maxdepth 1 -type f -name "litehttpd-admin-*.$dist.$arch.rpm" | wc -l | tr -d ' ')"
+        slot_count=$((ols_slot_count + module_slot_count + admin_slot_count))
         if [ "$REQUIRE_FULL_MATRIX" = "1" ]; then
             if [ "$ols_slot_count" -ne 1 ]; then
                 die "RPM matrix mismatch for $dist/$arch: got $ols_slot_count full OLS RPMs, expected 1"
             fi
             if [ "$module_slot_count" -ne 1 ]; then
                 die "RPM matrix mismatch for $dist/$arch: got $module_slot_count module RPMs, expected 1"
+            fi
+            if [ "$admin_slot_count" -ne 1 ]; then
+                die "RPM matrix mismatch for $dist/$arch: got $admin_slot_count admin RPMs, expected 1"
             fi
         fi
 

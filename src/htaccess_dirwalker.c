@@ -9,6 +9,7 @@
  */
 #include "htaccess_dirwalker.h"
 #include "htaccess_cache.h"
+#include "htaccess_dir_plan.h"
 #include "htaccess_expr.h"
 #include "htaccess_metrics.h"
 #include "htaccess_parser.h"
@@ -26,8 +27,8 @@
 #include <errno.h>
 #include <unistd.h>
 
-/* Maximum directory depth we support */
-#define MAX_DIR_DEPTH 64
+/* Maximum directory depth we support (matches build_target_dir_buf()) */
+#define MAX_DIR_DEPTH 128
 
 /* Maximum path length */
 #define MAX_PATH_LEN 4096
@@ -284,6 +285,7 @@ static htaccess_directive_t *copy_directive(const htaccess_directive_t *src)
     case DIR_ELSEIF:
         d->data.if_block.condition = NULL;
         d->data.if_block.children = NULL;
+        d->data.if_block.req_latched = 0;
         if (src->data.if_block.condition) {
             d->data.if_block.condition =
                 expr_clone((const expr_node_t *)src->data.if_block.condition);
@@ -299,6 +301,7 @@ static htaccess_directive_t *copy_directive(const htaccess_directive_t *src)
     case DIR_ELSE:
         d->data.if_block.condition = NULL;
         d->data.if_block.children = NULL;
+        d->data.if_block.req_latched = 0;
         if (src->data.if_block.children) {
             d->data.if_block.children = copy_directive_list(src->data.if_block.children);
             if (!d->data.if_block.children)
@@ -1150,14 +1153,12 @@ typedef enum {
     POLICY_READ_ERR_OOM = 5,
 } policy_read_rc_t;
 
-static policy_read_rc_t read_and_cache_policy(const char *dir_path, const char *access_filename,
-                                              const char *sig_filename, const char *htaccess_path,
-                                              const char *scope, const policy_integrity_cfg_t *pcfg,
-                                              uint64_t trust_ctx_hash, uint64_t keyring_gen,
-                                              uint64_t manifest_gen, int64_t now_unix,
-                                              htaccess_directive_t **out_dirs, int *owned_out,
-                                              htaccess_cache_policy_meta_t *out_pol,
-                                              int *out_parse_errors, int *out_sig_reason)
+static policy_read_rc_t read_and_cache_policy(
+    const char *dir_path, const char *access_filename, const char *sig_filename,
+    const char *htaccess_path, const char *scope, const policy_integrity_cfg_t *pcfg,
+    uint64_t trust_ctx_hash, uint64_t keyring_gen, uint64_t manifest_gen, int64_t now_unix,
+    htaccess_directive_t **out_dirs, int *owned_out, htaccess_cache_policy_meta_t *out_pol,
+    htaccess_file_meta_t *out_file_meta, int *out_parse_errors, int *out_sig_reason)
 {
     if (out_dirs)
         *out_dirs = NULL;
@@ -1165,6 +1166,8 @@ static policy_read_rc_t read_and_cache_policy(const char *dir_path, const char *
         *owned_out = 0;
     if (out_pol)
         memset(out_pol, 0, sizeof(*out_pol));
+    if (out_file_meta)
+        memset(out_file_meta, 0, sizeof(*out_file_meta));
     if (out_parse_errors)
         *out_parse_errors = 0;
     if (out_sig_reason)
@@ -1336,6 +1339,8 @@ static policy_read_rc_t read_and_cache_policy(const char *dir_path, const char *
     int put_rc = htaccess_cache_put_ex(htaccess_path, &m_before, &pol, dirs);
     if (out_pol)
         *out_pol = pol;
+    if (out_file_meta)
+        *out_file_meta = m_before;
     if (put_rc != 0) {
         if (owned_out)
             *owned_out = 1;
@@ -1905,153 +1910,358 @@ static int parse_allow_override_env(const char *ao_val, int val_len)
     return recognized ? mask : ALLOW_OVERRIDE_NONE;
 }
 
-htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char *doc_root,
-                                              const char *target_dir, int *err_out,
-                                              htaccess_walk_trace_t *trace)
+static uint64_t dw_fnv1a_update(uint64_t h, const void *data, size_t len)
+{
+    const unsigned char *p = (const unsigned char *)data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t dw_fnv1a_str(uint64_t h, const char *s)
+{
+    if (s)
+        h = dw_fnv1a_update(h, s, strlen(s));
+    unsigned char sep = 0xffu;
+    return dw_fnv1a_update(h, &sep, 1);
+}
+
+static void dw_free_levels_partial(htaccess_dir_plan_level_t *levels, uint32_t count)
+{
+    if (!levels)
+        return;
+    for (uint32_t i = 0; i < count; i++) {
+        free(levels[i].dir_path);
+        free(levels[i].htaccess_path);
+        free(levels[i].sig_path);
+        free(levels[i].scope);
+    }
+    free(levels);
+}
+
+#ifndef HTACCESS_UNIT_TEST
+static int g_dw_env_valid = 0;
+static int g_dw_has_access_filename = 0;
+static char g_dw_access_filename[256];
+static int g_dw_has_vhroot = 0;
+static char g_dw_vhroot_raw[4096];
+static size_t g_dw_vhroot_raw_len = 0;
+#endif
+
+LHT_INTERNAL void htaccess_dirwalk_invalidate_env_cache(void)
+{
+#ifndef HTACCESS_UNIT_TEST
+    g_dw_env_valid = 0;
+#endif
+}
+
+static void dw_load_proc_env_if_needed(htaccess_dirwalk_ctx_t *out, const char **out_vhroot_raw,
+                                       size_t *out_vhroot_raw_len)
+{
+    *out_vhroot_raw = NULL;
+    *out_vhroot_raw_len = 0;
+#ifdef HTACCESS_UNIT_TEST
+    const char *af_env = getenv("HTACCESS_ACCESS_FILENAME");
+    if (af_env && af_env[0] && !strchr(af_env, '/') && !strchr(af_env, '\\') &&
+        !strstr(af_env, "..")) {
+        size_t fl = strlen(af_env);
+        if (fl < sizeof(out->access_filename_buf)) {
+            memcpy(out->access_filename_buf, af_env, fl + 1u);
+            out->access_filename = out->access_filename_buf;
+        }
+    }
+    const char *vh_env = getenv("HTACCESS_VHROOT");
+    if (vh_env && vh_env[0] == '/' && !strstr(vh_env, "..")) {
+        size_t vl = strlen(vh_env);
+        if (vl < sizeof(out->vhroot_buf)) {
+            *out_vhroot_raw = vh_env;
+            *out_vhroot_raw_len = vl;
+        }
+    }
+#else
+    if (!g_dw_env_valid) {
+        g_dw_has_access_filename = 0;
+        g_dw_has_vhroot = 0;
+        g_dw_vhroot_raw_len = 0;
+        const char *af_env = getenv("HTACCESS_ACCESS_FILENAME");
+        if (af_env && af_env[0] && !strchr(af_env, '/') && !strchr(af_env, '\\') &&
+            !strstr(af_env, "..")) {
+            size_t fl = strlen(af_env);
+            if (fl < sizeof(g_dw_access_filename)) {
+                memcpy(g_dw_access_filename, af_env, fl + 1u);
+                g_dw_has_access_filename = 1;
+            }
+        }
+        const char *vh_env = getenv("HTACCESS_VHROOT");
+        if (vh_env && vh_env[0] == '/' && !strstr(vh_env, "..")) {
+            size_t vl = strlen(vh_env);
+            if (vl < sizeof(g_dw_vhroot_raw)) {
+                memcpy(g_dw_vhroot_raw, vh_env, vl + 1u);
+                g_dw_vhroot_raw_len = vl;
+                g_dw_has_vhroot = 1;
+            }
+        }
+        g_dw_env_valid = 1;
+    }
+    if (g_dw_has_access_filename)
+        out->access_filename = g_dw_access_filename;
+    if (g_dw_has_vhroot) {
+        *out_vhroot_raw = g_dw_vhroot_raw;
+        *out_vhroot_raw_len = g_dw_vhroot_raw_len;
+    }
+#endif
+}
+
+LHT_INTERNAL int htaccess_dirwalk_resolve_ctx_ex(lsi_session_t *session, const char *doc_root,
+                                                 const char *target_dir,
+                                                 const char *pre_resolved_doc_root,
+                                                 htaccess_dirwalk_ctx_t *out, int *err_out)
 {
     if (err_out)
         *err_out = 0;
-    if (trace)
-        memset(trace, 0, sizeof(*trace));
+    if (!out) {
+        if (err_out)
+            *err_out = 1;
+        return -1;
+    }
+    out->allow_override = ALLOW_OVERRIDE_ALL;
+    out->aol_active = 0;
+    out->aol_raw[0] = '\0';
+    out->aol_count = 0;
+    out->aol_hash = 0;
+    out->access_filename = ".htaccess";
+    out->access_filename_buf[0] = '\0';
+    out->walk_root = NULL;
+    out->doc_root_buf[0] = '\0';
+    out->vhroot_buf[0] = '\0';
+    out->vhost_id[0] = '\0';
+    out->doc_root = doc_root;
+    out->target_dir = target_dir;
+    out->skip_all = 0;
+    out->invalid_dir = 0;
+    out->keyring_gen = 0;
+    out->manifest_gen = 0;
+    out->trust_ctx_hash = 0;
+    out->ctx_hash = 0;
+    out->key_hash = 0;
 
-    /* Read AllowOverride and AllowOverrideList FIRST (Apache 2.4 union semantics):
-     *   - AllowOverride None + AllowOverrideList unset/None -> skip .htaccess completely.
-     *   - AllowOverride None + AllowOverrideList <names> -> read & permit ONLY <names>.
-     *   - Invalid/overflow AllowOverrideList -> fail closed (*err_out = 1 -> HTTP 500). */
-    int allow_override = ALLOW_OVERRIDE_ALL;
-    allow_override_list_t *aol = NULL;
-    int aol_active = 0;
     if (session) {
         int val_len = 0;
         const char *ao_val = lsi_session_get_env(session, "HTACCESS_ALLOW_OVERRIDE", 23, &val_len);
         if (ao_val && val_len > 0)
-            allow_override = parse_allow_override_env(ao_val, val_len);
+            out->allow_override = parse_allow_override_env(ao_val, val_len);
 
         int aol_len = 0;
         const char *aol_val =
             lsi_session_get_env(session, "HTACCESS_ALLOW_OVERRIDE_LIST", 28, &aol_len);
         if (aol_val && aol_len > 0) {
-            aol = (allow_override_list_t *)malloc(sizeof(*aol));
-            if (!aol) {
-                if (err_out)
-                    *err_out = 1;
-                return NULL;
-            }
-            aol_status_t st = parse_allow_override_list_env(aol_val, aol_len, aol);
+            allow_override_list_t aol_tmp;
+            aol_status_t st = parse_allow_override_list_env(aol_val, aol_len, &aol_tmp);
             if (st == AOL_STATUS_INVALID) {
                 lsi_log(session, LSI_LOG_ERROR,
                         "[htaccess] Invalid or oversized HTACCESS_ALLOW_OVERRIDE_LIST — "
                         "failing closed");
-                free(aol);
                 if (err_out)
                     *err_out = 1;
-                return NULL;
+                return -1;
             }
             if (st == AOL_STATUS_ACTIVE) {
-                aol_active = 1;
-            } else {
-                free(aol);
-                aol = NULL;
+                out->aol_active = 1;
+                out->aol_count = aol_tmp.count;
+                size_t raw_off = 0;
+                uint64_t ah = 14695981039346656037ULL;
+                for (int i = 0; i < aol_tmp.count; i++) {
+                    size_t tl = strlen(aol_tmp.tokens[i]);
+                    if (raw_off + tl + 1u >= sizeof(out->aol_raw)) {
+                        if (err_out)
+                            *err_out = 1;
+                        return -1;
+                    }
+                    if (i > 0)
+                        out->aol_raw[raw_off++] = ' ';
+                    memcpy(out->aol_raw + raw_off, aol_tmp.tokens[i], tl);
+                    out->aol_tokens[i] = out->aol_raw + raw_off;
+                    raw_off += tl;
+                    out->aol_raw[raw_off] = '\0';
+                    ah = dw_fnv1a_update(ah, &tl, sizeof(tl));
+                    ah = dw_fnv1a_str(ah, aol_tmp.tokens[i]);
+                }
+                out->aol_hash = ah;
             }
         }
     }
 
-    if (trace) {
-        trace->effective_allow_override = allow_override;
-        trace->allow_override_list_active = aol_active;
+    if (out->allow_override == ALLOW_OVERRIDE_NONE && !out->aol_active) {
+        out->skip_all = 1;
+        return 0;
     }
 
-    if (allow_override == ALLOW_OVERRIDE_NONE && !aol_active) {
-        free(aol);
-        return NULL;
-    }
+    /* Configurable AccessFileName & HTACCESS_VHROOT (process-cached in production). */
+    const char *vhroot_raw = NULL;
+    size_t vhroot_raw_len = 0;
+    dw_load_proc_env_if_needed(out, &vhroot_raw, &vhroot_raw_len);
 
-    /* Configurable AccessFileName via env var (default: .htaccess).
-     * OLS stores this per-vhost; we use an env var for simplicity.
-     * Reject path separators and ".." to prevent traversal. */
-    /* Read access filename per request (not cached — supports multi-vhost) */
-    const char *access_filename = ".htaccess";
-    {
-        const char *env = getenv("HTACCESS_ACCESS_FILENAME");
-        if (env && env[0] && !strchr(env, '/') && !strchr(env, '\\') && !strstr(env, ".."))
-            access_filename = env;
-    }
-
-    /* HTACCESS_VHROOT: virtual host root for three-level merge.
-     * If set and valid, the dirwalk starts from vhroot instead of doc_root,
-     * enabling .htaccess files between vhroot and doc_root to be picked up.
-     * Validation: must start with '/', no '..', must be a prefix of doc_root. */
     const char *vhroot = NULL;
-    {
-        const char *env = getenv("HTACCESS_VHROOT");
-        if (env && env[0] == '/' && !strstr(env, "..")) {
-            vhroot = env;
+    if (vhroot_raw && vhroot_raw_len > 0) {
+        int vrc = lht_resolve_cached_vhroot(vhroot_raw, (int)vhroot_raw_len, out->vhroot_buf,
+                                            sizeof(out->vhroot_buf));
+        if (vrc < 0) {
+            if (err_out)
+                *err_out = 1;
+            return -1;
         }
+        vhroot = out->vhroot_buf;
     }
 
     if (!doc_root || !target_dir) {
-        free(aol);
-        return NULL;
+        out->invalid_dir = 1;
+        return 0;
     }
 
-    /* Determine walk_root: use vhroot if valid and is a prefix of doc_root */
-    const char *walk_root = doc_root;
-    if (vhroot) {
-        size_t vh_len = strlen(vhroot);
-        /* Strip trailing slash from vhroot for comparison */
-        while (vh_len > 1 && vhroot[vh_len - 1] == '/')
-            vh_len--;
-        size_t dr_len = strlen(doc_root);
-        /* vhroot must be a proper prefix of doc_root at a path boundary */
-        if (vh_len <= dr_len && strncmp(vhroot, doc_root, vh_len) == 0 &&
-            (doc_root[vh_len] == '/' || doc_root[vh_len] == '\0')) {
-            walk_root = vhroot;
-        }
-    }
-
-    size_t root_len = strlen(walk_root);
-    size_t target_len = strlen(target_dir);
-
-    /* Strip trailing slashes from walk_root for comparison */
-    while (root_len > 1 && walk_root[root_len - 1] == '/')
-        root_len--;
-
-    /* target_dir must start with walk_root at a path segment boundary.
-     * Prevent /var/www2 matching /var/www prefix. */
-    if (target_len < root_len || strncmp(walk_root, target_dir, root_len) != 0 ||
-        (target_len > root_len && target_dir[root_len] != '/')) {
-        free(aol);
-        return NULL;
-    }
-
-    /* Load trusted process/vhost policy integrity configuration & sync trust roots. */
-    policy_integrity_cfg_t *pcfg = (policy_integrity_cfg_t *)malloc(sizeof(*pcfg));
-    if (!pcfg) {
-        free(aol);
-        if (err_out)
-            *err_out = 1;
-        return NULL;
-    }
-    if (policy_integrity_load_cfg(session, pcfg) != 0) {
-        free(pcfg);
-        free(aol);
-        if (err_out)
-            *err_out = 1;
-        return NULL;
-    }
-    uint64_t keyring_gen = 0;
-    uint64_t manifest_gen = 0;
-    if (pcfg->sign_mode != POLICY_SIGN_OFF) {
-        if (policy_integrity_sync_trust_roots(pcfg, &keyring_gen, &manifest_gen) != 0) {
-            /* Trust root corruption or unsafe permissions ALWAYS fail closed. */
-            LHT_METRICS_INC(policy_sig_failed_total);
-            free(pcfg);
-            free(aol);
+    /* Reuse caller's already-validated canonical doc_root when available, otherwise
+     * use the shared (dev,ino)-verified TLS doc_root cache (avoids realpath()). */
+    if (pre_resolved_doc_root && pre_resolved_doc_root[0]) {
+        out->doc_root = pre_resolved_doc_root;
+    } else {
+        int drc = lht_resolve_cached_doc_root(doc_root, (int)strlen(doc_root), out->doc_root_buf,
+                                              sizeof(out->doc_root_buf));
+        if (drc < 0) {
             if (err_out)
                 *err_out = 1;
-            return NULL;
+            return -1;
+        }
+        out->doc_root = (drc == 1) ? out->doc_root_buf : doc_root;
+    }
+
+    out->walk_root = out->doc_root;
+    if (vhroot) {
+        size_t vh_len = strlen(vhroot);
+        while (vh_len > 1 && vhroot[vh_len - 1] == '/')
+            vh_len--;
+        size_t dr_len = strlen(out->doc_root);
+        if (vh_len <= dr_len && strncmp(vhroot, out->doc_root, vh_len) == 0 &&
+            (out->doc_root[vh_len] == '/' || out->doc_root[vh_len] == '\0')) {
+            out->walk_root = vhroot;
         }
     }
+
+    size_t root_len = strlen(out->walk_root);
+    size_t target_len = strlen(target_dir);
+    while (root_len > 1 && out->walk_root[root_len - 1] == '/')
+        root_len--;
+    if (target_len < root_len || strncmp(out->walk_root, target_dir, root_len) != 0 ||
+        (target_len > root_len && target_dir[root_len] != '/')) {
+        out->invalid_dir = 1;
+        return 0;
+    }
+
+    if (policy_integrity_load_cfg(session, &out->pcfg) != 0) {
+        if (err_out)
+            *err_out = 1;
+        return -1;
+    }
+
+    out->trust_ctx_hash =
+        policy_integrity_trust_ctx_hash(out->pcfg.domain, out->walk_root, out->access_filename);
+
+    /* Trusted vhost identity: explicit HTACCESS_VHOST_ID -> policy domain -> walk_root. */
+    const char *vid = NULL;
+    int vid_len = 0;
+    if (session) {
+        const char *env_vid = lsi_session_get_env(session, "HTACCESS_VHOST_ID", 17, &vid_len);
+        if (env_vid && vid_len > 0 && (size_t)vid_len < sizeof(out->vhost_id)) {
+            memcpy(out->vhost_id, env_vid, (size_t)vid_len);
+            out->vhost_id[vid_len] = '\0';
+            vid = out->vhost_id;
+        }
+    }
+    if (!vid) {
+        const char *fallback_vid = out->pcfg.domain[0] ? out->pcfg.domain : out->walk_root;
+        snprintf(out->vhost_id, sizeof(out->vhost_id), "%s", fallback_vid ? fallback_vid : "");
+    }
+
+    uint64_t ch = 14695981039346656037ULL;
+    ch = dw_fnv1a_str(ch, out->vhost_id);
+    ch = dw_fnv1a_str(ch, out->walk_root);
+    ch = dw_fnv1a_str(ch, out->doc_root);
+    ch = dw_fnv1a_str(ch, out->access_filename);
+    ch = dw_fnv1a_update(ch, &out->allow_override, sizeof(out->allow_override));
+    ch = dw_fnv1a_str(ch, out->aol_active ? out->aol_raw : "");
+    ch = dw_fnv1a_update(ch, &out->aol_hash, sizeof(out->aol_hash));
+    int sm = (int)out->pcfg.sign_mode;
+    int em = (int)out->pcfg.error_mode;
+    int su = out->pcfg.strict_unknown;
+    ch = dw_fnv1a_update(ch, &sm, sizeof(sm));
+    ch = dw_fnv1a_update(ch, &em, sizeof(em));
+    ch = dw_fnv1a_update(ch, &su, sizeof(su));
+    ch = dw_fnv1a_update(ch, &out->trust_ctx_hash, sizeof(out->trust_ctx_hash));
+    out->ctx_hash = ch;
+
+    uint64_t kh = ch;
+    kh = dw_fnv1a_str(kh, target_dir);
+    out->key_hash = kh;
+    return 0;
+}
+
+LHT_INTERNAL int htaccess_dirwalk_resolve_ctx(lsi_session_t *session, const char *doc_root,
+                                              const char *target_dir, htaccess_dirwalk_ctx_t *out,
+                                              int *err_out)
+{
+    return htaccess_dirwalk_resolve_ctx_ex(session, doc_root, target_dir, NULL, out, err_out);
+}
+
+static void dw_ctx_to_aol(const htaccess_dirwalk_ctx_t *ctx, allow_override_list_t *aol_out)
+{
+    memset(aol_out, 0, sizeof(*aol_out));
+    if (!ctx || !ctx->aol_active)
+        return;
+    memcpy(aol_out->raw, ctx->aol_raw, sizeof(aol_out->raw));
+    aol_out->raw[sizeof(aol_out->raw) - 1] = '\0';
+    char *saveptr = NULL;
+    for (char *tok = strtok_r(aol_out->raw, " ", &saveptr);
+         tok && aol_out->count < ALLOW_OVERRIDE_LIST_MAX_TOKENS;
+         tok = strtok_r(NULL, " ", &saveptr)) {
+        aol_out->tokens[aol_out->count++] = tok;
+    }
+}
+
+LHT_INTERNAL htaccess_directive_t *
+htaccess_dirwalk_build_levels(lsi_session_t *session, const htaccess_dirwalk_ctx_t *ctx,
+                              int *err_out, htaccess_walk_trace_t *trace,
+                              htaccess_dir_plan_level_t **out_levels, uint32_t *out_level_count,
+                              uint8_t *out_is_negative, uint8_t *out_can_cache)
+{
+    (void)session;
+    if (err_out)
+        *err_out = 0;
+    if (out_levels)
+        *out_levels = NULL;
+    if (out_level_count)
+        *out_level_count = 0;
+    if (out_is_negative)
+        *out_is_negative = 0;
+    if (out_can_cache)
+        *out_can_cache = 1;
+
+    if (!ctx || ctx->skip_all || ctx->invalid_dir || !ctx->doc_root || !ctx->target_dir ||
+        !ctx->walk_root) {
+        return NULL;
+    }
+
+    const char *doc_root = ctx->doc_root;
+    const char *target_dir = ctx->target_dir;
+    const char *walk_root = ctx->walk_root;
+    const char *access_filename = ctx->access_filename;
+    const policy_integrity_cfg_t *pcfg = &ctx->pcfg;
+    uint64_t trust_ctx_hash = ctx->trust_ctx_hash;
+    uint64_t keyring_gen = ctx->keyring_gen;
+    uint64_t manifest_gen = ctx->manifest_gen;
+
+    size_t root_len = strlen(walk_root);
+    while (root_len > 1 && walk_root[root_len - 1] == '/')
+        root_len--;
 
     /* Heap scratch obeys AGENTS.md §4.3 (<=8 KB stack frames in OLS workers). */
 #define INITIAL_DIR_DEPTH 8
@@ -2065,8 +2275,6 @@ htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char
     };
     struct dirwalk_scratch *sc = (struct dirwalk_scratch *)malloc(sizeof(*sc));
     if (!sc) {
-        free(pcfg);
-        free(aol);
         if (err_out)
             *err_out = 1;
         return NULL;
@@ -2075,22 +2283,16 @@ htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char
     int sig_fn_n = snprintf(sc->sig_filename, sizeof(sc->sig_filename), "%s.sig", access_filename);
     if (sig_fn_n <= 0 || (size_t)sig_fn_n >= sizeof(sc->sig_filename)) {
         free(sc);
-        free(pcfg);
-        free(aol);
         if (err_out)
             *err_out = 1;
         return NULL;
     }
 
-    uint64_t trust_ctx_hash =
-        policy_integrity_trust_ctx_hash(pcfg->domain, walk_root, access_filename);
     int64_t now_unix = (pcfg->sign_mode != POLICY_SIGN_OFF) ? (int64_t)time(NULL) : 0;
 
     char(*paths)[MAX_PATH_LEN] = malloc((size_t)INITIAL_DIR_DEPTH * MAX_PATH_LEN);
     if (!paths) {
         free(sc);
-        free(pcfg);
-        free(aol);
         if (err_out)
             *err_out = 1;
         return NULL;
@@ -2098,23 +2300,21 @@ htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char
     int paths_cap = INITIAL_DIR_DEPTH;
     int num_paths = 0;
 
-    /* Build all directory paths from root to target */
     if (root_len >= MAX_PATH_LEN) {
         free(paths);
         free(sc);
-        free(pcfg);
-        free(aol);
+        if (err_out)
+            *err_out = 1;
+        if (out_can_cache)
+            *out_can_cache = 0;
         return NULL;
     }
 
     memcpy(sc->current_path, walk_root, root_len);
     sc->current_path[root_len] = '\0';
-
-    /* Add walk_root */
     memcpy(paths[num_paths], sc->current_path, root_len + 1);
     num_paths++;
 
-    /* Walk remaining components */
     const char *rest = target_dir + root_len;
     while (*rest && num_paths < MAX_DIR_DEPTH) {
         if (*rest == '/') {
@@ -2124,33 +2324,40 @@ htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char
         const char *slash = strchr(rest, '/');
         size_t comp_len = slash ? (size_t)(slash - rest) : strlen(rest);
 
-        /* Reject ".." path components — defense-in-depth against traversal */
         if (comp_len == 2 && rest[0] == '.' && rest[1] == '.') {
             free(paths);
             free(sc);
-            free(pcfg);
-            free(aol);
+            if (err_out)
+                *err_out = 1;
+            if (out_can_cache)
+                *out_can_cache = 0;
             return NULL;
         }
 
         size_t cur_len = strlen(sc->current_path);
-        if (cur_len + 1 + comp_len >= MAX_PATH_LEN)
-            break;
+        if (cur_len + 1 + comp_len >= MAX_PATH_LEN) {
+            free(paths);
+            free(sc);
+            if (err_out)
+                *err_out = 1;
+            if (out_can_cache)
+                *out_can_cache = 0;
+            return NULL;
+        }
 
         sc->current_path[cur_len] = '/';
         memcpy(sc->current_path + cur_len + 1, rest, comp_len);
         sc->current_path[cur_len + 1 + comp_len] = '\0';
 
-        /* Grow heap array for deep trees */
         if (num_paths >= paths_cap) {
             char(*grown)[MAX_PATH_LEN] = malloc((size_t)MAX_DIR_DEPTH * MAX_PATH_LEN);
             if (!grown) {
                 free(paths);
                 free(sc);
-                free(pcfg);
-                free(aol);
                 if (err_out)
                     *err_out = 1;
+                if (out_can_cache)
+                    *out_can_cache = 0;
                 return NULL;
             }
             memcpy(grown, paths, (size_t)num_paths * MAX_PATH_LEN);
@@ -2165,17 +2372,46 @@ htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char
         rest = slash ? slash + 1 : rest + comp_len;
     }
 
-    /* Now process each directory level */
+    while (*rest == '/')
+        rest++;
+    if (*rest != '\0') {
+        free(paths);
+        free(sc);
+        if (err_out)
+            *err_out = 1;
+        if (out_can_cache)
+            *out_can_cache = 0;
+        return NULL;
+    }
+
+    htaccess_dir_plan_level_t *levels = NULL;
+    uint32_t level_count = 0;
+    if (out_levels && num_paths > 0) {
+        levels = (htaccess_dir_plan_level_t *)calloc((size_t)num_paths, sizeof(*levels));
+        if (!levels) {
+            free(paths);
+            free(sc);
+            if (err_out)
+                *err_out = 1;
+            return NULL;
+        }
+    }
+
+    uint8_t all_enoent = 1;
+    uint8_t can_cache = 1;
     htaccess_directive_t *merged = NULL;
 
     for (int i = 0; i < num_paths; i++) {
-        /* Construct .htaccess and .sig paths for this directory */
         int written = snprintf(sc->htaccess_path, MAX_PATH_LEN, "%s/%s", paths[i], access_filename);
-        if (written < 0 || written >= MAX_PATH_LEN)
+        if (written < 0 || written >= MAX_PATH_LEN) {
+            can_cache = 0;
             continue;
+        }
         int swritten = snprintf(sc->sig_path, MAX_PATH_LEN, "%s/%s", paths[i], sc->sig_filename);
-        if (swritten < 0 || swritten >= MAX_PATH_LEN)
+        if (swritten < 0 || swritten >= MAX_PATH_LEN) {
+            can_cache = 0;
             continue;
+        }
 
         if (policy_integrity_compute_scope(walk_root, sc->htaccess_path, sc->scope,
                                            sizeof(sc->scope)) != 0) {
@@ -2198,7 +2434,7 @@ htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char
 
         htaccess_directive_t *level_dirs = NULL;
         int level_owned = 0;
-        int level_count = 0;
+        int level_count_dirs = 0;
         htaccess_cache_policy_meta_t level_pol;
         memset(&level_pol, 0, sizeof(level_pol));
         const char *trace_sig_status = (pcfg->sign_mode != POLICY_SIGN_OFF) ? "missing" : "off";
@@ -2214,12 +2450,20 @@ htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char
         if (lstat_rc == 0) {
             policy_meta_from_stat(&st, &cur_meta);
             have_stat = 1;
+            all_enoent = 0;
             if (htaccess_check_file_mode(sc->htaccess_path, st.st_mode) != 0)
                 mode_bad = 1;
-        } else if (errno != ENOENT && errno != ENOTDIR) {
+        } else if (errno == ENOENT) {
+            /* Strict ENOENT — eligible for negative cache if all levels match */
+        } else if (errno == ENOTDIR) {
+            all_enoent = 0;
+            can_cache = 0;
+        } else {
             lsi_log(NULL, LSI_LOG_WARN, "[htaccess] %s: lstat failed (errno=%d)", sc->htaccess_path,
                     errno);
             mode_bad = 1;
+            all_enoent = 0;
+            can_cache = 0;
         }
 
         struct stat sst;
@@ -2233,21 +2477,20 @@ htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char
             }
         }
 
-        /* Deletion / stripping attack detection when .htaccess is absent. */
         if (!have_stat && !mode_bad) {
             int stripped = 0;
             if (path_required) {
                 stripped = 1;
             } else if (pcfg->sign_mode != POLICY_SIGN_OFF) {
                 if (have_sig_stat) {
-                    stripped = 1; /* Orphaned .sig with missing .htaccess */
+                    stripped = 1;
                 } else {
                     htaccess_directive_t *prev_dirs = NULL;
                     htaccess_cache_policy_meta_t prev_pol;
                     if (htaccess_cache_peek_lkg(sc->htaccess_path, trust_ctx_hash, &prev_dirs,
                                                 &prev_pol) == 0 &&
                         (prev_pol.policy_flags & HTACCESS_CACHE_FLAG_SIGNED_VERIFIED) != 0u) {
-                        stripped = 1; /* Previously verified policy vanished at runtime */
+                        stripped = 1;
                     }
                 }
             }
@@ -2261,6 +2504,8 @@ htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char
                                      have_sig_stat, keyring_gen, manifest_gen, now_unix,
                                      POLICY_READ_ENOENT, &level_dirs, &level_pol) == 0) {
                     trace_sig_status = "lkg";
+                    can_cache = 0;
+                    all_enoent = 0;
                     goto merge_level;
                 }
                 lsi_log(NULL, LSI_LOG_ERROR,
@@ -2269,18 +2514,17 @@ htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char
                         sc->htaccess_path, sc->scope);
                 goto fail_closed;
             }
-            /* Backward compatibility for unsigned mode & unit-test pre-populated
-             * synthetic cache entries (stored via htaccess_cache_put(path, 0, 0, 0, ...)). */
             if (pcfg->sign_mode == POLICY_SIGN_OFF &&
                 htaccess_cache_get(sc->htaccess_path, 0, 0, 0, &level_dirs) == 0 && level_dirs) {
+                can_cache = 0;
+                all_enoent = 0;
                 goto merge_level;
             }
-            /* Normal absent .htaccess level */
             goto record_trace;
         }
 
-        /* Bad file mode / symlink / non-ENOENT lstat failure. */
         if (mode_bad) {
+            can_cache = 0;
             if (try_lkg_fallback(sc->htaccess_path, sc->scope, pcfg, trust_ctx_hash, &cur_meta,
                                  have_sig_stat ? &cur_sig_meta : NULL, have_sig_stat, keyring_gen,
                                  manifest_gen, now_unix, POLICY_READ_ERR_IO_MODE, &level_dirs,
@@ -2291,8 +2535,6 @@ htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char
             goto fail_closed;
         }
 
-        /* Fast-path cache lookup (exact nanosecond identity + trust context + optional .sig meta).
-         */
         int cache_hit = htaccess_cache_lookup_ex(
             sc->htaccess_path, &cur_meta, have_sig_stat ? &cur_sig_meta : NULL,
             pcfg->sign_mode != POLICY_SIGN_OFF, trust_ctx_hash, &level_dirs, &level_pol);
@@ -2301,23 +2543,18 @@ htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char
                 trace_sig_status = (pcfg->sign_mode != POLICY_SIGN_OFF) ? "verified" : "off";
                 goto merge_level;
             }
-            /* Cached entry expired, key revoked, or below manifest min_version -> force re-verify.
-             */
             cache_hit = -1;
             level_dirs = NULL;
         } else if (pcfg->sign_mode == POLICY_SIGN_OFF) {
-            /* Legacy cache_put() compatibility for unit tests pre-seeding (mtime, size,
-             * ino^blocks). */
             ino_t legacy_ino = st.st_ino ^ (ino_t)st.st_blocks;
             if (htaccess_cache_get(sc->htaccess_path, st.st_mtime, st.st_size, legacy_ino,
                                    &level_dirs) == 0) {
                 trace_sig_status = "off";
+                can_cache = 0;
                 goto merge_level;
             }
         }
 
-        /* Anti-DoS bad-snapshot LKG fast-path: skip repeated Ed25519 verify while bad file
-         * unchanged. */
         if (pcfg->error_mode == POLICY_ERR_LAST_KNOWN_GOOD) {
             int should_warn = 0;
             int64_t mono_now = policy_monotonic_secs();
@@ -2340,19 +2577,25 @@ htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char
                     level_dirs = lkg_dirs;
                     level_pol = lkg_pol;
                     trace_sig_status = "lkg";
+                    can_cache = 0;
                     goto merge_level;
                 }
             }
         }
 
-        /* Cache miss — read single in-memory snapshot, verify signature, parse & atomically cache.
-         */
         int sig_reason = 0;
+        htaccess_file_meta_t opened_meta;
         policy_read_rc_t rrc = read_and_cache_policy(
             paths[i], access_filename, sc->sig_filename, sc->htaccess_path, sc->scope, pcfg,
             trust_ctx_hash, keyring_gen, manifest_gen, now_unix, &level_dirs, &level_owned,
-            &level_pol, &trace_parse_errors, &sig_reason);
+            &level_pol, &opened_meta, &trace_parse_errors, &sig_reason);
         if (rrc == POLICY_READ_OK) {
+            cur_meta = opened_meta;
+            have_stat = 1;
+            if (level_pol.policy_flags & HTACCESS_CACHE_FLAG_HAS_SIG_META) {
+                cur_sig_meta = level_pol.sig_meta;
+                have_sig_stat = 1;
+            }
             trace_sig_status = (pcfg->sign_mode != POLICY_SIGN_OFF) ? "verified" : "off";
         } else if (rrc == POLICY_READ_ENOENT && !path_required &&
                    pcfg->sign_mode == POLICY_SIGN_OFF) {
@@ -2362,6 +2605,7 @@ htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char
             goto fail_closed;
         } else {
             trace_sig_status = "failed";
+            can_cache = 0;
             if (try_lkg_fallback(sc->htaccess_path, sc->scope, pcfg, trust_ctx_hash, &cur_meta,
                                  have_sig_stat ? &cur_sig_meta : NULL, have_sig_stat, keyring_gen,
                                  manifest_gen, now_unix, (int)rrc, &level_dirs, &level_pol) == 0) {
@@ -2373,59 +2617,156 @@ htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char
 
     merge_level:
         if (level_dirs) {
-            /* Flatten <IfModule> BEFORE merging this level into `merged` so
-             * child directives inside <IfModule> properly override parent
-             * headers/Require/ACL directives. Copy first when borrowed from cache. */
             htaccess_directive_t *level_flat =
                 level_owned ? flatten_ifmodule(level_dirs)
                             : flatten_ifmodule(copy_directive_list(level_dirs));
+            /* Filter AllowOverride / AllowOverrideList PER LEVEL before merge_directives()
+             * so a disallowed child directive (e.g. <RequireAll> under AllowOverrideList Require)
+             * never strips an allowed parent directive and then disappears (fail-open). */
+            if (level_flat && ctx->allow_override != ALLOW_OVERRIDE_ALL) {
+                allow_override_list_t aol_copy;
+                dw_ctx_to_aol(ctx, &aol_copy);
+                level_flat = filter_by_allow_override_ex(level_flat, ctx->allow_override,
+                                                         ctx->aol_active ? &aol_copy : NULL,
+                                                         sc->htaccess_path, trace, NULL);
+            }
             if (level_flat) {
                 stamp_rewrite_scope(level_flat, doc_root, paths[i], sc->perdir_buf,
                                     sizeof(sc->perdir_buf));
                 for (const htaccess_directive_t *cnt = level_flat; cnt; cnt = cnt->next)
-                    level_count++;
+                    level_count_dirs++;
                 merged = merge_directives(merged, level_flat, trace, sc->htaccess_path);
                 htaccess_directives_free(level_flat);
             }
         }
 
     record_trace:
+        if (levels) {
+            htaccess_dir_plan_level_t *lv = &levels[level_count];
+            lv->dir_path = strdup(paths[i]);
+            lv->htaccess_path = strdup(sc->htaccess_path);
+            lv->scope = strdup(sc->scope);
+            if (pcfg->sign_mode != POLICY_SIGN_OFF)
+                lv->sig_path = strdup(sc->sig_path);
+            if (!lv->dir_path || !lv->htaccess_path || !lv->scope ||
+                (pcfg->sign_mode != POLICY_SIGN_OFF && !lv->sig_path)) {
+                can_cache = 0;
+            }
+            struct stat dst;
+            errno = 0;
+            if (lstat(paths[i], &dst) == 0) {
+                if (S_ISDIR(dst.st_mode)) {
+                    lv->dir_dev = dst.st_dev;
+                    lv->dir_ino = dst.st_ino;
+                    lv->has_dir_stat = 1;
+                } else {
+                    lv->has_dir_stat = 0;
+                    can_cache = 0;
+                }
+            } else if (errno == ENOENT) {
+                lv->has_dir_stat = 0;
+            } else {
+                lv->has_dir_stat = 0;
+                can_cache = 0;
+            }
+            lv->meta = cur_meta;
+            lv->sig_meta = cur_sig_meta;
+            lv->pol = level_pol;
+            lv->exists = have_stat ? 1 : 0;
+            lv->has_sig = have_sig_stat ? 1 : 0;
+            lv->path_req = path_required ? 1 : 0;
+            lv->was_signed =
+                ((level_pol.policy_flags & HTACCESS_CACHE_FLAG_SIGNED_VERIFIED) != 0u) ? 1 : 0;
+            level_count++;
+        }
         if (trace && trace->walked_count < HTACCESS_TRACE_MAX_WALKED) {
             htaccess_trace_walked_t *w = &trace->walked[trace->walked_count++];
             snprintf(w->path, sizeof(w->path), "%.*s", (int)(sizeof(w->path) - 1),
                      sc->htaccess_path);
             w->exists = have_stat;
-            w->directive_count = level_count;
+            w->directive_count = level_count_dirs;
             snprintf(w->sig_status, sizeof(w->sig_status), "%s", trace_sig_status);
             snprintf(w->sig_kid, sizeof(w->sig_kid), "%s", level_pol.sig_kid);
             w->sig_version = level_pol.sig_version;
             w->parse_errors = trace_parse_errors;
         }
-        /* If no directives at this level, skip (doesn't affect inheritance) */
     }
 
     free(paths);
     free(sc);
-    free(pcfg);
 
-    /* Apply AllowOverride ∪ AllowOverrideList filter to the merged result.
-     * merged is a freshly allocated deep copy — safe to modify in place. */
-    if (merged && allow_override != ALLOW_OVERRIDE_ALL)
-        merged =
-            filter_by_allow_override_ex(merged, allow_override, aol, "AllowOverride", trace, NULL);
-
-    free(aol);
+    if (out_levels)
+        *out_levels = levels;
+    if (out_level_count)
+        *out_level_count = level_count;
+    if (out_is_negative)
+        *out_is_negative = (all_enoent && can_cache) ? 1 : 0;
+    if (out_can_cache)
+        *out_can_cache = can_cache;
     return merged;
 
 fail_closed:
     if (err_out)
         *err_out = 1;
     htaccess_directives_free(merged);
+    dw_free_levels_partial(levels, level_count);
     free(paths);
     free(sc);
-    free(pcfg);
-    free(aol);
     return NULL;
+}
+
+htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char *doc_root,
+                                              const char *target_dir, int *err_out,
+                                              htaccess_walk_trace_t *trace)
+{
+    if (err_out)
+        *err_out = 0;
+    if (trace)
+        memset(trace, 0, sizeof(*trace));
+
+    htaccess_dirwalk_ctx_t *ctx = (htaccess_dirwalk_ctx_t *)malloc(sizeof(*ctx));
+    if (!ctx) {
+        if (err_out)
+            *err_out = 1;
+        return NULL;
+    }
+
+    int err = 0;
+    if (htaccess_dirwalk_resolve_ctx(session, doc_root, target_dir, ctx, &err) != 0 || err != 0) {
+        free(ctx);
+        if (err_out)
+            *err_out = 1;
+        return NULL;
+    }
+    if (trace) {
+        trace->effective_allow_override = ctx->allow_override;
+        trace->allow_override_list_active = ctx->aol_active;
+    }
+    if (ctx->skip_all) {
+        free(ctx);
+        return NULL;
+    }
+    if (ctx->invalid_dir) {
+        free(ctx);
+        if (err_out)
+            *err_out = 1;
+        return NULL;
+    }
+    if (ctx->pcfg.sign_mode != POLICY_SIGN_OFF) {
+        if (policy_integrity_sync_trust_roots(&ctx->pcfg, &ctx->keyring_gen, &ctx->manifest_gen) !=
+            0) {
+            LHT_METRICS_INC(policy_sig_failed_total);
+            free(ctx);
+            if (err_out)
+                *err_out = 1;
+            return NULL;
+        }
+    }
+
+    htaccess_directive_t *merged =
+        htaccess_dirwalk_build_levels(session, ctx, err_out, trace, NULL, NULL, NULL, NULL);
+    free(ctx);
+    return merged;
 }
 
 htaccess_directive_t *htaccess_dirwalk_ex(lsi_session_t *session, const char *doc_root,

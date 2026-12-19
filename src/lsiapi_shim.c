@@ -379,6 +379,18 @@ int lsi_session_get_org_uri(lsi_session_t *session, char *buf, int buf_size)
 const char *lsi_session_get_doc_root(lsi_session_t *session, int *len)
 {
     GUARD_API_PTR();
+    /* Unmatched Host requests enter URI_MAP with m_pVHost == NULL; OLS's
+     * get_req_var_by_id(LSI_VAR_DOC_ROOT) dereferences NULL + 0xb8 (SIGSEGV). */
+    if (g_api->get_req_vhost && !g_api->get_req_vhost((const lsi_session_t *)session)) {
+        if (len)
+            *len = 0;
+        return NULL;
+    }
+    if (!g_api->get_req_var_by_id) {
+        if (len)
+            *len = 0;
+        return NULL;
+    }
     /* OLS provides doc root via get_req_var_by_id with LSI_VAR_DOC_ROOT */
     static __thread char doc_root_buf[4096];
     int ret = g_api->get_req_var_by_id((const lsi_session_t *)session, LSI_VAR_DOC_ROOT,
@@ -1238,6 +1250,8 @@ int lsi_session_get_file_path_by_uri(lsi_session_t *session, const char *uri, in
     GUARD_API_INT();
     if (!uri || uri_len <= 0 || !out || out_cap <= 0 || !g_api->get_file_path_by_uri)
         return -1;
+    if (g_api->get_req_vhost && !g_api->get_req_vhost((const lsi_session_t *)session))
+        return -1;
     /* Detect regex or non-prefix OLS contexts (e.g. `uri exp:...` where
      * HttpReq::translatePath() falls back to prefix matching and disagrees with
      * regex-expanded processMatchedURI() serving an indexless directory). */
@@ -1260,6 +1274,10 @@ int lsi_session_get_script_filename(lsi_session_t *session, char *out, int out_c
     GUARD_API_INT();
     if (!out || out_cap <= 1 || !g_api->get_req_var_by_id)
         return -1;
+    if (g_api->get_req_vhost && !g_api->get_req_vhost((const lsi_session_t *)session)) {
+        out[0] = '\0';
+        return -1;
+    }
     int ret = g_api->get_req_var_by_id((const lsi_session_t *)session, LSI_VAR_SCRIPTFILENAME, out,
                                        out_cap - 1);
     if (ret > 0) {

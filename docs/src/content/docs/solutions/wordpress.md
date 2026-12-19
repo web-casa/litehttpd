@@ -72,4 +72,4 @@ Measured on **WordPress 7.2 + WooCommerce 11.4.1 + 9 heavy plugins** (Elementor,
 | Web Server CPU (30m Mean) | 116.3% | 52.4% | 13.1% | **42.3% (-63.6% vs Apache, -19.3% vs Nginx)** | **47.2% (lower than Nginx)** |
 | 200-Line WP `.htaccess` P99 (`wrk`) | 133.24 ms | — | *N/A (ignored)* | **4.43 ms (30.1× lower P99)** | — |
 
-See the full methodology, dynamic WordPress/WooCommerce suites, and Query Monitor / `SAVEQUERIES` bottleneck breakdown in [Benchmark Results](/performance/benchmark/#5-full-stack-wordpress-72--woocommerce-1141-five-engine-heavy-benchmark-v2142).
+See the full methodology, dynamic WordPress/WooCommerce suites, and Query Monitor / `SAVEQUERIES` bottleneck breakdown in [Benchmark Results](/performance/benchmark/#6-full-stack-wordpress-72--woocommerce-1141-five-engine-heavy-benchmark-v2142).

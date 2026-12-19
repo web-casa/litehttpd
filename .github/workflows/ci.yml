@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: read
+
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
@@ -26,6 +29,7 @@ jobs:
         env:
           REQUIRE_TOOLS: 1
           QUALITY_SCOPE: changed
+          SKIP_GO_QUALITY: 1
         run: bash scripts/quality.sh blocking
 
   # ── Job 0b: Advisory Static Analysis ───────────────────────────────
@@ -412,6 +416,90 @@ jobs:
           LHT_FUZZ_ITERS: "10000"
         run: |
           cargo test --offline --locked --release --manifest-path rust/Cargo.toml --workspace
+
+  # ── Job 4d: litehttpd-admin (Go 1.27.5 pure-stdlib + Svelte 5 UI) ──
+  litehttpd-admin:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install official Go 1.27.5 (verified SHA256)
+        run: |
+          set -euo pipefail
+          GO_TARBALL="go1.27.5.linux-amd64.tar.gz"
+          GO_SHA256="174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+          curl -fsSL "https://go.dev/dl/${GO_TARBALL}" -o "/tmp/${GO_TARBALL}"
+          printf '%s  /tmp/%s\n' "$GO_SHA256" "$GO_TARBALL" | sha256sum -c -
+          sudo rm -rf /usr/local/go
+          sudo tar -C /usr/local -xzf "/tmp/${GO_TARBALL}"
+          rm -f "/tmp/${GO_TARBALL}"
+          echo "/usr/local/go/bin" >> "$GITHUB_PATH"
+          /usr/local/go/bin/go version
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: admin/web/package-lock.json
+
+      - name: Install pinned golangci-lint v2.14.0
+        run: |
+          set -euo pipefail
+          /usr/local/go/bin/go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
+          echo "$(/usr/local/go/bin/go env GOPATH)/bin" >> "$GITHUB_PATH"
+          "$(/usr/local/go/bin/go env GOPATH)/bin/golangci-lint" --version
+
+      - name: Go backend quality gate (stdlib guard, gofmt, vet, archcheck, golangci-lint, race + coverage)
+        env:
+          REQUIRE_TOOLS: "1"
+          GO_MIN_COVERAGE: "70"
+        run: bash scripts/quality-go.sh blocking
+
+      - name: Build and check Svelte 5 frontend (< 300 KB gzip)
+        working-directory: admin/web
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run check
+          npm run build
+          test -s ../internal/webui/dist/index.html
+          if grep -q 'LITEHTTPD_ADMIN_PLACEHOLDER_UI' ../internal/webui/dist/index.html; then
+            echo "FATAL: placeholder UI detected in built dist/index.html" >&2
+            exit 1
+          fi
+          gzip_bytes="$(find ../internal/webui/dist -type f -print0 | xargs -0 -r cat | gzip -9 -c | wc -c | tr -d ' ')"
+          echo "admin webui total gzip size: ${gzip_bytes} bytes (limit: 307200 bytes)"
+          if [ "$gzip_bytes" -ge 307200 ]; then
+            echo "FATAL: admin webui exceeds 300 KB gzip budget (${gzip_bytes} >= 307200)" >&2
+            exit 1
+          fi
+
+      - name: Static release build and verification (-tags release_webui)
+        working-directory: admin
+        run: |
+          set -euo pipefail
+          GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 \
+            go test -tags release_webui ./internal/webui
+          GOTOOLCHAIN=local GOPROXY=off CGO_ENABLED=0 \
+            go build -trimpath -tags release_webui \
+            -ldflags "-s -w -X main.version=ci" \
+            -o /tmp/litehttpd-admin ./cmd/litehttpd-admin
+          /tmp/litehttpd-admin version | grep -q 'release_webui=true'
+          if readelf -V /tmp/litehttpd-admin 2>/dev/null | grep -Eq 'GLIBC_2\.(29|[3-9][0-9])'; then
+            echo "FATAL: litehttpd-admin requires GLIBC newer than 2.28" >&2
+            exit 1
+          fi
+          ldd_out="$(ldd /tmp/litehttpd-admin 2>&1 || true)"
+          printf 'ldd output: %s\n' "$ldd_out"
+          case "$ldd_out" in
+            *"not a dynamic executable"*|*"statically linked"*) ;;
+            *)
+              echo "FATAL: litehttpd-admin binary is not statically linked" >&2
+              exit 1
+              ;;
+          esac
 
   # ── Job 5: Consistency Check ───────────────────────────────────────
   consistency:

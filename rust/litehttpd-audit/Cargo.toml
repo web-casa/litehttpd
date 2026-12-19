@@ -1,6 +1,6 @@
 [package]
 name = "litehttpd-audit"
-version = "2.14.2"
+version = "3.0.0"
 edition = "2021"
 rust-version = "1.75"
 description = "Read-only .htaccess compatibility auditor for LiteHTTPD"

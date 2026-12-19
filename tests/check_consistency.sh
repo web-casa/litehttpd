@@ -122,9 +122,22 @@ for t in $ENUM_TYPES; do
 done
 echo "  Generator: $PASS covered, $WARN missing"
 G_WARN=$WARN
+PASS=0; WARN=0
+
+# --- Step 8: Dir-plan feature_mask coverage ---
+PLAN_FILE="$ROOT/src/htaccess_dir_plan.c"
+echo ""
+echo "--- Dir-plan feature_mask coverage ---"
+for t in $ENUM_TYPES; do
+    found="no"
+    grep -qE "\b${t}\b" "$PLAN_FILE" 2>/dev/null && found="yes"
+    check "Dir-plan feature_mask missing: $t" "$found"
+done
+echo "  Dir-plan: $PASS covered, $WARN missing"
+PL_WARN=$WARN
 
 # --- Summary ---
-TOTAL_WARN=$((P_WARN + PR_WARN + E_WARN + D_WARN + F_WARN + G_WARN))
+TOTAL_WARN=$((P_WARN + PR_WARN + E_WARN + D_WARN + F_WARN + G_WARN + PL_WARN))
 echo ""
 echo "========================================"
 echo " Summary"
@@ -136,6 +149,7 @@ echo "  Executor gaps:  $E_WARN"
 echo "  Dirwalker gaps: $D_WARN"
 echo "  Free gaps:      $F_WARN"
 echo "  Generator gaps: $G_WARN"
+echo "  Dir-plan gaps:  $PL_WARN"
 echo "  Total gaps:     $TOTAL_WARN"
 
 if [ "$TOTAL_WARN" -gt 0 ]; then

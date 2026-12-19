@@ -23,7 +23,8 @@ file(GLOB UNIT_TEST_SOURCES unit/*.cpp)
 # Exclude confconv tests from main unit_tests (they need different sources)
 list(FILTER UNIT_TEST_SOURCES EXCLUDE REGEX "test_apacheconf\\.cpp$")
 if(UNIT_TEST_SOURCES)
-    add_executable(unit_tests ${UNIT_TEST_SOURCES} ${MODULE_SOURCES} ${MOCK_SOURCES})
+    add_executable(unit_tests ${UNIT_TEST_SOURCES} ${MODULE_SOURCES} ${MOCK_SOURCES}
+                   ${CMAKE_CURRENT_SOURCE_DIR}/unit_org_uri_shim.c)
     target_compile_definitions(unit_tests PRIVATE
         MNAME=litehttpd_htaccess
         HTACCESS_UNIT_TEST

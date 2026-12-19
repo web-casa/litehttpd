@@ -1,0 +1,16 @@
+{
+  "listen_addr": ":7080",
+  "listen_uds": "",
+  "uds_allowed_uids": [0],
+  "state_dir": "/var/lib/litehttpd-admin",
+  "ols_root": "/usr/local/lsws",
+  "sites_root": "/var/www",
+  "acme_webroot": "/var/www/.litehttpd-acme-webroot",
+  "metrics_shm_path": "/run/litehttpd/metrics.shm",
+  "firewalld_sock": "/run/litehttpd/firewalld.sock",
+  "secret_path_prefix": "",
+  "ip_allowlist": [],
+  "panel_domain": "",
+  "acme_staging": false,
+  "acme_email": ""
+}

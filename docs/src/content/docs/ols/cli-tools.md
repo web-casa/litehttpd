@@ -8,7 +8,7 @@ Both `openlitespeed-litehttpd` (Full) and `litehttpd` (Thin) RPM/DEB packages in
 | Tool | Language | Purpose |
 | :--- | :--- | :--- |
 | `litehttpd-explain` | C11 + Rust `litehttpd-core` | Offline `.htaccess` request simulator & CI assertion CLI (zero OLS runtime, zero network) |
-| `litehttpd-audit` | Pure-`std` Rust | Recursive `.htaccess` compatibility & security auditor (`text` / `json` / `sarif` output) |
+| `litehttpd-audit` | Pure-`std` Rust | Recursive `.htaccess` & scoped OLS/WordPress config auditor (`--ols-config`, `text` / `json` / `sarif`) |
 | `litehttpd-policy` | Pure-`std` Rust | Ed25519 `.htaccess` policy signing (`keygen`/`sign`/`verify`/`manifest-gen`) & RFC 9421 bot signing (`bot-keygen`/`bot-sign`/`bot-verify-bundle`) |
 | `litehttpd-firewalld` | Pure-`std` Rust | Optional privilege-separated firewall escalation daemon (`nftables`/`iptables`) & Prometheus/JSON SHM metrics exporter |
 | `litehttpd-confconv` | C11 | Apache `httpd.conf` → OpenLiteSpeed `httpd_config.conf` / `vhconf.conf` converter |
@@ -38,7 +38,7 @@ litehttpd-explain \
   --format json
 ```
 
-## 2. `litehttpd-audit` — Migration & Security Auditor
+## 2. `litehttpd-audit` — Migration, Security & OLS Config Auditor
 
 ```bash
 # Scan a document root and emit SARIF for GitHub Code Scanning
@@ -46,7 +46,27 @@ litehttpd-audit --format sarif /var/www/html > litehttpd-audit.sarif
 
 # Strict mode fails non-zero on unsupported directives or container errors
 litehttpd-audit --strict /var/www/html/.htaccess
+
+# Audit OLS httpd_config.conf, referenced vhost/admin configs, and WordPress roots (v3.0.0+)
+litehttpd-audit --ols-config /usr/local/lsws/conf/httpd_config.conf \
+  --server-root /usr/local/lsws \
+  --wp-root /var/www/example.com \
+  --format text
 ```
+
+### OLS & WordPress Static Audit Rules (`--ols-config`)
+
+Include-aware, path-confined auditing supports `httpd_config.conf`, `vhconf.conf`, `admin_config.conf`, and optional `--server-root <dir>` / repeatable `--wp-root <dir>` flags (output: `text`, `json`, or `sarif`):
+
+| Rule ID | Description |
+| :--- | :--- |
+| `LHT-OLS-001` | LSAPI `persistConn=1` worker starvation risk in multi-worker OLS |
+| `LHT-OLS-002` | External processor backlog exceeds OpenLiteSpeed `100` clamp limit |
+| `LHT-OLS-003` | Missing LiteHTTPD module or virtual host `.htaccess` override setting |
+| `LHT-OLS-004` | Legacy PHP WebAdmin listening on port `7080` (advisory) |
+| `LHT-OLS-005` | Missing explicit `configFile` or literal include referenced by OLS configuration |
+| `LHT-WP-001` | WordPress `qsCache=1` enabled without excluding search query (`?s=`) |
+| `LHT-WP-002` | WordPress `wp-content/uploads/` PHP execution guard status |
 
 ## 3. `litehttpd-policy` — Ed25519 Signing & RFC 9421 Bot Keys
 
@@ -62,3 +82,19 @@ litehttpd-firewalld metrics --json
 ```
 
 See [Firewall Integration](/ols/firewall/) and [Metrics](/ols/metrics/).
+
+## 5. `litehttpd-admin` — Zero-PHP Control Panel CLI (Optional Package)
+
+When the independent optional `litehttpd-admin` package (`v3.0.0+`) is installed, it provides the following management CLI subcommands:
+
+```bash
+sudo litehttpd-admin takeover-7080            # Switch port 7080 from legacy WebAdmin
+sudo litehttpd-admin takeover-7080 --revert   # Restore backed-up admin_config.conf
+sudo litehttpd-admin setup-token              # Print one-time initial setup token
+sudo litehttpd-admin reset-setup              # Re-enable setup / clear lockout
+sudo litehttpd-admin reset-password           # Reset admin password locally
+sudo litehttpd-admin status                   # Show daemon & embedded UI status
+sudo litehttpd-admin version                  # Show version & release_webui flag
+```
+
+See the full [`litehttpd-admin` guide](/ols/admin-panel/) for installation and security details.

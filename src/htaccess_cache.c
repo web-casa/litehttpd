@@ -23,6 +23,7 @@
  * Validates: Requirements 3.1, 3.2, 3.3, 3.4, 3.6
  */
 #include "htaccess_cache.h"
+#include "htaccess_dir_plan.h"
 #include "htaccess_metrics.h"
 #include "htaccess_policy_integrity.h"
 #include "ols_native_api.h"
@@ -532,8 +533,13 @@ int htaccess_cache_put_ex(const char *filepath, const htaccess_file_meta_t *meta
     if (rc != 0)
         return -1;
     cache_entry_t *ce = cache_find_active_entry(filepath);
-    if (!ce)
-        return -1;
+    if (!ce) {
+        /* Ownership contract: htaccess_cache_put() already took ownership of
+         * `directives` and returned 0. If the entry cannot be located immediately
+         * afterwards, return 0 rather than -1 so the caller never double-frees
+         * cache-owned memory. */
+        return 0;
+    }
     ce->full_meta = *meta;
     ce->pol = *pol;
     ce->pol.policy_flags |= HTACCESS_CACHE_FLAG_HAS_FULL_META;
@@ -627,5 +633,6 @@ void htaccess_cache_record_bad_snapshot(const char *filepath, uint64_t trust_ctx
 
 void htaccess_cache_destroy(void)
 {
+    htaccess_dir_plan_cache_clear();
     cache_destroy_active();
 }

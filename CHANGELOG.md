@@ -2,6 +2,39 @@
 
 All notable changes to litehttpd will be documented in this file.
 
+## [3.0.0] - 2026-12-20
+
+Major architectural release introducing the **zero-copy `dir_plan_t` hot-path engine** (up to **+92.0%** throughput and **-69.2%** P50 latency on 200-line WordPress `.htaccess`), the **scoped OLS & WordPress static auditor** (`litehttpd-audit --ols-config`), and the optional standalone zero-PHP **`litehttpd-admin`** HTTPS/UDS control panel (pure-stdlib Go `1.27.5` + Svelte `5` / Vite `8`).
+
+### Zero-Copy `dir_plan_t` Hot-Path Engine & Short-TTL Stat Cache (C11)
+- **Immutable Refcounted `dir_plan_t` Engine**:
+  - Replaced per-request dynamic tree rebuilds with immutable refcounted `dir_plan_t` snapshots, a 64-bit recursive `feature_mask` fast-skip bitfield, sidecar precompiled `htre` regex table, `on_uri_map_early` → `on_uri_map` handoff, and a stack-disciplined worker scratch arena.
+  - Added a bounded short-TTL stat & negative cache (`HTACCESS_STAT_CACHE_TTL_MS`, default `1000 ms`, clamped `0..5000`; `0` disables caching while preserving the full zero-copy `dir_plan_t` speedup), hardened with `openat(O_PATH|O_NOFOLLOW|O_DIRECTORY)` symlink containment.
+  - Added cross-process atomic `policy_epoch` in `/run/litehttpd/metrics.shm` Cacheline 9 (`LHT_METRICS_FEAT_CL9 = 1 << 3`, offset `576`) for instant cluster-wide cache invalidation across OLS workers and `litehttpd-admin`.
+- **Null-VHost Listener Guard**: Guarded against OLS `RequestVars::getReqVar(LSI_VAR_DOC_ROOT)` NULL-vhost dereference via `get_req_vhost` when listeners have no catch-all wildcard map.
+- **CPU-Pinned Rocky Linux 9 Benchmarks (`v2.14.2` → `v3.0.0`, 2 OLS cores vs 4 `wrk` cores, `wrk -t4 -c64 -d10s`, 3-round median, 0 errors)**:
+  - **No `.htaccess`**: `35,594.3 → 67,287.2 RPS` (**`+89.0%`**, P50 `1.040 ms → 0.557 ms`, **`76.9%`** of raw Stock OLS `1.9.6`; **`+65.0%`** at `TTL=0`).
+  - **50-line 3-level `.htaccess`**: `16,144.7 → 24,569.2 RPS` (**`+52.2%`**, P50 `2.470 ms → 1.640 ms`; **`+44.9%`** at `TTL=0`).
+  - **200-line WordPress 3-level `.htaccess`**: `6,060.7 → 11,636.0 RPS` (**`+92.0%`**, P50 **`-69.2%`**: `11.770 ms → 3.630 ms`, P99 **`-37.4%`**: `48.71 ms → 30.48 ms`; **`+87.4%`** at `TTL=0`).
+
+### Scoped OLS & WordPress Configuration Auditor (`litehttpd-audit --ols-config`, Pure-`std` Rust)
+- Added include-aware, path-confined static auditing for `httpd_config.conf`, `vhconf.conf`, `admin_config.conf`, and optional `--server-root <dir>` / repeatable `--wp-root <dir>` flags with Text, JSON, and SARIF 2.1.0 outputs.
+- Implemented rules **`LHT-OLS-001`** (`persistConn=1` multi-worker starvation risk), **`LHT-OLS-002`** (extProcessor backlog exceeding OLS `100` clamp limit), **`LHT-OLS-003`** (missing LiteHTTPD module or vhost `.htaccess` override setting), **`LHT-OLS-004`** (legacy PHP WebAdmin `:7080` advisory), **`LHT-OLS-005`** (missing explicit `configFile` / literal include), **`LHT-WP-001`** (`qsCache=1` without `?s=` exclusion), and **`LHT-WP-002`** (`wp-content/uploads/` PHP execution guard status).
+
+### Standalone Zero-PHP Control Panel (`litehttpd-admin`, Go `1.27.5` + Svelte `5` / Vite `8`)
+- Shipped as an **independent optional package** — RPM (EL 8/9/10) and DEB (Debian 13 / Ubuntu 26.04) for both `x86_64` and `aarch64`: zero external Go dependencies (`CGO_ENABLED=0` static ELF), embedded `< 67 KB` gzip bilingual (EN/ZH) Dark/Light Svelte 5 UI compiled with `-tags release_webui`.
+- **Capabilities**:
+  - Real-time SHM CL0–CL9 SSE telemetry dashboard and OLS error log streaming.
+  - 5D Edge Defense overview & `litehttpd-firewalld` UDS live ban/unban manager.
+  - Confined `.htaccess` workbench integrating `litehttpd-audit`, `litehttpd-explain`, and instant Cacheline 9 `policy_epoch` invalidation.
+  - Atomic 6-step OLS configuration editor with snapshots and one-click rollback.
+  - Built-in ACME v2 HTTP-01 TLS automation and lightweight Static / WordPress / Reverse-Proxy site wizard.
+  - Safe opt-in port takeover CLI (`litehttpd-admin takeover-7080 [--revert]`), one-time setup token (`setup-token`, never URL-transmitted), `reset-setup`, `reset-password`, `status`, and `version`.
+- **Security Hardening**: `SO_PEERCRED` UDS authentication, `os.OpenRoot` path confinement, PBKDF2-SHA256 (600,000 iterations), double-submit CSRF protection, systemd hardening (`ProtectSystem=strict`), and `SELinux Enforcing` compatibility with **0 AVC denials**.
+
+### Engineering & Go Quality Detection Gate
+- Added 9-stage `scripts/quality-go.sh` (`blocking` / `full`) enforcing the pure-stdlib AST `archcheck` gate, `gofmt -s`, `go vet`, `golangci-lint v2`, `govulncheck`, `CGO_ENABLED=1 go test -race` with `>= 70%` unrounded business statement coverage, and GLIBC 2.28 static release builds across `amd64`/`arm64`.
+
 ## [2.14.2] - 2026-12-19
 
 ### Changed

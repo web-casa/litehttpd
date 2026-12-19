@@ -72,4 +72,4 @@ echo -e "allowOverride 255\nautoLoadHtaccess 1" >> /usr/local/lsws/conf/vhosts/w
 | Web 进程平均 CPU（30m） | 116.3% | 52.4% | 13.1% | **42.3%（比 Apache 低 63.6%，比 Nginx 低 19.3%）** | **47.2%（仍低于 Nginx）** |
 | 200 行 WP `.htaccess` P99（`wrk`） | 133.24 ms | — | *N/A（静默忽略）* | **4.43 ms（P99 降低 30.1 倍）** | — |
 
-完整方法学、WordPress 混合与 WooCommerce 商城动态压测数据及 SQL / Redis 瓶颈剖析，请查看 [基准测试结果](/zh/performance/benchmark/#5-五引擎全栈-wordpress-72--woocommerce-1141-重度压测v2142)。
+完整方法学、WordPress 混合与 WooCommerce 商城动态压测数据及 SQL / Redis 瓶颈剖析，请查看 [基准测试结果](/zh/performance/benchmark/#6-五引擎全栈-wordpress-72--woocommerce-1141-重度压测v2142)。

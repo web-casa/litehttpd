@@ -91,6 +91,9 @@ EOF
     echo "Or install standalone module only (for existing stock OpenLiteSpeed):"
     echo "  apt install litehttpd"
     echo ""
+    echo "Optional zero-PHP HTTPS/UDS control panel:"
+    echo "  apt install litehttpd-admin"
+    echo ""
     echo "Done!"
 }
 
@@ -129,6 +132,9 @@ EOF
     echo ""
     echo "Or install standalone module only (for existing stock OpenLiteSpeed):"
     echo "  dnf install litehttpd"
+    echo ""
+    echo "Optional zero-PHP HTTPS/UDS control panel:"
+    echo "  dnf install litehttpd-admin"
     echo ""
     echo "Done!"
 }

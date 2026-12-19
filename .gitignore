@@ -11,6 +11,8 @@ lib/
 !tests/e2e/lib/
 !tests/e2e/apps-matrix/lib/
 !tests/e2e/apps-matrix/lib/**
+!admin/web/src/lib/
+!admin/web/src/lib/**
 *.o
 *.so
 *.a
@@ -110,5 +112,17 @@ tests/e2e/compare/conf/lsws_docker_template.xml
 # Git history backup (local only)
 .git-history-backup.md
 firewalld/target/
+rust/target/
 build*/
 Testing/
+
+# ==========================================
+# litehttpd-admin (Go + Svelte 5 / Vite 8)
+# ==========================================
+admin/bin/
+admin/web/node_modules/
+admin/web/dist/
+admin/internal/webui/dist/
+*.token
+admin/**/*.key
+admin/**/*.pem

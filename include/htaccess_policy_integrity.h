@@ -21,6 +21,14 @@
 extern "C" {
 #endif
 
+#ifndef LHT_INTERNAL
+#if defined(__GNUC__) || defined(__clang__)
+#define LHT_INTERNAL __attribute__((visibility("hidden")))
+#else
+#define LHT_INTERNAL
+#endif
+#endif
+
 #define LHT_POLICY_DEFAULT_PUBKEY_FILE "/etc/litehttpd/policy-pubkeys.txt"
 #define LHT_POLICY_WARN_COOLDOWN_SEC 60
 
@@ -154,6 +162,9 @@ void policy_integrity_set_cli_nonroot_ok(int allow);
 
 /** Reset cached keyring & manifest state (used by unit tests). */
 void policy_integrity_reset_for_test(void);
+
+/** Invalidate cached process-level policy env configuration. */
+LHT_INTERNAL void policy_integrity_invalidate_env_cache(void);
 
 #ifdef HTACCESS_UNIT_TEST
 /** Force strict production uid-0-only trust-root enforcement inside non-root unit tests. */

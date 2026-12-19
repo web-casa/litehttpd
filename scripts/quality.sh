@@ -29,7 +29,7 @@ usage() {
 Usage: bash scripts/quality.sh <command>
 
 Commands:
-  blocking       Patch consistency, release matrix, ShellCheck, and clang-format dry-run.
+  blocking       Patch consistency, release matrix, ShellCheck, clang-format dry-run, and Go quality gate.
   release-preflight
                  Release scope, matrix, artifact report, RPM repo dry-run, and patch checks.
   release-ready  Strict release scope, full artifacts, full RPM repo, and patch checks.
@@ -72,6 +72,7 @@ Commands:
   format-check   clang-format dry-run only.
   format         clang-format in-place.
   shellcheck     ShellCheck only.
+  go-quality     Run scripts/quality-go.sh [blocking|full] for admin/.
   patch-check    Patch and directive consistency checks only.
 
 Environment:
@@ -400,11 +401,25 @@ run_coverage() {
         -o "$build_dir/coverage.xml"
 }
 
+run_go_quality() {
+    if [ "${SKIP_GO_QUALITY:-0}" = "1" ]; then
+        log "SKIP: Go quality gate skipped (SKIP_GO_QUALITY=1)"
+        return 0
+    fi
+    if [ ! -d admin ]; then
+        log "SKIP: admin/ directory not present"
+        return 0
+    fi
+    log "==> Go quality gate (${1:-blocking})"
+    bash scripts/quality-go.sh "${1:-blocking}"
+}
+
 run_blocking() {
     run_patch_checks
     run_release_matrix_check
     run_shellcheck
     run_clang_format_check
+    run_go_quality blocking
 }
 
 run_release_preflight() {
@@ -530,6 +545,9 @@ case "$command" in
         ;;
     shellcheck)
         run_shellcheck
+        ;;
+    go-quality)
+        run_go_quality "$@"
         ;;
     patch-check)
         run_patch_checks

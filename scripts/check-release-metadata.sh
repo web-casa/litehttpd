@@ -52,6 +52,7 @@ ols_version="$(awk '/^%global[[:space:]]+ols_version[[:space:]]+/ {print $3; exi
 ols_release="$(awk '/^Release:[[:space:]]+/ {print $2; exit}' packaging/openlitespeed-litehttpd.spec)"
 release_version="$(awk '/^%global[[:space:]]+litehttpd_version[[:space:]]+/ {print $3; exit}' packaging/openlitespeed-litehttpd.spec)"
 module_version="$(awk '/^Version:[[:space:]]+/ {print $2; exit}' packaging/litehttpd.spec)"
+admin_version="$(awk '/^Version:[[:space:]]+/ {print $2; exit}' packaging/litehttpd-admin.spec)"
 firewalld_version="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ {print $2; exit}' firewalld/Cargo.toml)"
 rust_core_version="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ {print $2; exit}' rust/litehttpd-core/Cargo.toml)"
 rust_audit_version="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ {print $2; exit}' rust/litehttpd-audit/Cargo.toml)"
@@ -78,9 +79,12 @@ printf '%s\n' "$ols_release" | grep -Eq '^[1-9][0-9]*\.litehttpd%\{\?dist\}$' ||
     fail "openlitespeed-litehttpd.spec Release must match <N>.litehttpd%{?dist}, got: $ols_release"
 [ -n "$release_version" ] || fail "could not read litehttpd release version from openlitespeed spec"
 [ -n "$module_version" ] || fail "could not read module version from litehttpd spec"
+[ -n "$admin_version" ] || fail "could not read admin version from litehttpd-admin spec"
 [ -n "$changelog_version" ] || fail "could not read top changelog version"
 [ "$module_version" = "$release_version" ] || \
     fail "litehttpd.spec module version $module_version does not match release version $release_version"
+[ "$admin_version" = "$release_version" ] || \
+    fail "litehttpd-admin.spec version $admin_version does not match release version $release_version"
 [ "$firewalld_version" = "$release_version" ] || \
     fail "firewalld/Cargo.toml version $firewalld_version does not match release version $release_version"
 [ "$rust_core_version" = "$release_version" ] || \
@@ -142,6 +146,7 @@ if [ -n "$MANIFEST_DIR" ]; then
         printf 'release_version=%s\n' "$release_version"
         printf 'ols_version=%s\n' "$ols_version"
         printf 'module_version=%s\n' "$module_version"
+        printf 'admin_version=%s\n' "$admin_version"
         printf 'changelog_version=%s\n' "$changelog_version"
         printf 'directive_count=%s\n' "$directive_count"
         if [ -n "$TAG" ]; then
@@ -150,5 +155,5 @@ if [ -n "$MANIFEST_DIR" ]; then
     } >"$MANIFEST_DIR/release-metadata.env"
 fi
 
-printf 'OK: release metadata version=%s ols=%s module=%s directives=%s\n' \
-    "$release_version" "$ols_version" "$module_version" "$directive_count"
+printf 'OK: release metadata version=%s ols=%s module=%s admin=%s directives=%s\n' \
+    "$release_version" "$ols_version" "$module_version" "$admin_version" "$directive_count"

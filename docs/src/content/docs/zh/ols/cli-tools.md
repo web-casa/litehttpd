@@ -8,7 +8,7 @@ description: LiteHTTPD RPM 与 DEB 包随附的 6 款零外部依赖运营命令
 | 工具 | 实现语言 | 核心用途 |
 | :--- | :--- | :--- |
 | `litehttpd-explain` | C11 + Rust `litehttpd-core` | 离线 `.htaccess` 策略模拟器与 CI 断言工具（零 OLS 运行时、零网络 I/O） |
-| `litehttpd-audit` | 纯 `std` Rust | 递归 `.htaccess` 兼容性与安全审计工具（支持 `text` / `json` / `sarif` 输出） |
+| `litehttpd-audit` | 纯 `std` Rust | 递归 `.htaccess` 与作用域受限的 OLS/WordPress 配置审计工具（`--ols-config`，支持 `text` / `json` / `sarif`） |
 | `litehttpd-policy` | 纯 `std` Rust | Ed25519 `.htaccess` 策略签名（`keygen`/`sign`/`verify`/`manifest-gen`）与 RFC 9421 爬虫签名（`bot-keygen`/`bot-sign`/`bot-verify-bundle`） |
 | `litehttpd-firewalld` | 纯 `std` Rust | 可选权限隔离防火墙封禁守护进程（`nftables`/`iptables`）及 Prometheus/JSON SHM 指标导出器 |
 | `litehttpd-confconv` | C11 | Apache `httpd.conf` 转 OpenLiteSpeed `httpd_config.conf` / `vhconf.conf` 转换器 |
@@ -38,7 +38,7 @@ litehttpd-explain \
   --format json
 ```
 
-## 2. `litehttpd-audit` — 迁移与安全审计器
+## 2. `litehttpd-audit` — 迁移、安全与 OLS 配置审计器
 
 ```bash
 # 输出 SARIF 报告接入 GitHub Code Scanning
@@ -46,7 +46,27 @@ litehttpd-audit --format sarif /var/www/html > litehttpd-audit.sarif
 
 # 严格模式：遇到不支持指令或容器错误返回非零退出码
 litehttpd-audit --strict /var/www/html/.htaccess
+
+# 审计 OLS httpd_config.conf、关联虚拟主机/管理配置与 WordPress 站点目录（v3.0.0+）
+litehttpd-audit --ols-config /usr/local/lsws/conf/httpd_config.conf \
+  --server-root /usr/local/lsws \
+  --wp-root /var/www/example.com \
+  --format text
 ```
+
+### OLS 与 WordPress 静态审计规则（`--ols-config`）
+
+支持 include 跟踪与路径边界约束，覆盖 `httpd_config.conf`、`vhconf.conf`、`admin_config.conf` 及可选 `--server-root <dir>` / 可重复 `--wp-root <dir>`（输出：`text`、`json`、`sarif`）：
+
+| 规则编号 | 说明 |
+| :--- | :--- |
+| `LHT-OLS-001` | 多 Worker OLS 下 LSAPI `persistConn=1` 跨进程饥饿风险 |
+| `LHT-OLS-002` | 外部处理器 `backlog` 超过 OpenLiteSpeed `100` 钳制上限 |
+| `LHT-OLS-003` | 缺失 LiteHTTPD 模块加载或虚拟主机 `.htaccess` 覆盖配置 |
+| `LHT-OLS-004` | 旧版 PHP WebAdmin 仍在监听 `7080` 端口（提示建议） |
+| `LHT-OLS-005` | OLS 配置引用的显式 `configFile` 或字面 include 文件缺失 |
+| `LHT-WP-001` | WordPress 开启 `qsCache=1` 但未排除搜索参数（`?s=`） |
+| `LHT-WP-002` | WordPress `wp-content/uploads/` PHP 执行防护状态检查 |
 
 ## 3. `litehttpd-policy` — Ed25519 与 RFC 9421 签名
 
@@ -62,3 +82,19 @@ litehttpd-firewalld metrics --json
 ```
 
 另请参阅 [防火墙集成](/zh/ols/firewall/) 与 [监控指标](/zh/ols/metrics/)。
+
+## 5. `litehttpd-admin` — 零 PHP 控制面板 CLI（可选独立包）
+
+安装可选独立包 `litehttpd-admin`（`v3.0.0+`）后，可使用以下运维子命令：
+
+```bash
+sudo litehttpd-admin takeover-7080            # 从旧版 WebAdmin 接管 7080 端口
+sudo litehttpd-admin takeover-7080 --revert   # 恢复原版 admin_config.conf 备份
+sudo litehttpd-admin setup-token              # 打印一次性初始化令牌
+sudo litehttpd-admin reset-setup              # 重新启用初始化或解除锁定
+sudo litehttpd-admin reset-password           # 本地重置管理员密码
+sudo litehttpd-admin status                   # 查看守护进程与内嵌 UI 状态
+sudo litehttpd-admin version                  # 查看版本与 release_webui 标记
+```
+
+完整安装、功能与安全架构请参阅 [`litehttpd-admin` 使用指南](/zh/ols/admin-panel/)。

@@ -1,13 +1,31 @@
 ---
 title: 基准测试结果
-description: LiteHTTPD v2.14.2（OLS 1.9.6）与 Apache 2.4、Nginx、原版 OLS 1.9.6 的完整基准测试：绑核微基准、静态 Zstd 1.6.0、5D 边缘防御、TLS 1.3 抗量子握手及五引擎 WordPress 7.2 + WooCommerce 11.4.1 大型压测
+description: LiteHTTPD v3.0.0（OLS 1.9.6）与 v2.14.2、Apache 2.4、Nginx、原版 OLS 1.9.6 的完整基准测试：零拷贝 dir_plan_t 提速、绑核微基准、静态 Zstd 1.6.0、5D 边缘防御、TLS 1.3 抗量子握手及五引擎 WordPress 7.2 + WooCommerce 11.4.1 大型压测
 ---
 
 :::note
-第 1–4 节微基准基于 **LiteHTTPD v2.14.0（Full 版本）** + **OpenLiteSpeed 1.9.6**（3 个零偏移补丁、静态 `libzstd 1.6.0`、`libmodsecurity 3.0.18`、`PCRE2 10.50`、`BoringSSL 0.20260713.0`、`lsquic 4.12.1`），在严格 CPU 核隔离环境下通过 **5 轮 × 20 秒 `wrk` 中位数 + 0 错误率门禁** 实测获得。第 5 节 **五引擎 WordPress 7.2 + WooCommerce 11.4.1 重度全栈压测** 基于正式签名版 **LiteHTTPD v2.14.2（`1.9.6-4.litehttpd.el9`）** 在双机隔离 KVM 上完成（累计约 785 万次请求、0% 错误率）。
+**第 1 节**展示 **`v3.0.0` 零拷贝 `dir_plan_t` 与短 TTL Stat 缓存**在 Rocky Linux 9 严格 CPU 绑核环境下相对 `v2.14.2` 与原版 OLS `1.9.6` 的同口径提速结果（`2 OLS 物理核 vs 4 wrk 核`，`wrk -t4 -c64 -d10s`，3 轮中位数，0 错误）。历史微基准（**第 2–5 节**，`v2.14.0`）及**五引擎 WordPress 7.2 + WooCommerce 11.4.1 重度全栈压测**（**第 6 节**，`v2.14.2`）完整保留供对照。
 :::
 
-## 测试环境与方法学
+## 1. LiteHTTPD `v3.0.0` 零拷贝 `dir_plan_t` 与短 TTL 缓存提速
+
+测试口径：CPU 绑核 **Rocky Linux 9**（**2 OLS 物理核 vs 4 `wrk` 核**，`wrk -t4 -c64 -d10s`，**3 轮中位数**，**0 错误**）。原版 OLS `1.9.6`（无 `.htaccess`）基准：**`87,482.9 RPS`** · P50 **`0.440 ms`** · P99 **`19.51 ms`** · **`165.7%` CPU**。
+
+| 场景 | `v2.14.2` | `v3.0.0`（`TTL=0`） | **`v3.0.0`（`TTL=1000` 默认）** | 相对 `v2.14.2` 关键提升 |
+| :--- | :--- | :--- | :--- | :--- |
+| **无 `.htaccess`** | `35,594.3 RPS`（P50 `1.040 ms`） | `58,741.4 RPS`（`+65.0%`） | **`67,287.2 RPS`**（P50 **`0.557 ms`**） | **吞吐 `+89.0%`**（达到原版 OLS 的 **`76.9%`**） |
+| **50 行 3 级 `.htaccess`** | `16,144.7 RPS`（P50 `2.470 ms`） | `23,399.4 RPS`（`+44.9%`） | **`24,569.2 RPS`**（P50 **`1.640 ms`**） | **吞吐 `+52.2%`** |
+| **200 行 WP 3 级 `.htaccess`** | `6,060.7 RPS`（P50 `11.770 ms`，P99 `48.71 ms`） | `11,356.2 RPS`（`+87.4%`） | **`11,636.0 RPS`**（P50 **`3.630 ms`**，P99 **`30.48 ms`**） | **吞吐 `+92.0%`**，P50 **`-69.2%`**，P99 **`-37.4%`** |
+
+### `HTACCESS_STAT_CACHE_TTL_MS` 调优与即时失效
+
+- **`HTACCESS_STAT_CACHE_TTL_MS`**（默认 **`1000`**，钳制范围 **`0..5000` ms**）：控制每个 Worker 的有界短 TTL Stat 与负缓存窗口（底层采用 `openat(O_PATH|O_NOFOLLOW|O_DIRECTORY)` 符号链接隔离）。
+- 设为 **`HTACCESS_STAT_CACHE_TTL_MS=0`** 可关闭短 TTL Stat 缓存以满足逐请求即时盘面校验需求，同时**完整保留零拷贝 `dir_plan_t` 加速**（无 `.htaccess` `+65.0%`、50 行 `+44.9%`、200 行 WP `+87.4%`）。
+- **跨进程即时失效**：通过 `litehttpd-admin` 保存 `.htaccess`（或任意组件递增 `/run/litehttpd/metrics.shm` Cacheline 9 中的原子 `policy_epoch`，标记位 `LHT_METRICS_FEAT_CL9 = 1 << 3`），无需等待 TTL 过期或重启 OLS 即可让全部 Worker 立即失效旧缓存。
+
+---
+
+## 测试环境与方法学（`v2.14.0` 历史基线）
 
 | 项目 | 规格与口径 |
 | :--- | :--- |
@@ -19,7 +37,7 @@ description: LiteHTTPD v2.14.2（OLS 1.9.6）与 Apache 2.4、Nginx、原版 OLS
 
 ---
 
-## 1. 核心 HTTP 与 `.htaccess` 吞吐量、尾延迟与内存（5 × 20s 中位数）
+## 2. 核心 HTTP 与 `.htaccess` 吞吐量、尾延迟与内存（5 × 20s 中位数，`v2.14.0`）
 
 | 场景 | Apache 2.4 (`mpm_event`) | **LiteHTTPD-Full `v2.14.0`** | 原版 OLS `1.9.6` | 核心结论 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -43,7 +61,7 @@ description: LiteHTTPD v2.14.2（OLS 1.9.6）与 Apache 2.4、Nginx、原版 OLS
 
 ---
 
-## 2. 静态压缩矩阵：静态 Zstd `1.6.0`（`.lzs`）vs Brotli vs Gzip
+## 3. 静态压缩矩阵：静态 Zstd `1.6.0`（`.lzs`）vs Brotli vs Gzip
 
 测试对象：LiteHTTPD-Full `v2.14.0` 提供真实高熵 **64 KB JavaScript 资源**（`65,536 B`，4 核服务端 / 4 核 `wrk`，5 × 20s 中位数）：
 
@@ -58,7 +76,7 @@ description: LiteHTTPD v2.14.2（OLS 1.9.6）与 Apache 2.4、Nginx、原版 OLS
 
 ---
 
-## 3. 原生 5D 边缘防御拦截吞吐（LiteHTTPD-Full `v2.14.0`）
+## 4. 原生 5D 边缘防御拦截吞吐（LiteHTTPD-Full `v2.14.0`）
 
 | 防御门禁 | 返回状态码 | 中位数吞吐 | P50 延迟 | P99 延迟 | 峰值 RSS |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -69,7 +87,7 @@ description: LiteHTTPD v2.14.2（OLS 1.9.6）与 Apache 2.4、Nginx、原版 OLS
 
 ---
 
-## 4. TLS 1.3 抗量子（`X25519MLKEM768`）vs 经典（`X25519`）握手开销
+## 5. TLS 1.3 抗量子（`X25519MLKEM768`）vs 经典（`X25519`）握手开销
 
 测试对象：LiteHTTPD-Full `v2.14.0`（`BoringSSL 0.20260713.0`，TLS 1.3，禁用会话复用以隔离纯新建密钥协商开销），客户端为 `OpenSSL 3.5.10` `libssl`（1,000 次顺序新建握手 + 4 线程 10 秒并发，0 错误）：
 
@@ -82,7 +100,7 @@ description: LiteHTTPD v2.14.2（OLS 1.9.6）与 Apache 2.4、Nginx、原版 OLS
 
 ---
 
-## 5. 五引擎全栈 WordPress 7.2 + WooCommerce 11.4.1 重度压测（`v2.14.2`）
+## 6. 五引擎全栈 WordPress 7.2 + WooCommerce 11.4.1 重度压测（`v2.14.2`）
 
 在**双机隔离 AlmaLinux 9 KVM** 上完成（被测机 SUT：`4 vCPU Intel Xeon E-2288G / 12 GiB RAM`；独立压测机 LoadGen：`4 vCPU / 4 GiB RAM / k6 v2.4.0`，LoadGen CPU 均值 `13.7%–16.4%`、峰值 `≤ 55.8%`）。每轮切换引擎前均从只读黄金快照全量恢复 MariaDB `10.5.29`（4 GiB InnoDB BP）、WordPress 文件系统、清空页面缓存并 `redis-cli FLUSHALL`（Redis `6.2.24` 512 MiB 对象缓存）。
 

@@ -53,7 +53,7 @@ jobs:
 
       - name: Start OLS container
         run: |
-          docker run -d --cap-add=NET_ADMIN --name "$CT" -p 8080:80 -p 8443:443 "$OLS_IMAGE"
+          docker run -d --cap-add=NET_ADMIN -e HTACCESS_STAT_CACHE_TTL_MS=0 --name "$CT" -p 8080:80 -p 8443:443 "$OLS_IMAGE"
           ols_ready=0
           for i in $(seq 1 30); do
             if status_out="$(docker exec "$CT" /usr/local/lsws/bin/lswsctrl status 2>/dev/null)" \

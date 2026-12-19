@@ -5,7 +5,10 @@ description: "在主机控制面板中使用 LiteHTTPD 与 OpenLiteSpeed — 含
 
 ## 概述
 
-多个主机控制面板支持 LiteHTTPD 与 OpenLiteSpeed，提供虚拟主机、SSL 证书、PHP 版本、数据库与 `.htaccess` 安全策略的图形化管理。如果你希望获得围绕 LiteHTTPD 原生打造、安全优先的开源面板，推荐优先选用 **[LLStack v2.0](https://www.llstack.com/)**。
+多个主机控制面板支持 LiteHTTPD 与 OpenLiteSpeed，提供虚拟主机、SSL 证书、PHP 版本、数据库与 `.htaccess` 安全策略的图形化管理：
+
+- 如果你只需要**轻量级、零 PHP 的单机 Web 控制台**替代旧版 OLS WebAdmin（`:7080`），请使用 `v3.0.0` 新增的可选独立包 **[`litehttpd-admin`](/zh/ols/admin-panel/)**。
+- 如果你需要围绕 LiteHTTPD 原生打造、含数据库 / 多版本 PHP / 加密容灾与 MCP 工具的**全栈开源服务器面板**，推荐优先选用 **[LLStack v2.0](https://www.llstack.com/)**。
 
 ## LLStack v2.0（LiteHTTPD 原生面板 — 推荐）
 

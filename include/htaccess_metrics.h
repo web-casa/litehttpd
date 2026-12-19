@@ -33,10 +33,13 @@ extern "C" {
 /* Header feature_flags bitmask (offset 24..28 in Cacheline 0).
  * v2.7.0 pages have feature_flags == 0; v2.8.0+ advertises LHT_METRICS_FEAT_CL6
  * after zero-initializing Cacheline 6 (bytes 384..448); v2.11.0+ advertises
- * LHT_METRICS_FEAT_CL7 after zero-initializing Cacheline 7 (bytes 448..512). */
+ * LHT_METRICS_FEAT_CL7 after zero-initializing Cacheline 7 (bytes 448..512);
+ * v3.0.0+ advertises LHT_METRICS_FEAT_CL9 after zero-initializing Cacheline 9
+ * (bytes 576..640). */
 #define LHT_METRICS_FEAT_CL6 (1u << 0)
 #define LHT_METRICS_FEAT_CL7 (1u << 1)
 #define LHT_METRICS_FEAT_CL8 (1u << 2)
+#define LHT_METRICS_FEAT_CL9 (1u << 3)
 
 typedef struct {
     /* Cacheline 0 (0..64): Header (written only in master init_module before fork) */
@@ -123,8 +126,16 @@ typedef struct {
     uint64_t bot_score_high_total;
     uint64_t _pad8[2];
 
-    /* Reserved tail (576..4096) for backward-compatible v1 extensions */
-    uint8_t _reserved[LHT_METRICS_STRUCT_SIZE - 576u];
+    /* Cacheline 9 (576..640): v3.0.0 cross-process policy_epoch & dir-plan/stat cache counters
+     * (valid when feature_flags & LHT_METRICS_FEAT_CL9 is set). */
+    LHT_METRICS_ALIGNAS(64) uint64_t policy_epoch;
+    uint64_t dir_plan_hits_total;
+    uint64_t stat_cache_hits_total;
+    uint64_t stat_cache_neg_hits_total;
+    uint64_t _pad9[4];
+
+    /* Reserved tail (640..4096) for backward-compatible v1 extensions */
+    uint8_t _reserved[LHT_METRICS_STRUCT_SIZE - 640u];
 } lht_metrics_shm_t;
 
 /* Always non-NULL (defaults to process-local atomic page until master init_module()
@@ -143,6 +154,18 @@ static inline lht_metrics_shm_t *lht_metrics_get(void)
     ((void)__atomic_fetch_add(&lht_metrics_get()->field, (uint64_t)1, __ATOMIC_RELAXED))
 
 #define LHT_METRICS_LOAD(field) (__atomic_load_n(&lht_metrics_get()->field, __ATOMIC_RELAXED))
+
+/* Cross-process atomic policy epoch (Cacheline 9, ACQUIRE / ACQ_REL). */
+static inline uint64_t lht_metrics_policy_epoch_load(void)
+{
+    return __atomic_load_n(&lht_metrics_get()->policy_epoch, __ATOMIC_ACQUIRE);
+}
+
+static inline uint64_t lht_metrics_policy_epoch_bump(void)
+{
+    return __atomic_fetch_add(&lht_metrics_get()->policy_epoch, (uint64_t)1, __ATOMIC_ACQ_REL) +
+           (uint64_t)1;
+}
 
 /* Called once from mod_htaccess_init() in OLS root master BEFORE worker fork().
  * Returns 0 if file-backed MAP_SHARED page is active, -1 if degraded to process-local. */

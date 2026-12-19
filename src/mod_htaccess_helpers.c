@@ -25,171 +25,409 @@ LHT_INTERNAL int path_has_dotdot_segment(const char *p)
     return 0;
 }
 
-LHT_INTERNAL char *build_target_dir(const char *doc_root, int doc_root_len, const char *uri,
-                                    int uri_len)
+/* ------------------------------------------------------------------ */
+/*  Reentrant stack-disciplined worker scratch arena (R-05)            */
+/* ------------------------------------------------------------------ */
+static __thread lht_worker_scratch_t *g_tls_scratch = NULL;
+static __thread int g_tls_scratch_in_use = 0;
+
+LHT_INTERNAL lht_worker_scratch_t *lht_scratch_acquire(void)
 {
-    /* Strip query string before computing directory component */
+    if (!g_tls_scratch_in_use) {
+        if (!g_tls_scratch) {
+            g_tls_scratch = (lht_worker_scratch_t *)calloc(1, sizeof(*g_tls_scratch));
+            if (!g_tls_scratch)
+                return NULL;
+            g_tls_scratch->is_heap = 0;
+        }
+        g_tls_scratch_in_use = 1;
+        return g_tls_scratch;
+    }
+    /* Nested/reentrant acquisition: allocate an independent heap frame so
+     * callers simultaneously holding multiple directory paths never alias. */
+    lht_worker_scratch_t *s = (lht_worker_scratch_t *)malloc(sizeof(*s));
+    if (!s)
+        return NULL;
+    s->is_heap = 1;
+    return s;
+}
+
+LHT_INTERNAL void lht_scratch_release(lht_worker_scratch_t *scratch)
+{
+    if (!scratch)
+        return;
+    if (scratch->is_heap) {
+        free(scratch);
+    } else if (scratch == g_tls_scratch) {
+        g_tls_scratch_in_use = 0;
+    }
+}
+
+LHT_INTERNAL void lht_scratch_thread_cleanup(void)
+{
+    free(g_tls_scratch);
+    g_tls_scratch = NULL;
+    g_tls_scratch_in_use = 0;
+}
+
+/* Fallback realpath() containment check used ONLY when openat(O_NOFOLLOW) hits
+ * ELOOP (symlink encountered) or an unexpected directory error. */
+static int build_target_dir_realpath_fallback(const char *cand_full, const char *resolved_root,
+                                              size_t root_rlen, char *out_buf, size_t out_cap,
+                                              lht_worker_scratch_t *sc)
+{
+    if (!realpath(cand_full, sc->resolved_target)) {
+        snprintf(sc->parent, sizeof(sc->parent), "%s", cand_full);
+        char *slash = sc->parent + strlen(sc->parent);
+        while (slash > sc->parent) {
+            *slash = '\0';
+            slash--;
+            while (slash > sc->parent && *slash != '/')
+                slash--;
+            if (slash > sc->parent && realpath(sc->parent, sc->resolved_parent)) {
+                if (strncmp(sc->resolved_parent, resolved_root, root_rlen) != 0 ||
+                    (root_rlen > 1 && sc->resolved_parent[root_rlen] != '/' &&
+                     sc->resolved_parent[root_rlen] != '\0')) {
+                    return -1;
+                }
+                size_t clen = strlen(cand_full);
+                if (clen + 1u > out_cap)
+                    return -1;
+                memcpy(out_buf, cand_full, clen + 1u);
+                return (int)clen;
+            }
+        }
+        size_t clen = strlen(cand_full);
+        if (clen + 1u > out_cap)
+            return -1;
+        memcpy(out_buf, cand_full, clen + 1u);
+        return (int)clen;
+    }
+
+    if (strncmp(sc->resolved_target, resolved_root, root_rlen) != 0 ||
+        (root_rlen > 1 && sc->resolved_target[root_rlen] != '/' &&
+         sc->resolved_target[root_rlen] != '\0')) {
+        return -1;
+    }
+    size_t rlen = strlen(sc->resolved_target);
+    if (rlen + 1u > out_cap)
+        return -1;
+    memcpy(out_buf, sc->resolved_target, rlen + 1u);
+    return (int)rlen;
+}
+
+LHT_INTERNAL int build_target_dir_buf_ex(const char *doc_root, int doc_root_len, const char *uri,
+                                         int uri_len, char *out_buf, size_t out_cap,
+                                         lht_worker_scratch_t *scratch, lht_tdir_info_t *info_out,
+                                         int want_tdir_st)
+{
+    if (info_out) {
+        info_out->resolved_doc_root = NULL;
+        info_out->has_tdir_st = 0;
+        info_out->verified_no_symlinks = 0;
+        info_out->is_dir = -1;
+    }
+    if (!doc_root || doc_root_len <= 0 || !uri || uri_len < 0 || !out_buf || out_cap < 2)
+        return -1;
+
+    lht_worker_scratch_t *sc = scratch ? scratch : lht_scratch_acquire();
+    if (!sc)
+        return -1;
+    int release_sc = (scratch == NULL);
+    int res = -1;
+
+    /* Strip query string */
     int plain_len = uri_len;
     const char *q = (const char *)memchr(uri, '?', (size_t)uri_len);
     if (q)
         plain_len = (int)(q - uri);
 
-    /* Strip trailing slash from doc_root if present */
     int dr_len = doc_root_len;
-    while (dr_len > 0 && doc_root[dr_len - 1] == '/')
+    while (dr_len > 1 && doc_root[dr_len - 1] == '/')
         dr_len--;
 
-    /* Find last '/' in plain URI to strip filename — UNLESS the full URI
-     * itself resolves to an existing directory on disk (e.g. GET /subdir
-     * without trailing slash), in which case keep the directory component so
-     * /subdir/.htaccess (Options -Indexes, Require, Auth) is walked! */
-    int dir_len = plain_len;
-    if (plain_len > 0 && uri[plain_len - 1] != '/') {
-        int is_existing_dir = 0;
-        const char *cand_uri = uri;
-        int cand_uri_len = plain_len;
-        if (cand_uri_len > 0 && cand_uri[0] == '/') {
-            cand_uri++;
-            cand_uri_len--;
+    const char *resolved_root = NULL;
+    size_t root_rlen = 0;
+    int root_fd = -1;
+    dev_t res_dev = 0;
+    ino_t res_ino = 0;
+    int root_exists = lht_resolve_cached_doc_root_fd(doc_root, doc_root_len, &resolved_root,
+                                                     &root_rlen, &root_fd, &res_dev, &res_ino);
+    if (root_exists < 0)
+        goto out;
+    if (info_out && root_exists == 1)
+        info_out->resolved_doc_root = resolved_root;
+
+    /* Reject ".." segments up front before touching the filesystem */
+    int trailing_slash = (plain_len == 0 || uri[plain_len - 1] == '/');
+    int seg_starts[128];
+    int seg_lens[128];
+    int seg_count = 0;
+    int i = 0;
+    while (i < plain_len) {
+        while (i < plain_len && uri[i] == '/')
+            i++;
+        int start = i;
+        while (i < plain_len && uri[i] != '/')
+            i++;
+        int slen = i - start;
+        if (slen <= 0)
+            continue;
+        if (slen == 2 && uri[start] == '.' && uri[start + 1] == '.')
+            goto out;
+        if (slen == 1 && uri[start] == '.')
+            continue;
+        if (seg_count >= 128)
+            goto out;
+        seg_starts[seg_count] = start;
+        seg_lens[seg_count] = slen;
+        seg_count++;
+    }
+
+    int dir_seg_count = trailing_slash ? seg_count : (seg_count > 0 ? seg_count - 1 : 0);
+
+    if (root_exists == 1 && root_fd < 0)
+        goto out; /* Real on-disk docroot failed to open: fail closed! */
+
+    if (root_fd < 0) {
+        /* Virtual/mock docroot (not on disk): construct normalized path directly */
+        size_t pos = 0;
+        if ((size_t)dr_len + 2u > out_cap)
+            goto out;
+        memcpy(out_buf, doc_root, (size_t)dr_len);
+        pos = (size_t)dr_len;
+        if (pos == 0 || (pos == 1 && out_buf[0] == '/')) {
+            out_buf[0] = '/';
+            pos = 1;
         }
-        size_t cand_total = (size_t)dr_len + 1 + (size_t)cand_uri_len + 1;
-        if (cand_total < PATH_MAX) {
-            char cand_path[PATH_MAX];
-            memcpy(cand_path, doc_root, (size_t)dr_len);
-            cand_path[dr_len] = '/';
-            if (cand_uri_len > 0)
-                memcpy(cand_path + dr_len + 1, cand_uri, (size_t)cand_uri_len);
-            cand_path[dr_len + 1 + cand_uri_len] = '\0';
-            if (!path_has_dotdot_segment(cand_path)) {
-                struct stat dir_st;
-                if (stat(cand_path, &dir_st) == 0 && S_ISDIR(dir_st.st_mode))
-                    is_existing_dir = 1;
-            }
+        for (int s = 0; s < dir_seg_count; s++) {
+            size_t need = ((pos > 1 || out_buf[0] != '/') ? 1u : 0u) + (size_t)seg_lens[s];
+            if (pos + need + 1u > out_cap)
+                goto out;
+            if (pos > 1 || out_buf[0] != '/')
+                out_buf[pos++] = '/';
+            memcpy(out_buf + pos, uri + seg_starts[s], (size_t)seg_lens[s]);
+            pos += (size_t)seg_lens[s];
         }
-        if (!is_existing_dir) {
-            while (dir_len > 0 && uri[dir_len - 1] != '/')
-                dir_len--;
+        if (dir_seg_count == 0 && (pos == 0 || (pos == 1 && out_buf[0] == '/'))) {
+            out_buf[0] = '/';
+            pos = 1;
         }
-    }
-    /* dir_len now covers the directory path */
-    if (dir_len == 0)
-        dir_len = 1; /* at least "/" */
-
-    /* Strip leading slash from URI dir portion to avoid double slash */
-    const char *uri_part = uri;
-    int uri_part_len = dir_len;
-    if (uri_part_len > 0 && uri_part[0] == '/') {
-        uri_part++;
-        uri_part_len--;
+        out_buf[pos] = '\0';
+        res = (int)pos;
+        goto out;
     }
 
-    /* Fail closed if constructed path would exceed PATH_MAX */
-    size_t total = (size_t)dr_len + 1 + (size_t)uri_part_len + 1;
-    if (total >= PATH_MAX)
-        return NULL;
+    size_t pos = 0;
+    if (root_rlen + 1u > out_cap)
+        goto out;
+    memcpy(out_buf, resolved_root, root_rlen);
+    pos = root_rlen;
+    out_buf[pos] = '\0';
 
-    char *result = (char *)malloc(total);
-    if (!result)
-        return NULL;
+    /* Borrowed from TLS root cache — close cur_fd ONLY when cur_fd != root_fd. */
+    int cur_fd = root_fd;
+    int hit_missing = 0;
+    int need_fallback = 0;
+    int leaf_was_dir = 0;
+    int leaf_was_nondir = 0;
+    struct stat leaf_dir_st;
 
-    memcpy(result, doc_root, (size_t)dr_len);
-    result[dr_len] = '/';
-    if (uri_part_len > 0)
-        memcpy(result + dr_len + 1, uri_part, (size_t)uri_part_len);
-    result[dr_len + 1 + uri_part_len] = '\0';
-
-    /* Reject any ".." segment up front before touching the filesystem */
-    if (path_has_dotdot_segment(result)) {
-        free(result);
-        return NULL;
-    }
-
-    /* Path traversal protection: resolve and verify within doc_root.
-     * Heap scratch obeys AGENTS.md §4.3 (avoids 4*PATH_MAX = 16 KB stack frame). */
-    struct {
-        char resolved_target[PATH_MAX];
-        char dr_nul[PATH_MAX];
-        char parent[PATH_MAX];
-        char resolved_parent[PATH_MAX];
-    } *psc = malloc(sizeof(*psc));
-    if (!psc) {
-        free(result);
-        return NULL;
-    }
-
-    /* Cache resolved doc_root — it rarely changes between requests */
-    static __thread char cached_doc_root[PATH_MAX];
-    static __thread char cached_resolved_root[PATH_MAX];
-    static __thread int cached_root_valid = 0;
-    static __thread size_t cached_root_rlen = 0;
-
-    if (doc_root_len >= (int)sizeof(psc->dr_nul)) {
-        free(psc);
-        free(result);
-        return NULL;
-    }
-    memcpy(psc->dr_nul, doc_root, (size_t)doc_root_len);
-    psc->dr_nul[doc_root_len] = '\0';
-
-    /* Invalidate cache if doc_root changed */
-    if (!cached_root_valid || strcmp(cached_doc_root, psc->dr_nul) != 0) {
-        if (!realpath(psc->dr_nul, cached_resolved_root)) {
-            cached_root_valid = 0;
-            snprintf(cached_resolved_root, sizeof(cached_resolved_root), "%s", psc->dr_nul);
-            cached_root_rlen = strlen(cached_resolved_root);
-        } else {
-            snprintf(cached_doc_root, sizeof(cached_doc_root), "%s", psc->dr_nul);
-            cached_root_rlen = strlen(cached_resolved_root);
-            cached_root_valid = 1;
+    for (int s = 0; s < seg_count; s++) {
+        int slen = seg_lens[s];
+        int is_last_nondir = (!trailing_slash && s == seg_count - 1);
+        char seg_buf[NAME_MAX + 1];
+        if (slen >= (int)sizeof(seg_buf)) {
+            need_fallback = 1;
+            break;
         }
-        while (cached_root_rlen > 1 && cached_resolved_root[cached_root_rlen - 1] == '/')
-            cached_resolved_root[--cached_root_rlen] = '\0';
-    }
+        memcpy(seg_buf, uri + seg_starts[s], (size_t)slen);
+        seg_buf[slen] = '\0';
 
-    if (!realpath(result, psc->resolved_target)) {
-        /* Target doesn't fully resolve — find the longest existing parent,
-         * resolve it, and validate it stays within doc_root. */
-        snprintf(psc->parent, sizeof(psc->parent), "%s", result);
-
-        char *slash = psc->parent + strlen(psc->parent);
-        while (slash > psc->parent) {
-            *slash = '\0';
-            slash--;
-            while (slash > psc->parent && *slash != '/')
-                slash--;
-            if (slash > psc->parent) {
-                if (realpath(psc->parent, psc->resolved_parent)) {
-                    if (strncmp(psc->resolved_parent, cached_resolved_root, cached_root_rlen) !=
-                            0 ||
-                        (cached_root_rlen > 1 && psc->resolved_parent[cached_root_rlen] != '/' &&
-                         psc->resolved_parent[cached_root_rlen] != '\0')) {
-                        free(psc);
-                        free(result);
-                        return NULL;
+        if (!hit_missing) {
+            if (is_last_nondir) {
+                /* Single syscall checks existence, symlink, and directory type for leaf segments.
+                 */
+                struct stat st_seg;
+                if (fstatat(cur_fd, seg_buf, &st_seg, AT_SYMLINK_NOFOLLOW) != 0) {
+                    if (errno == ENOENT) {
+                        leaf_was_nondir = 1;
+                        break; /* Last segment missing — stop at parent dir */
                     }
-                    free(psc);
-                    return result; /* Parent verified OK and no ".." in suffix */
+                    need_fallback = 1;
+                    break;
+                }
+                if (S_ISLNK(st_seg.st_mode)) {
+                    need_fallback = 1;
+                    break;
+                }
+                if (!S_ISDIR(st_seg.st_mode)) {
+                    leaf_was_nondir = 1;
+                    break;
+                }
+                leaf_was_dir = 1;
+                leaf_dir_st = st_seg;
+            } else {
+#ifdef O_PATH
+                int next_fd =
+                    openat(cur_fd, seg_buf, O_PATH | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC);
+#else
+                int next_fd =
+                    openat(cur_fd, seg_buf, O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC);
+#endif
+                if (next_fd >= 0) {
+                    if (cur_fd != root_fd)
+                        close(cur_fd);
+                    cur_fd = next_fd;
+                } else if (errno == ENOENT) {
+                    hit_missing = 1;
+                } else if (errno == ENOTDIR) {
+                    /* On Linux, openat(O_NOFOLLOW | O_DIRECTORY) returns ENOTDIR (not ELOOP)
+                     * when the target is a symlink. Distinguish symlinks via AT_SYMLINK_NOFOLLOW.
+                     */
+                    struct stat st_seg;
+                    if (fstatat(cur_fd, seg_buf, &st_seg, AT_SYMLINK_NOFOLLOW) != 0) {
+                        if (errno == ENOENT) {
+                            hit_missing = 1;
+                        } else {
+                            need_fallback = 1;
+                            break;
+                        }
+                    } else if (S_ISLNK(st_seg.st_mode)) {
+                        need_fallback = 1;
+                        break;
+                    } else {
+                        hit_missing = 1;
+                    }
+                } else {
+                    need_fallback = 1;
+                    break;
                 }
             }
+        } else if (is_last_nondir) {
+            break;
         }
-        /* No existing parent resolved (virtual/mock docroot); ".." already rejected */
-        free(psc);
-        return result;
+
+        size_t sep = (pos == 1 && out_buf[0] == '/') ? 0u : 1u;
+        if (pos + sep + (size_t)slen + 1u > out_cap) {
+            if (cur_fd != root_fd)
+                close(cur_fd);
+            goto out;
+        }
+        if (sep)
+            out_buf[pos++] = '/';
+        memcpy(out_buf + pos, seg_buf, (size_t)slen);
+        pos += (size_t)slen;
+        out_buf[pos] = '\0';
     }
 
-    if (strncmp(psc->resolved_target, cached_resolved_root, cached_root_rlen) != 0 ||
-        (cached_root_rlen > 1 && psc->resolved_target[cached_root_rlen] != '/' &&
-         psc->resolved_target[cached_root_rlen] != '\0')) {
-        free(psc);
-        free(result);
+    if (info_out && !need_fallback) {
+        if (!hit_missing) {
+            info_out->verified_no_symlinks = 1;
+            if (leaf_was_dir) {
+                info_out->tdir_st = leaf_dir_st;
+                info_out->has_tdir_st = 1;
+            } else if (cur_fd == root_fd) {
+                memset(&info_out->tdir_st, 0, sizeof(info_out->tdir_st));
+                info_out->tdir_st.st_mode = S_IFDIR | 0755;
+                info_out->tdir_st.st_dev = res_dev;
+                info_out->tdir_st.st_ino = res_ino;
+                info_out->has_tdir_st = 1;
+            } else if (want_tdir_st) {
+                if (fstat(cur_fd, &info_out->tdir_st) == 0 && S_ISDIR(info_out->tdir_st.st_mode))
+                    info_out->has_tdir_st = 1;
+            }
+        }
+        if (!trailing_slash && (leaf_was_nondir || hit_missing))
+            info_out->is_dir = 0;
+    }
+
+    if (cur_fd != root_fd)
+        close(cur_fd);
+
+    if (need_fallback) {
+        if (info_out) {
+            info_out->verified_no_symlinks = 0;
+            info_out->has_tdir_st = 0;
+            info_out->is_dir = -1;
+        }
+        /* Build full candidate path (including last segment if non-slash so symlink-to-dir
+         * is resolved properly) and verify strict doc_root containment via realpath(). */
+        size_t cpos = 0;
+        if ((size_t)dr_len + 2u > sizeof(sc->parent))
+            goto out;
+        memcpy(sc->parent, doc_root, (size_t)dr_len);
+        cpos = (size_t)dr_len;
+        int full_segs = seg_count;
+        if (!trailing_slash && seg_count > 0) {
+            /* Check if full candidate is an existing directory via realpath/stat */
+            size_t tmp_pos = cpos;
+            for (int s = 0; s < seg_count; s++) {
+                size_t sep = (tmp_pos == 1 && sc->parent[0] == '/') ? 0u : 1u;
+                if (tmp_pos + sep + (size_t)seg_lens[s] + 1u > sizeof(sc->parent))
+                    goto out;
+                if (sep)
+                    sc->parent[tmp_pos++] = '/';
+                memcpy(sc->parent + tmp_pos, uri + seg_starts[s], (size_t)seg_lens[s]);
+                tmp_pos += (size_t)seg_lens[s];
+            }
+            sc->parent[tmp_pos] = '\0';
+            struct stat last_st;
+            if (stat(sc->parent, &last_st) != 0 || !S_ISDIR(last_st.st_mode))
+                full_segs = seg_count - 1;
+        }
+        cpos = (size_t)dr_len;
+        for (int s = 0; s < full_segs; s++) {
+            size_t sep = (cpos == 1 && sc->parent[0] == '/') ? 0u : 1u;
+            if (cpos + sep + (size_t)seg_lens[s] + 1u > sizeof(sc->parent))
+                goto out;
+            if (sep)
+                sc->parent[cpos++] = '/';
+            memcpy(sc->parent + cpos, uri + seg_starts[s], (size_t)seg_lens[s]);
+            cpos += (size_t)seg_lens[s];
+        }
+        sc->parent[cpos] = '\0';
+        /* Copy candidate into sc->decoded (distinct from sc->parent used by fallback) */
+        size_t cand_len = cpos;
+        if (cand_len + 1u > sizeof(sc->target_dir))
+            goto out;
+        char *cand_copy = (cand_len + 1u <= sizeof(sc->decoded)) ? sc->decoded : NULL;
+        if (!cand_copy)
+            goto out;
+        memcpy(cand_copy, sc->parent, cand_len + 1u);
+        res = build_target_dir_realpath_fallback(cand_copy, resolved_root, root_rlen, out_buf,
+                                                 out_cap, sc);
+        goto out;
+    }
+
+    res = (int)pos;
+
+out:
+    if (release_sc)
+        lht_scratch_release(sc);
+    return res;
+}
+
+LHT_INTERNAL int build_target_dir_buf(const char *doc_root, int doc_root_len, const char *uri,
+                                      int uri_len, char *out_buf, size_t out_cap,
+                                      lht_worker_scratch_t *scratch)
+{
+    return build_target_dir_buf_ex(doc_root, doc_root_len, uri, uri_len, out_buf, out_cap, scratch,
+                                   NULL, 0);
+}
+
+LHT_INTERNAL char *build_target_dir(const char *doc_root, int doc_root_len, const char *uri,
+                                    int uri_len)
+{
+    lht_worker_scratch_t *sc = lht_scratch_acquire();
+    if (!sc)
         return NULL;
-    }
-
-    /* Return canonicalized path so DirWalker traverses real directories */
-    char *canon = strdup(psc->resolved_target);
-    free(psc);
-    free(result);
-    return canon;
+    char buf[PATH_MAX];
+    int n = build_target_dir_buf(doc_root, doc_root_len, uri, uri_len, buf, sizeof(buf), sc);
+    lht_scratch_release(sc);
+    if (n < 0)
+        return NULL;
+    return strdup(buf);
 }
 
 LHT_INTERNAL int directory_has_common_index(lsi_session_t *session, const char *target_dir)
@@ -953,14 +1191,28 @@ select_req_if_branch(lsi_session_t *session, const htaccess_directive_t *chain_s
 {
     if (out_err)
         *out_err = 0;
+    htaccess_req_ctx_t *rctx = htaccess_req_ctx_get(session, 0);
+    int use_rctx = (rctx && rctx->if_latched_plan != NULL);
+    if (!use_rctx && ((rctx && rctx->plan != NULL) || htaccess_active_plan_current() != NULL)) {
+        if (out_err)
+            *out_err = 1;
+        return NULL;
+    }
     const htaccess_directive_t *chosen = NULL;
-    if (chain_start && chain_start->data.if_block.req_latched != 0) {
-        int had_err = (chain_start->data.if_block.req_latched == -2);
+
+    signed char head_latch = chain_start
+                                 ? (use_rctx ? htaccess_req_ctx_if_latch_get(rctx, chain_start)
+                                             : chain_start->data.if_block.req_latched)
+                                 : 0;
+    if (chain_start && head_latch != 0) {
+        int had_err = (head_latch == -2);
         const htaccess_directive_t *d = chain_start;
         do {
-            if (!had_err && !chosen && d->data.if_block.req_latched > 0)
+            signed char lv =
+                use_rctx ? htaccess_req_ctx_if_latch_get(rctx, d) : d->data.if_block.req_latched;
+            if (!had_err && !chosen && lv > 0)
                 chosen = d;
-            if (d->data.if_block.req_latched == -2)
+            if (lv == -2)
                 had_err = 1;
             d = d->next;
         } while (d && (d->type == DIR_ELSEIF || d->type == DIR_ELSE));
@@ -978,25 +1230,33 @@ select_req_if_branch(lsi_session_t *session, const htaccess_directive_t *chain_s
     int eval_err = 0;
     const htaccess_directive_t *d = chain_start;
     if (d && d->type == DIR_IF) {
-        htaccess_directive_t *mut = (htaccess_directive_t *)d;
         int er = eval_expr(session, (htaccess_expr_t *)d->data.if_block.condition);
+        signed char lv;
         if (er < 0) {
             eval_err = 1;
             branch_taken = 1;
-            mut->data.if_block.req_latched = -2;
+            lv = -2;
         } else if (er > 0) {
             branch_taken = 1;
-            mut->data.if_block.req_latched = 1;
+            lv = 1;
             chosen = d;
         } else {
-            mut->data.if_block.req_latched = -1;
+            lv = -1;
+        }
+        if (use_rctx) {
+            if (htaccess_req_ctx_if_latch_set(rctx, d, lv) != 0) {
+                eval_err = 1;
+                chosen = NULL;
+            }
+        } else {
+            ((htaccess_directive_t *)d)->data.if_block.req_latched = lv;
         }
         d = d->next;
     }
     while (d && (d->type == DIR_ELSEIF || d->type == DIR_ELSE)) {
-        htaccess_directive_t *mut = (htaccess_directive_t *)d;
+        signed char lv;
         if (eval_err) {
-            mut->data.if_block.req_latched = -2;
+            lv = -2;
         } else if (!branch_taken) {
             int er = (d->type == DIR_ELSE)
                          ? 1
@@ -1004,16 +1264,24 @@ select_req_if_branch(lsi_session_t *session, const htaccess_directive_t *chain_s
             if (er < 0) {
                 eval_err = 1;
                 branch_taken = 1;
-                mut->data.if_block.req_latched = -2;
+                lv = -2;
             } else if (er > 0) {
                 branch_taken = 1;
-                mut->data.if_block.req_latched = 1;
+                lv = 1;
                 chosen = d;
             } else {
-                mut->data.if_block.req_latched = -1;
+                lv = -1;
             }
         } else {
-            mut->data.if_block.req_latched = -1;
+            lv = -1;
+        }
+        if (use_rctx) {
+            if (htaccess_req_ctx_if_latch_set(rctx, d, lv) != 0) {
+                eval_err = 1;
+                chosen = NULL;
+            }
+        } else {
+            ((htaccess_directive_t *)d)->data.if_block.req_latched = lv;
         }
         d = d->next;
     }
@@ -1058,7 +1326,7 @@ static void reset_if_req_latch(htaccess_directive_t *list, int depth)
 LHT_INTERNAL int eval_if_chain(lsi_session_t *session, const htaccess_directive_t **cursor,
                                if_child_exec_fn exec_fn)
 {
-    if (exec_fn == exec_if_child_request) {
+    if (exec_fn == exec_if_child_request || exec_fn == exec_if_child_response) {
         const htaccess_directive_t *after = NULL;
         int if_err = 0;
         const htaccess_directive_t *chosen =
@@ -1298,12 +1566,24 @@ static int eval_scope_if_env_depth(lsi_session_t *session, const htaccess_direct
 }
 
 LHT_INTERNAL int eval_scope_cond_env(lsi_session_t *session, htaccess_req_ctx_t *rctx,
-                                     htaccess_directive_t *directives, const char *uri, int uri_len,
-                                     const char *decoded, int di)
+                                     const htaccess_directive_t *directives, const char *uri,
+                                     int uri_len, const char *decoded, int di)
 {
     if (!directives)
         return 0;
-    reset_if_req_latch(directives, 0);
+    if (rctx && rctx->plan && rctx->plan->directives == directives) {
+        if (htaccess_req_ctx_if_latch_reset(rctx, rctx->plan) != 0)
+            return -1;
+    } else if (rctx && rctx->if_latched_plan != NULL) {
+        if (htaccess_req_ctx_if_latch_reset(
+                rctx, (const htaccess_dir_plan_t *)rctx->if_latched_plan) != 0) {
+            return -1;
+        }
+    } else if ((rctx && rctx->plan != NULL) || htaccess_active_plan_current() != NULL) {
+        return -1;
+    } else {
+        reset_if_req_latch((htaccess_directive_t *)directives, 0);
+    }
     if (container_has_cond_env(directives, 0) && !rctx)
         return -1;
     if (eval_scope_non_if_env_depth(session, directives, uri, uri_len, decoded, di, 0, 0) != 0)
@@ -2003,8 +2283,12 @@ LHT_INTERNAL int request_path_uses_symlink(const char *doc_root, int doc_root_le
         probe[pos] = '\0';
 
         struct stat st;
-        if (lstat(probe, &st) == 0 && S_ISLNK(st.st_mode))
-            return 1;
+        if (lstat(probe, &st) == 0) {
+            if (S_ISLNK(st.st_mode))
+                return 1;
+        } else if (errno != ENOENT && errno != ENOTDIR) {
+            return 1; /* Fail closed on EACCES, ELOOP, ENAMETOOLONG, etc. (R-01) */
+        }
     }
     return 0;
 }
@@ -3546,11 +3830,13 @@ LHT_INTERNAL int early_uri_has_pct_dir_mismatch(const char *doc_root, int doc_ro
     int dec_len = 0;
     if (early_decode_uri_plain(uri, uri_len, hb->decoded, sizeof(hb->decoded), &dec_len) != 0)
         return 1;
-    char *dec_tdir = build_target_dir(doc_root, doc_root_len, hb->decoded, dec_len);
-    if (!dec_tdir)
+    lht_worker_scratch_t *sc = lht_scratch_acquire();
+    if (!sc)
         return 1;
-    int mismatch = (strcmp(dec_tdir, expected_tdir) != 0);
-    free(dec_tdir);
+    int dn = build_target_dir_buf(doc_root, doc_root_len, hb->decoded, dec_len, sc->target_dir,
+                                  sizeof(sc->target_dir), sc);
+    int mismatch = (dn < 0 || strcmp(sc->target_dir, expected_tdir) != 0);
+    lht_scratch_release(sc);
     return mismatch;
 }
 

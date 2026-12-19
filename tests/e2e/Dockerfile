@@ -38,4 +38,8 @@ RUN CONF="/usr/local/lsws/conf/httpd_config.conf" && \
       echo '}' >> "$CONF"; \
     fi
 
+# Rapid-overwrite directive E2E suite rewrites .htaccess every ~400ms without
+# bumping policy_epoch; disable short-TTL stat cache inside the test container.
+ENV HTACCESS_STAT_CACHE_TTL_MS=0
+
 EXPOSE 8088

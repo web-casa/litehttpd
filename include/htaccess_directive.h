@@ -215,6 +215,8 @@ typedef enum {
     DIR_LITEMAGE,     /* 131 — LiteMage on|off */
 } directive_type_t;
 
+#define LHT_DIR_COUNT ((int)DIR_LITEMAGE + 1)
+
 /**
  * Access control order — determines default policy and evaluation order.
  */
@@ -357,7 +359,8 @@ typedef struct htaccess_directive {
         struct {
             void *condition;                     /* htaccess_expr_t* (opaque) */
             struct htaccess_directive *children; /* Nested directive list */
-            signed char req_latched; /* 0=unlatched, 1=selected, -1=skipped (request phase) */
+            signed char req_latched; /* 0=unlatched, 1=selected, -1=skipped (legacy non-plan) */
+            uint16_t latch_idx;      /* Per-request latch slot assigned during dir_plan freeze */
         } if_block;
 
         /** Require [not] expr — Apache 2.4 expression authorization leaf */

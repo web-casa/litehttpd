@@ -86,7 +86,7 @@ fi
 cp -a "$tmpdir/private/public-repo/litehttpd/." "$tmpdir/before/"
 cp -a "$tmpdir/private/public-repo/litehttpd/." "$tmpdir/after/"
 
-managed_dirs="src include tools tests docs patches rust firewalld packaging scripts .github"
+managed_dirs="src include tools tests docs patches rust firewalld admin packaging scripts .github"
 for managed_dir in $managed_dirs; do
     rm -rf "$tmpdir/after/$managed_dir"
     if [ -d "$tmpdir/private/$managed_dir" ]; then
@@ -100,7 +100,8 @@ for file in .gitattributes CMakeLists.txt CHANGELOG.md COMPATIBILITY.md COMPATIB
     fi
 done
 
-rm -rf "$tmpdir/after/private-packaging" "$tmpdir/after/packaging/debian"
+rm -rf "$tmpdir/after/private-packaging" "$tmpdir/after/packaging/debian" \
+    "$tmpdir/after/admin/bin" "$tmpdir/after/admin/internal/webui/dist"
 rm -f "$tmpdir/after/docs/rpm-build-lessons.md" "$tmpdir/after/.env" \
     "$tmpdir/after/scripts/vm-e2e-round.sh" \
     "$tmpdir/after/scripts/.bench-baseline" \
@@ -113,8 +114,12 @@ find "$tmpdir/after" -name .git -prune -o -type d \
 find "$tmpdir/after" -name .git -prune -o -type f \
     \( -name '*.so' -o -name '*.o' -o -name '*.a' -o -name '*.dylib' \
        -o -name '*.gcda' -o -name '*.gcno' -o -name '*.gcov' -o -name '*.pyc' \
-       -o -name '*.rpm' -o -name '*.deb' -o -name '*.tar.*' -o -name '.env' \) \
+       -o -name '*.rpm' -o -name '*.deb' -o -name '*.tar.*' -o -name '.env' \
+       -o -name '*.token' \) \
     -exec rm -f {} +
+if [ -d "$tmpdir/after/admin" ]; then
+    find "$tmpdir/after/admin" -type f \( -name '*.key' -o -name '*.pem' \) -exec rm -f {} +
+fi
 
 # Direct private-leak scan on the existing public mirror tree (independent of
 # before->after diff so any previously leaked private-packaging files are caught).
@@ -122,10 +127,13 @@ leaked_public="$(
     find "$tmpdir/before" -name .git -prune -o \
         \( -path "$tmpdir/before/private-packaging" -o -path "$tmpdir/before/private-packaging/*" \
            -o -path "$tmpdir/before/packaging/debian" -o -path "$tmpdir/before/packaging/debian/*" \
+           -o -path "$tmpdir/before/admin/bin" -o -path "$tmpdir/before/admin/bin/*" \
+           -o -path "$tmpdir/before/admin/internal/webui/dist" -o -path "$tmpdir/before/admin/internal/webui/dist/*" \
+           -o \( -path "$tmpdir/before/admin/*" \( -name '*.key' -o -name '*.pem' \) \) \
            -o -name 'build-*-deb.sh' -o -name 'verify-deb-in-container.sh' \
            -o -name 'build-apt-repo.sh' -o -name 'verify-apt-repo-in-container.sh' \
            -o -name 'vm-e2e-round.sh' -o -name '.bench-baseline*' \
-           -o -name '*.deb' -o -name '.env' \) \
+           -o -name '*.deb' -o -name '.env' -o -name '*.token' \) \
         -print
 )"
 if [ -n "$leaked_public" ]; then

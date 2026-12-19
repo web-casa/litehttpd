@@ -147,10 +147,77 @@ LHT_INTERNAL int req_cache_store_or_deny(lsi_session_t *session, htaccess_direct
     return LSI_OK;
 }
 
-LHT_INTERNAL htaccess_directive_t *req_cache_get(lsi_session_t *session)
+static int req_cache_store_plan(lsi_session_t *session, const htaccess_dir_plan_t *plan)
+{
+    const htaccess_directive_t *dirs = plan ? plan->directives : NULL;
+    uint64_t fm = plan ? plan->feature_mask : 0ULL;
+    cache_bridge_state_t st;
+    cache_bridge_state_init(&st);
+    int esi_on = 0;
+    int esi_bypass = 0;
+    int lookup_off = 0;
+    if (dirs && (fm & (LHT_FEAT_CACHE | LHT_FEAT_ESI | LHT_FEAT_IF))) {
+        htaccess_collect_cache_state_active(session, dirs, &st);
+        esi_on = st.esi_enable_on;
+        esi_bypass = cache_bridge_state_has_esi(&st);
+        lookup_off = cache_bridge_state_should_disable_lookup(&st);
+    }
+
+    int env_esi = 0;
+    int env_optout = 0;
+    inspect_session_cache_env(session, &env_esi, &env_optout);
+    int rw_optout =
+        (dirs && (fm & LHT_FEAT_REWRITE))
+            ? rewrite_native_inspect_cache_optout(session, dirs, dirs_top_rewrite_base(dirs))
+            : 0;
+
+    htaccess_req_ctx_t *ctx = htaccess_req_ctx_get(session, 1);
+    if (!ctx) {
+        int veto_rc = 0;
+        if (esi_on || esi_bypass || env_esi || env_optout || rw_optout || lookup_off)
+            veto_rc = cache_bridge_apply_veto_env(session, 1);
+        htaccess_dir_plan_release(plan);
+        return (veto_rc == 0) ? -1 : veto_rc;
+    }
+    htaccess_req_ctx_set_plan_adopt(ctx, plan);
+    ctx->esi_enabled = esi_on;
+    ctx->esi_resolved = 1;
+    if (esi_bypass || env_esi)
+        ctx->esi_cache_veto = 1;
+    if (env_optout || rw_optout)
+        ctx->rewrite_cache_veto = 1;
+    if (esi_on || esi_bypass || env_esi || env_optout || rw_optout || lookup_off ||
+        ctx->esi_cache_veto || ctx->rewrite_cache_veto || ctx->vb_response_lock ||
+        ctx->vb_eval.active || ctx->ai_eval.vary_sig_headers) {
+        if (cache_bridge_apply_veto_env(session, 1) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+LHT_INTERNAL int req_cache_store_plan_or_deny(lsi_session_t *session,
+                                              const htaccess_dir_plan_t *plan)
+{
+    if (req_cache_store_plan(session, plan) != 0) {
+        lsi_session_set_status(session, 500);
+        lsi_session_end_resp(session);
+        return LSI_DENY;
+    }
+    return LSI_OK;
+}
+
+LHT_INTERNAL const htaccess_dir_plan_t *req_cache_get_plan(lsi_session_t *session)
 {
     htaccess_req_ctx_t *ctx = htaccess_req_ctx_get(session, 0);
-    return ctx ? ctx->directives : NULL;
+    return ctx ? ctx->plan : NULL;
+}
+
+LHT_INTERNAL const htaccess_directive_t *req_cache_get(lsi_session_t *session)
+{
+    htaccess_req_ctx_t *ctx = htaccess_req_ctx_get(session, 0);
+    if (!ctx)
+        return NULL;
+    return ctx->plan ? ctx->plan->directives : ctx->directives;
 }
 
 LHT_INTERNAL void req_cache_clear(lsi_session_t *session)
@@ -390,6 +457,8 @@ static int mod_htaccess_init(lsi_module_t *module)
 static void mod_htaccess_thread_cleanup_cb(void *arg)
 {
     (void)arg;
+    lht_scratch_thread_cleanup();
+    lht_target_dir_cache_cleanup();
     rewrite_cache_cleanup();
     fm_regex_cache_cleanup();
     htre_thread_cleanup();
@@ -402,6 +471,8 @@ static void mod_htaccess_thread_cleanup_cb(void *arg)
 int mod_htaccess_cleanup(lsi_module_t *module)
 {
     (void)module;
+    lht_scratch_thread_cleanup();
+    lht_target_dir_cache_cleanup();
     rewrite_cache_cleanup();
     fm_regex_cache_cleanup();
     htre_thread_cleanup();
@@ -410,6 +481,7 @@ int mod_htaccess_cleanup(lsi_module_t *module)
     policy_integrity_reset_for_test();
     auth_cache_clear();
     auth_group_cache_clear();
+    htaccess_dir_plan_cache_clear();
     htaccess_cache_destroy();
     shm_destroy();
     lht_metrics_reset_for_test();
@@ -429,8 +501,27 @@ static int on_uri_map_early(lsi_session_t *session)
     if (!uri || uri_len <= 0)
         return LSI_OK;
 
-    char *orig_tdir = build_target_dir(doc_root, doc_root_len, uri, uri_len);
-    if (!orig_tdir) {
+    htaccess_req_ctx_t *rctx = htaccess_req_ctx_get(session, 1);
+    if (rctx)
+        htaccess_req_ctx_reset_for_early_uri_map(rctx);
+
+    lht_worker_scratch_t *sc = lht_scratch_acquire();
+    if (!sc) {
+        if (cache_bridge_apply_veto_env(session, 1) != 0) {
+            lsi_session_set_status(session, 500);
+            lsi_session_end_resp(session);
+            return LSI_DENY;
+        }
+        return LSI_OK;
+    }
+
+    int want_handoff = (rctx != NULL && htaccess_stat_cache_ttl_ms() > 0);
+    lht_tdir_info_t tdir_info;
+    int orig_tdir_len =
+        build_target_dir_buf_ex(doc_root, doc_root_len, uri, uri_len, sc->target_dir,
+                                sizeof(sc->target_dir), sc, &tdir_info, want_handoff);
+    if (orig_tdir_len < 0) {
+        lht_scratch_release(sc);
         if (cache_bridge_apply_veto_env(session, 1) != 0) {
             lsi_session_set_status(session, 500);
             lsi_session_end_resp(session);
@@ -438,55 +529,72 @@ static int on_uri_map_early(lsi_session_t *session)
         }
         return LSI_OK; /* main pass re-runs the checks and denies */
     }
+    const char *orig_tdir = sc->target_dir;
 
     int dw_err = 0;
-    htaccess_directive_t *directives = htaccess_dirwalk_ex(session, doc_root, orig_tdir, &dw_err);
+    const htaccess_dir_plan_t *plan =
+        htaccess_dirwalk_plan_get_ex(session, doc_root, orig_tdir, tdir_info.resolved_doc_root,
+                                     tdir_info.verified_no_symlinks, &dw_err);
     if (dw_err != 0) {
-        free(orig_tdir);
-        htaccess_directives_free(directives);
+        htaccess_dir_plan_release(plan);
+        lht_scratch_release(sc);
         lsi_session_set_status(session, 500);
         lsi_session_end_resp(session);
         return LSI_DENY;
     }
+    const htaccess_directive_t *directives = plan ? plan->directives : NULL;
     if (!directives) {
-        if (uri_is_dir_on_disk(session, doc_root, doc_root_len, uri, uri_len, NULL) &&
-            (mem_find_ci(uri, uri_len, "/wp-content/uploads") != NULL ||
-             (!dir_has_safe_local_index(session, orig_tdir) &&
-              dir_has_descendant_htaccess(orig_tdir)))) {
+        int orig_is_dir =
+            (tdir_info.is_dir >= 0)
+                ? tdir_info.is_dir
+                : uri_is_dir_on_disk(session, doc_root, doc_root_len, uri, uri_len, NULL);
+        if (orig_is_dir && (mem_find_ci(uri, uri_len, "/wp-content/uploads") != NULL ||
+                            (!dir_has_safe_local_index(session, orig_tdir) &&
+                             dir_has_descendant_htaccess(orig_tdir)))) {
             if (cache_bridge_apply_veto_env(session, 1) != 0) {
-                free(orig_tdir);
+                htaccess_dir_plan_release(plan);
+                lht_scratch_release(sc);
                 lsi_session_set_status(session, 500);
                 lsi_session_end_resp(session);
                 return LSI_DENY;
             }
         }
-        free(orig_tdir);
+        /* Store empty/negative plan handoff snapshot when TTL cache is active. */
+        if (want_handoff && plan && plan->policy_sign_mode == POLICY_SIGN_OFF) {
+            (void)htaccess_req_ctx_store_early_handoff_ex(
+                rctx, plan, uri, uri_len, doc_root, doc_root_len, orig_tdir, orig_tdir_len,
+                plan->ctx_hash, plan->policy_epoch, &tdir_info.tdir_st, tdir_info.has_tdir_st,
+                tdir_info.is_dir);
+        }
+        htaccess_dir_plan_release(plan);
+        lht_scratch_release(sc);
         return LSI_OK;
     }
 
-    htaccess_req_ctx_t *rctx = htaccess_req_ctx_get(session, 1);
-    if (rctx)
-        htaccess_req_ctx_reset_for_early_uri_map(rctx);
+    const void *prev_re_ctx = NULL;
+    htre_sidecar_lookup_fn prev_re_fn = NULL;
+    htaccess_active_plan_push(plan, &prev_re_ctx, &prev_re_fn);
 
-    exec_modsec_bridge(session, directives);
+    uint64_t fm = plan->feature_mask;
+    if (fm & LHT_FEAT_MODSEC)
+        exec_modsec_bridge(session, directives);
 
     /* Read-only pre-lookup cache & ESI veto preparation before mod_cache (-10)
      * WITHOUT mutating headers, URI, or query string before modsecurity-ls (10). */
     cache_bridge_state_t st;
-    htaccess_collect_cache_state_active(session, directives, &st);
+    cache_bridge_state_init(&st);
+    if (fm & (LHT_FEAT_CACHE | LHT_FEAT_ESI | LHT_FEAT_IF))
+        htaccess_collect_cache_state_active(session, directives, &st);
     int ambiguous_early = dirs_have_ambiguous_early_cache(directives);
     int rw_optout = ambiguous_early ? 1 : 0;
     int env_esi = 0;
     int env_optout = 0;
     int esi_bypass = cache_bridge_state_has_esi(&st);
     int lookup_off = cache_bridge_state_should_disable_lookup(&st);
-    int vb_or_ai = verified_bot_is_active(directives);
+    int vb_or_ai = (fm & LHT_FEAT_VERIFIED_BOT) ? verified_bot_is_active(directives) : 0;
 
-    early_hop_scratch_t *hb = malloc(sizeof(*hb));
-    if (!hb) {
-        rw_optout = 1;
-    } else if (early_uri_has_pct_dir_mismatch(doc_root, doc_root_len, uri, uri_len, orig_tdir,
-                                              hb)) {
+    early_hop_scratch_t *hb = &sc->hop;
+    if (early_uri_has_pct_dir_mismatch(doc_root, doc_root_len, uri, uri_len, orig_tdir, hb)) {
         rw_optout = 1;
     } else {
         int init_qs_len = 0;
@@ -496,22 +604,24 @@ static int on_uri_map_early(lsi_session_t *session)
 
         int sim_stop = 0;
         int rw_rc = 0;
-        htaccess_rw_early_sim_t sim = {
-            .uri_override = NULL,
-            .uri_override_len = 0,
-            .qs_override = NULL,
-            .qs_override_len = 0,
-            .apply_cache_keys = !ambiguous_early,
-            .out_path = hb->next_uri,
-            .out_path_cap = sizeof(hb->next_uri),
-            .out_qs = hb->next_qs,
-            .out_qs_cap = sizeof(hb->next_qs),
-            .out_rw_rc = &rw_rc,
-        };
-        if (rewrite_native_simulate_early(session, directives, dirs_top_rewrite_base(directives),
-                                          &sim)) {
-            rw_optout = 1;
-            sim_stop = 1;
+        if (fm & LHT_FEAT_REWRITE) {
+            htaccess_rw_early_sim_t sim = {
+                .uri_override = NULL,
+                .uri_override_len = 0,
+                .qs_override = NULL,
+                .qs_override_len = 0,
+                .apply_cache_keys = !ambiguous_early,
+                .out_path = hb->next_uri,
+                .out_path_cap = sizeof(hb->next_uri),
+                .out_qs = hb->next_qs,
+                .out_qs_cap = sizeof(hb->next_qs),
+                .out_rw_rc = &rw_rc,
+            };
+            if (rewrite_native_simulate_early(session, directives,
+                                              dirs_top_rewrite_base(directives), &sim)) {
+                rw_optout = 1;
+                sim_stop = 1;
+            }
         }
 
         int has_next = 0;
@@ -527,7 +637,9 @@ static int on_uri_map_early(lsi_session_t *session)
                     session, doc_root, doc_root_len, orig_tdir, directives, uri, uri_len, init_qs,
                     init_qs_len, hb, &fb_used, &ed_used, &rw_optout);
                 if (!has_next &&
-                    uri_is_dir_on_disk(session, doc_root, doc_root_len, uri, uri_len, NULL) &&
+                    ((tdir_info.is_dir >= 0) ? tdir_info.is_dir
+                                             : uri_is_dir_on_disk(session, doc_root, doc_root_len,
+                                                                  uri, uri_len, NULL)) &&
                     dir_unresolved_index_needs_cache_veto(session, orig_tdir, uri, uri_len,
                                                           directives)) {
                     rw_optout = 1;
@@ -537,13 +649,16 @@ static int on_uri_map_early(lsi_session_t *session)
             }
         }
 
-        htaccess_directive_t *cur_dirs = directives;
-        int cur_dirs_owned = 0;
-        char *cur_tdir = orig_tdir;
-        int cur_tdir_owned = 0;
+        const htaccess_dir_plan_t *cur_plan = plan;
+        int cur_plan_owned = 0;
+        char *cur_tdir = NULL; /* NULL means orig_tdir */
+
         int prior_hop_mutated = 0;
 
         for (int hop = 0; hop < MAX_INTERNAL_URI_HOPS && has_next && !sim_stop; hop++) {
+            const htaccess_directive_t *cur_dirs = cur_plan->directives;
+            const char *cur_tdir_ptr = cur_tdir ? cur_tdir : orig_tdir;
+
             size_t nulen = strlen(hb->next_uri);
             size_t nqlen = strlen(hb->next_qs);
             if (nulen == 0 || nulen >= sizeof(hb->cur_uri) || nqlen >= sizeof(hb->cur_qs)) {
@@ -556,16 +671,23 @@ static int on_uri_map_early(lsi_session_t *session)
             int cur_qlen = (int)nqlen;
             has_next = 0;
 
-            char *dest_tdir = build_target_dir(doc_root, doc_root_len, hb->cur_uri, cur_ulen);
-            if (!dest_tdir || early_uri_has_pct_dir_mismatch(doc_root, doc_root_len, hb->cur_uri,
-                                                             cur_ulen, dest_tdir, hb)) {
-                free(dest_tdir);
+            lht_worker_scratch_t *hop_sc = lht_scratch_acquire();
+            if (!hop_sc) {
+                rw_optout = 1;
+                break;
+            }
+            int dt_len =
+                build_target_dir_buf(doc_root, doc_root_len, hb->cur_uri, cur_ulen,
+                                     hop_sc->target_dir, sizeof(hop_sc->target_dir), hop_sc);
+            if (dt_len < 0 || early_uri_has_pct_dir_mismatch(doc_root, doc_root_len, hb->cur_uri,
+                                                             cur_ulen, hop_sc->target_dir, hb)) {
+                lht_scratch_release(hop_sc);
                 rw_optout = 1;
                 break;
             }
 
-            if (strcmp(dest_tdir, cur_tdir) == 0) {
-                free(dest_tdir);
+            if (strcmp(hop_sc->target_dir, cur_tdir_ptr) == 0) {
+                lht_scratch_release(hop_sc);
                 cache_bridge_state_t same_st;
                 htaccess_collect_cache_state_active_uri(session, cur_dirs, hb->cur_uri, cur_ulen,
                                                         &same_st);
@@ -576,7 +698,7 @@ static int on_uri_map_early(lsi_session_t *session)
                 if (dirs_if_cache_depends_on_uri_vars(cur_dirs, 0))
                     rw_optout = 1;
                 has_next = early_predict_non_rewrite_uri(
-                    session, doc_root, doc_root_len, cur_tdir, cur_dirs, hb->cur_uri, cur_ulen,
+                    session, doc_root, doc_root_len, cur_tdir_ptr, cur_dirs, hb->cur_uri, cur_ulen,
                     hb->cur_qs, cur_qlen, hb, &fb_used, &ed_used, &rw_optout);
                 if (has_next) {
                     if (strcmp(hb->next_uri, hb->cur_uri) == 0 &&
@@ -592,8 +714,8 @@ static int on_uri_map_early(lsi_session_t *session)
                 if (!has_next &&
                     uri_is_dir_on_disk(session, doc_root, doc_root_len, hb->cur_uri, cur_ulen,
                                        NULL) &&
-                    dir_unresolved_index_needs_cache_veto(session, cur_tdir, hb->cur_uri, cur_ulen,
-                                                          cur_dirs)) {
+                    dir_unresolved_index_needs_cache_veto(session, cur_tdir_ptr, hb->cur_uri,
+                                                          cur_ulen, cur_dirs)) {
                     rw_optout = 1;
                     if (subtree_has_esi_directive(cur_dirs, 0))
                         esi_bypass = 1;
@@ -602,25 +724,32 @@ static int on_uri_map_early(lsi_session_t *session)
             }
 
             int dest_dw_err = 0;
-            htaccess_directive_t *dest_dirs =
-                htaccess_dirwalk_ex(session, doc_root, dest_tdir, &dest_dw_err);
+            const htaccess_dir_plan_t *dest_plan =
+                htaccess_dirwalk_plan_get(session, doc_root, hop_sc->target_dir, &dest_dw_err);
+            char *dest_tdir_copy = NULL;
             if (dest_dw_err != 0) {
-                htaccess_directives_free(dest_dirs);
-                free(dest_tdir);
+                htaccess_dir_plan_release(dest_plan);
+                lht_scratch_release(hop_sc);
                 rw_optout = 1;
                 break;
             }
+            const htaccess_directive_t *dest_dirs = dest_plan ? dest_plan->directives : NULL;
             if (!dest_dirs) {
                 if (uri_is_dir_on_disk(session, doc_root, doc_root_len, hb->cur_uri, cur_ulen,
                                        NULL) &&
                     (mem_find_ci(hb->cur_uri, cur_ulen, "/wp-content/uploads") != NULL ||
-                     (!dir_has_safe_local_index(session, dest_tdir) &&
-                      dir_has_descendant_htaccess(dest_tdir)))) {
+                     (!dir_has_safe_local_index(session, hop_sc->target_dir) &&
+                      dir_has_descendant_htaccess(hop_sc->target_dir)))) {
                     rw_optout = 1;
                 }
-                free(dest_tdir);
+                htaccess_dir_plan_release(dest_plan);
+                lht_scratch_release(hop_sc);
                 break;
             }
+
+            const void *prev_hop_ctx = NULL;
+            htre_sidecar_lookup_fn prev_hop_fn = NULL;
+            htaccess_active_plan_push(dest_plan, &prev_hop_ctx, &prev_hop_fn);
 
             early_rearm_modsec_if_enabled(session, dest_dirs);
 
@@ -631,8 +760,10 @@ static int on_uri_map_early(lsi_session_t *session)
                 esi_bypass = 1;
             if (cache_bridge_state_should_disable_lookup(&dest_st))
                 lookup_off = 1;
-            if (verified_bot_is_active(dest_dirs))
+            if ((dest_plan->feature_mask & LHT_FEAT_VERIFIED_BOT) &&
+                verified_bot_is_active(dest_dirs)) {
                 vb_or_ai = 1;
+            }
 
             int dest_new_rw_scope = rewrite_scope_changed(cur_dirs, dest_dirs);
             int dest_has_rw_or_if =
@@ -677,7 +808,7 @@ static int on_uri_map_early(lsi_session_t *session)
                     rw_optout = 1;
                 } else if (sub_rc == 0) {
                     has_next = early_predict_non_rewrite_uri(
-                        session, doc_root, doc_root_len, dest_tdir, dest_dirs, hb->cur_uri,
+                        session, doc_root, doc_root_len, hop_sc->target_dir, dest_dirs, hb->cur_uri,
                         cur_ulen, hb->cur_qs, cur_qlen, hb, &fb_used, &ed_used, &rw_optout);
                     if (has_next && strcmp(hb->next_uri, hb->cur_uri) == 0 &&
                         strcmp(hb->next_qs, hb->cur_qs) == 0) {
@@ -690,40 +821,47 @@ static int on_uri_map_early(lsi_session_t *session)
                 if (hop + 1 >= MAX_INTERNAL_URI_HOPS) {
                     rw_optout = 1;
                 } else {
-                    if (cur_dirs_owned) {
+                    dest_tdir_copy = strdup(hop_sc->target_dir);
+                    if (!dest_tdir_copy) {
+                        rw_optout = 1;
+                        htaccess_active_plan_pop(prev_hop_ctx, prev_hop_fn);
+                        htaccess_dir_plan_release(dest_plan);
+                        lht_scratch_release(hop_sc);
+                        break;
+                    }
+                    htaccess_active_plan_pop(prev_hop_ctx, prev_hop_fn);
+                    lht_scratch_release(hop_sc);
+                    if (cur_plan_owned) {
                         if (dirs_have_any_env_or_hdr_mutation(cur_dirs, 0))
                             prior_hop_mutated = 1;
-                        htaccess_directives_free(cur_dirs);
+                        htaccess_dir_plan_release(cur_plan);
                     }
-                    cur_dirs = dest_dirs;
-                    cur_dirs_owned = 1;
-                    if (cur_tdir_owned)
-                        free(cur_tdir);
-                    cur_tdir = dest_tdir;
-                    cur_tdir_owned = 1;
+                    cur_plan = dest_plan;
+                    cur_plan_owned = 1;
+                    free(cur_tdir);
+                    cur_tdir = dest_tdir_copy;
                     continue;
                 }
             } else if (uri_is_dir_on_disk(session, doc_root, doc_root_len, hb->cur_uri, cur_ulen,
                                           NULL) &&
-                       dir_unresolved_index_needs_cache_veto(session, dest_tdir, hb->cur_uri,
-                                                             cur_ulen, dest_dirs)) {
+                       dir_unresolved_index_needs_cache_veto(session, hop_sc->target_dir,
+                                                             hb->cur_uri, cur_ulen, dest_dirs)) {
                 rw_optout = 1;
                 if (subtree_has_esi_directive(dest_dirs, 0))
                     esi_bypass = 1;
             }
 
-            htaccess_directives_free(dest_dirs);
-            free(dest_tdir);
+            htaccess_active_plan_pop(prev_hop_ctx, prev_hop_fn);
+            htaccess_dir_plan_release(dest_plan);
+            lht_scratch_release(hop_sc);
             break;
         }
 
-        if (cur_dirs_owned)
-            htaccess_directives_free(cur_dirs);
-        if (cur_tdir_owned)
-            free(cur_tdir);
+        if (cur_plan_owned)
+            htaccess_dir_plan_release(cur_plan);
+        free(cur_tdir);
     }
 
-    free(hb);
     inspect_session_cache_env(session, &env_esi, &env_optout);
     if (env_esi)
         esi_bypass = 1;
@@ -737,16 +875,29 @@ static int on_uri_map_early(lsi_session_t *session)
                 rctx->rewrite_cache_veto = 1;
         }
         if (veto_err) {
-            free(orig_tdir);
-            htaccess_directives_free(directives);
+            if (rctx)
+                htaccess_req_ctx_clear_early_handoff(rctx);
+            htaccess_active_plan_pop(prev_re_ctx, prev_re_fn);
+            htaccess_dir_plan_release(plan);
+            lht_scratch_release(sc);
             lsi_session_set_status(session, 500);
             lsi_session_end_resp(session);
             return LSI_DENY;
         }
     }
 
-    free(orig_tdir);
-    htaccess_directives_free(directives);
+    /* R-02: Snapshot full Early -> Main handoff identity (unsigned mode with TTL > 0;
+     * signed mode always re-verifies live trust roots and signatures in on_uri_map). */
+    if (want_handoff && plan->policy_sign_mode == POLICY_SIGN_OFF) {
+        (void)htaccess_req_ctx_store_early_handoff_ex(
+            rctx, plan, uri, uri_len, doc_root, doc_root_len, orig_tdir, orig_tdir_len,
+            plan->ctx_hash, plan->policy_epoch, &tdir_info.tdir_st, tdir_info.has_tdir_st,
+            tdir_info.is_dir);
+    }
+
+    htaccess_active_plan_pop(prev_re_ctx, prev_re_fn);
+    htaccess_dir_plan_release(plan);
+    lht_scratch_release(sc);
     return LSI_OK;
 }
 
@@ -943,7 +1094,7 @@ static int exec_hop_post_rewrite_routes(lsi_session_t *session, const char *doc_
 static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx_t *rctx,
                                         const char *doc_root, int doc_root_len,
                                         const char *client_ip, int ip_len, const char *http_method,
-                                        char **target_dir_io, htaccess_directive_t **directives_io,
+                                        char **target_dir_io, const htaccess_dir_plan_t **plan_io,
                                         int cur_follow_symlinks, int init_fb_used, int init_ed_used)
 {
     if (!rctx)
@@ -956,10 +1107,30 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
         lsi_session_end_resp(session);
         free(*target_dir_io);
         *target_dir_io = NULL;
-        htaccess_directives_free(*directives_io);
-        *directives_io = NULL;
+        htaccess_dir_plan_release(*plan_io);
+        *plan_io = NULL;
         return LSI_DENY;
     }
+
+    const void *hop_prev_ctx = NULL;
+    htre_sidecar_lookup_fn hop_prev_fn = NULL;
+    int hop_pushed = 0;
+#define HOP_REBIND_PLAN(p)                                                                         \
+    do {                                                                                           \
+        if (hop_pushed)                                                                            \
+            htaccess_active_plan_pop(hop_prev_ctx, hop_prev_fn);                                   \
+        htaccess_active_plan_push((p), &hop_prev_ctx, &hop_prev_fn);                               \
+        hop_pushed = 1;                                                                            \
+    } while (0)
+#define HOP_POP_PLAN()                                                                             \
+    do {                                                                                           \
+        if (hop_pushed) {                                                                          \
+            htaccess_active_plan_pop(hop_prev_ctx, hop_prev_fn);                                   \
+            hop_pushed = 0;                                                                        \
+        }                                                                                          \
+    } while (0)
+
+    HOP_REBIND_PLAN(*plan_io);
 
     int follow_state = cur_follow_symlinks;
     int fb_used = init_fb_used;
@@ -974,98 +1145,122 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
         int new_di = 0;
         if (decode_and_check_uri_guards(session, new_uri, new_len, new_uri, new_len, dec, 4096,
                                         &new_di) != 0) {
+            HOP_POP_PLAN();
             free(dec);
             free(*target_dir_io);
             *target_dir_io = NULL;
-            htaccess_directives_free(*directives_io);
-            *directives_io = NULL;
+            htaccess_dir_plan_release(*plan_io);
+            *plan_io = NULL;
             return LSI_DENY;
         }
 
-        char *new_tdir = build_target_dir(doc_root, doc_root_len, new_uri, new_len);
-        if (!new_tdir) {
+        lht_worker_scratch_t *hop_sc = lht_scratch_acquire();
+        if (!hop_sc) {
+            HOP_POP_PLAN();
+            lsi_session_set_status(session, 500);
+            lsi_session_end_resp(session);
+            free(dec);
+            free(*target_dir_io);
+            *target_dir_io = NULL;
+            htaccess_dir_plan_release(*plan_io);
+            *plan_io = NULL;
+            return LSI_DENY;
+        }
+        int new_tdir_len =
+            build_target_dir_buf(doc_root, doc_root_len, new_uri, new_len, hop_sc->target_dir,
+                                 sizeof(hop_sc->target_dir), hop_sc);
+        if (new_tdir_len < 0) {
+            lht_scratch_release(hop_sc);
+            HOP_POP_PLAN();
             lsi_session_set_status(session, 403);
             lsi_session_end_resp(session);
             free(dec);
             free(*target_dir_io);
             *target_dir_io = NULL;
-            htaccess_directives_free(*directives_io);
-            *directives_io = NULL;
+            htaccess_dir_plan_release(*plan_io);
+            *plan_io = NULL;
             return LSI_DENY;
         }
 
-        if (*target_dir_io && strcmp(new_tdir, *target_dir_io) == 0) {
-            free(new_tdir);
+        if (*target_dir_io && strcmp(hop_sc->target_dir, *target_dir_io) == 0) {
+            lht_scratch_release(hop_sc);
             if (htaccess_env_snap_restore(session, rctx) != 0) {
+                HOP_POP_PLAN();
                 lsi_session_set_status(session, 500);
                 lsi_session_end_resp(session);
                 free(dec);
                 free(*target_dir_io);
                 *target_dir_io = NULL;
-                htaccess_directives_free(*directives_io);
-                *directives_io = NULL;
+                htaccess_dir_plan_release(*plan_io);
+                *plan_io = NULL;
                 return LSI_DENY;
             }
-            if (*directives_io) {
-                /* Re-evaluate SetEnvIf/BrowserMatch/<If>-env and URI-dependent Require expr,
-                 * <Limit>, and <If> ACL/Auth on same-directory hops before accepting
-                 * the rewritten target URI. */
-                if (eval_scope_cond_env(session, rctx, *directives_io, new_uri, new_len, dec,
-                                        new_di) != 0) {
+            const htaccess_dir_plan_t *cur_plan = *plan_io;
+            const htaccess_directive_t *cur_dirs = cur_plan ? cur_plan->directives : NULL;
+            if (cur_dirs) {
+                /* Always reset per-request <If> latch on same-dir internal hop (R-04). */
+                if (htaccess_req_ctx_if_latch_reset(rctx, cur_plan) != 0 ||
+                    eval_scope_cond_env(session, rctx, cur_dirs, new_uri, new_len, dec, new_di) !=
+                        0) {
+                    HOP_POP_PLAN();
                     lsi_session_set_status(session, 500);
                     lsi_session_end_resp(session);
                     free(dec);
                     free(*target_dir_io);
                     *target_dir_io = NULL;
-                    htaccess_directives_free(*directives_io);
-                    *directives_io = NULL;
+                    if (rctx && rctx->if_latched_plan == *plan_io)
+                        (void)htaccess_req_ctx_if_latch_reset(rctx, NULL);
+                    htaccess_dir_plan_release(*plan_io);
+                    *plan_io = NULL;
                     return LSI_DENY;
                 }
                 auth_cfg_t same_auth_cfg;
-                auth_collect_config(*directives_io, NULL, &same_auth_cfg);
+                auth_collect_config(cur_dirs, NULL, &same_auth_cfg);
                 int auth_failed = 0;
-                if (eval_scope_acl_and_auth(session, *directives_io, client_ip, &same_auth_cfg,
+                if (eval_scope_acl_and_auth(session, cur_dirs, client_ip, &same_auth_cfg,
                                             &auth_failed)) {
                     if (auth_failed && client_ip && ip_len > 0)
-                        exec_brute_force(session, *directives_io, client_ip, BF_COUNT_ALWAYS);
+                        exec_brute_force(session, cur_dirs, client_ip, BF_COUNT_ALWAYS);
+                    HOP_POP_PLAN();
                     lsi_session_end_resp(session);
                     free(dec);
                     free(*target_dir_io);
                     *target_dir_io = NULL;
-                    htaccess_directives_free(*directives_io);
-                    *directives_io = NULL;
+                    htaccess_dir_plan_release(*plan_io);
+                    *plan_io = NULL;
                     return LSI_DENY;
                 }
                 if (eval_files_acl_gates(session, new_uri, new_len, dec, new_di, client_ip, ip_len,
-                                         *directives_io, &same_auth_cfg) != 0) {
+                                         cur_dirs, &same_auth_cfg) != 0) {
+                    HOP_POP_PLAN();
                     free(dec);
                     free(*target_dir_io);
                     *target_dir_io = NULL;
-                    htaccess_directives_free(*directives_io);
-                    *directives_io = NULL;
+                    htaccess_dir_plan_release(*plan_io);
+                    *plan_io = NULL;
                     return LSI_DENY;
                 }
-                for (const htaccess_directive_t *d = *directives_io; d; d = d->next) {
+                for (const htaccess_directive_t *d = cur_dirs; d; d = d->next) {
                     if ((d->type == DIR_LIMIT || d->type == DIR_LIMIT_EXCEPT) && http_method &&
                         limit_should_exec(d, http_method)) {
                         int lim_auth = 0;
                         if (container_acl_denies(d->data.limit.children, session, client_ip,
                                                  &same_auth_cfg, &lim_auth)) {
                             if (lim_auth && client_ip && ip_len > 0)
-                                exec_brute_force(session, *directives_io, client_ip,
-                                                 BF_COUNT_ALWAYS);
+                                exec_brute_force(session, cur_dirs, client_ip, BF_COUNT_ALWAYS);
+                            HOP_POP_PLAN();
                             lsi_session_end_resp(session);
                             free(dec);
                             free(*target_dir_io);
                             *target_dir_io = NULL;
-                            htaccess_directives_free(*directives_io);
-                            *directives_io = NULL;
+                            htaccess_dir_plan_release(*plan_io);
+                            *plan_io = NULL;
                             return LSI_DENY;
                         }
                     }
                 }
                 {
-                    const htaccess_directive_t *scan = *directives_io;
+                    const htaccess_directive_t *scan = cur_dirs;
                     while (scan) {
                         if (scan->type == DIR_IF) {
                             int has_acl = 0;
@@ -1077,7 +1272,7 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
                                     break;
                                 }
                             }
-                            if (!has_acl && scan->data.if_block.req_latched == 0) {
+                            if (!has_acl && htaccess_req_ctx_if_latch_get(rctx, scan) == 0) {
                                 const htaccess_directive_t *c = scan->next;
                                 while (c && (c->type == DIR_ELSEIF || c->type == DIR_ELSE))
                                     c = c->next;
@@ -1089,13 +1284,14 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
                             const htaccess_directive_t *chosen =
                                 select_req_if_branch(session, scan, &after, &if_err);
                             if (if_err) {
+                                HOP_POP_PLAN();
                                 lsi_session_set_status(session, 500);
                                 lsi_session_end_resp(session);
                                 free(dec);
                                 free(*target_dir_io);
                                 *target_dir_io = NULL;
-                                htaccess_directives_free(*directives_io);
-                                *directives_io = NULL;
+                                htaccess_dir_plan_release(*plan_io);
+                                *plan_io = NULL;
                                 return LSI_DENY;
                             }
                             if (chosen) {
@@ -1103,14 +1299,15 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
                                 if (container_acl_denies(chosen->data.if_block.children, session,
                                                          client_ip, &same_auth_cfg, &if_auth)) {
                                     if (if_auth && client_ip && ip_len > 0)
-                                        exec_brute_force(session, *directives_io, client_ip,
+                                        exec_brute_force(session, cur_dirs, client_ip,
                                                          BF_COUNT_ALWAYS);
+                                    HOP_POP_PLAN();
                                     lsi_session_end_resp(session);
                                     free(dec);
                                     free(*target_dir_io);
                                     *target_dir_io = NULL;
-                                    htaccess_directives_free(*directives_io);
-                                    *directives_io = NULL;
+                                    htaccess_dir_plan_release(*plan_io);
+                                    *plan_io = NULL;
                                     return LSI_DENY;
                                 }
                             }
@@ -1121,26 +1318,28 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
                     }
                 }
                 if (eval_php_and_dir_target_gates(session, doc_root, doc_root_len, *target_dir_io,
-                                                  new_uri, new_len, dec, new_di, *directives_io,
+                                                  new_uri, new_len, dec, new_di, cur_dirs,
                                                   follow_state, 1) != 0) {
+                    HOP_POP_PLAN();
                     free(dec);
                     free(*target_dir_io);
                     *target_dir_io = NULL;
-                    htaccess_directives_free(*directives_io);
-                    *directives_io = NULL;
+                    htaccess_dir_plan_release(*plan_io);
+                    *plan_io = NULL;
                     return LSI_DENY;
                 }
                 /* Enforce BruteForceProtectPath & URI-conditional BotChallenge on same-dir hops */
                 int same_bf_challenge = 0;
                 int same_bf_drop = 0;
                 if (client_ip && ip_len > 0) {
-                    int bf_rc = exec_brute_force(session, *directives_io, client_ip, BF_COUNT_POST);
+                    int bf_rc = exec_brute_force(session, cur_dirs, client_ip, BF_COUNT_POST);
                     if (bf_rc == LSI_ERROR) {
+                        HOP_POP_PLAN();
                         free(dec);
                         free(*target_dir_io);
                         *target_dir_io = NULL;
-                        htaccess_directives_free(*directives_io);
-                        *directives_io = NULL;
+                        htaccess_dir_plan_release(*plan_io);
+                        *plan_io = NULL;
                         return LSI_DENY;
                     }
                     if (bf_rc == BF_CHALLENGE_REQUIRED) {
@@ -1151,59 +1350,67 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
                     }
                 }
                 if (same_bf_challenge || (!(rctx && rctx->challenge_early_passed) &&
-                                          scope_has_uri_bot_challenge(*directives_io))) {
+                                          scope_has_uri_bot_challenge(cur_dirs))) {
                     bc_gate_input_t bc_in = {
                         BC_PHASE_EARLY, 0, same_bf_challenge, same_bf_drop, 0,
                     };
-                    int bc_rc =
-                        exec_bot_challenge_gate(session, *directives_io, *target_dir_io, &bc_in);
+                    int bc_rc = exec_bot_challenge_gate(session, cur_dirs, *target_dir_io, &bc_in);
                     if (bc_rc == BC_OFF && same_bf_challenge) {
                         lsi_session_set_status(session, 403);
                         if (same_bf_drop)
                             lsi_session_add_resp_header(session, "Connection", 10, "close", 5);
+                        HOP_POP_PLAN();
                         lsi_session_end_resp(session);
                         free(dec);
                         free(*target_dir_io);
                         *target_dir_io = NULL;
-                        htaccess_directives_free(*directives_io);
-                        *directives_io = NULL;
+                        htaccess_dir_plan_release(*plan_io);
+                        *plan_io = NULL;
                         return LSI_DENY;
                     }
                     if (bc_rc == BC_CHALLENGE || bc_rc == BC_REDIRECT || bc_rc == BC_DENY) {
+                        HOP_POP_PLAN();
                         free(dec);
                         free(*target_dir_io);
                         *target_dir_io = NULL;
-                        htaccess_directives_free(*directives_io);
-                        *directives_io = NULL;
+                        htaccess_dir_plan_release(*plan_io);
+                        *plan_io = NULL;
                         return LSI_DENY;
                     }
                     if (bc_rc == BC_ALTCHA_WAIT_BODY) {
+                        HOP_POP_PLAN();
                         free(dec);
                         free(*target_dir_io);
                         *target_dir_io = NULL;
-                        return req_cache_store_or_deny(session, *directives_io);
+                        const htaccess_dir_plan_t *store_p = *plan_io;
+                        *plan_io = NULL;
+                        return req_cache_store_plan_or_deny(session, store_p);
                     }
                 }
                 {
-                    const htaccess_directive_t *scan = *directives_io;
+                    const htaccess_directive_t *scan = cur_dirs;
                     while (scan) {
                         if (scan->type == DIR_IF) {
                             int term = eval_if_chain(session, &scan, exec_if_child_request);
                             if (term < 0) {
+                                HOP_POP_PLAN();
                                 lsi_session_set_status(session, 500);
                                 lsi_session_end_resp(session);
                                 free(dec);
                                 free(*target_dir_io);
                                 *target_dir_io = NULL;
-                                htaccess_directives_free(*directives_io);
-                                *directives_io = NULL;
+                                htaccess_dir_plan_release(*plan_io);
+                                *plan_io = NULL;
                                 return LSI_DENY;
                             }
                             if (term > 0) {
+                                HOP_POP_PLAN();
                                 free(dec);
                                 free(*target_dir_io);
                                 *target_dir_io = NULL;
-                                return req_cache_store_or_deny(session, *directives_io);
+                                const htaccess_dir_plan_t *store_p = *plan_io;
+                                *plan_io = NULL;
+                                return req_cache_store_plan_or_deny(session, store_p);
                             }
                         } else {
                             scan = scan->next;
@@ -1212,25 +1419,27 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
                 }
                 int same_idx_state = rctx ? rctx->indexes_state : 0;
                 int same_route_rc = exec_hop_post_rewrite_routes(
-                    session, doc_root, doc_root_len, *target_dir_io, *directives_io, new_uri,
-                    new_len, same_idx_state, 0, pre_di_uri, &fb_used, &ed_used);
+                    session, doc_root, doc_root_len, *target_dir_io, cur_dirs, new_uri, new_len,
+                    same_idx_state, 0, pre_di_uri, &fb_used, &ed_used);
                 if (same_route_rc < 0) {
+                    HOP_POP_PLAN();
                     free(dec);
                     free(*target_dir_io);
                     *target_dir_io = NULL;
-                    htaccess_directives_free(*directives_io);
-                    *directives_io = NULL;
+                    htaccess_dir_plan_release(*plan_io);
+                    *plan_io = NULL;
                     return LSI_DENY;
                 }
                 if (same_route_rc > 0) {
                     if (hop + 1 >= MAX_INTERNAL_URI_HOPS) {
+                        HOP_POP_PLAN();
                         lsi_session_set_status(session, 500);
                         lsi_session_end_resp(session);
                         free(dec);
                         free(*target_dir_io);
                         *target_dir_io = NULL;
-                        htaccess_directives_free(*directives_io);
-                        *directives_io = NULL;
+                        htaccess_dir_plan_release(*plan_io);
+                        *plan_io = NULL;
                         return LSI_DENY;
                     }
                     continue;
@@ -1239,12 +1448,29 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
             break;
         }
 
+        char *new_tdir = strdup(hop_sc->target_dir);
+        lht_scratch_release(hop_sc);
+        if (!new_tdir) {
+            HOP_POP_PLAN();
+            htaccess_dir_plan_release(*plan_io);
+            *plan_io = NULL;
+            req_cache_clear(session);
+            free(*target_dir_io);
+            *target_dir_io = NULL;
+            free(dec);
+            lsi_session_set_status(session, 500);
+            lsi_session_end_resp(session);
+            return LSI_DENY;
+        }
+
         int dw_err = 0;
-        htaccess_directive_t *new_dirs = htaccess_dirwalk_ex(session, doc_root, new_tdir, &dw_err);
+        const htaccess_dir_plan_t *new_plan =
+            htaccess_dirwalk_plan_get(session, doc_root, new_tdir, &dw_err);
         if (dw_err != 0) {
-            htaccess_directives_free(new_dirs);
-            htaccess_directives_free(*directives_io);
-            *directives_io = NULL;
+            HOP_POP_PLAN();
+            htaccess_dir_plan_release(new_plan);
+            htaccess_dir_plan_release(*plan_io);
+            *plan_io = NULL;
             req_cache_clear(session);
             free(new_tdir);
             free(*target_dir_io);
@@ -1255,16 +1481,20 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
             return LSI_DENY;
         }
 
-        htaccess_directive_t *prev_dirs = *directives_io;
+        const htaccess_dir_plan_t *prev_plan = *plan_io;
+        const htaccess_directive_t *prev_dirs = prev_plan ? prev_plan->directives : NULL;
         char *prev_tdir = *target_dir_io;
-        *directives_io = new_dirs;
+        *plan_io = new_plan;
         *target_dir_io = new_tdir;
+        HOP_REBIND_PLAN(new_plan);
+        const htaccess_directive_t *new_dirs = new_plan ? new_plan->directives : NULL;
 
         if (htaccess_env_snap_restore(session, rctx) != 0) {
-            htaccess_directives_free(prev_dirs);
+            HOP_POP_PLAN();
+            htaccess_dir_plan_release(prev_plan);
             free(prev_tdir);
-            htaccess_directives_free(*directives_io);
-            *directives_io = NULL;
+            htaccess_dir_plan_release(*plan_io);
+            *plan_io = NULL;
             req_cache_clear(session);
             free(*target_dir_io);
             *target_dir_io = NULL;
@@ -1277,8 +1507,11 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
         if (!new_dirs) {
             int empty_is_dir =
                 uri_is_dir_on_disk(session, doc_root, doc_root_len, new_uri, new_len, NULL);
-            htaccess_directives_free(prev_dirs);
+            HOP_POP_PLAN();
+            htaccess_dir_plan_release(prev_plan);
             free(prev_tdir);
+            htaccess_dir_plan_release(*plan_io);
+            *plan_io = NULL;
             if (rctx && rctx->vb_envs_exported)
                 clear_verified_bot_session_envs(session, rctx);
             if (rctx && rctx->ai_envs_exported)
@@ -1313,7 +1546,7 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
         int dest_new_bc = bot_challenge_scope_changed(prev_dirs, new_dirs);
 
         /* (1) Re-evaluate VerifiedBot scope for the rewritten target directory */
-        if (verified_bot_is_active(new_dirs)) {
+        if ((new_plan->feature_mask & LHT_FEAT_VERIFIED_BOT) && verified_bot_is_active(new_dirs)) {
             if (rctx)
                 rctx->vb_response_lock = 1;
             vb_eval_opts_t vb_opts = {
@@ -1329,7 +1562,8 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
             };
             if (!rctx ||
                 exec_verified_bot_evaluate(session, new_dirs, &vb_opts, &rctx->vb_eval) != 0) {
-                htaccess_directives_free(prev_dirs);
+                HOP_POP_PLAN();
+                htaccess_dir_plan_release(prev_plan);
                 free(prev_tdir);
                 if (rctx) {
                     rctx->ai_self_responded = 1;
@@ -1344,8 +1578,8 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
                 free(dec);
                 free(*target_dir_io);
                 *target_dir_io = NULL;
-                htaccess_directives_free(*directives_io);
-                *directives_io = NULL;
+                htaccess_dir_plan_release(*plan_io);
+                *plan_io = NULL;
                 return LSI_DENY;
             }
             rctx->vb_envs_exported = 1;
@@ -1353,14 +1587,14 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
             clear_verified_bot_session_envs(session, rctx);
         }
 
-        /* (2) AIPolicy Stage 1 (classify & export AI_BOT_* / AI_POLICY_ACTION) MUST run
-         * BEFORE eval_scope_cond_env so <If> chains containing SetEnv/SetEnvIf latch
-         * against the target directory's classification rather than empty/stale vars. */
-        int dest_ai_active = ai_policy_has_any_directive(new_dirs);
+        /* (2) AIPolicy Stage 1 */
+        int dest_ai_active =
+            (new_plan->feature_mask & LHT_FEAT_AI_POLICY) && ai_policy_has_any_directive(new_dirs);
         if (dest_ai_active) {
             if (!rctx || exec_ai_policy_classify_ex(session, new_dirs, &rctx->vb_eval,
                                                     &rctx->ai_eval) != 0) {
-                htaccess_directives_free(prev_dirs);
+                HOP_POP_PLAN();
+                htaccess_dir_plan_release(prev_plan);
                 free(prev_tdir);
                 if (rctx) {
                     rctx->ai_self_responded = 1;
@@ -1374,8 +1608,10 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
                 free(dec);
                 free(*target_dir_io);
                 *target_dir_io = NULL;
-                htaccess_directives_free(*directives_io);
-                *directives_io = NULL;
+                if (rctx && rctx->if_latched_plan == *plan_io)
+                    (void)htaccess_req_ctx_if_latch_reset(rctx, NULL);
+                htaccess_dir_plan_release(*plan_io);
+                *plan_io = NULL;
                 return LSI_DENY;
             }
             rctx->ai_envs_exported = 1;
@@ -1383,30 +1619,36 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
             clear_ai_policy_session_envs(session, rctx);
         }
 
-        /* (3) SetEnvIf / BrowserMatch / <If>-env in target directory BEFORE ACLs */
-        if (eval_scope_cond_env(session, rctx, new_dirs, new_uri, new_len, dec, new_di) != 0) {
-            htaccess_directives_free(prev_dirs);
+        /* (3) SetEnvIf / BrowserMatch / <If>-env in target directory BEFORE ACLs (always reset
+         * latch) */
+        if (htaccess_req_ctx_if_latch_reset(rctx, new_plan) != 0 ||
+            ((new_plan->feature_mask & LHT_FEAT_COND_ENV_ANY) &&
+             eval_scope_cond_env(session, rctx, new_dirs, new_uri, new_len, dec, new_di) != 0)) {
+            HOP_POP_PLAN();
+            htaccess_dir_plan_release(prev_plan);
             free(prev_tdir);
             lsi_session_set_status(session, 500);
             lsi_session_end_resp(session);
             free(dec);
             free(*target_dir_io);
             *target_dir_io = NULL;
-            htaccess_directives_free(*directives_io);
-            *directives_io = NULL;
+            if (rctx && rctx->if_latched_plan == *plan_io)
+                (void)htaccess_req_ctx_if_latch_reset(rctx, NULL);
+            htaccess_dir_plan_release(*plan_io);
+            *plan_io = NULL;
             return LSI_DENY;
         }
 
-        /* (4) Destination ACLs, Auth, <Files>/<FilesMatch>, <Limit>, <If> ACL, and
-         * disabled-PHP execution gate MUST run BEFORE RateLimit / BruteForce /
-         * AIPolicy Stage 2 / Challenge Gate (matching on_uri_map ordering). */
+        /* (4) Destination ACLs, Auth, <Files>/<FilesMatch>, <Limit>, <If> ACL, disabled-PHP */
         auth_cfg_t top_auth_cfg;
         auth_collect_config(new_dirs, NULL, &top_auth_cfg);
         {
             int auth_failed = 0;
-            if (eval_scope_acl_and_auth(session, new_dirs, client_ip, &top_auth_cfg,
+            if ((new_plan->feature_mask & (LHT_FEAT_ACL | LHT_FEAT_REQUIRE | LHT_FEAT_AUTH)) &&
+                eval_scope_acl_and_auth(session, new_dirs, client_ip, &top_auth_cfg,
                                         &auth_failed)) {
-                htaccess_directives_free(prev_dirs);
+                HOP_POP_PLAN();
+                htaccess_dir_plan_release(prev_plan);
                 free(prev_tdir);
                 if (auth_failed && client_ip && ip_len > 0)
                     exec_brute_force(session, new_dirs, client_ip, BF_COUNT_ALWAYS);
@@ -1414,46 +1656,57 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
                 free(dec);
                 free(*target_dir_io);
                 *target_dir_io = NULL;
-                htaccess_directives_free(*directives_io);
-                *directives_io = NULL;
+                if (rctx && rctx->if_latched_plan == *plan_io)
+                    (void)htaccess_req_ctx_if_latch_reset(rctx, NULL);
+                htaccess_dir_plan_release(*plan_io);
+                *plan_io = NULL;
                 return LSI_DENY;
             }
         }
 
-        if (eval_files_acl_gates(session, new_uri, new_len, dec, new_di, client_ip, ip_len,
+        if ((new_plan->feature_mask & (LHT_FEAT_FILES | LHT_FEAT_FILES_MATCH)) &&
+            eval_files_acl_gates(session, new_uri, new_len, dec, new_di, client_ip, ip_len,
                                  new_dirs, &top_auth_cfg) != 0) {
-            htaccess_directives_free(prev_dirs);
+            HOP_POP_PLAN();
+            htaccess_dir_plan_release(prev_plan);
             free(prev_tdir);
             free(dec);
             free(*target_dir_io);
             *target_dir_io = NULL;
-            htaccess_directives_free(*directives_io);
-            *directives_io = NULL;
+            if (rctx && rctx->if_latched_plan == *plan_io)
+                (void)htaccess_req_ctx_if_latch_reset(rctx, NULL);
+            htaccess_dir_plan_release(*plan_io);
+            *plan_io = NULL;
             return LSI_DENY;
         }
 
-        for (const htaccess_directive_t *d = new_dirs; d; d = d->next) {
-            if ((d->type == DIR_LIMIT || d->type == DIR_LIMIT_EXCEPT) && http_method &&
-                limit_should_exec(d, http_method)) {
-                int auth_failed = 0;
-                if (container_acl_denies(d->data.limit.children, session, client_ip, &top_auth_cfg,
-                                         &auth_failed)) {
-                    htaccess_directives_free(prev_dirs);
-                    free(prev_tdir);
-                    if (auth_failed && client_ip && ip_len > 0)
-                        exec_brute_force(session, new_dirs, client_ip, BF_COUNT_ALWAYS);
-                    lsi_session_end_resp(session);
-                    free(dec);
-                    free(*target_dir_io);
-                    *target_dir_io = NULL;
-                    htaccess_directives_free(*directives_io);
-                    *directives_io = NULL;
-                    return LSI_DENY;
+        if (new_plan->feature_mask & LHT_FEAT_LIMIT) {
+            for (const htaccess_directive_t *d = new_dirs; d; d = d->next) {
+                if ((d->type == DIR_LIMIT || d->type == DIR_LIMIT_EXCEPT) && http_method &&
+                    limit_should_exec(d, http_method)) {
+                    int auth_failed = 0;
+                    if (container_acl_denies(d->data.limit.children, session, client_ip,
+                                             &top_auth_cfg, &auth_failed)) {
+                        HOP_POP_PLAN();
+                        htaccess_dir_plan_release(prev_plan);
+                        free(prev_tdir);
+                        if (auth_failed && client_ip && ip_len > 0)
+                            exec_brute_force(session, new_dirs, client_ip, BF_COUNT_ALWAYS);
+                        lsi_session_end_resp(session);
+                        free(dec);
+                        free(*target_dir_io);
+                        *target_dir_io = NULL;
+                        if (rctx && rctx->if_latched_plan == *plan_io)
+                            (void)htaccess_req_ctx_if_latch_reset(rctx, NULL);
+                        htaccess_dir_plan_release(*plan_io);
+                        *plan_io = NULL;
+                        return LSI_DENY;
+                    }
                 }
             }
         }
 
-        {
+        if (new_plan->feature_mask & LHT_FEAT_IF) {
             const htaccess_directive_t *scan = new_dirs;
             while (scan) {
                 if (scan->type == DIR_IF) {
@@ -1466,7 +1719,7 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
                             break;
                         }
                     }
-                    if (!has_acl && scan->data.if_block.req_latched == 0) {
+                    if (!has_acl && htaccess_req_ctx_if_latch_get(rctx, scan) == 0) {
                         const htaccess_directive_t *c = scan->next;
                         while (c && (c->type == DIR_ELSEIF || c->type == DIR_ELSE))
                             c = c->next;
@@ -1478,22 +1731,26 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
                     const htaccess_directive_t *chosen =
                         select_req_if_branch(session, scan, &after, &if_err);
                     if (if_err) {
-                        htaccess_directives_free(prev_dirs);
+                        HOP_POP_PLAN();
+                        htaccess_dir_plan_release(prev_plan);
                         free(prev_tdir);
                         lsi_session_set_status(session, 500);
                         lsi_session_end_resp(session);
                         free(dec);
                         free(*target_dir_io);
                         *target_dir_io = NULL;
-                        htaccess_directives_free(*directives_io);
-                        *directives_io = NULL;
+                        if (rctx && rctx->if_latched_plan == *plan_io)
+                            (void)htaccess_req_ctx_if_latch_reset(rctx, NULL);
+                        htaccess_dir_plan_release(*plan_io);
+                        *plan_io = NULL;
                         return LSI_DENY;
                     }
                     if (chosen) {
                         int auth_failed = 0;
                         if (container_acl_denies(chosen->data.if_block.children, session, client_ip,
                                                  &top_auth_cfg, &auth_failed)) {
-                            htaccess_directives_free(prev_dirs);
+                            HOP_POP_PLAN();
+                            htaccess_dir_plan_release(prev_plan);
                             free(prev_tdir);
                             if (auth_failed && client_ip && ip_len > 0)
                                 exec_brute_force(session, new_dirs, client_ip, BF_COUNT_ALWAYS);
@@ -1501,8 +1758,10 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
                             free(dec);
                             free(*target_dir_io);
                             *target_dir_io = NULL;
-                            htaccess_directives_free(*directives_io);
-                            *directives_io = NULL;
+                            if (rctx && rctx->if_latched_plan == *plan_io)
+                                (void)htaccess_req_ctx_if_latch_reset(rctx, NULL);
+                            htaccess_dir_plan_release(*plan_io);
+                            *plan_io = NULL;
                             return LSI_DENY;
                         }
                     }
@@ -1516,62 +1775,76 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
         if (eval_php_and_dir_target_gates(session, doc_root, doc_root_len, *target_dir_io, new_uri,
                                           new_len, dec, new_di, new_dirs, 0,
                                           !dest_new_rw_scope) != 0) {
-            htaccess_directives_free(prev_dirs);
+            HOP_POP_PLAN();
+            htaccess_dir_plan_release(prev_plan);
             free(prev_tdir);
             free(dec);
             free(*target_dir_io);
             *target_dir_io = NULL;
-            htaccess_directives_free(*directives_io);
-            *directives_io = NULL;
+            if (rctx && rctx->if_latched_plan == *plan_io)
+                (void)htaccess_req_ctx_if_latch_reset(rctx, NULL);
+            htaccess_dir_plan_release(*plan_io);
+            *plan_io = NULL;
             return LSI_DENY;
         }
 
         /* (5) RateLimit -> BruteForce -> AIPolicy Stage 2 -> Challenge Gate */
         int dest_rl_challenge = 0;
-        for (const htaccess_directive_t *d = new_dirs; d; d = d->next) {
-            if (d->type == DIR_RATE_LIMIT && !ratelimit_present_in_prev(prev_dirs, d)) {
-                int rl_rc = exec_ratelimit_scoped(session, d, new_dirs);
-                if (rl_rc == RL_THROTTLED || rl_rc == RL_BANNED) {
-                    htaccess_directives_free(prev_dirs);
-                    free(prev_tdir);
-                    free(dec);
-                    free(*target_dir_io);
-                    *target_dir_io = NULL;
-                    htaccess_directives_free(*directives_io);
-                    *directives_io = NULL;
-                    return LSI_DENY;
-                }
-                if (rl_rc == RL_CHALLENGE_REQUIRED) {
-                    dest_rl_challenge = 1;
-                    continue;
-                }
-                if (rl_rc != LSI_OK) {
-                    htaccess_directives_free(prev_dirs);
-                    free(prev_tdir);
-                    lsi_session_set_status(session, 403);
-                    lsi_session_end_resp(session);
-                    free(dec);
-                    free(*target_dir_io);
-                    *target_dir_io = NULL;
-                    htaccess_directives_free(*directives_io);
-                    *directives_io = NULL;
-                    return LSI_DENY;
+        if (new_plan->feature_mask & LHT_FEAT_RATE_LIMIT) {
+            for (const htaccess_directive_t *d = new_dirs; d; d = d->next) {
+                if (d->type == DIR_RATE_LIMIT && !ratelimit_present_in_prev(prev_dirs, d)) {
+                    int rl_rc = exec_ratelimit_scoped(session, d, new_dirs);
+                    if (rl_rc == RL_THROTTLED || rl_rc == RL_BANNED) {
+                        HOP_POP_PLAN();
+                        htaccess_dir_plan_release(prev_plan);
+                        free(prev_tdir);
+                        free(dec);
+                        free(*target_dir_io);
+                        *target_dir_io = NULL;
+                        if (rctx && rctx->if_latched_plan == *plan_io)
+                            (void)htaccess_req_ctx_if_latch_reset(rctx, NULL);
+                        htaccess_dir_plan_release(*plan_io);
+                        *plan_io = NULL;
+                        return LSI_DENY;
+                    }
+                    if (rl_rc == RL_CHALLENGE_REQUIRED) {
+                        dest_rl_challenge = 1;
+                        continue;
+                    }
+                    if (rl_rc != LSI_OK) {
+                        HOP_POP_PLAN();
+                        htaccess_dir_plan_release(prev_plan);
+                        free(prev_tdir);
+                        lsi_session_set_status(session, 403);
+                        lsi_session_end_resp(session);
+                        free(dec);
+                        free(*target_dir_io);
+                        *target_dir_io = NULL;
+                        if (rctx && rctx->if_latched_plan == *plan_io)
+                            (void)htaccess_req_ctx_if_latch_reset(rctx, NULL);
+                        htaccess_dir_plan_release(*plan_io);
+                        *plan_io = NULL;
+                        return LSI_DENY;
+                    }
                 }
             }
         }
-        htaccess_directives_free(prev_dirs);
+        htaccess_dir_plan_release(prev_plan);
         free(prev_tdir);
 
         int dest_bf_challenge = 0;
         int dest_bf_drop = 0;
-        if (client_ip && ip_len > 0) {
+        if ((new_plan->feature_mask & LHT_FEAT_BRUTE_FORCE) && client_ip && ip_len > 0) {
             int bf_rc = exec_brute_force(session, new_dirs, client_ip, BF_COUNT_POST);
             if (bf_rc == LSI_ERROR) {
+                HOP_POP_PLAN();
                 free(dec);
                 free(*target_dir_io);
                 *target_dir_io = NULL;
-                htaccess_directives_free(*directives_io);
-                *directives_io = NULL;
+                if (rctx && rctx->if_latched_plan == *plan_io)
+                    (void)htaccess_req_ctx_if_latch_reset(rctx, NULL);
+                htaccess_dir_plan_release(*plan_io);
+                *plan_io = NULL;
                 return LSI_DENY;
             }
             if (bf_rc == BF_CHALLENGE_REQUIRED) {
@@ -1588,12 +1861,15 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
             if (ai_rc == AI_POLICY_RC_DENY) {
                 rctx->ai_self_responded = 1;
                 rctx->ai_headers_applied = 1;
+                HOP_POP_PLAN();
                 lsi_session_end_resp(session);
                 free(dec);
                 free(*target_dir_io);
                 *target_dir_io = NULL;
-                htaccess_directives_free(*directives_io);
-                *directives_io = NULL;
+                if (rctx && rctx->if_latched_plan == *plan_io)
+                    (void)htaccess_req_ctx_if_latch_reset(rctx, NULL);
+                htaccess_dir_plan_release(*plan_io);
+                *plan_io = NULL;
                 return LSI_DENY;
             }
             if (ai_rc == AI_POLICY_RC_CHALLENGE)
@@ -1601,7 +1877,8 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
         }
 
         if (dest_new_bc || dest_rl_challenge || dest_bf_challenge || dest_ai_challenge ||
-            (!(rctx && rctx->challenge_early_passed) && scope_has_uri_bot_challenge(new_dirs))) {
+            ((new_plan->feature_mask & LHT_FEAT_BOT_CHALLENGE) &&
+             !(rctx && rctx->challenge_early_passed) && scope_has_uri_bot_challenge(new_dirs))) {
             if (dest_new_bc && rctx)
                 rctx->challenge_early_passed = 0;
             bc_gate_input_t bc_in = {
@@ -1625,22 +1902,24 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
                     }
                     if (dest_bf_drop)
                         lsi_session_add_resp_header(session, "Connection", 10, "close", 5);
+                    HOP_POP_PLAN();
                     lsi_session_end_resp(session);
                     free(dec);
                     free(*target_dir_io);
                     *target_dir_io = NULL;
-                    htaccess_directives_free(*directives_io);
-                    *directives_io = NULL;
+                    htaccess_dir_plan_release(*plan_io);
+                    *plan_io = NULL;
                     return LSI_DENY;
                 }
                 if (dest_rl_challenge) {
+                    HOP_POP_PLAN();
                     lsi_session_set_status(session, 429);
                     lsi_session_end_resp(session);
                     free(dec);
                     free(*target_dir_io);
                     *target_dir_io = NULL;
-                    htaccess_directives_free(*directives_io);
-                    *directives_io = NULL;
+                    htaccess_dir_plan_release(*plan_io);
+                    *plan_io = NULL;
                     return LSI_DENY;
                 }
             }
@@ -1653,70 +1932,80 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
                     if (bc_rc == BC_DENY)
                         rctx->ai_self_responded = 1;
                 }
+                HOP_POP_PLAN();
                 free(dec);
                 free(*target_dir_io);
                 *target_dir_io = NULL;
-                htaccess_directives_free(*directives_io);
-                *directives_io = NULL;
+                htaccess_dir_plan_release(*plan_io);
+                *plan_io = NULL;
                 return LSI_DENY;
             }
             if (bc_rc == BC_ALTCHA_WAIT_BODY) {
+                HOP_POP_PLAN();
                 free(dec);
                 free(*target_dir_io);
                 *target_dir_io = NULL;
-                return req_cache_store_or_deny(session, *directives_io);
+                const htaccess_dir_plan_t *store_p = *plan_io;
+                *plan_io = NULL;
+                return req_cache_store_plan_or_deny(session, store_p);
             }
         }
 
         /* (6) Request-phase SetEnv, PHP, RequestHeader, Options in target directory */
         follow_state = 0;
         int idx_state = 0;
-        for (const htaccess_directive_t *d = new_dirs; d; d = d->next) {
-            if (d->type == DIR_SETENV) {
-                if (exec_setenv(session, d) != LSI_OK) {
-                    lsi_session_set_status(session, 500);
-                    lsi_session_end_resp(session);
-                    free(dec);
-                    free(*target_dir_io);
-                    *target_dir_io = NULL;
-                    htaccess_directives_free(*directives_io);
-                    *directives_io = NULL;
-                    return LSI_DENY;
+        if (new_plan->feature_mask &
+            (LHT_FEAT_SETENV | LHT_FEAT_PHP | LHT_FEAT_REQ_HEADER | LHT_FEAT_OPTIONS)) {
+            for (const htaccess_directive_t *d = new_dirs; d; d = d->next) {
+                if (d->type == DIR_SETENV) {
+                    if (exec_setenv(session, d) != LSI_OK) {
+                        HOP_POP_PLAN();
+                        lsi_session_set_status(session, 500);
+                        lsi_session_end_resp(session);
+                        free(dec);
+                        free(*target_dir_io);
+                        *target_dir_io = NULL;
+                        htaccess_dir_plan_release(*plan_io);
+                        *plan_io = NULL;
+                        return LSI_DENY;
+                    }
+                } else if (d->type == DIR_PHP_VALUE) {
+                    if (exec_php_value(session, d) != LSI_OK) {
+                        HOP_POP_PLAN();
+                        lsi_session_set_status(session, 500);
+                        lsi_session_end_resp(session);
+                        free(dec);
+                        free(*target_dir_io);
+                        *target_dir_io = NULL;
+                        htaccess_dir_plan_release(*plan_io);
+                        *plan_io = NULL;
+                        return LSI_DENY;
+                    }
+                } else if (d->type == DIR_PHP_FLAG) {
+                    if (exec_php_flag(session, d) != LSI_OK) {
+                        HOP_POP_PLAN();
+                        lsi_session_set_status(session, 500);
+                        lsi_session_end_resp(session);
+                        free(dec);
+                        free(*target_dir_io);
+                        *target_dir_io = NULL;
+                        htaccess_dir_plan_release(*plan_io);
+                        *plan_io = NULL;
+                        return LSI_DENY;
+                    }
+                } else if (d->type == DIR_PHP_ADMIN_VALUE)
+                    exec_php_admin_value(session, d);
+                else if (d->type == DIR_PHP_ADMIN_FLAG)
+                    exec_php_admin_flag(session, d);
+                else if (d->type == DIR_REQUEST_HEADER_SET || d->type == DIR_REQUEST_HEADER_UNSET)
+                    exec_request_header(session, d);
+                else if (d->type == DIR_OPTIONS) {
+                    exec_options(session, d);
+                    if (d->data.options.indexes != 0)
+                        idx_state = d->data.options.indexes;
+                    if (d->data.options.follow_symlinks != 0)
+                        follow_state = d->data.options.follow_symlinks;
                 }
-            } else if (d->type == DIR_PHP_VALUE) {
-                if (exec_php_value(session, d) != LSI_OK) {
-                    lsi_session_set_status(session, 500);
-                    lsi_session_end_resp(session);
-                    free(dec);
-                    free(*target_dir_io);
-                    *target_dir_io = NULL;
-                    htaccess_directives_free(*directives_io);
-                    *directives_io = NULL;
-                    return LSI_DENY;
-                }
-            } else if (d->type == DIR_PHP_FLAG) {
-                if (exec_php_flag(session, d) != LSI_OK) {
-                    lsi_session_set_status(session, 500);
-                    lsi_session_end_resp(session);
-                    free(dec);
-                    free(*target_dir_io);
-                    *target_dir_io = NULL;
-                    htaccess_directives_free(*directives_io);
-                    *directives_io = NULL;
-                    return LSI_DENY;
-                }
-            } else if (d->type == DIR_PHP_ADMIN_VALUE)
-                exec_php_admin_value(session, d);
-            else if (d->type == DIR_PHP_ADMIN_FLAG)
-                exec_php_admin_flag(session, d);
-            else if (d->type == DIR_REQUEST_HEADER_SET || d->type == DIR_REQUEST_HEADER_UNSET)
-                exec_request_header(session, d);
-            else if (d->type == DIR_OPTIONS) {
-                exec_options(session, d);
-                if (d->data.options.indexes != 0)
-                    idx_state = d->data.options.indexes;
-                if (d->data.options.follow_symlinks != 0)
-                    follow_state = d->data.options.follow_symlinks;
             }
         }
         if (rctx)
@@ -1725,37 +2014,42 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
         if (follow_state < 0 &&
             (request_path_uses_symlink(doc_root, doc_root_len, new_uri, new_len) ||
              request_path_uses_symlink(doc_root, doc_root_len, dec, new_di))) {
+            HOP_POP_PLAN();
             lsi_session_set_status(session, 403);
             lsi_session_end_resp(session);
             free(dec);
             free(*target_dir_io);
             *target_dir_io = NULL;
-            htaccess_directives_free(*directives_io);
-            *directives_io = NULL;
+            htaccess_dir_plan_release(*plan_io);
+            *plan_io = NULL;
             return LSI_DENY;
         }
 
         /* <If> non-ACL request-phase in target directory */
-        {
+        if (new_plan->feature_mask & LHT_FEAT_IF) {
             const htaccess_directive_t *scan = new_dirs;
             while (scan) {
                 if (scan->type == DIR_IF) {
                     int term = eval_if_chain(session, &scan, exec_if_child_request);
                     if (term < 0) {
+                        HOP_POP_PLAN();
                         lsi_session_set_status(session, 500);
                         lsi_session_end_resp(session);
                         free(dec);
                         free(*target_dir_io);
                         *target_dir_io = NULL;
-                        htaccess_directives_free(*directives_io);
-                        *directives_io = NULL;
+                        htaccess_dir_plan_release(*plan_io);
+                        *plan_io = NULL;
                         return LSI_DENY;
                     }
                     if (term > 0) {
+                        HOP_POP_PLAN();
                         free(dec);
                         free(*target_dir_io);
                         *target_dir_io = NULL;
-                        return req_cache_store_or_deny(session, *directives_io);
+                        const htaccess_dir_plan_t *store_p = *plan_io;
+                        *plan_io = NULL;
+                        return req_cache_store_plan_or_deny(session, store_p);
                     }
                 } else {
                     scan = scan->next;
@@ -1765,37 +2059,38 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
         if (rctx)
             idx_state = rctx->indexes_state;
 
-        /* Chained rewrite when the internal hop entered a new .htaccess rewrite scope
-         * (e.g., /.htaccess -> /pub/static/.htaccess even for nested virtual paths
-         * like /pub/static/version123/frontend/.../styles.css, or InheritDownBefore). */
         if (dest_new_rw_scope) {
             int sub_rw = exec_rewrite_rules(session, new_dirs);
             if (sub_rw >= 400 && sub_rw <= 599) {
+                HOP_POP_PLAN();
                 lsi_session_set_status(session, sub_rw);
                 lsi_session_end_resp(session);
                 free(dec);
                 free(*target_dir_io);
                 *target_dir_io = NULL;
-                htaccess_directives_free(*directives_io);
-                *directives_io = NULL;
+                htaccess_dir_plan_release(*plan_io);
+                *plan_io = NULL;
                 return LSI_DENY;
             }
             if (sub_rw >= 300 && sub_rw <= 399) {
+                HOP_POP_PLAN();
                 free(dec);
                 free(*target_dir_io);
                 *target_dir_io = NULL;
-                return req_cache_store_or_deny(session, *directives_io);
+                const htaccess_dir_plan_t *store_p = *plan_io;
+                *plan_io = NULL;
+                return req_cache_store_plan_or_deny(session, store_p);
             }
-            /* Enforce LATE Challenge Gate if chained rewrite set [E=verifycaptcha(:deny)] */
-            {
+            if (new_plan->feature_mask & LHT_FEAT_BOT_CHALLENGE) {
                 bc_gate_input_t late_in = {BC_PHASE_LATE, 0, 0, 0, 0};
                 int late_rc = exec_bot_challenge_gate(session, new_dirs, *target_dir_io, &late_in);
                 if (late_rc == BC_CHALLENGE || late_rc == BC_REDIRECT || late_rc == BC_DENY) {
+                    HOP_POP_PLAN();
                     free(dec);
                     free(*target_dir_io);
                     *target_dir_io = NULL;
-                    htaccess_directives_free(*directives_io);
-                    *directives_io = NULL;
+                    htaccess_dir_plan_release(*plan_io);
+                    *plan_io = NULL;
                     return LSI_DENY;
                 }
             }
@@ -1805,13 +2100,14 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
                             "mod_htaccess: exceeded maximum internal rewrite hops (%d) — failing "
                             "closed (500)",
                             MAX_INTERNAL_URI_HOPS);
+                    HOP_POP_PLAN();
                     lsi_session_set_status(session, 500);
                     lsi_session_end_resp(session);
                     free(dec);
                     free(*target_dir_io);
                     *target_dir_io = NULL;
-                    htaccess_directives_free(*directives_io);
-                    *directives_io = NULL;
+                    htaccess_dir_plan_release(*plan_io);
+                    *plan_io = NULL;
                     return LSI_DENY;
                 }
                 continue;
@@ -1822,11 +2118,12 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
             session, doc_root, doc_root_len, *target_dir_io, new_dirs, new_uri, new_len, idx_state,
             1, pre_di_uri, &fb_used, &ed_used);
         if (cross_route_rc < 0) {
+            HOP_POP_PLAN();
             free(dec);
             free(*target_dir_io);
             *target_dir_io = NULL;
-            htaccess_directives_free(*directives_io);
-            *directives_io = NULL;
+            htaccess_dir_plan_release(*plan_io);
+            *plan_io = NULL;
             return LSI_DENY;
         }
         if (cross_route_rc > 0) {
@@ -1835,13 +2132,14 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
                         "mod_htaccess: exceeded maximum internal rewrite hops (%d) — failing "
                         "closed (500)",
                         MAX_INTERNAL_URI_HOPS);
+                HOP_POP_PLAN();
                 lsi_session_set_status(session, 500);
                 lsi_session_end_resp(session);
                 free(dec);
                 free(*target_dir_io);
                 *target_dir_io = NULL;
-                htaccess_directives_free(*directives_io);
-                *directives_io = NULL;
+                htaccess_dir_plan_release(*plan_io);
+                *plan_io = NULL;
                 return LSI_DENY;
             }
             continue;
@@ -1849,6 +2147,10 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
 
         break;
     }
+
+    HOP_POP_PLAN();
+#undef HOP_REBIND_PLAN
+#undef HOP_POP_PLAN
 
     if (rctx) {
         int end_len = 0;
@@ -1868,7 +2170,9 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
     free(dec);
     free(*target_dir_io);
     *target_dir_io = NULL;
-    return req_cache_store_or_deny(session, *directives_io);
+    const htaccess_dir_plan_t *final_plan = *plan_io;
+    *plan_io = NULL;
+    return req_cache_store_plan_or_deny(session, final_plan);
 }
 
 /* Returns 1 when OLS HSPS_FILE_MAP diverted an unresolved directory request to
@@ -1911,17 +2215,24 @@ LHT_INTERNAL int uri_maps_to_docroot_regular_file(lsi_session_t *session, const 
 static int on_uri_map(lsi_session_t *session)
 {
     LHT_METRICS_INC(requests_total);
-    /* Reset this session's LSI_DATA_HTTP context (isolated from all other
-     * concurrent HTTP sessions running on the same OLS event-loop thread). */
+
+    int doc_root_len = 0;
+    const char *doc_root = lsi_session_get_doc_root(session, &doc_root_len);
+    int uri_len = 0;
+    const char *uri = lsi_session_get_uri(session, &uri_len);
+
     htaccess_req_ctx_t *rctx = htaccess_req_ctx_get(session, 1);
+    const htaccess_dir_plan_t *handoff_plan = NULL;
+    lht_worker_scratch_t *sc = NULL;
+    int tdir_len = -1;
+    int tdir_is_dir = -1;
+
     if (rctx) {
         /* If the prior URI_MAP pass ended on a directory with Options -Indexes
          * and OLS 1.7/1.8 internally redirected straight back to URI_MAP for
          * `/_autoindex/default.php` (or set LS_AI_PATH), deny before resetting. */
         if (rctx->uri_map_ended_on_dir && rctx->indexes_state < 0) {
-            int pre_uri_len = 0;
-            const char *pre_uri = lsi_session_get_uri(session, &pre_uri_len);
-            if (uri_is_ols_autoindex(session, pre_uri, pre_uri_len, NULL, 0)) {
+            if (uri_is_ols_autoindex(session, uri, uri_len, NULL, 0)) {
                 lsi_log(session, LSI_LOG_DEBUG,
                         "mod_htaccess: autoindex redirect denied by Options -Indexes");
                 htaccess_req_ctx_reset_for_uri_map(rctx);
@@ -1930,34 +2241,84 @@ static int on_uri_map(lsi_session_t *session)
                 return LSI_DENY;
             }
         }
+
+        /* R-02: Validate Early -> Main handoff BEFORE htaccess_req_ctx_reset_for_uri_map()! */
+        if (rctx->early_handoff_valid && rctx->early_plan && doc_root && doc_root_len > 0 && uri &&
+            uri_len > 0) {
+            int eff_ttl_ms = htaccess_stat_cache_ttl_ms();
+            if (eff_ttl_ms > 0) {
+                int64_t now_mono_ms = htaccess_plan_monotonic_ms();
+                uint64_t cur_epoch = lht_metrics_policy_epoch_load();
+                if (cur_epoch == rctx->early_policy_epoch &&
+                    now_mono_ms >= rctx->early_plan->validated_mono_ms &&
+                    (uint64_t)(now_mono_ms - rctx->early_plan->validated_mono_ms) <
+                        (uint64_t)eff_ttl_ms) {
+                    int live_sign_mode = POLICY_SIGN_OFF;
+                    int ctx_err = 0;
+                    const char *snap_tdir =
+                        rctx->early_tdir_heap ? rctx->early_tdir_heap : rctx->early_tdir_inline;
+                    uint64_t live_ctx_hash = htaccess_dir_plan_ctx_hash(
+                        session, doc_root, snap_tdir, &live_sign_mode, &ctx_err);
+                    if (ctx_err == 0 && live_sign_mode == POLICY_SIGN_OFF) {
+                        sc = lht_scratch_acquire();
+                        if (sc) {
+                            handoff_plan = htaccess_req_ctx_take_early_plan_if_match_ex(
+                                rctx, uri, uri_len, doc_root, doc_root_len, live_ctx_hash,
+                                cur_epoch, sc->target_dir, sizeof(sc->target_dir), &tdir_len,
+                                &tdir_is_dir);
+                            if (handoff_plan) {
+                                LHT_METRICS_INC(dir_plan_hits_total);
+                            } else {
+                                tdir_is_dir = -1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         htaccess_req_ctx_reset_for_uri_map(rctx);
         if (rctx->setenvif_snaps && htaccess_env_snap_restore(session, rctx) != 0) {
+            htaccess_dir_plan_release(handoff_plan);
+            lht_scratch_release(sc);
             lsi_session_set_status(session, 500);
             lsi_session_end_resp(session);
             return LSI_DENY;
         }
     }
 
-    int doc_root_len = 0;
-    const char *doc_root = lsi_session_get_doc_root(session, &doc_root_len);
     if (!doc_root || doc_root_len <= 0) {
+        htaccess_dir_plan_release(handoff_plan);
+        lht_scratch_release(sc);
         lsi_log(session, LSI_LOG_DEBUG, "mod_htaccess: no document root, skipping");
         return LSI_OK;
     }
 
-    int uri_len = 0;
-    const char *uri = lsi_session_get_uri(session, &uri_len);
     if (!uri || uri_len <= 0) {
+        htaccess_dir_plan_release(handoff_plan);
+        lht_scratch_release(sc);
         lsi_log(session, LSI_LOG_DEBUG, "mod_htaccess: no request URI, skipping");
         return LSI_OK;
     }
 
     if (!rctx) {
+        htaccess_dir_plan_release(handoff_plan);
+        lht_scratch_release(sc);
         lsi_log(session, LSI_LOG_ERROR,
                 "mod_htaccess: failed to allocate request context, failing closed (500)");
         lsi_session_set_status(session, 500);
         lsi_session_end_resp(session);
         return LSI_DENY;
+    }
+
+    if (!sc) {
+        sc = lht_scratch_acquire();
+        if (!sc) {
+            htaccess_dir_plan_release(handoff_plan);
+            lsi_session_set_status(session, 500);
+            lsi_session_end_resp(session);
+            return LSI_DENY;
+        }
     }
 
     /* Decode original/current URI once for .ht*, traversal, and uploads checks. */
@@ -1967,12 +2328,10 @@ static int on_uri_map(lsi_session_t *session)
         char *org_uri = NULL;
         int org_len = 0;
         if (g_api && g_api->get_req_org_uri) {
-            org_uri = (char *)malloc(4096);
-            if (org_uri) {
-                org_len = g_api->get_req_org_uri(session, org_uri, 4095);
-                if (org_len > 0)
-                    org_uri[org_len] = '\0';
-            }
+            org_uri = sc->parent;
+            org_len = g_api->get_req_org_uri(session, org_uri, (int)(sizeof(sc->parent) - 1u));
+            if (org_len > 0)
+                org_uri[org_len] = '\0';
         }
         const char *check_uri = (org_uri && org_len > 0) ? org_uri : uri;
         int check_len = (org_uri && org_len > 0) ? org_len : uri_len;
@@ -1999,11 +2358,10 @@ static int on_uri_map(lsi_session_t *session)
             decoded[di++] = (check_uri[i] == '\\') ? '/' : check_uri[i];
         }
         decoded[di] = '\0';
-        free(org_uri);
 
-        /* Block access to any .ht* segment (catches /.htaccess/, /.htaccess/foo,
-         * /%2ehtaccess, /dir/.htpasswd/bar). */
         if (uri_has_dot_ht_segment(uri, uri_len) || uri_has_dot_ht_segment(decoded, di)) {
+            htaccess_dir_plan_release(handoff_plan);
+            lht_scratch_release(sc);
             lsi_log(session, LSI_LOG_INFO,
                     "mod_htaccess: blocked access to %.*s (protected .ht* file)", uri_len, uri);
             lsi_session_set_status(session, 403);
@@ -2011,7 +2369,6 @@ static int on_uri_map(lsi_session_t *session)
             return LSI_DENY;
         }
 
-        /* Block path traversal patterns: /../, /..\, leading ../, trailing /.. */
         for (int i = 0; i < di - 1; i++) {
             if (decoded[i] == '.' && decoded[i + 1] == '.') {
                 int before_ok = (i == 0 || decoded[i - 1] == '/');
@@ -2020,6 +2377,8 @@ static int on_uri_map(lsi_session_t *session)
                 if (before_ok && after_ok) {
                     lsi_log(session, LSI_LOG_INFO, "mod_htaccess: blocked path traversal: %.*s",
                             check_len, check_uri);
+                    htaccess_dir_plan_release(handoff_plan);
+                    lht_scratch_release(sc);
                     lsi_session_set_status(session, 403);
                     lsi_session_end_resp(session);
                     return LSI_DENY;
@@ -2028,13 +2387,13 @@ static int on_uri_map(lsi_session_t *session)
         }
     }
 
-    /* Block PHP execution in WordPress uploads directory (case-insensitive,
-     * covering raw & percent-decoded URI and all PHP extensions). */
     {
         const char *u1 = mem_find_ci(uri, uri_len, "/wp-content/uploads/");
         const char *u2 = mem_find_ci(decoded, di, "/wp-content/uploads/");
         if ((u1 && uri_has_php_extension(u1 + 20, (int)((uri + uri_len) - (u1 + 20)))) ||
             (u2 && uri_has_php_extension(u2 + 20, (int)((decoded + di) - (u2 + 20))))) {
+            htaccess_dir_plan_release(handoff_plan);
+            lht_scratch_release(sc);
             lsi_log(session, LSI_LOG_INFO, "mod_htaccess: blocked PHP in uploads: %.*s", uri_len,
                     uri);
             lsi_session_set_status(session, 403);
@@ -2043,69 +2402,96 @@ static int on_uri_map(lsi_session_t *session)
         }
     }
 
-    /* Build canonical target directory path (fail-closed on escape/overflow). */
-    char *target_dir = build_target_dir(doc_root, doc_root_len, uri, uri_len);
-    if (!target_dir) {
-        lsi_log(session, LSI_LOG_WARN,
-                "mod_htaccess: target dir build failed (path escape or alloc), denying");
-        lsi_session_set_status(session, 403);
-        lsi_session_end_resp(session);
-        return LSI_DENY;
-    }
-
-    /* Collect merged directives via DirWalker (fail-closed on fatal read/security error). */
-    int dw_err = 0;
-    htaccess_directive_t *directives = htaccess_dirwalk_ex(session, doc_root, target_dir, &dw_err);
-    if (dw_err != 0) {
-        lsi_log(session, LSI_LOG_ERROR, "mod_htaccess: dirwalk failed closed (err=%d) for %s",
-                dw_err, target_dir);
-        htaccess_directives_free(directives);
-        req_cache_clear(session);
-        free(target_dir);
-        lsi_session_set_status(session, 500);
-        lsi_session_end_resp(session);
-        return LSI_DENY;
-    }
-
-    if (!directives) {
-        int empty_is_dir = uri_is_dir_on_disk(session, doc_root, doc_root_len, uri, uri_len, NULL);
-        lsi_log(session, LSI_LOG_DEBUG, "mod_htaccess: no directives found for request");
-        if (rctx && rctx->vb_envs_exported)
-            clear_verified_bot_session_envs(session, rctx);
-        if (rctx && rctx->ai_envs_exported)
-            clear_ai_policy_session_envs(session, rctx);
-        req_cache_clear(session);
-        if (empty_is_dir &&
-            dir_resolves_to_disabled_php_index(session, target_dir, uri, uri_len, NULL)) {
-            lsi_log(session, LSI_LOG_INFO,
-                    "mod_htaccess: blocked PHP directory index in uploads: %.*s", uri_len, uri);
-            free(target_dir);
+    const htaccess_dir_plan_t *plan = handoff_plan;
+    if (!plan) {
+        lht_tdir_info_t tdir_info;
+        tdir_len = build_target_dir_buf_ex(doc_root, doc_root_len, uri, uri_len, sc->target_dir,
+                                           sizeof(sc->target_dir), sc, &tdir_info, 0);
+        if (tdir_len < 0) {
+            lht_scratch_release(sc);
+            lsi_log(session, LSI_LOG_WARN,
+                    "mod_htaccess: target dir build failed (path escape or alloc), denying");
             lsi_session_set_status(session, 403);
             lsi_session_end_resp(session);
             return LSI_DENY;
         }
-        if (rctx) {
-            rctx->indexes_state = 0;
-            rctx->uri_map_ended_on_dir = empty_is_dir ? 1 : 0;
-            if (empty_is_dir) {
-                htaccess_req_ctx_set_uri_map_tdir(rctx, target_dir);
-                target_dir = NULL;
-            } else {
-                htaccess_req_ctx_set_uri_map_tdir(rctx, NULL);
-            }
+        tdir_is_dir = tdir_info.is_dir;
+        int dw_err = 0;
+        plan = htaccess_dirwalk_plan_get_ex(session, doc_root, sc->target_dir,
+                                            tdir_info.resolved_doc_root,
+                                            tdir_info.verified_no_symlinks, &dw_err);
+        if (dw_err != 0) {
+            lsi_log(session, LSI_LOG_ERROR, "mod_htaccess: dirwalk failed closed (err=%d) for %s",
+                    dw_err, sc->target_dir);
+            htaccess_dir_plan_release(plan);
+            req_cache_clear(session);
+            lht_scratch_release(sc);
+            lsi_session_set_status(session, 500);
+            lsi_session_end_resp(session);
+            return LSI_DENY;
         }
-        free(target_dir);
+    }
+
+    const char *target_dir = sc->target_dir;
+    const htaccess_directive_t *directives = plan ? plan->directives : NULL;
+
+    if (!directives) {
+        int empty_is_dir = (tdir_is_dir >= 0) ? tdir_is_dir
+                                              : uri_is_dir_on_disk(session, doc_root, doc_root_len,
+                                                                   uri, uri_len, NULL);
+        lsi_log(session, LSI_LOG_DEBUG, "mod_htaccess: no directives found for request");
+        if (rctx->vb_envs_exported)
+            clear_verified_bot_session_envs(session, rctx);
+        if (rctx->ai_envs_exported)
+            clear_ai_policy_session_envs(session, rctx);
+        if (empty_is_dir &&
+            dir_resolves_to_disabled_php_index(session, target_dir, uri, uri_len, NULL)) {
+            lsi_log(session, LSI_LOG_INFO,
+                    "mod_htaccess: blocked PHP directory index in uploads: %.*s", uri_len, uri);
+            req_cache_clear(session);
+            htaccess_dir_plan_release(plan);
+            lht_scratch_release(sc);
+            lsi_session_set_status(session, 403);
+            lsi_session_end_resp(session);
+            return LSI_DENY;
+        }
+        rctx->indexes_state = 0;
+        rctx->uri_map_ended_on_dir = empty_is_dir ? 1 : 0;
+        if (empty_is_dir) {
+            char *td_dup = strdup(target_dir);
+            htaccess_req_ctx_set_uri_map_tdir(rctx, td_dup);
+        } else {
+            htaccess_req_ctx_set_uri_map_tdir(rctx, NULL);
+        }
+        /* Retain negative/empty plan on rctx so response hooks skip redundant dirwalks. */
+        if (plan) {
+            htaccess_req_ctx_set_plan_adopt(rctx, plan);
+            rctx->esi_enabled = 0;
+            rctx->esi_resolved = 1;
+        } else {
+            req_cache_clear(session);
+        }
+        lht_scratch_release(sc);
         return LSI_OK;
     }
+
+    const void *prev_re_ctx = NULL;
+    htre_sidecar_lookup_fn prev_re_fn = NULL;
+    htaccess_active_plan_push(plan, &prev_re_ctx, &prev_re_fn);
+    uint64_t fm = plan->feature_mask;
+
+#define MAIN_CLEANUP()                                                                             \
+    do {                                                                                           \
+        htaccess_active_plan_pop(prev_re_ctx, prev_re_fn);                                         \
+        htaccess_dir_plan_release(plan);                                                           \
+        lht_scratch_release(sc);                                                                   \
+    } while (0)
 
     LHT_METRICS_INC(htaccess_evals_total);
     const htaccess_directive_t *dir;
 
-    /* (00) VerifiedBot Stage (v2.12.0): cryptographic RFC 9421 + official CIDR
-     * crawler verification and deterministic BOT_SCORE (0..100) BEFORE any
-     * AIPolicy / SetEnvIf / SetEnv / RequestHeader / RewriteRule / <If>.
-     * Populates immutable rctx->vb_eval and exports write-protected env vars. */
-    if (verified_bot_is_active(directives)) {
+    /* (00) VerifiedBot Stage */
+    if ((fm & LHT_FEAT_VERIFIED_BOT) && verified_bot_is_active(directives)) {
         if (rctx)
             rctx->vb_response_lock = 1;
         vb_eval_opts_t vb_opts = {
@@ -2130,8 +2516,7 @@ static int on_uri_map(lsi_session_t *session)
             lsi_session_set_resp_header(session, "Cache-Control", 13, "private, no-store", 17);
             lsi_session_set_resp_header(session, "X-LiteSpeed-Cache-Control", 25, "no-cache", 8);
             lsi_session_end_resp(session);
-            free(target_dir);
-            htaccess_directives_free(directives);
+            MAIN_CLEANUP();
             return LSI_DENY;
         }
         rctx->vb_envs_exported = 1;
@@ -2139,11 +2524,8 @@ static int on_uri_map(lsi_session_t *session)
         clear_verified_bot_session_envs(session, rctx);
     }
 
-    /* (0a) AIPolicy Stage 1 (v2.11.0 / v2.12.0 AIPolicyVerify): classification,
-     * spoof/require-verified policy override, and env var export
-     * (AI_BOT_CATEGORY, AI_BOT_NAME, AI_POLICY_ACTION) BEFORE SetEnvIf & <If>
-     * so <If> blocks containing SetEnv/SetEnvIf latch against fresh AI vars. */
-    if (ai_policy_has_any_directive(directives)) {
+    /* (0a) AIPolicy Stage 1 */
+    if ((fm & LHT_FEAT_AI_POLICY) && ai_policy_has_any_directive(directives)) {
         if (!rctx ||
             exec_ai_policy_classify_ex(session, directives, &rctx->vb_eval, &rctx->ai_eval) != 0) {
             LHT_METRICS_INC(ai_policy_denied_total);
@@ -2155,8 +2537,7 @@ static int on_uri_map(lsi_session_t *session)
             lsi_session_set_resp_header(session, "Cache-Control", 13, "private, no-store", 17);
             lsi_session_set_resp_header(session, "X-LiteSpeed-Cache-Control", 25, "no-cache", 8);
             lsi_session_end_resp(session);
-            free(target_dir);
-            htaccess_directives_free(directives);
+            MAIN_CLEANUP();
             return LSI_DENY;
         }
         rctx->ai_envs_exported = 1;
@@ -2164,15 +2545,13 @@ static int on_uri_map(lsi_session_t *session)
         clear_ai_policy_session_envs(session, rctx);
     }
 
-    /* (0b) Conditional environment variables (SetEnvIf/BrowserMatch & <If>/<Files>
-     * conditional env — Apache mod_setenvif + ap_if_walk phases) MUST execute
-     * BEFORE Require/ACL/<If> so "Require env VAR" and <If "%{ENV:VAR}"> work
-     * within the same .htaccess. Unconditional SetEnv runs after Redirect. */
-    if (eval_scope_cond_env(session, rctx, directives, uri, uri_len, decoded, di) != 0) {
+    /* (0b) Conditional env vars (always bind & reset rctx latch slots for plan) */
+    if (htaccess_req_ctx_if_latch_reset(rctx, plan) != 0 ||
+        ((fm & LHT_FEAT_COND_ENV_ANY) &&
+         eval_scope_cond_env(session, rctx, directives, uri, uri_len, decoded, di) != 0)) {
         lsi_session_set_status(session, 500);
         lsi_session_end_resp(session);
-        free(target_dir);
-        htaccess_directives_free(directives);
+        MAIN_CLEANUP();
         return LSI_DENY;
     }
 
@@ -2189,104 +2568,97 @@ static int on_uri_map(lsi_session_t *session)
         client_ip = client_ip_buf;
     }
 
-    /* Collect top-level Auth config so containers (<Files>, <FilesMatch>,
-     * <Limit>, <LimitExcept>, <If>) inherit AuthType/AuthName/AuthUserFile. */
     auth_cfg_t top_auth_cfg;
     auth_collect_config(directives, NULL, &top_auth_cfg);
 
-    /* (a) Top-level Access Control + Authentication + Satisfy (unified 3-state) */
-    {
+    /* (a) Top-level Access Control + Auth + Satisfy */
+    if (fm & (LHT_FEAT_ACL | LHT_FEAT_REQUIRE | LHT_FEAT_AUTH)) {
         int auth_failed = 0;
         if (eval_scope_acl_and_auth(session, directives, client_ip, &top_auth_cfg, &auth_failed)) {
             if (auth_failed && client_ip && ip_len > 0)
                 exec_brute_force(session, directives, client_ip, BF_COUNT_ALWAYS);
             lsi_session_end_resp(session);
-            free(target_dir);
-            htaccess_directives_free(directives);
+            MAIN_CLEANUP();
             return LSI_DENY;
         }
     }
 
-    /* (a3) <Files> and <FilesMatch> block access control (glob + PATH_INFO +
-     * decoded URI anti-bypass + inherited Auth) */
-    for (const htaccess_directive_t *fdir = directives; fdir != NULL; fdir = fdir->next) {
-        if (fdir->type == DIR_FILES && fdir->name) {
-            if (htaccess_uri_matches_files_pattern(fdir->name, uri, uri_len) ||
-                htaccess_uri_matches_files_pattern(fdir->name, decoded, di)) {
-                int auth_failed = 0;
-                if (container_acl_denies(fdir->data.files.children, session, client_ip,
-                                         &top_auth_cfg, &auth_failed)) {
-                    if (auth_failed && client_ip && ip_len > 0)
-                        exec_brute_force(session, directives, client_ip, BF_COUNT_ALWAYS);
-                    lsi_log(session, LSI_LOG_DEBUG, "mod_htaccess: access denied by <Files %s>",
-                            fdir->name);
-                    lsi_session_end_resp(session);
-                    free(target_dir);
-                    htaccess_directives_free(directives);
-                    return LSI_DENY;
+    /* (a3) <Files> and <FilesMatch> block access control */
+    if (fm & (LHT_FEAT_FILES | LHT_FEAT_FILES_MATCH)) {
+        for (const htaccess_directive_t *fdir = directives; fdir != NULL; fdir = fdir->next) {
+            if (fdir->type == DIR_FILES && fdir->name) {
+                if (htaccess_uri_matches_files_pattern(fdir->name, uri, uri_len) ||
+                    htaccess_uri_matches_files_pattern(fdir->name, decoded, di)) {
+                    int auth_failed = 0;
+                    if (container_acl_denies(fdir->data.files.children, session, client_ip,
+                                             &top_auth_cfg, &auth_failed)) {
+                        if (auth_failed && client_ip && ip_len > 0)
+                            exec_brute_force(session, directives, client_ip, BF_COUNT_ALWAYS);
+                        lsi_log(session, LSI_LOG_DEBUG, "mod_htaccess: access denied by <Files %s>",
+                                fdir->name);
+                        lsi_session_end_resp(session);
+                        MAIN_CLEANUP();
+                        return LSI_DENY;
+                    }
                 }
             }
-        }
-        if (fdir->type == DIR_FILES_MATCH && fdir->data.files_match.pattern) {
-            int matched_raw =
-                uri_matches_filesmatch_pattern(fdir->data.files_match.pattern, uri, uri_len);
-            int matched_dec =
-                uri_matches_filesmatch_pattern(fdir->data.files_match.pattern, decoded, di);
-            if ((matched_raw < 0 || matched_dec < 0) &&
-                container_has_acl_or_auth(fdir->data.files_match.children)) {
-                /* Fail closed when a security-relevant <FilesMatch> regex errors or hits limit */
-                lsi_log(
-                    session, LSI_LOG_WARN,
-                    "mod_htaccess: <FilesMatch %s> regex error/limit hit — failing closed (403)",
-                    fdir->data.files_match.pattern);
-                lsi_session_set_status(session, 403);
-                lsi_session_end_resp(session);
-                free(target_dir);
-                htaccess_directives_free(directives);
-                return LSI_DENY;
-            }
-            if (matched_raw == 1 || matched_dec == 1) {
-                int auth_failed = 0;
-                if (container_acl_denies(fdir->data.files_match.children, session, client_ip,
-                                         &top_auth_cfg, &auth_failed)) {
-                    if (auth_failed && client_ip && ip_len > 0)
-                        exec_brute_force(session, directives, client_ip, BF_COUNT_ALWAYS);
-                    lsi_log(session, LSI_LOG_DEBUG,
-                            "mod_htaccess: access denied by <FilesMatch %s>",
+            if (fdir->type == DIR_FILES_MATCH && fdir->data.files_match.pattern) {
+                int matched_raw =
+                    uri_matches_filesmatch_pattern(fdir->data.files_match.pattern, uri, uri_len);
+                int matched_dec =
+                    uri_matches_filesmatch_pattern(fdir->data.files_match.pattern, decoded, di);
+                if ((matched_raw < 0 || matched_dec < 0) &&
+                    container_has_acl_or_auth(fdir->data.files_match.children)) {
+                    lsi_log(session, LSI_LOG_WARN,
+                            "mod_htaccess: <FilesMatch %s> regex error/limit hit — failing closed "
+                            "(403)",
                             fdir->data.files_match.pattern);
+                    lsi_session_set_status(session, 403);
                     lsi_session_end_resp(session);
-                    free(target_dir);
-                    htaccess_directives_free(directives);
+                    MAIN_CLEANUP();
                     return LSI_DENY;
+                }
+                if (matched_raw == 1 || matched_dec == 1) {
+                    int auth_failed = 0;
+                    if (container_acl_denies(fdir->data.files_match.children, session, client_ip,
+                                             &top_auth_cfg, &auth_failed)) {
+                        if (auth_failed && client_ip && ip_len > 0)
+                            exec_brute_force(session, directives, client_ip, BF_COUNT_ALWAYS);
+                        lsi_log(session, LSI_LOG_DEBUG,
+                                "mod_htaccess: access denied by <FilesMatch %s>",
+                                fdir->data.files_match.pattern);
+                        lsi_session_end_resp(session);
+                        MAIN_CLEANUP();
+                        return LSI_DENY;
+                    }
                 }
             }
         }
     }
 
-    /* (a4) Limit/LimitExcept method restriction (GET covers HEAD, inherits top_auth_cfg) */
+    /* (a4) Limit/LimitExcept method restriction */
     int method_len = 0;
     const char *http_method = lsi_session_get_method(session, &method_len);
-    for (dir = directives; dir != NULL; dir = dir->next) {
-        if (dir->type == DIR_LIMIT || dir->type == DIR_LIMIT_EXCEPT) {
-            if (http_method && limit_should_exec(dir, http_method)) {
-                int auth_failed = 0;
-                if (container_acl_denies(dir->data.limit.children, session, client_ip,
-                                         &top_auth_cfg, &auth_failed)) {
-                    if (auth_failed && client_ip && ip_len > 0)
-                        exec_brute_force(session, directives, client_ip, BF_COUNT_ALWAYS);
-                    lsi_session_end_resp(session);
-                    free(target_dir);
-                    htaccess_directives_free(directives);
-                    return LSI_DENY;
+    if (fm & LHT_FEAT_LIMIT) {
+        for (dir = directives; dir != NULL; dir = dir->next) {
+            if (dir->type == DIR_LIMIT || dir->type == DIR_LIMIT_EXCEPT) {
+                if (http_method && limit_should_exec(dir, http_method)) {
+                    int auth_failed = 0;
+                    if (container_acl_denies(dir->data.limit.children, session, client_ip,
+                                             &top_auth_cfg, &auth_failed)) {
+                        if (auth_failed && client_ip && ip_len > 0)
+                            exec_brute_force(session, directives, client_ip, BF_COUNT_ALWAYS);
+                        lsi_session_end_resp(session);
+                        MAIN_CLEANUP();
+                        return LSI_DENY;
+                    }
                 }
             }
         }
     }
 
-    /* (a4b) <If>/<ElseIf>/<Else> conditional ACL/Auth MUST run BEFORE
-     * Redirect/RewriteRule/FallbackResource so front-controller rewrites
-     * (e.g. WordPress RewriteRule . /index.php [L]) cannot bypass <If> ACL. */
-    {
+    /* (a4b) <If>/<ElseIf>/<Else> conditional ACL/Auth */
+    if (fm & LHT_FEAT_IF) {
         const htaccess_directive_t *scan = directives;
         while (scan) {
             if (scan->type == DIR_IF) {
@@ -2299,7 +2671,7 @@ static int on_uri_map(lsi_session_t *session)
                         break;
                     }
                 }
-                if (!has_acl && scan->data.if_block.req_latched == 0) {
+                if (!has_acl && htaccess_req_ctx_if_latch_get(rctx, scan) == 0) {
                     const htaccess_directive_t *c = scan->next;
                     while (c && (c->type == DIR_ELSEIF || c->type == DIR_ELSE))
                         c = c->next;
@@ -2313,8 +2685,7 @@ static int on_uri_map(lsi_session_t *session)
                 if (if_err) {
                     lsi_session_set_status(session, 500);
                     lsi_session_end_resp(session);
-                    free(target_dir);
-                    htaccess_directives_free(directives);
+                    MAIN_CLEANUP();
                     return LSI_DENY;
                 }
                 if (chosen) {
@@ -2324,8 +2695,7 @@ static int on_uri_map(lsi_session_t *session)
                         if (auth_failed && client_ip && ip_len > 0)
                             exec_brute_force(session, directives, client_ip, BF_COUNT_ALWAYS);
                         lsi_session_end_resp(session);
-                        free(target_dir);
-                        htaccess_directives_free(directives);
+                        MAIN_CLEANUP();
                         return LSI_DENY;
                     }
                 }
@@ -2336,9 +2706,9 @@ static int on_uri_map(lsi_session_t *session)
         }
     }
 
-    /* (a5) Enforce SetHandler none / RemoveHandler .php / php_flag engine off
-     * blocking PHP script execution (e.g. in upload directories). */
-    if ((uri_has_php_extension(uri, uri_len) || uri_has_php_extension(decoded, di)) &&
+    /* (a5) Disabled-PHP gate */
+    if ((fm & LHT_FEAT_PHP_DISABLE_ANY) &&
+        (uri_has_php_extension(uri, uri_len) || uri_has_php_extension(decoded, di)) &&
         (scope_disables_php(directives, uri, uri_len) ||
          scope_disables_php(directives, decoded, di))) {
         lsi_log(
@@ -2347,48 +2717,45 @@ static int on_uri_map(lsi_session_t *session)
             uri_len, uri);
         lsi_session_set_status(session, 403);
         lsi_session_end_resp(session);
-        free(target_dir);
-        htaccess_directives_free(directives);
+        MAIN_CLEANUP();
         return LSI_DENY;
     }
 
-    /* (a-0) Rate limiting — check before any expensive processing */
+    /* (a-0) Rate limiting */
     int rl_challenge_required = 0;
-    for (dir = directives; dir != NULL; dir = dir->next) {
-        if (dir->type == DIR_RATE_LIMIT) {
-            int rl_rc = exec_ratelimit_scoped(session, dir, directives);
-            if (rl_rc == RL_THROTTLED || rl_rc == RL_BANNED) {
-                free(target_dir);
-                htaccess_directives_free(directives);
-                return LSI_DENY;
-            }
-            if (rl_rc == RL_CHALLENGE_REQUIRED) {
-                rl_challenge_required = 1;
-                continue;
-            }
-            if (rl_rc != LSI_OK) {
-                lsi_log(session, LSI_LOG_WARN, "mod_htaccess: RateLimit exceeded for this client");
-                free(target_dir);
-                htaccess_directives_free(directives);
-                lsi_session_set_status(session, 403);
-                lsi_session_end_resp(session);
-                return LSI_DENY;
+    if (fm & LHT_FEAT_RATE_LIMIT) {
+        for (dir = directives; dir != NULL; dir = dir->next) {
+            if (dir->type == DIR_RATE_LIMIT) {
+                int rl_rc = exec_ratelimit_scoped(session, dir, directives);
+                if (rl_rc == RL_THROTTLED || rl_rc == RL_BANNED) {
+                    MAIN_CLEANUP();
+                    return LSI_DENY;
+                }
+                if (rl_rc == RL_CHALLENGE_REQUIRED) {
+                    rl_challenge_required = 1;
+                    continue;
+                }
+                if (rl_rc != LSI_OK) {
+                    lsi_log(session, LSI_LOG_WARN,
+                            "mod_htaccess: RateLimit exceeded for this client");
+                    MAIN_CLEANUP();
+                    lsi_session_set_status(session, 403);
+                    lsi_session_end_resp(session);
+                    return LSI_DENY;
+                }
             }
         }
     }
 
-    /* (a-1) Brute force protection (POST login counting + active block check).
-     * Runs BEFORE Challenge Gate so BruteForceAction challenge|challenge-drop
-     * can escalate cleanly into the five-dimension Challenge Gate. */
+    /* (a-1) Brute force protection */
     int bf_challenge_required = 0;
     int bf_challenge_drop = 0;
-    if (client_ip && ip_len > 0) {
+    if ((fm & LHT_FEAT_BRUTE_FORCE) && client_ip && ip_len > 0) {
         int rc = exec_brute_force(session, directives, client_ip, 1);
         if (rc == LSI_ERROR) {
             lsi_log(session, LSI_LOG_DEBUG,
                     "mod_htaccess: request blocked by brute force protection");
-            free(target_dir);
-            htaccess_directives_free(directives);
+            MAIN_CLEANUP();
             return LSI_DENY;
         }
         if (rc == BF_CHALLENGE_REQUIRED) {
@@ -2399,7 +2766,7 @@ static int on_uri_map(lsi_session_t *session)
         }
     }
 
-    /* (a-1b) AIPolicy Stage 2 (v2.11.0): enforce allow / deny (403) / payment (402) / challenge */
+    /* (a-1b) AIPolicy Stage 2 */
     int ai_challenge_required = 0;
     if (rctx && rctx->ai_eval.active) {
         int ai_rc = exec_ai_policy_enforce(session, &rctx->ai_eval);
@@ -2407,8 +2774,7 @@ static int on_uri_map(lsi_session_t *session)
             rctx->ai_self_responded = 1;
             rctx->ai_headers_applied = 1;
             lsi_session_end_resp(session);
-            free(target_dir);
-            htaccess_directives_free(directives);
+            MAIN_CLEANUP();
             return LSI_DENY;
         }
         if (ai_rc == AI_POLICY_RC_CHALLENGE) {
@@ -2416,8 +2782,9 @@ static int on_uri_map(lsi_session_t *session)
         }
     }
 
-    /* (a-2) Challenge Gate (EARLY) — five-dimension orthogonal trigger engine */
-    {
+    /* (a-2) Challenge Gate (EARLY) */
+    if ((fm & LHT_FEAT_BOT_CHALLENGE) || rl_challenge_required || bf_challenge_required ||
+        ai_challenge_required) {
         static int bc_warned = 0;
         bc_gate_input_t bc_in = {
             BC_PHASE_EARLY,    rl_challenge_required, bf_challenge_required,
@@ -2436,8 +2803,6 @@ static int on_uri_map(lsi_session_t *session)
                         : BC_SECRET_PATH);
         }
         if (bc_rc == BC_OFF) {
-            /* Fail closed if RateLimit, BruteForce, or AIPolicy escalated to challenge
-             * when BotChallenge did not execute. */
             if (bf_challenge_required || ai_challenge_required) {
                 lsi_session_set_status(session, 403);
                 if (ai_challenge_required) {
@@ -2455,15 +2820,13 @@ static int on_uri_map(lsi_session_t *session)
                 if (bf_challenge_drop)
                     lsi_session_add_resp_header(session, "Connection", 10, "close", 5);
                 lsi_session_end_resp(session);
-                free(target_dir);
-                htaccess_directives_free(directives);
+                MAIN_CLEANUP();
                 return LSI_DENY;
             }
             if (rl_challenge_required) {
                 lsi_session_set_status(session, 429);
                 lsi_session_end_resp(session);
-                free(target_dir);
-                htaccess_directives_free(directives);
+                MAIN_CLEANUP();
                 return LSI_DENY;
             }
         }
@@ -2476,118 +2839,125 @@ static int on_uri_map(lsi_session_t *session)
                 if (bc_rc == BC_DENY)
                     rctx->ai_self_responded = 1;
             }
-            free(target_dir);
-            htaccess_directives_free(directives);
+            MAIN_CLEANUP();
             return LSI_DENY;
         }
         if (bc_rc == BC_ALTCHA_WAIT_BODY) {
-            free(target_dir);
-            return req_cache_store_or_deny(session, directives);
+            htaccess_active_plan_pop(prev_re_ctx, prev_re_fn);
+            lht_scratch_release(sc);
+            return req_cache_store_plan_or_deny(session, plan);
         }
     }
 
-    /* (b) Redirects — execute before SetEnv/PHP/RewriteRule (Apache order) */
-    for (dir = directives; dir != NULL; dir = dir->next) {
-        int redir_rc = 0;
-        if (dir->type == DIR_REDIRECT) {
-            redir_rc = exec_redirect(session, dir);
-            if (redir_rc > 0) {
-                log_directive_ok(session, dir, "Redirect");
-                free(target_dir);
-                return req_cache_store_or_deny(session, directives);
-            } else if (redir_rc < 0) {
-                log_directive_fail(session, dir, "Redirect", "execution error");
-            }
-        } else if (dir->type == DIR_REDIRECT_MATCH) {
-            redir_rc = exec_redirect_match(session, dir);
-            if (redir_rc > 0) {
-                log_directive_ok(session, dir, "RedirectMatch");
-                free(target_dir);
-                return req_cache_store_or_deny(session, directives);
-            } else if (redir_rc < 0) {
-                log_directive_fail(session, dir, "RedirectMatch", "execution error");
+    /* (b) Redirects */
+    if (fm & LHT_FEAT_REDIRECT) {
+        for (dir = directives; dir != NULL; dir = dir->next) {
+            int redir_rc = 0;
+            if (dir->type == DIR_REDIRECT) {
+                redir_rc = exec_redirect(session, dir);
+                if (redir_rc > 0) {
+                    log_directive_ok(session, dir, "Redirect");
+                    htaccess_active_plan_pop(prev_re_ctx, prev_re_fn);
+                    lht_scratch_release(sc);
+                    return req_cache_store_plan_or_deny(session, plan);
+                } else if (redir_rc < 0) {
+                    log_directive_fail(session, dir, "Redirect", "execution error");
+                }
+            } else if (dir->type == DIR_REDIRECT_MATCH) {
+                redir_rc = exec_redirect_match(session, dir);
+                if (redir_rc > 0) {
+                    log_directive_ok(session, dir, "RedirectMatch");
+                    htaccess_active_plan_pop(prev_re_ctx, prev_re_fn);
+                    lht_scratch_release(sc);
+                    return req_cache_store_plan_or_deny(session, plan);
+                } else if (redir_rc < 0) {
+                    log_directive_fail(session, dir, "RedirectMatch", "execution error");
+                }
             }
         }
     }
 
-    /* (b2) Non-terminal request directives (SetEnv, PHP config, RequestHeader, Options)
-     * run AFTER Redirect short-circuit and BEFORE RewriteRule/FallbackResource so
-     * internally rewritten requests still receive SetEnv, php_value, RequestHeader,
-     * and Options -FollowSymLinks. */
-    for (dir = directives; dir != NULL; dir = dir->next) {
-        if (dir->type == DIR_SETENV) {
-            int env_rc = exec_setenv(session, dir);
-            if (env_rc == LSI_OK) {
-                log_directive_ok(session, dir, directive_type_str(dir->type));
+    /* (b2) Non-terminal request directives (SetEnv, PHP config, RequestHeader, Options) */
+    if (fm & LHT_FEAT_SETENV) {
+        for (dir = directives; dir != NULL; dir = dir->next) {
+            if (dir->type == DIR_SETENV) {
+                int env_rc = exec_setenv(session, dir);
+                if (env_rc == LSI_OK) {
+                    log_directive_ok(session, dir, directive_type_str(dir->type));
+                } else {
+                    log_directive_fail(session, dir, directive_type_str(dir->type),
+                                       "env var error");
+                    lsi_session_set_status(session, 500);
+                    lsi_session_end_resp(session);
+                    MAIN_CLEANUP();
+                    return LSI_DENY;
+                }
+            }
+        }
+    }
+
+    if (fm & LHT_FEAT_PHP) {
+        for (dir = directives; dir != NULL; dir = dir->next) {
+            int php_rc = LSI_OK;
+            const char *type_name = directive_type_str(dir->type);
+            switch (dir->type) {
+            case DIR_PHP_VALUE:
+                php_rc = exec_php_value(session, dir);
+                break;
+            case DIR_PHP_FLAG:
+                php_rc = exec_php_flag(session, dir);
+                break;
+            case DIR_PHP_ADMIN_VALUE:
+                php_rc = exec_php_admin_value(session, dir);
+                break;
+            case DIR_PHP_ADMIN_FLAG:
+                php_rc = exec_php_admin_flag(session, dir);
+                break;
+            default:
+                continue;
+            }
+            if (php_rc == LSI_OK) {
+                log_directive_ok(session, dir, type_name);
             } else {
-                log_directive_fail(session, dir, directive_type_str(dir->type), "env var error");
+                log_directive_fail(session, dir, type_name, "PHP config error");
+                req_cache_clear(session);
                 lsi_session_set_status(session, 500);
                 lsi_session_end_resp(session);
-                free(target_dir);
-                htaccess_directives_free(directives);
+                MAIN_CLEANUP();
                 return LSI_DENY;
             }
         }
     }
 
-    for (dir = directives; dir != NULL; dir = dir->next) {
-        int php_rc = LSI_OK;
-        const char *type_name = directive_type_str(dir->type);
-        switch (dir->type) {
-        case DIR_PHP_VALUE:
-            php_rc = exec_php_value(session, dir);
-            break;
-        case DIR_PHP_FLAG:
-            php_rc = exec_php_flag(session, dir);
-            break;
-        case DIR_PHP_ADMIN_VALUE:
-            php_rc = exec_php_admin_value(session, dir);
-            break;
-        case DIR_PHP_ADMIN_FLAG:
-            php_rc = exec_php_admin_flag(session, dir);
-            break;
-        default:
-            continue;
-        }
-        if (php_rc == LSI_OK) {
-            log_directive_ok(session, dir, type_name);
-        } else {
-            log_directive_fail(session, dir, type_name, "PHP config error");
-            req_cache_clear(session);
-            lsi_session_set_status(session, 500);
-            lsi_session_end_resp(session);
-            free(target_dir);
-            htaccess_directives_free(directives);
-            return LSI_DENY;
-        }
-    }
-
-    for (dir = directives; dir != NULL; dir = dir->next) {
-        if (dir->type == DIR_REQUEST_HEADER_SET || dir->type == DIR_REQUEST_HEADER_UNSET) {
-            int rh_rc = exec_request_header(session, dir);
-            if (rh_rc == LSI_OK)
-                log_directive_ok(session, dir, directive_type_str(dir->type));
-            else
-                log_directive_fail(session, dir, directive_type_str(dir->type),
-                                   "request header error");
+    if (fm & LHT_FEAT_REQ_HEADER) {
+        for (dir = directives; dir != NULL; dir = dir->next) {
+            if (dir->type == DIR_REQUEST_HEADER_SET || dir->type == DIR_REQUEST_HEADER_UNSET) {
+                int rh_rc = exec_request_header(session, dir);
+                if (rh_rc == LSI_OK)
+                    log_directive_ok(session, dir, directive_type_str(dir->type));
+                else
+                    log_directive_fail(session, dir, directive_type_str(dir->type),
+                                       "request header error");
+            }
         }
     }
 
     int indexes_state = 0;
     int follow_symlinks_state = 0;
-    for (dir = directives; dir != NULL; dir = dir->next) {
-        if (dir->type == DIR_OPTIONS) {
-            exec_options(session, dir);
-            if (dir->data.options.indexes != 0)
-                indexes_state = dir->data.options.indexes;
-            if (dir->data.options.follow_symlinks != 0)
-                follow_symlinks_state = dir->data.options.follow_symlinks;
+    if (fm & LHT_FEAT_OPTIONS) {
+        for (dir = directives; dir != NULL; dir = dir->next) {
+            if (dir->type == DIR_OPTIONS) {
+                exec_options(session, dir);
+                if (dir->data.options.indexes != 0)
+                    indexes_state = dir->data.options.indexes;
+                if (dir->data.options.follow_symlinks != 0)
+                    follow_symlinks_state = dir->data.options.follow_symlinks;
+            }
         }
     }
     if (rctx)
         rctx->indexes_state = indexes_state;
 
-    /* Runtime enforcement of Options -FollowSymLinks on symlinked paths (raw + decoded) */
     if (follow_symlinks_state < 0 &&
         (request_path_uses_symlink(doc_root, doc_root_len, uri, uri_len) ||
          request_path_uses_symlink(doc_root, doc_root_len, decoded, di))) {
@@ -2595,64 +2965,60 @@ static int on_uri_map(lsi_session_t *session)
                 "mod_htaccess: symlink denied by Options -FollowSymLinks: %.*s", uri_len, uri);
         lsi_session_set_status(session, 403);
         lsi_session_end_resp(session);
-        free(target_dir);
-        htaccess_directives_free(directives);
+        MAIN_CLEANUP();
         return LSI_DENY;
     }
 
-    /* (c) Rewrite rules — execute after redirects (Apache order) */
-    {
+    /* (c) Rewrite rules */
+    if (fm & LHT_FEAT_REWRITE) {
         int rw_rc = exec_rewrite_rules(session, directives);
         if (rw_rc > 0) {
             if (rw_rc >= 400 && rw_rc <= 599) {
-                /* Terminal error from [F]/[G]/[R=4xx/5xx]/abort: MUST deny request (C9) */
                 lsi_log(session, LSI_LOG_DEBUG, "mod_htaccess: rewrite denied request with %d",
                         rw_rc);
                 lsi_session_set_status(session, rw_rc);
                 lsi_session_end_resp(session);
-                free(target_dir);
-                htaccess_directives_free(directives);
+                MAIN_CLEANUP();
                 return LSI_DENY;
             }
             if (rw_rc >= 300 && rw_rc <= 399) {
                 lsi_log(session, LSI_LOG_DEBUG, "mod_htaccess: rewrite redirect %d", rw_rc);
-                free(target_dir);
-                return req_cache_store_or_deny(session, directives);
+                htaccess_active_plan_pop(prev_re_ctx, prev_re_fn);
+                lht_scratch_release(sc);
+                return req_cache_store_plan_or_deny(session, plan);
             }
-            /* Check LATE Challenge Gate if internal rewrite also set [E=verifycaptcha] */
-            {
+            if (fm & LHT_FEAT_BOT_CHALLENGE) {
                 bc_gate_input_t late_in = {BC_PHASE_LATE, 0, 0, 0, 0};
                 int late_rc = exec_bot_challenge_gate(session, directives, target_dir, &late_in);
                 if (late_rc == BC_CHALLENGE || late_rc == BC_REDIRECT || late_rc == BC_DENY) {
-                    free(target_dir);
-                    htaccess_directives_free(directives);
+                    MAIN_CLEANUP();
                     return LSI_DENY;
                 }
             }
             lsi_log(session, LSI_LOG_DEBUG, "mod_htaccess: rewrite matched, URI changed");
+            char *td_dup = strdup(target_dir);
+            htaccess_active_plan_pop(prev_re_ctx, prev_re_fn);
+            lht_scratch_release(sc);
             return finalize_internal_uri_change(session, rctx, doc_root, doc_root_len, client_ip,
-                                                ip_len, http_method, &target_dir, &directives,
+                                                ip_len, http_method, &td_dup, &plan,
                                                 follow_symlinks_state, 0, 0);
         }
     }
 
-    /* (c1) Challenge Gate (LATE) — triggers when SetEnv/SetEnvIf/RewriteRule -
-     * produced [E=verifycaptcha] or [E=verifycaptcha:deny] without changing URI. */
-    {
+    /* (c1) Challenge Gate (LATE) */
+    if (fm & LHT_FEAT_BOT_CHALLENGE) {
         bc_gate_input_t late_in = {BC_PHASE_LATE, 0, 0, 0, 0};
         int late_rc = exec_bot_challenge_gate(session, directives, target_dir, &late_in);
         if (late_rc == BC_CHALLENGE || late_rc == BC_REDIRECT || late_rc == BC_DENY) {
-            free(target_dir);
-            htaccess_directives_free(directives);
+            MAIN_CLEANUP();
             return LSI_DENY;
         }
     }
 
-    /* Shared lazy PHP PATH_INFO check across FallbackResource, dir checks, and ErrorDocument 404 */
     int cached_php_pi = -1;
 
-    /* (c2) FallbackResource — front-controller fallback */
-    {
+    /* (c2) FallbackResource */
+    if (fm & LHT_FEAT_FALLBACK) {
         const htaccess_directive_t *fallback = NULL;
         for (dir = directives; dir != NULL; dir = dir->next) {
             if (dir->type == DIR_FALLBACK_RESOURCE)
@@ -2685,20 +3051,20 @@ static int on_uri_map(lsi_session_t *session)
                         lsi_log(session, LSI_LOG_DEBUG,
                                 "mod_htaccess: FallbackResource internal redirect to %s",
                                 fallback->value);
-                        return finalize_internal_uri_change(
-                            session, rctx, doc_root, doc_root_len, client_ip, ip_len, http_method,
-                            &target_dir, &directives, follow_symlinks_state, 1, 0);
+                        char *td_dup = strdup(target_dir);
+                        htaccess_active_plan_pop(prev_re_ctx, prev_re_fn);
+                        lht_scratch_release(sc);
+                        return finalize_internal_uri_change(session, rctx, doc_root, doc_root_len,
+                                                            client_ip, ip_len, http_method, &td_dup,
+                                                            &plan, follow_symlinks_state, 1, 0);
                     }
                 }
             }
         }
     }
 
-    /* (h) If/ElseIf/Else conditional blocks — non-ACL request-phase children
-     * (ACL/Auth inside <If> already evaluated at (a4b) before Redirect/Rewrite).
-     * Runs BEFORE DirectoryIndex and Options -Indexes so <If> blocks containing
-     * Options -Indexes / +Indexes take effect on directory listings. */
-    {
+    /* (h) If/ElseIf/Else conditional blocks — non-ACL request-phase children */
+    if (fm & LHT_FEAT_IF) {
         const htaccess_directive_t *scan = directives;
         while (scan) {
             if (scan->type == DIR_IF) {
@@ -2706,13 +3072,13 @@ static int on_uri_map(lsi_session_t *session)
                 if (term < 0) {
                     lsi_session_set_status(session, 500);
                     lsi_session_end_resp(session);
-                    free(target_dir);
-                    htaccess_directives_free(directives);
+                    MAIN_CLEANUP();
                     return LSI_DENY;
                 }
                 if (term > 0) {
-                    free(target_dir);
-                    return req_cache_store_or_deny(session, directives);
+                    htaccess_active_plan_pop(prev_re_ctx, prev_re_fn);
+                    lht_scratch_release(sc);
+                    return req_cache_store_plan_or_deny(session, plan);
                 }
             } else {
                 scan = scan->next;
@@ -2722,12 +3088,10 @@ static int on_uri_map(lsi_session_t *session)
     if (rctx)
         indexes_state = rctx->indexes_state;
 
-    /* (i) DirectoryIndex & Options -Indexes — handle both trailing-slash URIs
-     * (including query strings like /dir/?x=1) and bare directory paths (/dir)
-     * that exist as directories on disk, while skipping PHP PATH_INFO URIs
-     * (e.g. /remote.php/dav/). */
-    int is_dir_request =
-        uri_is_dir_on_disk(session, doc_root, doc_root_len, uri, uri_len, &cached_php_pi);
+    /* (i) DirectoryIndex & Options -Indexes */
+    int is_dir_request = (tdir_is_dir >= 0) ? tdir_is_dir
+                                            : uri_is_dir_on_disk(session, doc_root, doc_root_len,
+                                                                 uri, uri_len, &cached_php_pi);
 
     int directory_index_found = 0;
     if (is_dir_request) {
@@ -2740,38 +3104,40 @@ static int on_uri_map(lsi_session_t *session)
             req_cache_clear(session);
             lsi_session_set_status(session, 403);
             lsi_session_end_resp(session);
-            free(target_dir);
-            htaccess_directives_free(directives);
+            MAIN_CLEANUP();
             return LSI_DENY;
         }
-        for (dir = find_effective_di_start(directives); dir != NULL; dir = dir->next) {
-            if (dir->type == DIR_DIRECTORY_INDEX) {
-                int di_rc = exec_directory_index(session, dir, target_dir);
-                if (di_rc > 0) {
-                    directory_index_found = 1;
-                    break;
-                } else if (di_rc == LSI_ERROR) {
-                    log_directive_fail(session, dir, directive_type_str(dir->type),
-                                       "directory index error");
-                    req_cache_clear(session);
-                    lsi_session_set_status(session, 500);
-                    lsi_session_end_resp(session);
-                    free(target_dir);
-                    htaccess_directives_free(directives);
-                    return LSI_DENY;
-                } else if (di_has_disabled_token(dir->value)) {
-                    break;
+        if (fm & LHT_FEAT_DIR_INDEX) {
+            for (dir = find_effective_di_start(directives); dir != NULL; dir = dir->next) {
+                if (dir->type == DIR_DIRECTORY_INDEX) {
+                    int di_rc = exec_directory_index(session, dir, target_dir);
+                    if (di_rc > 0) {
+                        directory_index_found = 1;
+                        break;
+                    } else if (di_rc == LSI_ERROR) {
+                        log_directive_fail(session, dir, directive_type_str(dir->type),
+                                           "directory index error");
+                        req_cache_clear(session);
+                        lsi_session_set_status(session, 500);
+                        lsi_session_end_resp(session);
+                        MAIN_CLEANUP();
+                        return LSI_DENY;
+                    } else if (di_has_disabled_token(dir->value)) {
+                        break;
+                    }
                 }
             }
         }
         if (directory_index_found) {
+            char *td_dup = strdup(target_dir);
+            htaccess_active_plan_pop(prev_re_ctx, prev_re_fn);
+            lht_scratch_release(sc);
             return finalize_internal_uri_change(session, rctx, doc_root, doc_root_len, client_ip,
-                                                ip_len, http_method, &target_dir, &directives,
+                                                ip_len, http_method, &td_dup, &plan,
                                                 follow_symlinks_state, 0, 0);
         }
     }
 
-    /* Enforce Options -Indexes in the module (stock & custom OLS identical) */
     if (is_dir_request && indexes_state < 0 && !directory_index_found &&
         !directory_has_common_index(session, target_dir)) {
         lsi_log(session, LSI_LOG_DEBUG,
@@ -2779,17 +3145,16 @@ static int on_uri_map(lsi_session_t *session)
         req_cache_clear(session);
         lsi_session_set_status(session, 403);
         lsi_session_end_resp(session);
-        free(target_dir);
-        htaccess_directives_free(directives);
+        MAIN_CLEANUP();
         return LSI_DENY;
     }
 
-    /* ErrorDocument 404 pre-check */
-    {
+    /* ErrorDocument 404 pre-check — skipped completely when feature_mask has no LHT_FEAT_ERROR_DOC
+     * (eliminates malloc(4096) + stat() hot-path waste, R-08). */
+    if (fm & LHT_FEAT_ERROR_DOC) {
         const char *q = (const char *)memchr(uri, '?', (size_t)uri_len);
         int plain_len = q ? (int)(q - uri) : uri_len;
 
-        /* Skip directory requests */
         if (plain_len > 0 && uri[plain_len - 1] != '/') {
             int file_missing = 0;
             char *phys_path = (char *)malloc(4096);
@@ -2814,22 +3179,17 @@ static int on_uri_map(lsi_session_t *session)
                     const char *val = d->value;
                     int vlen = (int)strlen(val);
 
-                    /* External URL → 302 redirect */
                     if (strncasecmp(val, "http://", 7) == 0 ||
                         strncasecmp(val, "https://", 8) == 0) {
                         if (!memchr(val, '\r', vlen) && !memchr(val, '\n', vlen)) {
                             lsi_session_set_status(session, 302);
                             lsi_session_set_resp_header(session, "Location", 8, val, vlen);
-                            free(target_dir);
-                            htaccess_directives_free(directives);
+                            MAIN_CLEANUP();
                             lsi_session_end_resp(session);
                             return LSI_DENY;
                         }
                     }
 
-                    /* Local path: NEVER raw-read dynamic/sensitive scripts (.php, .inc, .ht*)!
-                     * Dynamic targets use internal redirect; static HTML uses confined
-                     * O_NOFOLLOW|O_NONBLOCK + fstat(S_ISREG) + /proc/self/fd check. */
                     if (val[0] == '/') {
                         const char *evq = strchr(val, '?');
                         size_t evplen = evq ? (size_t)(evq - val) : (size_t)vlen;
@@ -2844,10 +3204,12 @@ static int on_uri_map(lsi_session_t *session)
                                 size_t vplen = vq ? (size_t)(vq - val) : (size_t)vlen;
                                 if (!(vplen == (size_t)plain_len && memcmp(val, uri, vplen) == 0) &&
                                     lsi_session_set_uri_internal(session, val, vlen) == LSI_OK) {
+                                    char *td_dup = strdup(target_dir);
+                                    htaccess_active_plan_pop(prev_re_ctx, prev_re_fn);
+                                    lht_scratch_release(sc);
                                     return finalize_internal_uri_change(
                                         session, rctx, doc_root, doc_root_len, client_ip, ip_len,
-                                        http_method, &target_dir, &directives,
-                                        follow_symlinks_state, 0, 1);
+                                        http_method, &td_dup, &plan, follow_symlinks_state, 0, 1);
                                 }
                             }
                             break;
@@ -2861,8 +3223,7 @@ static int on_uri_map(lsi_session_t *session)
                                 lsi_session_set_resp_content_type(session, "text/html", 9);
                                 lsi_session_set_resp_body(session, fbuf, (int)n);
                                 free(fbuf);
-                                free(target_dir);
-                                htaccess_directives_free(directives);
+                                MAIN_CLEANUP();
                                 lsi_session_end_resp(session);
                                 return LSI_DENY;
                             }
@@ -2870,7 +3231,6 @@ static int on_uri_map(lsi_session_t *session)
                         }
                     }
 
-                    /* Quoted inline text → serve as 404 with custom body */
                     if (val[0] == '"' || val[0] == '\'') {
                         char qch = val[0];
                         const char *text = val + 1;
@@ -2880,8 +3240,7 @@ static int on_uri_map(lsi_session_t *session)
                         if (tlen > 0) {
                             lsi_session_set_status(session, 404);
                             lsi_session_set_resp_body(session, text, tlen);
-                            free(target_dir);
-                            htaccess_directives_free(directives);
+                            MAIN_CLEANUP();
                             lsi_session_end_resp(session);
                             return LSI_DENY;
                         }
@@ -2895,12 +3254,13 @@ static int on_uri_map(lsi_session_t *session)
     if (rctx) {
         rctx->uri_map_ended_on_dir = is_dir_request ? 1 : 0;
         if (is_dir_request) {
-            htaccess_req_ctx_set_uri_map_tdir(rctx, target_dir);
-            target_dir = NULL;
+            htaccess_req_ctx_set_uri_map_tdir(rctx, strdup(target_dir));
         } else {
             htaccess_req_ctx_set_uri_map_tdir(rctx, NULL);
         }
     }
-    free(target_dir);
-    return req_cache_store_or_deny(session, directives);
+    htaccess_active_plan_pop(prev_re_ctx, prev_re_fn);
+    lht_scratch_release(sc);
+#undef MAIN_CLEANUP
+    return req_cache_store_plan_or_deny(session, plan);
 }

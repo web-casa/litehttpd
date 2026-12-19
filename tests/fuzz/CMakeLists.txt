@@ -27,6 +27,9 @@ add_library(htaccess_fuzz_core STATIC
     ../../src/htaccess_shm.c
     ../../src/ols_native_api.c
     ../../src/htaccess_req_ctx.c
+    ../../src/htaccess_dir_plan.c
+    ../../src/htaccess_dirwalker.c
+    ../../src/htaccess_cache.c
     ../../src/htaccess_policy_integrity.c
     ../../src/htaccess_exec_verified_bot.c
     ../../src/htaccess_exec_aipolicy.c

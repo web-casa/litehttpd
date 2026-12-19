@@ -109,7 +109,11 @@ TEST_F(MetricsTest, AbiLayoutAndCachelineAlignment)
     static_assert(offsetof(lht_metrics_shm_t, ai_policy_challenged_total) == 504, "cl7_end");
     static_assert(offsetof(lht_metrics_shm_t, verified_bot_rfc9421_total) == 512, "cl8");
     static_assert(offsetof(lht_metrics_shm_t, bot_score_high_total) == 552, "cl8_end");
-    static_assert(offsetof(lht_metrics_shm_t, _reserved) == 576, "tail");
+    static_assert(offsetof(lht_metrics_shm_t, policy_epoch) == 576, "cl9_policy_epoch");
+    static_assert(offsetof(lht_metrics_shm_t, dir_plan_hits_total) == 584, "cl9_dir_plan_hits");
+    static_assert(offsetof(lht_metrics_shm_t, stat_cache_hits_total) == 592, "cl9_stat_hits");
+    static_assert(offsetof(lht_metrics_shm_t, stat_cache_neg_hits_total) == 600, "cl9_neg_hits");
+    static_assert(offsetof(lht_metrics_shm_t, _reserved) == 640, "tail");
     EXPECT_EQ(sizeof(lht_metrics_shm_t), 4096u);
 }
 
@@ -251,8 +255,8 @@ TEST_F(MetricsTest, ReplacesCorruptRegularFileAtomically)
     EXPECT_EQ(lht_metrics_is_shared(), 1);
     EXPECT_EQ(lht_metrics_get()->magic, LHT_METRICS_MAGIC);
     EXPECT_EQ(lht_metrics_get()->generation, 1u);
-    EXPECT_EQ(lht_metrics_get()->feature_flags,
-              LHT_METRICS_FEAT_CL6 | LHT_METRICS_FEAT_CL7 | LHT_METRICS_FEAT_CL8);
+    EXPECT_EQ(lht_metrics_get()->feature_flags, LHT_METRICS_FEAT_CL6 | LHT_METRICS_FEAT_CL7 |
+                                                    LHT_METRICS_FEAT_CL8 | LHT_METRICS_FEAT_CL9);
 }
 
 TEST_F(MetricsTest, RollingUpgradeFromV270ZeroesCacheline6AndPreservesInode)
@@ -266,13 +270,17 @@ TEST_F(MetricsTest, RollingUpgradeFromV270ZeroesCacheline6AndPreservesInode)
     legacy.started_at = 1700000000u;
     legacy.feature_flags = 0u; /* pre-v2.8.0 page */
     legacy.requests_total = 777u;
-    /* Deliberate non-zero stale bytes in Cacheline 6, 7 & 8 to prove explicit zeroing */
+    /* Deliberate non-zero stale bytes in Cacheline 6, 7, 8 & 9 to prove explicit zeroing */
     legacy.auth_cache_hits_total = 0xDEADBEEFULL;
     legacy.esi_includes_chunked_total = 0xCAFEBABEULL;
     legacy.policy_sig_verified_total = 0x1122334455667788ULL;
     legacy.ai_policy_challenged_total = 0x8877665544332211ULL;
     legacy.verified_bot_rfc9421_total = 0xAAAABBBBCCCCDDDDULL;
     legacy.bot_score_high_total = 0x123456789ABCDEF0ULL;
+    legacy.policy_epoch = 0xFEEDFACE12345678ULL;
+    legacy.dir_plan_hits_total = 0x0102030405060708ULL;
+    legacy.stat_cache_hits_total = 0x1111222233334444ULL;
+    legacy.stat_cache_neg_hits_total = 0x5555666677778888ULL;
 
     int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
     ASSERT_GE(fd, 0);
@@ -290,8 +298,8 @@ TEST_F(MetricsTest, RollingUpgradeFromV270ZeroesCacheline6AndPreservesInode)
     ASSERT_EQ(stat(path.c_str(), &after), 0);
     EXPECT_EQ(before.st_ino, after.st_ino) << "Must reuse existing inode without O_TRUNC";
     EXPECT_EQ(lht_metrics_get()->generation, 4u);
-    EXPECT_EQ(lht_metrics_get()->feature_flags,
-              LHT_METRICS_FEAT_CL6 | LHT_METRICS_FEAT_CL7 | LHT_METRICS_FEAT_CL8);
+    EXPECT_EQ(lht_metrics_get()->feature_flags, LHT_METRICS_FEAT_CL6 | LHT_METRICS_FEAT_CL7 |
+                                                    LHT_METRICS_FEAT_CL8 | LHT_METRICS_FEAT_CL9);
     EXPECT_EQ(LHT_METRICS_LOAD(requests_total), 777u);
     EXPECT_EQ(LHT_METRICS_LOAD(auth_cache_hits_total), 0u);
     EXPECT_EQ(LHT_METRICS_LOAD(auth_cache_misses_total), 0u);
@@ -312,18 +320,70 @@ TEST_F(MetricsTest, RollingUpgradeFromV270ZeroesCacheline6AndPreservesInode)
     EXPECT_EQ(LHT_METRICS_LOAD(verified_bot_sig_failed_total), 0u);
     EXPECT_EQ(LHT_METRICS_LOAD(verified_bot_replay_blocked_total), 0u);
     EXPECT_EQ(LHT_METRICS_LOAD(bot_score_high_total), 0u);
+    EXPECT_EQ(lht_metrics_policy_epoch_load(), 0u);
+    EXPECT_EQ(LHT_METRICS_LOAD(dir_plan_hits_total), 0u);
+    EXPECT_EQ(LHT_METRICS_LOAD(stat_cache_hits_total), 0u);
+    EXPECT_EQ(LHT_METRICS_LOAD(stat_cache_neg_hits_total), 0u);
 
-    /* Subsequent reload on an already-CL8 page must preserve active CL7 & CL8 counters! */
+    /* Subsequent reload on an already-CL9 page must preserve active CL7, CL8 & CL9 counters! */
     LHT_METRICS_INC(policy_sig_verified_total);
     LHT_METRICS_INC(ai_policy_payment_total);
     LHT_METRICS_INC(verified_bot_rfc9421_total);
     LHT_METRICS_INC(bot_score_high_total);
+    (void)lht_metrics_policy_epoch_bump();
+    LHT_METRICS_INC(dir_plan_hits_total);
+    LHT_METRICS_INC(stat_cache_hits_total);
+    LHT_METRICS_INC(stat_cache_neg_hits_total);
     ASSERT_EQ(lht_metrics_init_master(), 0);
     EXPECT_EQ(lht_metrics_get()->generation, 5u);
     EXPECT_EQ(LHT_METRICS_LOAD(policy_sig_verified_total), 1u);
     EXPECT_EQ(LHT_METRICS_LOAD(ai_policy_payment_total), 1u);
     EXPECT_EQ(LHT_METRICS_LOAD(verified_bot_rfc9421_total), 1u);
     EXPECT_EQ(LHT_METRICS_LOAD(bot_score_high_total), 1u);
+    EXPECT_EQ(lht_metrics_policy_epoch_load(), 1u);
+    EXPECT_EQ(LHT_METRICS_LOAD(dir_plan_hits_total), 1u);
+    EXPECT_EQ(LHT_METRICS_LOAD(stat_cache_hits_total), 1u);
+    EXPECT_EQ(LHT_METRICS_LOAD(stat_cache_neg_hits_total), 1u);
+}
+
+TEST_F(MetricsTest, RollingUpgradeFromCl8ZeroesOnlyCacheline9AndPreservesCl8)
+{
+    std::string path = dir_ + "/metrics_cl8.shm";
+    lht_metrics_shm_t cl8 = {};
+    cl8.magic = LHT_METRICS_MAGIC;
+    cl8.version = LHT_METRICS_VERSION;
+    cl8.struct_size = LHT_METRICS_STRUCT_SIZE;
+    cl8.generation = 7u;
+    cl8.started_at = 1700000000u;
+    cl8.feature_flags = LHT_METRICS_FEAT_CL6 | LHT_METRICS_FEAT_CL7 | LHT_METRICS_FEAT_CL8;
+    cl8.requests_total = 42u;
+    cl8.verified_bot_rfc9421_total = 99u;
+    cl8.bot_score_high_total = 13u;
+    /* Deliberate non-zero garbage in CL9 */
+    cl8.policy_epoch = 0xBAD0BEEFULL;
+    cl8.dir_plan_hits_total = 0xBAD1BEEFULL;
+    cl8.stat_cache_hits_total = 0xBAD2BEEFULL;
+    cl8.stat_cache_neg_hits_total = 0xBAD3BEEFULL;
+    cl8._pad9[0] = 0xDEADBEEFULL;
+
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(write(fd, &cl8, sizeof(cl8)), (ssize_t)sizeof(cl8));
+    close(fd);
+
+    ASSERT_EQ(setenv("LITEHTTPD_METRICS_PATH", path.c_str(), 1), 0);
+    ASSERT_EQ(lht_metrics_init_master(), 0);
+    EXPECT_EQ(lht_metrics_get()->generation, 8u);
+    EXPECT_EQ(lht_metrics_get()->feature_flags, LHT_METRICS_FEAT_CL6 | LHT_METRICS_FEAT_CL7 |
+                                                    LHT_METRICS_FEAT_CL8 | LHT_METRICS_FEAT_CL9);
+    EXPECT_EQ(LHT_METRICS_LOAD(requests_total), 42u);
+    EXPECT_EQ(LHT_METRICS_LOAD(verified_bot_rfc9421_total), 99u);
+    EXPECT_EQ(LHT_METRICS_LOAD(bot_score_high_total), 13u);
+    EXPECT_EQ(lht_metrics_policy_epoch_load(), 0u);
+    EXPECT_EQ(LHT_METRICS_LOAD(dir_plan_hits_total), 0u);
+    EXPECT_EQ(LHT_METRICS_LOAD(stat_cache_hits_total), 0u);
+    EXPECT_EQ(LHT_METRICS_LOAD(stat_cache_neg_hits_total), 0u);
+    EXPECT_EQ(lht_metrics_get()->_pad9[0], 0u);
 }
 
 } // namespace

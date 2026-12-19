@@ -56,6 +56,7 @@ jobs:
           for script in \
             private-packaging/debian/build-ols-deb.sh \
             private-packaging/debian/build-module-deb.sh \
+            private-packaging/debian/build-admin-deb.sh \
             private-packaging/debian/verify-deb-in-container.sh \
             private-packaging/debian/build-apt-repo.sh \
             private-packaging/debian/verify-apt-repo-in-container.sh
@@ -94,7 +95,7 @@ jobs:
       - name: Report public mirror sync delta
         run: |
           sync_args=(--ref "$GITHUB_SHA" --manifest-dir out/release-preflight/public-sync)
-          if [ "${{ steps.pkg_check.outputs.has_deb_packaging }}" = "true" ] || [ -d public-repo/litehttpd ]; then
+          if [ "${{ steps.deb_gate.outputs.has_deb_packaging }}" = "true" ] || [ -d public-repo/litehttpd ]; then
             sync_args+=(--strict)
           fi
           bash scripts/check-public-release-sync.sh "${sync_args[@]}"
@@ -676,6 +677,314 @@ jobs:
           done
           [ "$uploaded" -eq 1 ]
 
+  # ── Build litehttpd-admin Svelte 5 UI bundle (SHA256-verified Source1) ──
+  build-admin-webui:
+    needs: [create-release]
+    runs-on: ubuntu-22.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: admin/web/package-lock.json
+
+      - name: Extract version from spec
+        id: ver
+        run: echo "version=$(awk '/^Version:/ {print $2; exit}' packaging/litehttpd-admin.spec)" >> "$GITHUB_OUTPUT"
+
+      - name: Build deterministic UI tarball and SHA256
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          (
+            cd admin/web
+            npm ci
+            npm run check
+            npm run build
+          )
+          test -s admin/internal/webui/dist/index.html
+          if grep -q 'LITEHTTPD_ADMIN_PLACEHOLDER_UI' admin/internal/webui/dist/index.html; then
+            echo "FATAL: placeholder UI detected in built dist/index.html" >&2
+            exit 1
+          fi
+          gzip_bytes="$(find admin/internal/webui/dist -type f -print0 | xargs -0 -r cat | gzip -9 -c | wc -c | tr -d ' ')"
+          echo "admin webui total gzip size: ${gzip_bytes} bytes (limit: 307200 bytes)"
+          [ "$gzip_bytes" -lt 307200 ] || {
+            echo "FATAL: admin webui exceeds 300 KB gzip budget (${gzip_bytes} >= 307200)" >&2
+            exit 1
+          }
+          mkdir -p output
+          TAR_NAME="litehttpd-admin-webui-${VERSION}.tar.gz"
+          tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+            -C admin/internal/webui/dist -cf - . | gzip -n -9 > "output/${TAR_NAME}"
+          (
+            cd output
+            sha256sum "${TAR_NAME}" > "${TAR_NAME}.sha256"
+            cat "${TAR_NAME}.sha256"
+          )
+
+      - name: Attach webui tarball and SHA256 to release
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          uploaded=0
+          for i in 1 2 3; do
+            if gh release upload "$GITHUB_REF_NAME" \
+              "output/litehttpd-admin-webui-${VERSION}.tar.gz" \
+              "output/litehttpd-admin-webui-${VERSION}.tar.gz.sha256" --clobber; then
+              uploaded=1
+              break
+            fi
+            echo "upload retry $i"; sleep $((i*5))
+          done
+          [ "$uploaded" -eq 1 ]
+
+  # ── Build litehttpd-admin RPM (EL8/9/10, native x86_64 + aarch64) ──
+  build-admin-rpm:
+    needs: [create-release, build-admin-webui]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            container: almalinux:8
+            arch_suffix: x86_64
+            go_arch: amd64
+            go_sha256: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+            pkg_cmd: "yum -y install rpm-build systemd-rpm-macros binutils tar gzip"
+          - runner: ubuntu-22.04
+            container: almalinux:9
+            arch_suffix: x86_64
+            go_arch: amd64
+            go_sha256: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+            pkg_cmd: "dnf -y install rpm-build systemd-rpm-macros binutils tar gzip"
+          - runner: ubuntu-22.04
+            container: almalinux:10
+            arch_suffix: x86_64
+            go_arch: amd64
+            go_sha256: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+            pkg_cmd: "dnf -y install rpm-build systemd-rpm-macros binutils tar gzip"
+          - runner: ubuntu-24.04-arm
+            container: almalinux:8
+            arch_suffix: aarch64
+            go_arch: arm64
+            go_sha256: 6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
+            pkg_cmd: "yum -y install rpm-build systemd-rpm-macros binutils tar gzip"
+          - runner: ubuntu-24.04-arm
+            container: almalinux:9
+            arch_suffix: aarch64
+            go_arch: arm64
+            go_sha256: 6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
+            pkg_cmd: "dnf -y install rpm-build systemd-rpm-macros binutils tar gzip"
+          - runner: ubuntu-24.04-arm
+            container: almalinux:10
+            arch_suffix: aarch64
+            go_arch: arm64
+            go_sha256: 6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
+            pkg_cmd: "dnf -y install rpm-build systemd-rpm-macros binutils tar gzip"
+
+    runs-on: ${{ matrix.runner }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Extract version from spec
+        id: ver
+        run: echo "version=$(awk '/^Version:/ {print $2; exit}' packaging/litehttpd-admin.spec)" >> "$GITHUB_OUTPUT"
+
+      - name: Download verified webui tarball and official Go 1.27.5
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          GO_ARCH: ${{ matrix.go_arch }}
+          GO_SHA256: ${{ matrix.go_sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/admin-sources
+          gh release download "$GITHUB_REF_NAME" --dir /tmp/admin-sources \
+            --pattern "litehttpd-admin-webui-${VERSION}.tar.gz" \
+            --pattern "litehttpd-admin-webui-${VERSION}.tar.gz.sha256"
+          (
+            cd /tmp/admin-sources
+            sha256sum -c "litehttpd-admin-webui-${VERSION}.tar.gz.sha256"
+          )
+          GO_TARBALL="go1.27.5.linux-${GO_ARCH}.tar.gz"
+          curl -fsSL "https://go.dev/dl/${GO_TARBALL}" -o "/tmp/admin-sources/${GO_TARBALL}"
+          printf '%s  /tmp/admin-sources/%s\n' "$GO_SHA256" "$GO_TARBALL" | sha256sum -c -
+
+      - name: Build litehttpd-admin RPM offline
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          GO_ARCH: ${{ matrix.go_arch }}
+        run: |
+          set -euo pipefail
+          rc=0
+          mkdir -p output
+          git archive --format=tar.gz --prefix="litehttpd-admin-${VERSION}/" \
+            -o "/tmp/admin-sources/litehttpd-admin-${VERSION}.tar.gz" HEAD -- admin
+
+          docker run --rm \
+            -v "${{ github.workspace }}:/src:ro" \
+            -v "/tmp/admin-sources:/tmp/admin-sources:ro" \
+            -v "${{ github.workspace }}/output:/output" \
+            -e VERSION="${VERSION}" \
+            -e GO_ARCH="${GO_ARCH}" \
+            "${{ matrix.container }}" \
+            bash -c '
+              set -euo pipefail
+              ${{ matrix.pkg_cmd }} 2>&1 | tail -2
+              rm -rf /usr/local/go
+              tar -C /usr/local -xzf "/tmp/admin-sources/go1.27.5.linux-${GO_ARCH}.tar.gz"
+              export PATH="/usr/local/go/bin:$PATH"
+              go version
+              mkdir -p /root/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+              cp "/tmp/admin-sources/litehttpd-admin-${VERSION}.tar.gz" /root/rpmbuild/SOURCES/
+              cp "/tmp/admin-sources/litehttpd-admin-webui-${VERSION}.tar.gz" /root/rpmbuild/SOURCES/
+              cp /src/packaging/litehttpd-admin.service /root/rpmbuild/SOURCES/
+              cp /src/packaging/litehttpd-admin.json.example /root/rpmbuild/SOURCES/
+              rpmbuild -bb --define "_topdir /root/rpmbuild" /src/packaging/litehttpd-admin.spec
+              find /root/rpmbuild/RPMS -name "litehttpd-admin-*.rpm" ! -name "*debug*" \
+                -exec cp {} /output/ \;
+              ls -lh /output/
+            ' > /tmp/buildadminrpm.out 2>&1 || rc=$?
+          cat /tmp/buildadminrpm.out >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          if [ "$rc" -ne 0 ]; then
+            echo "docker exited rc=$rc — last 40 lines:"
+            tail -40 /tmp/buildadminrpm.out
+            tail -12 /tmp/buildadminrpm.out | sed 's/^/::error:: /' || true
+            exit "$rc"
+          fi
+
+      - name: Attach litehttpd-admin RPM to release
+        run: |
+          uploaded=0
+          for i in 1 2 3; do
+            if gh release upload "$GITHUB_REF_NAME" output/litehttpd-admin-*.rpm --clobber; then
+              uploaded=1
+              break
+            fi
+            echo "upload retry $i"; sleep $((i*5))
+          done
+          [ "$uploaded" -eq 1 ]
+
+  # ── Build litehttpd-admin DEB (Debian 13 / Ubuntu 26.04, amd64 & arm64) ──
+  build-admin-deb:
+    needs: [preflight, create-release, build-admin-webui]
+    if: needs.preflight.outputs.has_deb_packaging == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            container: debian:13
+            dist: deb13
+            arch: amd64
+            go_arch: amd64
+            go_sha256: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+          - runner: ubuntu-22.04
+            container: ubuntu:26.04
+            dist: ubuntu2604
+            arch: amd64
+            go_arch: amd64
+            go_sha256: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+          - runner: ubuntu-24.04-arm
+            container: debian:13
+            dist: deb13
+            arch: arm64
+            go_arch: arm64
+            go_sha256: 6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
+          - runner: ubuntu-24.04-arm
+            container: ubuntu:26.04
+            dist: ubuntu2604
+            arch: arm64
+            go_arch: arm64
+            go_sha256: 6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Extract version from spec
+        id: ver
+        run: echo "version=$(awk '/^Version:/ {print $2; exit}' packaging/litehttpd-admin.spec)" >> "$GITHUB_OUTPUT"
+
+      - name: Download verified webui tarball and official Go 1.27.5
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          GO_ARCH: ${{ matrix.go_arch }}
+          GO_SHA256: ${{ matrix.go_sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/admin-sources
+          gh release download "$GITHUB_REF_NAME" --dir /tmp/admin-sources \
+            --pattern "litehttpd-admin-webui-${VERSION}.tar.gz" \
+            --pattern "litehttpd-admin-webui-${VERSION}.tar.gz.sha256"
+          (
+            cd /tmp/admin-sources
+            sha256sum -c "litehttpd-admin-webui-${VERSION}.tar.gz.sha256"
+          )
+          GO_TARBALL="go1.27.5.linux-${GO_ARCH}.tar.gz"
+          curl -fsSL "https://go.dev/dl/${GO_TARBALL}" -o "/tmp/admin-sources/${GO_TARBALL}"
+          printf '%s  /tmp/admin-sources/%s\n' "$GO_SHA256" "$GO_TARBALL" | sha256sum -c -
+
+      - name: Build and verify litehttpd-admin DEB
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          GO_ARCH: ${{ matrix.go_arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p output
+          docker run --rm \
+            -v "${{ github.workspace }}:/src:ro" \
+            -v "/tmp/admin-sources:/tmp/admin-sources:ro" \
+            -v "${{ github.workspace }}/output:/output" \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e VERSION="${VERSION}" \
+            -e GO_ARCH="${GO_ARCH}" \
+            "${{ matrix.container }}" \
+            bash -c '
+              set -euo pipefail
+              apt-get update -qq >/dev/null
+              apt-get install -y -qq binutils dpkg-dev tar gzip >/dev/null
+              rm -rf /usr/local/go
+              tar -C /usr/local -xzf "/tmp/admin-sources/go1.27.5.linux-${GO_ARCH}.tar.gz"
+              bash /src/private-packaging/debian/build-admin-deb.sh \
+                --src-dir /src \
+                --webui-tarball "/tmp/admin-sources/litehttpd-admin-webui-${VERSION}.tar.gz" \
+                --dist "${{ matrix.dist }}" \
+                --arch "${{ matrix.arch }}" \
+                --go-bin /usr/local/go/bin/go \
+                --out-dir /output
+              ADMIN_DEB="$(find /output -maxdepth 1 -name "litehttpd-admin_*+${{ matrix.dist }}_${{ matrix.arch }}.deb" -print -quit)"
+              [ -f "$ADMIN_DEB" ] || { echo "FATAL: admin .deb not produced"; exit 1; }
+              dpkg-deb -I "$ADMIN_DEB"
+              DEB_CONTENTS="$(dpkg-deb -c "$ADMIN_DEB")"
+              printf "%s\n" "$DEB_CONTENTS" | grep -Fq "usr/bin/litehttpd-admin"
+              printf "%s\n" "$DEB_CONTENTS" | grep -Fq "usr/lib/systemd/system/litehttpd-admin.service"
+              printf "%s\n" "$DEB_CONTENTS" | grep -Fq "etc/litehttpd/admin.json"
+            '
+          ls -lh output/
+
+      - name: Attach litehttpd-admin DEB to release
+        run: |
+          uploaded=0
+          for i in 1 2 3; do
+            if gh release upload "$GITHUB_REF_NAME" output/litehttpd-admin_*.deb --clobber; then
+              uploaded=1
+              break
+            fi
+            echo "upload retry $i"; sleep $((i*5))
+          done
+          [ "$uploaded" -eq 1 ]
+
   # ── Run tests ──────────────────────────────────────────────────────
   test:
     runs-on: ubuntu-22.04
@@ -702,12 +1011,12 @@ jobs:
   # repo inside clean Debian 13 & Ubuntu 26.04 containers, and performs a
   # two-phase zero-404 atomic upload to R2.
   publish-rpm-repo:
-    needs: [preflight, build-rpm-module, build-rpm-ols, build-deb-ols-amd64, build-deb-ols-arm64, build-deb-module, test]
+    needs: [preflight, build-rpm-module, build-rpm-ols, build-admin-rpm, build-deb-ols-amd64, build-deb-ols-arm64, build-deb-module, build-admin-deb, test]
     # GPG/AWS publish secrets live only on the private repo's runners;
     # on the public mirror this job has nothing to sign with — skip it
     # there (the private pipeline performs the real repository publish,
     # verified live on rpms.litehttpd.com) instead of failing red.
-    if: ${{ always() && !cancelled() && needs.preflight.outputs.can_publish == 'true' && needs.build-rpm-module.result == 'success' && needs.build-rpm-ols.result == 'success' && needs.test.result == 'success' && (needs.build-deb-ols-amd64.result == 'success' || needs.build-deb-ols-amd64.result == 'skipped') && (needs.build-deb-ols-arm64.result == 'success' || needs.build-deb-ols-arm64.result == 'skipped') && (needs.build-deb-module.result == 'success' || needs.build-deb-module.result == 'skipped') }}
+    if: ${{ always() && !cancelled() && needs.preflight.outputs.can_publish == 'true' && needs.build-rpm-module.result == 'success' && needs.build-rpm-ols.result == 'success' && needs.build-admin-rpm.result == 'success' && needs.test.result == 'success' && (needs.build-deb-ols-amd64.result == 'success' || needs.build-deb-ols-amd64.result == 'skipped') && (needs.build-deb-ols-arm64.result == 'success' || needs.build-deb-ols-arm64.result == 'skipped') && (needs.build-deb-module.result == 'success' || needs.build-deb-module.result == 'skipped') && (needs.build-admin-deb.result == 'success' || needs.build-admin-deb.result == 'skipped') }}
     runs-on: ubuntu-22.04
     env:
       GH_TOKEN: ${{ github.token }}
@@ -1159,8 +1468,8 @@ jobs:
 
   # ── Attach patches + checksums, then publish the release ───────────
   finalize-release:
-    needs: [preflight, build-module, build-rpm-module, build-rpm-ols, publish-rpm-repo, build-deb-ols-amd64, build-deb-ols-arm64, build-deb-module, test]
-    if: ${{ always() && !cancelled() && needs.build-module.result == 'success' && needs.build-rpm-module.result == 'success' && needs.build-rpm-ols.result == 'success' && needs.test.result == 'success' && (needs.publish-rpm-repo.result == 'success' || needs.publish-rpm-repo.result == 'skipped') && (needs.build-deb-ols-amd64.result == 'success' || needs.build-deb-ols-amd64.result == 'skipped') && (needs.build-deb-ols-arm64.result == 'success' || needs.build-deb-ols-arm64.result == 'skipped') && (needs.build-deb-module.result == 'success' || needs.build-deb-module.result == 'skipped') }}
+    needs: [preflight, build-module, build-rpm-module, build-rpm-ols, build-admin-rpm, publish-rpm-repo, build-deb-ols-amd64, build-deb-ols-arm64, build-deb-module, build-admin-deb, test]
+    if: ${{ always() && !cancelled() && needs.build-module.result == 'success' && needs.build-rpm-module.result == 'success' && needs.build-rpm-ols.result == 'success' && needs.build-admin-rpm.result == 'success' && needs.test.result == 'success' && (needs.publish-rpm-repo.result == 'success' || needs.publish-rpm-repo.result == 'skipped') && (needs.build-deb-ols-amd64.result == 'success' || needs.build-deb-ols-amd64.result == 'skipped') && (needs.build-deb-ols-arm64.result == 'success' || needs.build-deb-ols-arm64.result == 'skipped') && (needs.build-deb-module.result == 'success' || needs.build-deb-module.result == 'skipped') && (needs.build-admin-deb.result == 'success' || needs.build-admin-deb.result == 'skipped') }}
     runs-on: ubuntu-22.04
     env:
       GH_TOKEN: ${{ github.token }}

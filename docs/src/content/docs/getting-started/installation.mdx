@@ -5,9 +5,9 @@ description: Install LiteHTTPD via unified GPG-signed RPM & APT repositories (x8
 
 import { Tabs, TabItem, Steps } from '@astrojs/starlight/components';
 
-## LiteHTTPD Installation (v2.14.0 / OLS 1.9.6)
+## LiteHTTPD Installation (v3.0.0 / OLS 1.9.6)
 
-**LiteHTTPD-Full** (`openlitespeed-litehttpd`) is the default and recommended edition. It bundles the patched OpenLiteSpeed 1.9.6 binary (static `zstd 1.6.0`, `libmodsecurity 3.0.18`, static `admin_php`), `litehttpd_htaccess.so`, and all **6 operational CLIs** (`litehttpd-explain`, `litehttpd-audit`, `litehttpd-policy`, `litehttpd-firewalld`, `litehttpd-confconv`, `litehttpd-update-verified-bots`).
+**LiteHTTPD-Full** (`openlitespeed-litehttpd`) is the default and recommended edition. It bundles the patched OpenLiteSpeed 1.9.6 binary (static `zstd 1.6.0`, `libmodsecurity 3.0.18`, static `admin_php`), the `v3.0.0` zero-copy `dir_plan_t` `litehttpd_htaccess.so` module, and all **6 operational CLIs** (`litehttpd-explain`, `litehttpd-audit`, `litehttpd-policy`, `litehttpd-firewalld`, `litehttpd-confconv`, `litehttpd-update-verified-bots`). An optional zero-PHP control panel package (**`litehttpd-admin`**) is also available separately.
 
 ### Supported Platforms
 
@@ -142,3 +142,22 @@ module litehttpd_htaccess {
 ```
 
 Then restart OLS with `sudo /usr/local/lsws/bin/lswsctrl restart`.
+
+## Optional: Zero-PHP Control Panel (`litehttpd-admin`)
+
+Install the standalone Go `1.27.5` + Svelte `5` HTTPS/UDS control panel separately (does not overwrite legacy WebAdmin unless you run `takeover-7080`):
+
+```bash
+# EL 8/9/10 (x86_64 & aarch64)
+sudo dnf install -y litehttpd-admin
+
+# Debian 13 / Ubuntu 26.04 (amd64 & arm64)
+sudo apt install -y litehttpd-admin
+
+# Optional port 7080 takeover (revert with --revert), start, and reveal one-time setup token
+sudo litehttpd-admin takeover-7080
+sudo systemctl enable --now litehttpd-admin
+sudo litehttpd-admin setup-token
+```
+
+See the full [`litehttpd-admin` guide](/ols/admin-panel/) for features, CLI subcommands, and security architecture.

@@ -20,10 +20,8 @@
 #include "htaccess_exec_handler.h"
 #include "htaccess_exec_cache.h"
 #include "htaccess_expr.h"
+#include "htaccess_regex.h"
 #include "htaccess_req_ctx.h"
-
-#define PCRE2_CODE_UNIT_WIDTH 8
-#include <pcre2.h>
 
 #include <fnmatch.h>
 #include <string.h>
@@ -32,97 +30,23 @@
 #include <stdio.h>
 
 /** Maximum regex pattern length to prevent ReDoS. */
-#define MAX_REGEX_LEN 512
+#define MAX_REGEX_LEN HTRE_PAT_MAX_LEN
 
-/* ------------------------------------------------------------------ */
-/*  Thread-local regex cache for FilesMatch patterns                   */
-/*  64 slots prevents 0%-hit FIFO thrashing on WordPress/security      */
-/*  .htaccess files that commonly declare 5-20 <FilesMatch> blocks.    */
-/* ------------------------------------------------------------------ */
-#define FM_REGEX_CACHE_SLOTS 64
-
-static __thread struct {
-    unsigned long hash;
-    char *pat;
-    pcre2_code *re;
-    int valid;
-} fm_cache[FM_REGEX_CACHE_SLOTS];
-
-static unsigned long fm_djb2(const char *str)
+static int fm_exec_via_htre(const char *pattern, const char *filename)
 {
-    unsigned long h = 5381;
-    while (*str)
-        h = ((h << 5) + h) + (unsigned char)*str++;
-    return h;
-}
-
-static pcre2_code *fm_get_cached_regex(const char *pattern)
-{
-    unsigned long h = fm_djb2(pattern);
-    for (int i = 0; i < FM_REGEX_CACHE_SLOTS; i++) {
-        if (fm_cache[i].valid && fm_cache[i].hash == h && strcmp(fm_cache[i].pat, pattern) == 0)
-            return fm_cache[i].re;
-    }
-    int slot = -1;
-    for (int i = 0; i < FM_REGEX_CACHE_SLOTS; i++) {
-        if (!fm_cache[i].valid) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot < 0) {
-        pcre2_code_free(fm_cache[0].re);
-        free(fm_cache[0].pat);
-        for (int i = 0; i < FM_REGEX_CACHE_SLOTS - 1; i++)
-            fm_cache[i] = fm_cache[i + 1];
-        slot = FM_REGEX_CACHE_SLOTS - 1;
-        memset(&fm_cache[slot], 0, sizeof(fm_cache[slot]));
-    }
-    int errorcode = 0;
-    PCRE2_SIZE erroroffset = 0;
-    fm_cache[slot].re = pcre2_compile((PCRE2_SPTR)pattern, PCRE2_ZERO_TERMINATED, 0, &errorcode,
-                                      &erroroffset, NULL);
-    if (!fm_cache[slot].re)
-        return NULL;
-    (void)pcre2_jit_compile(fm_cache[slot].re, PCRE2_JIT_COMPLETE);
-    fm_cache[slot].hash = h;
-    fm_cache[slot].pat = strdup(pattern);
-    if (!fm_cache[slot].pat) {
-        pcre2_code_free(fm_cache[slot].re);
-        fm_cache[slot].re = NULL;
-        return NULL;
-    }
-    fm_cache[slot].valid = 1;
-    return fm_cache[slot].re;
-}
-
-static int fm_regex_exec(pcre2_code *re, const char *filename)
-{
-    int rc;
-    pcre2_match_data *match_data;
-    pcre2_match_context *match_context;
-
-    match_data = pcre2_match_data_create_from_pattern(re, NULL);
-    if (!match_data)
+    if (!pattern || !filename)
         return -1;
-
-    match_context = pcre2_match_context_create(NULL);
-    if (!match_context) {
-        pcre2_match_data_free(match_data);
+    if (strlen(pattern) > MAX_REGEX_LEN)
         return -1;
-    }
-    (void)pcre2_set_match_limit(match_context, 100000);
-    (void)pcre2_set_depth_limit(match_context, 1000);
-
-    rc = pcre2_match(re, (PCRE2_SPTR)filename, PCRE2_ZERO_TERMINATED, 0, 0, match_data,
-                     match_context);
-
-    pcre2_match_context_free(match_context);
-    pcre2_match_data_free(match_data);
-
-    if (rc == PCRE2_ERROR_NOMATCH)
+    htre_regex_t *re = htre_get_cached(HTRE_FM_TAG, pattern, HTRE_NO_DOTALL | HTRE_JIT, NULL, 0);
+    if (!re)
+        return -1;
+    int rc = htre_exec(re, filename, 0, NULL);
+    if (rc == HTRE_MATCH)
+        return 1;
+    if (rc == HTRE_NO_MATCH)
         return 0;
-    return (rc >= 0) ? 1 : -1;
+    return -1;
 }
 
 /**
@@ -308,9 +232,8 @@ int exec_files_match(lsi_session_t *session, const htaccess_directive_t *dir, co
         return LSI_ERROR;
     }
 
-    /* Compile the PCRE regex pattern (cached). Apache FilesMatch uses PCRE
-     * syntax; real Drupal .htaccess files rely on lookahead expressions. */
-    pcre2_code *rep = fm_get_cached_regex(pattern);
+    /* Compile/lookup via unified htre (uses dir_plan sidecar when active). */
+    htre_regex_t *rep = htre_get_cached(HTRE_FM_TAG, pattern, HTRE_NO_DOTALL | HTRE_JIT, NULL, 0);
     if (!rep) {
         lsi_log(session, LSI_LOG_WARN, "FilesMatch: invalid regex pattern '%s' at line %d", pattern,
                 dir->line_number);
@@ -318,7 +241,8 @@ int exec_files_match(lsi_session_t *session, const htaccess_directive_t *dir, co
     }
 
     /* Match filename against the pattern */
-    rc = fm_regex_exec(rep, filename);
+    int hrc = htre_exec(rep, filename, 0, NULL);
+    rc = (hrc == HTRE_MATCH) ? 1 : (hrc == HTRE_NO_MATCH) ? 0 : -1;
 
     if (rc < 0) {
         lsi_log(session, LSI_LOG_WARN, "FilesMatch: pattern match failed for '%s' at line %d",
@@ -339,29 +263,12 @@ int exec_files_match(lsi_session_t *session, const htaccess_directive_t *dir, co
 
 int fm_regex_matches(const char *pattern, const char *filename)
 {
-    if (!pattern || !filename)
-        return -1;
-    if (strlen(pattern) > MAX_REGEX_LEN)
-        return -1;
-    pcre2_code *rep = fm_get_cached_regex(pattern);
-    if (!rep)
-        return -1;
-    return fm_regex_exec(rep, filename);
+    return fm_exec_via_htre(pattern, filename);
 }
 
 void fm_regex_cache_cleanup(void)
 {
-    for (int i = 0; i < FM_REGEX_CACHE_SLOTS; i++) {
-        if (fm_cache[i].valid) {
-            if (fm_cache[i].re)
-                pcre2_code_free(fm_cache[i].re);
-            free(fm_cache[i].pat);
-            fm_cache[i].re = NULL;
-            fm_cache[i].pat = NULL;
-            fm_cache[i].hash = 0;
-            fm_cache[i].valid = 0;
-        }
-    }
+    /* Unified htre_thread_cleanup() releases HTRE_FM_TAG slots. */
 }
 
 int htaccess_uri_matches_files_pattern(const char *pattern, const char *uri, int uri_len)

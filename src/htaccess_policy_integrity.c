@@ -61,6 +61,13 @@ typedef struct {
 
 static active_keyring_t g_keyring;
 static active_manifest_t g_manifest;
+#ifndef HTACCESS_UNIT_TEST
+typedef struct {
+    int loaded;
+    policy_integrity_cfg_t cfg;
+} proc_policy_cfg_cache_t;
+static proc_policy_cfg_cache_t g_proc_policy_cfg_cache;
+#endif
 
 void policy_meta_from_stat(const struct stat *st, htaccess_file_meta_t *out)
 {
@@ -115,17 +122,42 @@ static int valid_ident_str(const char *s, size_t max_len)
     return 1;
 }
 
-int policy_integrity_load_cfg(lsi_session_t *session, policy_integrity_cfg_t *out)
+static int policy_apply_session_domain(lsi_session_t *session, policy_integrity_cfg_t *out)
 {
-    if (!out)
+    if (!session)
+        return 0;
+    int dlen = 0;
+    const char *sdom = lsi_session_get_env(session, "LITEHTTPD_POLICY_DOMAIN", 23, &dlen);
+    if (!sdom || dlen <= 0)
+        return 0;
+    if ((size_t)dlen > LHT_POLICY_DOMAIN_MAX) {
+        lsi_log(session, LSI_LOG_ERROR,
+                "[policy] Oversized LITEHTTPD_POLICY_DOMAIN — failing closed");
         return -1;
-    memset(out, 0, sizeof(*out));
+    }
+    char dom_tmp[LHT_POLICY_DOMAIN_MAX + 1];
+    memcpy(dom_tmp, sdom, (size_t)dlen);
+    dom_tmp[dlen] = '\0';
+    if (!valid_ident_str(dom_tmp, LHT_POLICY_DOMAIN_MAX)) {
+        lsi_log(session, LSI_LOG_ERROR,
+                "[policy] Invalid LITEHTTPD_POLICY_DOMAIN='%s' — failing closed", dom_tmp);
+        return -1;
+    }
+    memcpy(out->domain, dom_tmp, (size_t)dlen + 1u);
+    return 0;
+}
+
+static int policy_integrity_load_proc_cfg(lsi_session_t *session, policy_integrity_cfg_t *out)
+{
     out->sign_mode = POLICY_SIGN_OFF;
     out->error_mode = POLICY_ERR_DEFAULT;
     out->strict_unknown = 0;
+    out->has_manifest = 0;
     out->clock_skew_sec = 0;
-    snprintf(out->domain, sizeof(out->domain), "default");
-    snprintf(out->pubkey_file, sizeof(out->pubkey_file), "%s", LHT_POLICY_DEFAULT_PUBKEY_FILE);
+    memcpy(out->domain, "default", 8);
+    memcpy(out->pubkey_file, LHT_POLICY_DEFAULT_PUBKEY_FILE,
+           sizeof(LHT_POLICY_DEFAULT_PUBKEY_FILE));
+    out->manifest_file[0] = '\0';
 
     const char *sign_env = getenv("LITEHTTPD_POLICY_SIGNING");
     if (sign_env && sign_env[0]) {
@@ -191,26 +223,7 @@ int policy_integrity_load_cfg(lsi_session_t *session, policy_integrity_cfg_t *ou
         out->clock_skew_sec = (int64_t)v;
     }
 
-    /* Domain may come from vhost server env (session) or process env.
-     * Note: dirwalk runs BEFORE .htaccess SetEnv, so .htaccess cannot override it. */
-    const char *dom_env = NULL;
-    char dom_tmp[LHT_POLICY_DOMAIN_MAX + 1];
-    if (session) {
-        int dlen = 0;
-        const char *sdom = lsi_session_get_env(session, "LITEHTTPD_POLICY_DOMAIN", 23, &dlen);
-        if (sdom && dlen > 0) {
-            if ((size_t)dlen > LHT_POLICY_DOMAIN_MAX) {
-                lsi_log(session, LSI_LOG_ERROR,
-                        "[policy] Oversized LITEHTTPD_POLICY_DOMAIN — failing closed");
-                return -1;
-            }
-            memcpy(dom_tmp, sdom, (size_t)dlen);
-            dom_tmp[dlen] = '\0';
-            dom_env = dom_tmp;
-        }
-    }
-    if (!dom_env)
-        dom_env = getenv("LITEHTTPD_POLICY_DOMAIN");
+    const char *dom_env = getenv("LITEHTTPD_POLICY_DOMAIN");
     if (dom_env && dom_env[0]) {
         if (!valid_ident_str(dom_env, LHT_POLICY_DOMAIN_MAX)) {
             lsi_log(session, LSI_LOG_ERROR,
@@ -245,6 +258,41 @@ int policy_integrity_load_cfg(lsi_session_t *session, policy_integrity_cfg_t *ou
     }
 
     return 0;
+}
+
+int policy_integrity_load_cfg(lsi_session_t *session, policy_integrity_cfg_t *out)
+{
+    if (!out)
+        return -1;
+#ifdef HTACCESS_UNIT_TEST
+    if (policy_integrity_load_proc_cfg(session, out) != 0)
+        return -1;
+    return policy_apply_session_domain(session, out);
+#else
+    if (!g_proc_policy_cfg_cache.loaded) {
+        policy_integrity_cfg_t tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        if (policy_integrity_load_proc_cfg(session, &tmp) != 0)
+            return -1;
+        g_proc_policy_cfg_cache.cfg = tmp;
+        g_proc_policy_cfg_cache.loaded = 1;
+    }
+    const policy_integrity_cfg_t *src = &g_proc_policy_cfg_cache.cfg;
+    if (src->sign_mode == POLICY_SIGN_OFF) {
+        out->sign_mode = src->sign_mode;
+        out->error_mode = src->error_mode;
+        out->strict_unknown = src->strict_unknown;
+        out->has_manifest = src->has_manifest;
+        out->clock_skew_sec = src->clock_skew_sec;
+        memcpy(out->domain, src->domain, strlen(src->domain) + 1u);
+        out->pubkey_file[0] = '\0';
+        out->manifest_file[0] = '\0';
+    } else {
+        *out = *src;
+    }
+    /* Domain may come from vhost server env (session); dirwalk runs before .htaccess SetEnv. */
+    return policy_apply_session_domain(session, out);
+#endif
 }
 
 static int g_cli_nonroot_ok = 0;
@@ -878,8 +926,16 @@ void policy_integrity_test_force_prod_owner_check(int force_prod)
 }
 #endif
 
+LHT_INTERNAL void policy_integrity_invalidate_env_cache(void)
+{
+#ifndef HTACCESS_UNIT_TEST
+    g_proc_policy_cfg_cache.loaded = 0;
+#endif
+}
+
 void policy_integrity_reset_for_test(void)
 {
+    policy_integrity_invalidate_env_cache();
     invalidate_keyring();
     invalidate_manifest();
     g_keyring.generation = 0;

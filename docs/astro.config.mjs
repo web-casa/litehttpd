@@ -142,6 +142,7 @@ export default defineConfig({
             { slug: "ols/load-balancing" },
             { slug: "ols/cache" },
             { slug: "ols/compression" },
+            { slug: "ols/admin-panel" },
             { slug: "ols/control-panels" },
           ],
         },

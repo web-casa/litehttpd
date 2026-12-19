@@ -1,0 +1,74 @@
+version: "2"
+
+run:
+  timeout: 3m
+  tests: true
+  modules-download-mode: readonly
+
+linters:
+  default: none
+  enable:
+    - govet
+    - staticcheck
+    - errcheck
+    - ineffassign
+    - unused
+    - gosec
+    - bodyclose
+    - noctx
+    - nilerr
+    - errorlint
+    - misspell
+    - unconvert
+    - unparam
+    - prealloc
+    - gocritic
+
+  settings:
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+    errcheck:
+      check-type-assertions: false
+      check-blank: true
+    gocritic:
+      enabled-tags:
+        - diagnostic
+        - style
+        - performance
+      disabled-checks:
+        - hugeParam
+        - rangeValCopy
+        - commentFormatting
+
+  exclusions:
+    generated: lax
+    presets:
+      - common-false-positives
+    paths:
+      - web/
+    rules:
+      - path: "(epoch_linux|term_linux)\\.go$"
+        linters:
+          - gosec
+        text: "G103:"
+      - path: _test\.go
+        linters:
+          - gosec
+          - unparam
+          - prealloc
+          - errcheck
+          - noctx
+      - path: tools/archcheck/
+        linters:
+          - gosec
+          - gocritic
+          - prealloc
+
+formatters:
+  enable:
+    - gofmt
+  settings:
+    gofmt:
+      simplify: true

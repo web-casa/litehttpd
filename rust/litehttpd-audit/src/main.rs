@@ -11,8 +11,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process;
+
+mod ols_config;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -70,6 +73,15 @@ fn rule_short_description(rule_id: &str) -> &'static str {
         "LHT-BOT-001" => {
             "Invalid or incomplete VerifiedBot / AIPolicyVerify configuration in .htaccess"
         }
+        "LHT-OLS-001" => "LSAPI persistConn=1 worker starvation risk in multi-worker OLS",
+        "LHT-OLS-002" => "External processor backlog exceeds OpenLiteSpeed 100 clamp limit",
+        "LHT-OLS-003" => "Missing LiteHTTPD module or virtual host .htaccess override setting",
+        "LHT-OLS-004" => "Legacy PHP WebAdmin listening on port 7080 (advisory)",
+        "LHT-OLS-005" => {
+            "Missing explicit configFile or literal include referenced by OLS configuration"
+        }
+        "LHT-WP-001" => "WordPress qsCache=1 enabled without excluding search query (?s=)",
+        "LHT-WP-002" => "WordPress wp-content/uploads/ PHP execution guard status",
         _ => "Unsupported or unknown .htaccess directive",
     }
 }
@@ -2883,7 +2895,7 @@ fn format_text(reports: &[FileReport]) -> String {
 
 fn print_usage() {
     eprintln!(
-        "litehttpd-audit {}\n\nUsage:\n  litehttpd-audit [--format text|json|sarif] [--json] [--strict] <file-or-dir>...\n  litehttpd-audit explain [litehttpd-explain options...]\n\nOptions:\n  --format <FMT>  Output format: text (default), json, or sarif (SARIF 2.1.0)\n  --json          Shorthand for --format json\n  --strict        Exit with status 2 if any unsupported directive or invalid ap_expr is found\n  -V, --version   Print version\n  -h, --help      Show this help message",
+        "litehttpd-audit {}\n\nUsage:\n  litehttpd-audit [--format text|json|sarif] [--json] [--strict] <file-or-dir>...\n  litehttpd-audit --ols-config <httpd_config.conf> [--server-root <dir>] [--wp-root <dir>]... [--format text|json|sarif] [--json] [--strict]\n  litehttpd-audit explain [litehttpd-explain options...]\n\nOptions:\n  --ols-config <FILE>  Audit OpenLiteSpeed httpd_config.conf and referenced configs\n  --server-root <DIR>  Explicit OLS SERVER_ROOT for staged configs (requires --ols-config)\n  --wp-root <DIR>      Explicit WordPress root directory (repeatable, requires --ols-config)\n  --format <FMT>       Output format: text (default), json, or sarif (SARIF 2.1.0)\n  --json               Shorthand for --format json\n  --strict             Exit with status 2 on unsupported directives (.htaccess) or errors (--ols-config)\n  -V, --version        Print version\n  -h, --help           Show this help message",
         VERSION
     );
 }
@@ -2894,6 +2906,13 @@ enum CliAction {
         format: OutputFormat,
         strict: bool,
         inputs: Vec<String>,
+    },
+    OlsConfig {
+        format: OutputFormat,
+        strict: bool,
+        config_path: String,
+        server_root: Option<String>,
+        wp_roots: Vec<String>,
     },
     Explain(Vec<String>),
     Version,
@@ -2919,6 +2938,9 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
 
     let mut format = OutputFormat::Text;
     let mut strict = false;
+    let mut ols_config: Option<String> = None;
+    let mut server_root: Option<String> = None;
+    let mut wp_roots: Vec<String> = Vec::new();
     let mut inputs: Vec<String> = Vec::new();
     let mut i = 0usize;
 
@@ -2935,6 +2957,60 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             s if s.starts_with("--format=") => {
                 format = parse_format_value(&s["--format=".len()..])?;
             }
+            "--ols-config" => {
+                if ols_config.is_some() {
+                    return Err("--ols-config may only be specified once".to_string());
+                }
+                i += 1;
+                if i >= args.len() || args[i].is_empty() {
+                    return Err("--ols-config requires a file path".to_string());
+                }
+                ols_config = Some(args[i].clone());
+            }
+            s if s.starts_with("--ols-config=") => {
+                if ols_config.is_some() {
+                    return Err("--ols-config may only be specified once".to_string());
+                }
+                let val = &s["--ols-config=".len()..];
+                if val.is_empty() {
+                    return Err("--ols-config requires a file path".to_string());
+                }
+                ols_config = Some(val.to_string());
+            }
+            "--server-root" => {
+                if server_root.is_some() {
+                    return Err("--server-root may only be specified once".to_string());
+                }
+                i += 1;
+                if i >= args.len() || args[i].is_empty() {
+                    return Err("--server-root requires a directory path".to_string());
+                }
+                server_root = Some(args[i].clone());
+            }
+            s if s.starts_with("--server-root=") => {
+                if server_root.is_some() {
+                    return Err("--server-root may only be specified once".to_string());
+                }
+                let val = &s["--server-root=".len()..];
+                if val.is_empty() {
+                    return Err("--server-root requires a directory path".to_string());
+                }
+                server_root = Some(val.to_string());
+            }
+            "--wp-root" => {
+                i += 1;
+                if i >= args.len() || args[i].is_empty() {
+                    return Err("--wp-root requires a directory path".to_string());
+                }
+                wp_roots.push(args[i].clone());
+            }
+            s if s.starts_with("--wp-root=") => {
+                let val = &s["--wp-root=".len()..];
+                if val.is_empty() {
+                    return Err("--wp-root requires a directory path".to_string());
+                }
+                wp_roots.push(val.to_string());
+            }
             "--strict" => strict = true,
             "-V" | "--version" => return Ok(CliAction::Version),
             "-h" | "--help" => return Ok(CliAction::Help),
@@ -2942,6 +3018,27 @@ fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             _ => inputs.push(args[i].clone()),
         }
         i += 1;
+    }
+
+    if let Some(config_path) = ols_config {
+        if !inputs.is_empty() {
+            return Err("cannot combine --ols-config with positional .htaccess inputs".to_string());
+        }
+        return Ok(CliAction::OlsConfig {
+            format,
+            strict,
+            config_path,
+            server_root,
+            wp_roots,
+        });
+    }
+
+    if server_root.is_some() {
+        return Err("--server-root requires --ols-config".to_string());
+    }
+
+    if !wp_roots.is_empty() {
+        return Err("--wp-root requires --ols-config".to_string());
     }
 
     if inputs.is_empty() {
@@ -2994,16 +3091,10 @@ fn audit_files(files: &[PathBuf]) -> Result<Vec<FileReport>, String> {
 
     let mut loaded = Vec::with_capacity(files.len());
     for file in files {
-        let meta = match fs::symlink_metadata(file) {
-            Ok(m) if !m.file_type().is_symlink() && m.is_file() => m,
-            Ok(_) => {
-                return Err(format!(
-                    "refusing non-regular/symlink file '{}'",
-                    file.display()
-                ));
-            }
-            Err(e) => {
-                return Err(format!("cannot stat '{}': {}", file.display(), e));
+        let (opened, meta) = match ols_config::open_regular_nofollow(file)? {
+            Some(pair) => pair,
+            None => {
+                return Err(format!("cannot open '{}': not found", file.display()));
             }
         };
         if meta.len() > MAX_FILE_BYTES {
@@ -3013,7 +3104,19 @@ fn audit_files(files: &[PathBuf]) -> Result<Vec<FileReport>, String> {
                 MAX_FILE_BYTES
             ));
         }
-        let content = fs::read_to_string(file)
+        let mut buf = Vec::new();
+        opened
+            .take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("cannot read '{}': {}", file.display(), e))?;
+        if (buf.len() as u64) > MAX_FILE_BYTES {
+            return Err(format!(
+                "'{}' exceeds maximum supported size ({} bytes)",
+                file.display(),
+                MAX_FILE_BYTES
+            ));
+        }
+        let content = String::from_utf8(buf)
             .map_err(|e| format!("cannot read '{}': {}", file.display(), e))?;
         let parent = file
             .parent()
@@ -3074,6 +3177,35 @@ fn main() {
         Ok(CliAction::Explain(extra_args)) => {
             let code = run_explain_passthrough(&extra_args);
             process::exit(code);
+        }
+        Ok(CliAction::OlsConfig {
+            format,
+            strict,
+            config_path,
+            server_root,
+            wp_roots,
+        }) => {
+            let sr_path = server_root.as_deref().map(Path::new);
+            let report = match ols_config::audit_ols_config_with_server_root(
+                &config_path,
+                &wp_roots,
+                sr_path,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    process::exit(1);
+                }
+            };
+            match format {
+                OutputFormat::Text => print!("{}", ols_config::format_ols_text(&report)),
+                OutputFormat::Json => println!("{}", ols_config::format_ols_json(&report)),
+                OutputFormat::Sarif => println!("{}", ols_config::format_ols_sarif(&report)),
+            }
+            if strict && report.summary.errors > 0 {
+                process::exit(2);
+            }
+            return;
         }
         Ok(CliAction::Run {
             format,
@@ -4187,5 +4319,129 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
             .findings
             .iter()
             .all(|f| f.rule_id == "LHT-REWRITE-001"));
+    }
+
+    #[test]
+    fn cli_parses_ols_config_and_rejects_invalid_combinations() {
+        let ok = parse_cli_args(&[
+            "--ols-config".to_string(),
+            "/usr/local/lsws/conf/httpd_config.conf".to_string(),
+            "--server-root".to_string(),
+            "/usr/local/lsws".to_string(),
+            "--wp-root".to_string(),
+            "/var/www/wp1".to_string(),
+            "--wp-root=/var/www/wp2".to_string(),
+            "--format".to_string(),
+            "json".to_string(),
+            "--strict".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            ok,
+            CliAction::OlsConfig {
+                format: OutputFormat::Json,
+                strict: true,
+                config_path: "/usr/local/lsws/conf/httpd_config.conf".to_string(),
+                server_root: Some("/usr/local/lsws".to_string()),
+                wp_roots: vec!["/var/www/wp1".to_string(), "/var/www/wp2".to_string()],
+            }
+        );
+
+        let eq = parse_cli_args(&[
+            "--ols-config=/tmp/h.conf".to_string(),
+            "--server-root=/usr/local/lsws".to_string(),
+            "--json".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            eq,
+            CliAction::OlsConfig {
+                format: OutputFormat::Json,
+                strict: false,
+                config_path: "/tmp/h.conf".to_string(),
+                server_root: Some("/usr/local/lsws".to_string()),
+                wp_roots: vec![],
+            }
+        );
+
+        assert!(
+            parse_cli_args(&["--server-root".to_string(), "/usr/local/lsws".to_string()]).is_err()
+        );
+        assert!(parse_cli_args(&[
+            "--ols-config".to_string(),
+            "/tmp/h.conf".to_string(),
+            "--server-root".to_string(),
+        ])
+        .is_err());
+        assert!(parse_cli_args(&[
+            "--ols-config".to_string(),
+            "/tmp/h.conf".to_string(),
+            "--server-root".to_string(),
+            "/a".to_string(),
+            "--server-root=/b".to_string(),
+        ])
+        .is_err());
+        assert!(parse_cli_args(&["--wp-root".to_string(), "/var/www/wp".to_string()]).is_err());
+        assert!(parse_cli_args(&[
+            "--ols-config".to_string(),
+            "/tmp/h.conf".to_string(),
+            "/tmp/.htaccess".to_string(),
+        ])
+        .is_err());
+        assert!(parse_cli_args(&[
+            "--ols-config".to_string(),
+            "/tmp/a.conf".to_string(),
+            "--ols-config".to_string(),
+            "/tmp/b.conf".to_string(),
+        ])
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_files_rejects_symlink_fifo_and_missing_atomically() {
+        let dir = env::temp_dir().join(format!(
+            "litehttpd_audit_files_toctou_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let real = dir.join(".htaccess");
+        fs::write(&real, "RewriteEngine On\n").unwrap();
+        let ok_reps = audit_files(std::slice::from_ref(&real)).unwrap();
+        assert_eq!(ok_reps.len(), 1);
+
+        let sym = dir.join("sym.htaccess");
+        std::os::unix::fs::symlink(&real, &sym).unwrap();
+        let sym_err = audit_files(&[sym]).unwrap_err();
+        assert!(
+            sym_err.contains("symlink"),
+            "expected symlink error: {}",
+            sym_err
+        );
+
+        let fifo = dir.join("pipe.htaccess");
+        let status = process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo should exist on unix");
+        assert!(status.success());
+        let fifo_err = audit_files(&[fifo]).unwrap_err();
+        assert!(
+            fifo_err.contains("not a regular file"),
+            "expected FIFO error: {}",
+            fifo_err
+        );
+
+        let missing = dir.join("does_not_exist.htaccess");
+        let miss_err = audit_files(&[missing]).unwrap_err();
+        assert!(
+            miss_err.contains("not found"),
+            "expected not found error: {}",
+            miss_err
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
