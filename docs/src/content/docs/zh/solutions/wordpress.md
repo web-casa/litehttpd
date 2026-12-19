@@ -59,13 +59,17 @@ echo -e "allowOverride 255\nautoLoadHtaccess 1" >> /usr/local/lsws/conf/vhosts/w
 /usr/local/lsws/bin/lswsctrl restart
 ```
 
-## 与 Apache 的性能对比
+## 与 Apache、Nginx 及原版 OLS 的实测对比（`v2.14.2`）
 
-在启用全部 15 个插件的情况下运行 WordPress 6.9（217 行 .htaccess）：
+基于 **WordPress 7.2 + WooCommerce 11.4.1 + 9 个重度活跃插件**（Elementor、Yoast SEO、CF7、Redirection、WP Mail SMTP、UpdraftPlus、WebP Express、Redis Object Cache；5,000 篇文章、5,000+ 商品、20,008 笔订单、2,000 客户；同构 PHP 8.3.38 32 静态子进程、MariaDB 4 GiB BP、Redis 512 MiB；每引擎持续 30 分钟重压、约 785 万次总请求、0% 错误率）：
 
-| 指标 | Apache httpd | LiteHTTPD |
-|------|-------------|-----------|
-| 静态文件 RPS | 10,618 | **21,960**（快 2.1 倍） |
-| .htaccess 解析开销 | -4.2% | **-0.7%** |
-| 基线内存 | 969 MB | **676 MB**（减少 30%） |
-| .htaccess 兼容性 | 100% | 90%+ |
+| 对比指标 | Apache 2.4 + WP Super Cache | Nginx + `fastcgi_cache` | 原版 OLS `1.9.6` + LSCache | **LiteHTTPD `v2.14.2` + LSCache** | **LiteHTTPD `v2.14.2` + 5D 防御** |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `.htaccess` 18 项安全门禁 | 18/18 PASS | 18/18 PASS *（需手工翻译）* | **SECURITY BYPASS** *（4 ACL + 2 安全头失效）* | **18/18 PASS（零改写）** | **18/18 PASS（+ GPTBot `403`）** |
+| 全页缓存 P95（200 VU） | 5.38 ms | 4.95 ms | 1.98 ms *（未鉴权）* | **3.62 ms（比 Apache 低 32.7%）** | **3.62 ms（+0.00 ms 增量）** |
+| 静态资源压缩 | `gzip` | `gzip` | `br` | **`zstd` (1.6.0)** | **`zstd` (1.6.0)** |
+| Web 进程平均内存（30m） | 146.5 MB | 45.2 MB | 52.3 MB | **64.8 MB（比 Apache 省 55.8%）** | **67.9 MB（比 Apache 省 53.7%）** |
+| Web 进程平均 CPU（30m） | 116.3% | 52.4% | 13.1% | **42.3%（比 Apache 低 63.6%，比 Nginx 低 19.3%）** | **47.2%（仍低于 Nginx）** |
+| 200 行 WP `.htaccess` P99（`wrk`） | 133.24 ms | — | *N/A（静默忽略）* | **4.43 ms（P99 降低 30.1 倍）** | — |
+
+完整方法学、WordPress 混合与 WooCommerce 商城动态压测数据及 SQL / Redis 瓶颈剖析，请查看 [基准测试结果](/zh/performance/benchmark/#5-五引擎全栈-wordpress-72--woocommerce-1141-重度压测v2142)。

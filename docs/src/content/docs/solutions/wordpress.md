@@ -59,13 +59,17 @@ echo -e "allowOverride 255\nautoLoadHtaccess 1" >> /usr/local/lsws/conf/vhosts/w
 /usr/local/lsws/bin/lswsctrl restart
 ```
 
-## Performance vs Apache
+## Performance vs Apache, Nginx & Stock OLS (`v2.14.2`)
 
-Running WordPress 6.9 with all 15 plugins active (217-line .htaccess):
+Measured on **WordPress 7.2 + WooCommerce 11.4.1 + 9 heavy plugins** (Elementor, Yoast SEO, CF7, Redirection, WP Mail SMTP, UpdraftPlus, WebP Express, Redis Object Cache; 5,000 posts, 5,000+ products, 20,008 orders, 2,000 customers; identical PHP 8.3.38 32-worker pool, MariaDB 4 GiB BP, Redis 512 MiB; 30 minutes sustained heavy load per engine, ~7.85M total requests, 0% errors):
 
-| Metric | Apache httpd | LiteHTTPD |
-|--------|-------------|-----------|
-| Static file RPS | 10,618 | **21,960** (2.1x faster) |
-| .htaccess parsing overhead | -4.2% | **-0.7%** |
-| Baseline memory | 969 MB | **676 MB** (30% less) |
-| .htaccess compatibility | 100% | 90%+ |
+| Metric | Apache 2.4 + WP Super Cache | Nginx + `fastcgi_cache` | Stock OLS `1.9.6` + LSCache | **LiteHTTPD `v2.14.2` + LSCache** | **LiteHTTPD `v2.14.2` + 5D Defense** |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `.htaccess` 18-Check Security Gate | 18/18 PASS | 18/18 PASS *(manual port)* | **SECURITY BYPASS** *(4 ACL + 2 Header fails)* | **18/18 PASS (zero rewrite)** | **18/18 PASS (+ GPTBot `403`)** |
+| Cached Full-Page P95 (200 VU) | 5.38 ms | 4.95 ms | 1.98 ms *(unguarded)* | **3.62 ms (-32.7% vs Apache)** | **3.62 ms (+0.00 ms delta)** |
+| Static Compression | `gzip` | `gzip` | `br` | **`zstd` (1.6.0)** | **`zstd` (1.6.0)** |
+| Web Server RSS (30m Mean) | 146.5 MB | 45.2 MB | 52.3 MB | **64.8 MB (-55.8% vs Apache)** | **67.9 MB (-53.7% vs Apache)** |
+| Web Server CPU (30m Mean) | 116.3% | 52.4% | 13.1% | **42.3% (-63.6% vs Apache, -19.3% vs Nginx)** | **47.2% (lower than Nginx)** |
+| 200-Line WP `.htaccess` P99 (`wrk`) | 133.24 ms | — | *N/A (ignored)* | **4.43 ms (30.1× lower P99)** | — |
+
+See the full methodology, dynamic WordPress/WooCommerce suites, and Query Monitor / `SAVEQUERIES` bottleneck breakdown in [Benchmark Results](/performance/benchmark/#5-full-stack-wordpress-72--woocommerce-1141-five-engine-heavy-benchmark-v2142).
