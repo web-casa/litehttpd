@@ -1,10 +1,10 @@
 ---
 title: Benchmark Results
-description: Reproducible CPU-pinned benchmark of LiteHTTPD v2.14.0 (OLS 1.9.6) vs Apache 2.4 vs Stock OLS 1.9.6, including Static Zstd 1.6.0, 5D Edge Defense, and TLS 1.3 PQC (X25519MLKEM768)
+description: Reproducible benchmarks of LiteHTTPD v2.14.2 (OLS 1.9.6) vs Apache 2.4, Nginx, and Stock OLS 1.9.6 — CPU-pinned microbenchmarks, Static Zstd 1.6.0, 5D Edge Defense, TLS 1.3 PQC, and 5-Engine WordPress 7.2 + WooCommerce 11.4.1 Heavy Benchmark
 ---
 
 :::note
-All primary numbers on this page were measured on **LiteHTTPD v2.14.0 (Full edition)** built on **OpenLiteSpeed 1.9.6** (3 zero-offset patches, static `libzstd 1.6.0`, `libmodsecurity 3.0.18`, `PCRE2 10.50`, `BoringSSL 0.20260713.0`, `lsquic 4.12.1`) using strict CPU core isolation, 5-round × 20-second `wrk` medians, and a zero-error gate.
+Microbenchmarks (Sections 1–4) were measured on **LiteHTTPD v2.14.0 (Full edition)** built on **OpenLiteSpeed 1.9.6** (3 zero-offset patches, static `libzstd 1.6.0`, `libmodsecurity 3.0.18`, `PCRE2 10.50`, `BoringSSL 0.20260713.0`, `lsquic 4.12.1`) using strict CPU core isolation, 5-round × 20-second `wrk` medians, and a zero-error gate. The full-stack **5-engine WordPress 7.2 + WooCommerce 11.4.1 heavy benchmark** (Section 5) was measured on signed **LiteHTTPD v2.14.2 (`1.9.6-4.litehttpd.el9`)** across dual isolated KVMs (~7.85M total requests, 0% errors).
 :::
 
 ## Test Environment & Methodology
@@ -79,6 +79,42 @@ Measured against LiteHTTPD-Full `v2.14.0` (`BoringSSL 0.20260713.0`, TLS 1.3, se
 | **`X25519MLKEM768` (PQC hybrid)** | **0.816 ms** | **0.816 ms** | **0.860 ms** | **0.872 ms** | **4,205.8 /s (74.9%)** |
 
 Post-quantum hybrid key exchange adds just **`+0.225 ms` (225 µs)** on fresh handshakes and zero overhead on established keep-alive HTTP/2 and HTTP/3 streams. See [SSL / TLS](/ols/ssl/#post-quantum-cryptography-x25519mlkem768) for verification commands.
+
+---
+
+## 5. Full-Stack WordPress 7.2 + WooCommerce 11.4.1 Five-Engine Heavy Benchmark (`v2.14.2`)
+
+Measured across **dual isolated AlmaLinux 9 KVMs** (SUT: `4 vCPU Intel Xeon E-2288G / 12 GiB RAM`; independent LoadGen: `4 vCPU / 4 GiB RAM / k6 v2.4.0`, mean LoadGen CPU `13.7%–16.4%`, peak `≤ 55.8%`). Before each engine leg, the MariaDB `10.5.29` database (4 GiB InnoDB BP), WordPress site tree, page caches, and Redis `6.2.24` (512 MiB object cache) were restored from an identical read-only golden snapshot.
+
+- **Dataset (`heavy-plugins` × `heavy`)**: WordPress `7.2` + Storefront `4.6.2` + **9 active plugins** (WooCommerce `11.4.1`, Elementor `4.4.3`, Yoast SEO `29.1`, Contact Form 7, Redirection, WP Mail SMTP, UpdraftPlus manual, WebP Express, Redis Object Cache) seeded with **5,000 posts**, **100 pages**, **5,000+ products**, **20,008 orders**, **2,000 customers**, and **200 coupons**.
+- **PHP & Cache Parity**: Identical PHP `8.3.38` build (`Dec 15 2026 14:53:43`), 32 static workers (`pm.max_children=32` / `PHP_LSAPI_CHILDREN=32` with `persistConn 0`), identical dynamic bypass rules (logged-in users, `?s=` search, cart, REST API, and POST always bypass page cache).
+- **Workload**: 30 minutes sustained heavy load per engine (10m `static_cache.js` @ 200 VU + 10m `wp_mixed.js` @ 120 VU + 10m `woo_ecommerce.js` @ 150 VU; **~7.85M total requests**, **0.00% errors** across all 5 legs).
+
+### Anti-Cheat Security Gate & Cached Full-Page Throughput (200 VU × 10m)
+
+| Engine | `.htaccess` Enforcement | 18-Check Gate | Compression / Cache Header | Cached RPS | Cached P50 | **Cached P95** | Web RSS / CPU (30m Mean) |
+| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| `apache24` (`2.4.62` + WP Super Cache) | Native `.htaccess` | **PASS (18/18)** | `gzip` / `X-WP-Super-Cache: hit` | 2,181.1 | 0.68 ms | 5.38 ms | 146.5 MB / 116.3% |
+| `nginx` (`1.20.1` + `fastcgi_cache`) | Manual `nginx.conf` port | **PASS (18/18)** | `gzip` / `X-FastCGI-Cache: HIT` | 2,186.4 | 0.69 ms | 4.95 ms | 45.2 MB / 52.4% |
+| `stock_ols` (OLS `1.9.6` + LSCache) | Ignores non-Rewrite rules | **SECURITY BYPASS** *(4 ACL + 2 Header fails)* | `br` / `x-litespeed-cache: hit` | 2,207.5 | 0.50 ms | 1.98 ms | 52.3 MB / 13.1% |
+| **`litehttpd_full` (`v2.14.2` + LSCache)** | **Native 132-dir `.htaccess`** | **PASS (18/18)** | **`zstd` / `x-litespeed-cache: hit`** | **2,191.4** | **0.73 ms** | **3.62 ms** | **64.8 MB / 42.3%** |
+| **`litehttpd_full_5d` (`v2.14.2` + 5D)** | **Native `.htaccess` + 5D** | **PASS (18/18 + GPTBot `403`)** | **`zstd` / `x-litespeed-cache: hit`** | **2,191.1** | **0.76 ms** | **3.62 ms** | **67.9 MB / 47.2%** |
+
+### Mixed WordPress (`120 VU`) & WooCommerce Store (`150 VU`) Dynamic Suites
+
+| Engine | `wp_mixed` RPS / P95 / Dyn P95 | `woo_ecommerce` RPS / P95 / Dyn P95 | Login / Cart / Error |
+| :--- | ---: | ---: | ---: |
+| `apache24` | 219.5 / 1,101.0 ms / 1,254.3 ms | 201.0 / 1,385.0 ms / 1,471.8 ms | 100% / 100% / 0.00% |
+| `nginx` | 220.5 / 1,066.2 ms / 1,211.0 ms | 198.0 / 1,396.4 ms / 1,502.2 ms | 100% / 100% / 0.00% |
+| `stock_ols` *(SECURITY BYPASS)* | 218.7 / 1,120.5 ms / 1,260.8 ms | 199.3 / 1,430.4 ms / 1,538.4 ms | 100% / 100% / 0.00% |
+| **`litehttpd_full` (`v2.14.2`)** | **217.9 / 1,147.9 ms / 1,294.1 ms** | **198.1 / 1,472.3 ms / 1,586.6 ms** | **100% / 100% / 0.00%** |
+| **`litehttpd_full_5d` (`v2.14.2`)** | **217.5 / 1,154.6 ms / 1,305.8 ms** | **198.3 / 1,465.4 ms / 1,595.3 ms** | **100% / 100% / 0.00%** |
+
+### Key Takeaways & Bottleneck Findings
+- **Lowest compliant cached P95 & leanest Web CPU**: `litehttpd_full` cuts 200 VU cached P95 latency by **32.7% vs Apache 2.4** (`3.62 ms` vs `5.38 ms`) and **26.9% vs Nginx** (`4.95 ms`), while using **55.8% less Web RAM** and **63.6% less Web CPU** than Apache — and **19.3% less Web CPU** than Nginx — with zero `.htaccess` translation.
+- **Native 5D Edge Defense costs `< 1%`**: Adding `RateLimit`, `BotChallengePreset ai-bots`, `AIPolicy`, and `AIPolicySignal` blocks `GPTBot/1.0` with `HTTP 403` even on cached pages while adding **`+0.00 ms`** to cached P95 and `< 1%` (`+8.6–11.7 ms`) to saturated dynamic P95.
+- **Why dynamic RPS converges across all 5 engines**: Post-run `SAVEQUERIES` / MariaDB / Redis telemetry showed **99.99999% InnoDB Buffer Pool hit ratio** (`0` slow queries across 21.37M queries) and `2.7–4.9 ms` SQL time per dynamic request vs `83–313 ms` PHP execution time — over **95% of dynamic latency is pure PHP 8.3 plugin bootstrap** (WooCommerce, Elementor, Yoast SEO).
+- **Production tuning note (Multi-Worker LSAPI)**: When running `httpdWorkers > 1` with a shared `PHP_LSAPI_CHILDREN` pool, set `persistConn 0` on the `lsphp` external processor so idle worker connections never pin PHP children across workers.
 
 ---
 

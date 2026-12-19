@@ -1,10 +1,10 @@
 ---
 title: 基准测试结果
-description: LiteHTTPD v2.14.0（OLS 1.9.6）与 Apache 2.4、原版 OLS 1.9.6 的严格绑核基准测试，含静态 Zstd 1.6.0、5D 边缘防御与 TLS 1.3 抗量子握手实测
+description: LiteHTTPD v2.14.2（OLS 1.9.6）与 Apache 2.4、Nginx、原版 OLS 1.9.6 的完整基准测试：绑核微基准、静态 Zstd 1.6.0、5D 边缘防御、TLS 1.3 抗量子握手及五引擎 WordPress 7.2 + WooCommerce 11.4.1 大型压测
 ---
 
 :::note
-本页所有主基准数据均基于 **LiteHTTPD v2.14.0（Full 版本）** + **OpenLiteSpeed 1.9.6**（3 个零偏移补丁、静态 `libzstd 1.6.0`、`libmodsecurity 3.0.18`、`PCRE2 10.50`、`BoringSSL 0.20260713.0`、`lsquic 4.12.1`），在严格 CPU 核隔离环境下通过 **5 轮 × 20 秒 `wrk` 中位数 + 0 错误率门禁** 实测获得。
+第 1–4 节微基准基于 **LiteHTTPD v2.14.0（Full 版本）** + **OpenLiteSpeed 1.9.6**（3 个零偏移补丁、静态 `libzstd 1.6.0`、`libmodsecurity 3.0.18`、`PCRE2 10.50`、`BoringSSL 0.20260713.0`、`lsquic 4.12.1`），在严格 CPU 核隔离环境下通过 **5 轮 × 20 秒 `wrk` 中位数 + 0 错误率门禁** 实测获得。第 5 节 **五引擎 WordPress 7.2 + WooCommerce 11.4.1 重度全栈压测** 基于正式签名版 **LiteHTTPD v2.14.2（`1.9.6-4.litehttpd.el9`）** 在双机隔离 KVM 上完成（累计约 785 万次请求、0% 错误率）。
 :::
 
 ## 测试环境与方法学
@@ -79,6 +79,42 @@ description: LiteHTTPD v2.14.0（OLS 1.9.6）与 Apache 2.4、原版 OLS 1.9.6 �
 | **`X25519MLKEM768`（抗量子混合）** | **0.816 ms** | **0.816 ms** | **0.860 ms** | **0.872 ms** | **4,205.8 次/秒（74.9%）** |
 
 开启混合抗量子密钥交换仅增加 **`+0.225 ms`（225 微秒）** 纯新建握手延迟，且在 HTTP/2 与 HTTP/3 长连接复用后无额外开销。验真命令详见 [SSL / TLS](/zh/ols/ssl/#抗量子加密x25519mlkem768)。
+
+---
+
+## 5. 五引擎全栈 WordPress 7.2 + WooCommerce 11.4.1 重度压测（`v2.14.2`）
+
+在**双机隔离 AlmaLinux 9 KVM** 上完成（被测机 SUT：`4 vCPU Intel Xeon E-2288G / 12 GiB RAM`；独立压测机 LoadGen：`4 vCPU / 4 GiB RAM / k6 v2.4.0`，LoadGen CPU 均值 `13.7%–16.4%`、峰值 `≤ 55.8%`）。每轮切换引擎前均从只读黄金快照全量恢复 MariaDB `10.5.29`（4 GiB InnoDB BP）、WordPress 文件系统、清空页面缓存并 `redis-cli FLUSHALL`（Redis `6.2.24` 512 MiB 对象缓存）。
+
+- **真实重度站点数据（`heavy-plugins` × `heavy`）**：WordPress `7.2` + Storefront `4.6.2` + **9 个活跃插件**（WooCommerce `11.4.1`、Elementor `4.4.3`、Yoast SEO `29.1`、Contact Form 7、Redirection、WP Mail SMTP、UpdraftPlus 手动模式、WebP Express、Redis Object Cache），内置 **5,000 篇文章**、**100 个页面**、**5,000+ 件商品**、**20,008 笔订单**、**2,000 名客户** 与 **200 张优惠券**。
+- **PHP 与缓存语义对齐**：同构 PHP `8.3.38`（完全相同构建时间戳），32 静态子进程（`pm.max_children=32` / `PHP_LSAPI_CHILDREN=32` 且 `persistConn 0`），登录态、搜索（`?s=`）、购物车、REST API 与 POST 请求 100% 强制旁路全页缓存。
+- **压测负载**：每引擎持续 30 分钟（10m `static_cache.js` @ 200 VU + 10m `wp_mixed.js` @ 120 VU + 10m `woo_ecommerce.js` @ 150 VU；总计约 **785 万次请求**，全 5 轮 **0.00% 错误率**）。
+
+### 防作弊安全门禁与全页缓存重压（200 VU × 10 分钟）
+
+| 引擎方案 | `.htaccess` 策略方式 | 18 项门禁 | 静态压缩 / 缓存命中头 | 缓存吞吐 (RPS) | 缓存 P50 | **缓存 P95** | Web 内存 / CPU（30m 均值） |
+| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: |
+| `apache24`（`2.4.62` + WP Super Cache） | 原生 `.htaccess` | **PASS (18/18)** | `gzip` / `X-WP-Super-Cache: hit` | 2,181.1 | 0.68 ms | 5.38 ms | 146.5 MB / 116.3% |
+| `nginx`（`1.20.1` + `fastcgi_cache`） | 手工翻译 `nginx.conf` | **PASS (18/18)** | `gzip` / `X-FastCGI-Cache: HIT` | 2,186.4 | 0.69 ms | 4.95 ms | 45.2 MB / 52.4% |
+| `stock_ols`（原版 OLS `1.9.6` + LSCache） | 忽略非 Rewrite 规则 | **SECURITY BYPASS** *（4 项 ACL + 2 项安全头失效）* | `br` / `x-litespeed-cache: hit` | 2,207.5 | 0.50 ms | 1.98 ms | 52.3 MB / 13.1% |
+| **`litehttpd_full`（`v2.14.2` + LSCache）** | **原生 132 指令 `.htaccess`** | **PASS (18/18)** | **`zstd` / `x-litespeed-cache: hit`** | **2,191.4** | **0.73 ms** | **3.62 ms** | **64.8 MB / 42.3%** |
+| **`litehttpd_full_5d`（`v2.14.2` + 5D）** | **原生 `.htaccess` + 5D 防御** | **PASS (18/18 + GPTBot `403`)** | **`zstd` / `x-litespeed-cache: hit`** | **2,191.1** | **0.76 ms** | **3.62 ms** | **67.9 MB / 47.2%** |
+
+### WordPress 混合（`120 VU`）与 WooCommerce 商城（`150 VU`）动态重压
+
+| 引擎方案 | `wp_mixed` RPS / 总体 P95 / 动态 P95 | `woo_ecommerce` RPS / 总体 P95 / 动态 P95 | 登录 / 加购 / 错误率 |
+| :--- | ---: | ---: | ---: |
+| `apache24` | 219.5 / 1,101.0 ms / 1,254.3 ms | 201.0 / 1,385.0 ms / 1,471.8 ms | 100% / 100% / 0.00% |
+| `nginx` | 220.5 / 1,066.2 ms / 1,211.0 ms | 198.0 / 1,396.4 ms / 1,502.2 ms | 100% / 100% / 0.00% |
+| `stock_ols` *（SECURITY BYPASS）* | 218.7 / 1,120.5 ms / 1,260.8 ms | 199.3 / 1,430.4 ms / 1,538.4 ms | 100% / 100% / 0.00% |
+| **`litehttpd_full`（`v2.14.2`）** | **217.9 / 1,147.9 ms / 1,294.1 ms** | **198.1 / 1,472.3 ms / 1,586.6 ms** | **100% / 100% / 0.00%** |
+| **`litehttpd_full_5d`（`v2.14.2`）** | **217.5 / 1,154.6 ms / 1,305.8 ms** | **198.3 / 1,465.4 ms / 1,595.3 ms** | **100% / 100% / 0.00%** |
+
+### 核心发现与调优建议
+- **合规引擎中最低的缓存尾延迟与 Web CPU**：`litehttpd_full` 在 200 VU 全页缓存下 P95 比 **Apache 2.4 低 32.7%**（`3.62 ms` vs `5.38 ms`）、比 **Nginx 低 26.9%**（`4.95 ms`）；Web 内存比 Apache **低 55.8%**，Web CPU 比 Apache **低 63.6%**、比 Nginx **低 19.3%**，且零改写原生执行全部 `.htaccess` 安全策略。
+- **原生 5D 边缘防御实测开销 `< 1%`**：叠加 `RateLimit`、`BotChallengePreset ai-bots`、`AIPolicy` 与 `AIPolicySignal` 后，即使页面已命中 LSCache 仍能直接对 `GPTBot/1.0` 返回 `403`，缓存 P95 增量为 **`+0.00 ms`**，满载动态 P95 增量不足 `1%`（`+8.6–11.7 ms`）。
+- **动态并发瓶颈剖析（`SAVEQUERIES` / MariaDB / Redis）**：30 分钟重压后 MariaDB InnoDB Buffer Pool 命中率达 **99.99999%**（2,137 万次查询中 **0 条慢查询**），单次动态请求 SQL 仅占 `2.7–4.9 ms`，而 PHP 8.3 加载 9 大重插件需 `83–313 ms`（超过 **95%** 的耗时位于 PHP 业务层，这也是 5 引擎动态吞吐收敛于 `198–201 RPS` 的根本原因）。
+- **多 Worker LSAPI 生产调优提示**：当 `httpdWorkers > 1` 且共享 `PHP_LSAPI_CHILDREN` 子进程池时，建议在 `lsphp` 外部处理器中配置 `persistConn 0`，避免多个 OLS Worker 各自占用空闲长连接导致跨 Worker 排队饿死。
 
 ---
 
