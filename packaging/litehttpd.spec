@@ -5,7 +5,7 @@
 %global _lto_cflags %{nil}
 
 Name:           litehttpd
-Version:        2.13.0
+Version:        2.14.1
 Release:        1%{?dist}
 Summary:        Apache .htaccess compatibility module for OpenLiteSpeed
 
@@ -30,7 +30,7 @@ Requires:       python3
 
 %description
 Apache .htaccess compatibility module for OpenLiteSpeed.
-Supports 130 directive types including Header, Redirect, RedirectPermanent,
+Supports 132 directive types including Header, Redirect, RedirectPermanent,
 RedirectTemp, SetEnv, Expires, php_value/php_flag,
 RewriteRule/RewriteCond/RewriteBase/RewriteOptions (RewriteMap is intentionally
 disabled in .htaccess for security; use native OLS vhost configuration for
@@ -199,6 +199,13 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Sat Dec 19 2026 LiteHTTPD <noreply@litehttpd.com> - 2.14.0-1
+- Release LiteHTTPD 2.14.0 (Modularization, 76-Case Apache 2.4 Conformance, PQC Gates & Hot-Path Fix):
+  - Modularized src/mod_htaccess.c into 4 C11 TUs with frozen 399-symbol .so export allowlist gate
+  - Modularized firewalld/src/main.rs into 6 pure-std Rust modules, added real Rust 1.75.0 MSRV CI job, and hardened persistence/capacity/shutdown
+  - Fixed verified Apache 2.4 conformance edge cases (<If> nested containers, Header onsuccess 2xx/304 scope, RedirectMatch query-string preservation & PCRE2 fail-closed, AddDefaultCharset MIME scope & cross-container Off override) and expanded live differential suite to 76/76 cases
+  - Expanded FM_REGEX_CACHE_SLOTS (4->64) and HTRE_CACHE_SLOTS (16->64) eliminating regex JIT thrashing on multi-<FilesMatch> .htaccess files
+
 * Fri Dec 18 2026 LiteHTTPD <noreply@litehttpd.com> - 2.13.0-1
 - Release LiteHTTPD 2.13.0 (OpenLiteSpeed 1.9.6 & Full Upstream Security Refresh):
   - Aligned standalone module and CLI release with LiteHTTPD 2.13.0 / OLS 1.9.6

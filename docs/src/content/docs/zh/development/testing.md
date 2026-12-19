@@ -7,12 +7,13 @@ description: 测试基础设施及如何运行测试
 
 | 套件 | 数量 | 框架 | 覆盖范围 |
 |-------|-------|-----------|----------|
-| 真 Apache 2.4 差分一致性测试 | 51 用例（47 `shared` + 4 `litehttpd_only`） | `tests/e2e/compare/conformance.py` | 真实 Apache 2.4 与 OLS 9 大指令家族并排差分对比（`COMPATIBILITY_SCOREBOARD.md`） |
-| C/C++ 单元 / 属性 / 兼容 / Confconv / Explain 测试 | 1,313+ | GoogleTest / RapidCheck | 解析器、执行器、内置 Rewrite `[QSD]`、目录遍历器（`AllowOverrideList`）、SHM、安全门禁、confconv、`litehttpd-explain` |
-| Rust `litehttpd-core` | 44 | `cargo test --offline` | ALTCHA v1、ESI + Chunked HTTP、`ap_expr`、密码学/认证、BotChallenge、6 模块变异模糊测试 |
-| Rust `litehttpd-audit` | 12 | `cargo test --offline` | 120 指令完整映射、`ap_expr` 对齐（含 `Require expr`）、`LHT-STRUCT-001`/`LHT-CFG-001`/`LHT-SEC-001`、SARIF 2.1.0、`explain` 透传 |
-| Rust `litehttpd-firewalld` | 49 | `cargo test --offline` | CIDR 规范/非重叠/保护护栏、三态后端、持久化、`SO_PEERCRED` UDS 运维、指标 |
-| 跨语言 Clang libFuzzer | 6 个目标 | libFuzzer + ASan/UBSan | `fuzz_parser`、`fuzz_cidr`、`fuzz_redirect`、`fuzz_rewrite_native`、`fuzz_header`、`fuzz_rust_ffi` |
+| 真 Apache 2.4 差分一致性测试 | 76 用例（70 `shared` + 6 `litehttpd_only`） | `tests/e2e/compare/conformance.py` | 真实 Apache 2.4 与 OLS 9 大指令家族并排差分对比（`COMPATIBILITY_SCOREBOARD.md`） |
+| C/C++ 单元 / 属性 / 兼容 / Confconv / Explain 测试 | 1,390+ | GoogleTest / RapidCheck | 解析器、执行器、内置 Rewrite `[QSD]`、目录遍历器（`AllowOverrideList`）、SHM、安全门禁、confconv、`litehttpd-explain`、`.so` 导出基线门禁（`scripts/check-so-exports.sh`） |
+| Rust `litehttpd-core` | 65 | `cargo test --offline`（含 `rustc 1.75.0` MSRV） | RFC 9421 爬虫验签、Ed25519 策略签名、`AIPolicy`、ALTCHA v1、ESI + Chunked HTTP、`ap_expr`、密码学/认证、BotChallenge、确定性变异模糊测试 |
+| Rust `litehttpd-audit` | 16 | `cargo test --offline`（含 `rustc 1.75.0` MSRV） | 132 指令完整映射、`ap_expr` 对齐（含 `Require expr`）、`LHT-AI-001`/`LHT-BOT-001`/`LHT-STRUCT-001`/`LHT-CFG-001`/`LHT-SEC-001`、SARIF 2.1.0、`explain` 透传 |
+| Rust `litehttpd-policy` | 4 | `cargo test --offline`（含 `rustc 1.75.0` MSRV） | Ed25519 `.htaccess` 签名/校验/Manifest 与 RFC 9421 爬虫信任包签名 |
+| Rust `litehttpd-firewalld` | 52 | `cargo test --offline`（含 `rustc 1.75.0` MSRV） | CIDR 规范/非重叠/保护护栏、三态后端、持久化、容量上限、`SO_PEERCRED` UDS 运维、指标 |
+| 跨语言 Clang libFuzzer | 9 个目标 | libFuzzer + ASan/UBSan | `fuzz_parser`、`fuzz_cidr`、`fuzz_redirect`、`fuzz_rewrite_native`、`fuzz_header`、`fuzz_rust_ffi`、`fuzz_policysig`、`fuzz_aipolicy`、`fuzz_webbotauth` |
 
 ## 运行测试
 

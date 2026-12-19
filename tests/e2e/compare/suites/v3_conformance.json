@@ -1,6 +1,6 @@
 {
   "name": "v3_conformance",
-  "description": "LiteHTTPD v2.10.0 real Apache 2.4 vs OpenLiteSpeed + litehttpd_htaccess.so differential conformance suite (L1/L2/L3)",
+  "description": "LiteHTTPD v2.14.0 real Apache 2.4 vs OpenLiteSpeed + litehttpd_htaccess.so differential conformance suite (L1/L2/L3)",
   "cases": [
     {
       "id": "HDR-01",
@@ -783,6 +783,398 @@
         "expected_status": 200,
         "headers": [{ "name": "X-SecBridge", "value": "ok" }],
         "body_contains": ["modsec-off-ok"]
+      }
+    },
+    {
+      "id": "HDR-06",
+      "suite": "shared",
+      "family": "headers",
+      "level": "L2",
+      "title": "Header always set applies on 403 error while plain Header set (onsuccess) is suppressed",
+      "dir": "hdr06",
+      "files": { "index.html": "blocked\n" },
+      "htaccess": "Require all denied\nHeader set X-Onsuccess \"nope\"\nHeader always set X-Always \"yes\"\n",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 403,
+        "headers": [{ "name": "X-Always", "value": "yes" }],
+        "absent_headers": ["X-Onsuccess"]
+      }
+    },
+    {
+      "id": "HDR-07a",
+      "suite": "shared",
+      "family": "headers",
+      "level": "L2",
+      "title": "Negated env condition Header set ... env=!SKIP_HDR fires when env is unset",
+      "dir": "hdr07",
+      "files": { "index.html": "hdr07-ok\n" },
+      "htaccess": "SetEnvIf X-Skip ^1$ SKIP_HDR=1\nHeader set X-Neg \"yes\" env=!SKIP_HDR\n",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 200,
+        "headers": [{ "name": "X-Neg", "value": "yes" }]
+      }
+    },
+    {
+      "id": "HDR-07b",
+      "suite": "shared",
+      "family": "headers",
+      "level": "L2",
+      "title": "Negated env condition Header set ... env=!SKIP_HDR suppresses header when env is set",
+      "dir": "hdr07",
+      "request": { "method": "GET", "path": "/index.html", "headers": { "X-Skip": "1" } },
+      "compare": {
+        "expected_status": 200,
+        "absent_headers": ["X-Neg"]
+      }
+    },
+    {
+      "id": "RDR-06",
+      "suite": "shared",
+      "family": "redirects",
+      "level": "L2",
+      "title": "RedirectMatch 302 with regex capture preserves incoming query string",
+      "dir": "rdr06",
+      "files": { "index.html": "ok\n" },
+      "htaccess": "RedirectMatch 302 ^/_conformance/rdr06/item/([a-z0-9]+)$ /_conformance/rdr06/view/$1\n",
+      "request": { "method": "GET", "path": "/item/abc42?k=1&v=2" },
+      "compare": {
+        "expected_status": 302,
+        "location": true,
+        "expected_location": "/_conformance/rdr06/view/abc42?k=1&v=2"
+      }
+    },
+    {
+      "id": "RW-10",
+      "suite": "shared",
+      "family": "rewrites",
+      "level": "L2",
+      "title": "RewriteCond %{QUERY_STRING} triggers [R=302,QSD,L] redirect",
+      "dir": "rw10",
+      "files": { "target.html": "ok\n" },
+      "htaccess": "RewriteEngine On\nRewriteCond %{QUERY_STRING} (^|&)go=1(&|$)\nRewriteRule entry$ /_conformance/rw10/target.html [R=302,QSD,L]\n",
+      "request": { "method": "GET", "path": "/entry?foo=bar&go=1" },
+      "compare": {
+        "expected_status": 302,
+        "location": true,
+        "expected_location": "/_conformance/rw10/target.html"
+      }
+    },
+    {
+      "id": "RW-11",
+      "suite": "shared",
+      "family": "rewrites",
+      "level": "L3",
+      "title": "Multi-level subdirectory RewriteOptions inherit inherits parent RewriteRule",
+      "dir": "rw11",
+      "files": { "sub/index.html": "sub-ok\n", "landed.html": "landed\n" },
+      "htaccess": "RewriteEngine On\nRewriteRule bounce$ /_conformance/rw11/landed.html [R=302,L]\n",
+      "extra_htaccess": {
+        "sub": "RewriteEngine On\nRewriteOptions inherit\n"
+      },
+      "request": { "method": "GET", "path": "/sub/bounce" },
+      "compare": {
+        "expected_status": 302,
+        "location": true,
+        "expected_location": "/_conformance/rw11/landed.html"
+      }
+    },
+    {
+      "id": "AUTH-16",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L2",
+      "title": "Require ip {CLIENT_IP} permits matching client source IP (200)",
+      "dir": "auth16",
+      "files": { "index.html": "ip-allowed\n" },
+      "htaccess": "Require ip {CLIENT_IP}\n",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 200,
+        "body_contains": ["ip-allowed"]
+      }
+    },
+    {
+      "id": "AUTH-17",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L2",
+      "title": "<RequireAll> + Require all granted + Require not ip {CLIENT_IP} denies client (403)",
+      "dir": "auth17",
+      "files": { "index.html": "ip-denied\n" },
+      "htaccess": "<RequireAll>\n  Require all granted\n  Require not ip {CLIENT_IP}\n</RequireAll>\n",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 403
+      }
+    },
+    {
+      "id": "AUTH-18",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L2",
+      "title": "SetEnvIf + Require env ALLOW_ME grants request when env matches (200)",
+      "dir": "auth18",
+      "files": { "index.html": "env-allowed\n" },
+      "htaccess": "SetEnvIf X-Allow ^yes$ ALLOW_ME=1\nRequire env ALLOW_ME\n",
+      "request": { "method": "GET", "path": "/index.html", "headers": { "X-Allow": "yes" } },
+      "compare": {
+        "expected_status": 200,
+        "body_contains": ["env-allowed"]
+      }
+    },
+    {
+      "id": "AUTH-19",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L2",
+      "title": "SetEnvIf + Require env ALLOW_ME denies request when env is unset (403)",
+      "dir": "auth18",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 403
+      }
+    },
+    {
+      "id": "AUTH-20",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L2",
+      "title": "Legacy Order/Allow + AuthType Basic + Satisfy Any bypasses Basic auth for allowed IP (200)",
+      "dir": "auth20",
+      "files": {
+        "index.html": "satisfy-any-ok\n",
+        ".htpasswd": "alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n"
+      },
+      "htaccess": "Order Deny,Allow\nDeny from all\nAllow from {CLIENT_IP}\nAuthType Basic\nAuthName \"SatAny\"\nAuthUserFile {CASE_DIR}/.htpasswd\nRequire valid-user\nSatisfy Any\n",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 200,
+        "body_contains": ["satisfy-any-ok"]
+      }
+    },
+    {
+      "id": "AUTH-21",
+      "suite": "shared",
+      "family": "auth_require",
+      "level": "L2",
+      "title": "Legacy Order/Allow + AuthType Basic + Satisfy All still challenges allowed IP (401)",
+      "dir": "auth21",
+      "files": {
+        "index.html": "satisfy-all-secret\n",
+        ".htpasswd": "alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n"
+      },
+      "htaccess": "Order Deny,Allow\nDeny from all\nAllow from {CLIENT_IP}\nAuthType Basic\nAuthName \"SatAll\"\nAuthUserFile {CASE_DIR}/.htpasswd\nRequire valid-user\nSatisfy All\n",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 401
+      }
+    },
+    {
+      "id": "CNT-06",
+      "suite": "shared",
+      "family": "containers",
+      "level": "L2",
+      "title": "<Limit POST> denies POST requests with 403",
+      "dir": "cnt06",
+      "files": { "index.html": "limit-ok\n" },
+      "htaccess": "<Limit POST>\n  Require all denied\n</Limit>\n",
+      "request": { "method": "POST", "path": "/index.html" },
+      "compare": {
+        "expected_status": 403
+      }
+    },
+    {
+      "id": "CNT-07",
+      "suite": "shared",
+      "family": "containers",
+      "level": "L2",
+      "title": "<Limit POST> permits GET requests with 200",
+      "dir": "cnt06",
+      "request": { "method": "GET", "path": "/index.html" },
+      "compare": {
+        "expected_status": 200,
+        "body_contains": ["limit-ok"]
+      }
+    },
+    {
+      "id": "CNT-08",
+      "suite": "shared",
+      "family": "containers",
+      "level": "L3",
+      "title": "<FilesMatch> containing nested <If> applies response header when both match",
+      "dir": "cnt08",
+      "files": { "note.txt": "nested-fm-ok\n" },
+      "htaccess": "<FilesMatch \"\\.txt$\">\n  <If \"%{HTTP:X-Run} == '1'\">\n    Header set X-Nested-FM \"matched\"\n  </If>\n</FilesMatch>\n",
+      "request": { "method": "GET", "path": "/note.txt", "headers": { "X-Run": "1" } },
+      "compare": {
+        "expected_status": 200,
+        "headers": [{ "name": "X-Nested-FM", "value": "matched" }]
+      }
+    },
+    {
+      "id": "CNT-09",
+      "suite": "shared",
+      "family": "containers",
+      "level": "L2",
+      "title": "<If>/<ElseIf>/<Else> falls through to <Else> branch when prior predicates fail",
+      "dir": "cnt05",
+      "request": { "method": "GET", "path": "/index.html", "headers": { "X-Mode": "other" } },
+      "compare": {
+        "expected_status": 200,
+        "headers": [{ "name": "X-Branch", "value": "C" }]
+      }
+    },
+    {
+      "id": "ENV-02",
+      "suite": "shared",
+      "family": "env_vars",
+      "level": "L2",
+      "title": "SetEnvIfNoCase case-insensitive header match with exact expected_probe assertion",
+      "dir": "env02",
+      "files": { "__PROBE_PHP__": "" },
+      "htaccess": "SetEnvIfNoCase X-Token ^secret-val$ CASE_HIT=yes\n",
+      "request": { "method": "GET", "path": "/probe.php", "headers": { "X-Token": "SeCrEt-VaL" } },
+      "compare": {
+        "expected_status": 200,
+        "php_probe": ["env.CASE_HIT"],
+        "expected_probe": { "env.CASE_HIT": "yes" }
+      }
+    },
+    {
+      "id": "EXP-03",
+      "suite": "shared",
+      "family": "expires_mime",
+      "level": "L2",
+      "title": "AddType text/plain .custom + AddDefaultCharset UTF-8 emits text/plain;charset=utf-8",
+      "dir": "exp03",
+      "files": { "sample.custom": "custom-text\n" },
+      "htaccess": "AddType text/plain .custom\nAddDefaultCharset UTF-8\n",
+      "request": { "method": "GET", "path": "/sample.custom" },
+      "compare": {
+        "expected_status": 200,
+        "content_type": true,
+        "check_charset": true,
+        "expected_content_type": "text/plain; charset=utf-8"
+      }
+    },
+    {
+      "id": "EXP-04",
+      "suite": "shared",
+      "family": "expires_mime",
+      "level": "L2",
+      "title": "ExpiresActive On + ExpiresDefault emits max-age=600 and Expires header",
+      "dir": "exp04",
+      "files": { "doc.txt": "cached-default\n" },
+      "htaccess": "ExpiresActive On\nExpiresDefault \"access plus 10 minutes\"\n",
+      "request": { "method": "GET", "path": "/doc.txt" },
+      "compare": {
+        "expected_status": 200,
+        "expires_max_age": 600
+      }
+    },
+    {
+      "id": "EXP-05",
+      "suite": "shared",
+      "family": "expires_mime",
+      "level": "L2",
+      "title": "AddDefaultCharset Off in child overrides parent UTF-8",
+      "dir": "exp05",
+      "files": {
+        "sub/plain.txt": "child-plain\n",
+        "style.css": "body{color:red}\n"
+      },
+      "htaccess": "AddDefaultCharset UTF-8\n",
+      "extra_htaccess": {
+        "sub": "AddDefaultCharset Off\n"
+      },
+      "request": { "method": "GET", "path": "/sub/plain.txt" },
+      "compare": {
+        "expected_status": 200,
+        "content_type": true,
+        "check_charset": true,
+        "expected_content_type": "text/plain"
+      }
+    },
+    {
+      "id": "EXP-06",
+      "suite": "shared",
+      "family": "expires_mime",
+      "level": "L2",
+      "title": "AddDefaultCharset UTF-8 leaves text/css charset-free (Apache MIME scope)",
+      "dir": "exp05",
+      "request": { "method": "GET", "path": "/style.css" },
+      "compare": {
+        "expected_status": 200,
+        "content_type": true,
+        "check_charset": true,
+        "expected_content_type": "text/css"
+      }
+    },
+    {
+      "id": "OPT-04",
+      "suite": "shared",
+      "family": "options_dirindex",
+      "level": "L2",
+      "title": "ErrorDocument 404 serves custom local error page body with HTTP 404",
+      "dir": "opt04",
+      "files": { "custom404.html": "CUSTOM_404_PAGE_MARKER\n" },
+      "htaccess": "ErrorDocument 404 /_conformance/opt04/custom404.html\n",
+      "request": { "method": "GET", "path": "/does-not-exist-here" },
+      "compare": {
+        "expected_status": 404,
+        "body_contains": ["CUSTOM_404_PAGE_MARKER"]
+      }
+    },
+    {
+      "id": "OPT-05",
+      "suite": "shared",
+      "family": "options_dirindex",
+      "level": "L2",
+      "title": "FallbackResource routes missing path to front-controller probe.php",
+      "dir": "opt05",
+      "files": { "__PROBE_PHP__": "" },
+      "htaccess": "FallbackResource /_conformance/opt05/probe.php\n",
+      "request": { "method": "GET", "path": "/missing/virtual-route" },
+      "compare": {
+        "expected_status": 200,
+        "php_probe": ["script"],
+        "expected_probe": { "script": "probe.php" }
+      }
+    },
+    {
+      "id": "EXT-05",
+      "suite": "litehttpd_only",
+      "family": "litehttpd_extensions",
+      "level": "L3",
+      "title": "RateLimit 2/10s action=throttle permits first 2 requests and throttles 3rd with 429",
+      "dir": "ext05",
+      "files": { "index.html": "rl-ok\n" },
+      "htaccess": "RateLimit 2/10s action=throttle\n",
+      "request": { "method": "GET", "path": "/index.html", "repeat": 3 },
+      "compare": {
+        "expected_statuses": [200, 200, 429],
+        "expected_status": 429
+      }
+    },
+    {
+      "id": "EXT-06",
+      "suite": "litehttpd_only",
+      "family": "litehttpd_extensions",
+      "level": "L3",
+      "title": "EsiEnable On evaluates <esi:include> fragment inline on dynamic PHP HTML response",
+      "dir": "ext06",
+      "files": {
+        "esi.php": "<?php header(\"Content-Type: text/html\"); echo \"before-<esi:include src=\\\"/_conformance/ext06/frag.html\\\"/>-after\\n\"; ?>\n",
+        "frag.html": "ESI_FRAG_OK"
+      },
+      "htaccess": "EsiEnable On\n",
+      "request": { "method": "GET", "path": "/esi.php" },
+      "compare": {
+        "expected_status": 200,
+        "body_contains": ["before-ESI_FRAG_OK-after"],
+        "body_not_contains": ["<esi:include"]
       }
     }
   ]

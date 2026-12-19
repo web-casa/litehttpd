@@ -5231,6 +5231,67 @@ htaccess_parse_status_t htaccess_parse_ex(const char *content, size_t len, const
 
             append_to_current_scope(stack, sp, &head, &tail, dir, fp, line_num, diag);
         } else {
+            const char *ckm_after = match_kw(p, "CacheKeyModify");
+            if (ckm_after) {
+                /* OLS native rewrite/cache engine handles CacheKeyModify directly
+                 * (e.g. LiteSpeed Cache WP plugin's `CacheKeyModify -qs:fbclid`).
+                 * Validate modifier syntax strictly so malformed lines and trailing
+                 * inline '#' comments still fail consistently with litehttpd-audit. */
+                const char *cp = skip_ws(ckm_after);
+                int valid_ckm = 0;
+                int ckm_tokens = 0;
+                while (*cp) {
+                    if (*cp == '#') {
+                        valid_ckm = 0;
+                        break;
+                    }
+                    const char *ts = cp;
+                    if (*cp == '"') {
+                        ts = ++cp;
+                        while (*cp && *cp != '"')
+                            cp++;
+                        if (*cp != '"') {
+                            valid_ckm = 0;
+                            break;
+                        }
+                        size_t tlen = (size_t)(cp - ts);
+                        cp++;
+                        if (*cp && *cp != ' ' && *cp != '\t') {
+                            valid_ckm = 0;
+                            break;
+                        }
+                        if (tlen < 5 || (ts[0] != '-' && ts[0] != '+') ||
+                            strncasecmp(ts + 1, "qs:", 3) != 0) {
+                            valid_ckm = 0;
+                            break;
+                        }
+                        ckm_tokens++;
+                        valid_ckm = 1;
+                    } else {
+                        while (*cp && *cp != ' ' && *cp != '\t')
+                            cp++;
+                        size_t tlen = (size_t)(cp - ts);
+                        if (tlen < 5 || (ts[0] != '-' && ts[0] != '+') ||
+                            strncasecmp(ts + 1, "qs:", 3) != 0) {
+                            valid_ckm = 0;
+                            break;
+                        }
+                        ckm_tokens++;
+                        valid_ckm = 1;
+                    }
+                    cp = skip_ws(cp);
+                }
+                if (valid_ckm && ckm_tokens > 0) {
+                    lsi_log(NULL, LSI_LOG_DEBUG,
+                            "[htaccess] %s:%d: OLS-native CacheKeyModify delegated to core: %s", fp,
+                            line_num, p);
+                    continue;
+                }
+                record_parse_hard_err(diag, line_num, "syntax error in recognized directive");
+                lsi_log(NULL, LSI_LOG_WARN, "[htaccess] %s:%d: syntax error, skipping line: %s", fp,
+                        line_num, p);
+                continue;
+            }
             htaccess_directive_t **pcond_head =
                 (sp > 0) ? &stack[sp - 1].pending_conds : &top_pending_conds;
             htaccess_directive_t **pcond_tail =

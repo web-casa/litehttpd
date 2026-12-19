@@ -381,15 +381,21 @@ build_ols_rpm() {
             [ -x "$ADMINPHP" ] || { echo "FATAL: admin_php missing"; exit 1; }
             [ -x "$LSPHP5" ] || { echo "FATAL: lsphp5 missing"; exit 1; }
             [ -s "$LSWS/modules/mod_security.so" ] || { echo "FATAL: mod_security.so missing"; exit 1; }
-            P1=$(strings "$BIN" | grep -c "litehttpd_get_abi_info")
-            P2=$(strings "$BIN" | grep -c "parse_rewrite_rules")
-            P3=$(strings "$BIN" | grep -c "readApacheConf")
-            ZSTD_CFG=$(strings "$BIN" | grep -c "zstdCompressLevel")
-            echo "Patch verification: P1=$P1 P2=$P2 P3=$P3 ZSTD_CFG=$ZSTD_CFG"
+            BIN_STRINGS="$(mktemp)"
+            strings "$BIN" > "$BIN_STRINGS"
+            P1=$(grep -Fc "litehttpd_get_abi_info" "$BIN_STRINGS" || true)
+            P2=$(grep -Fc "parse_rewrite_rules" "$BIN_STRINGS" || true)
+            P3=$(grep -Fc "readApacheConf" "$BIN_STRINGS" || true)
+            ZSTD_CFG=$(grep -Fc "zstdCompressLevel" "$BIN_STRINGS" || true)
+            PQC_KEM=$(grep -Fc "X25519MLKEM768" "$BIN_STRINGS" || true)
+            rm -f "$BIN_STRINGS"
+            echo "Patch verification: P1=$P1 P2=$P2 P3=$P3 ZSTD_CFG=$ZSTD_CFG PQC_KEM=$PQC_KEM"
             [ "$P1" -ge 1 ] && [ "$P2" -ge 1 ] && [ "$P3" -ge 1 ] || \
                 { echo "FATAL: patches missing from RPM binary"; exit 1; }
             [ "$ZSTD_CFG" -ge 1 ] || \
                 { echo "FATAL: static zstd support (zstdCompressLevel) missing from RPM binary"; exit 1; }
+            [ "$PQC_KEM" -ge 1 ] || \
+                { echo "FATAL: BoringSSL PQC X25519MLKEM768 missing from RPM binary"; exit 1; }
             NEEDED_OUT="$(readelf -d "$BIN")"
             if printf "%s\n" "$NEEDED_OUT" | grep -F "(NEEDED)" | grep -iq "libzstd"; then
                 echo "FATAL: openlitespeed dynamically links libzstd instead of static libzstd.a"

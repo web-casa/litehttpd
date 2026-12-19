@@ -135,6 +135,7 @@ require_literal "PHP 7.4.33 (litespeed)" "release workflow checks local admin_ph
 require_literal "lib(xml2|z|nsl)\\\\.so" "release workflow checks admin_php has zero dynamic libxml2/libz/libnsl"
 # shellcheck disable=SC2016
 require_literal '[ "$P1" -ge 1 ] && [ "$P2" -ge 1 ] && [ "$P3" -ge 1 ]' "release workflow checks P1/P2/P3 patch markers"
+require_literal "X25519MLKEM768" "release workflow checks BoringSSL PQC X25519MLKEM768 marker"
 forbid_literal "0004-autoindex-403.patch" "deprecated autoindex patch"
 # shellcheck disable=SC2016
 require_literal '${ASSET_ARCH}-linux.tgz' "tarball names include asset architecture"

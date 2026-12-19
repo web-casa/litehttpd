@@ -2038,6 +2038,33 @@ fn audit_content_with_inherited(
                     });
                 }
             }
+            "cachekeymodify" => {
+                let eff_args: Vec<&str> = tokens.iter().skip(1).map(String::as_str).collect();
+                let valid = !eff_args.is_empty()
+                    && eff_args.iter().all(|tok| {
+                        let b = tok.as_bytes();
+                        !tok.starts_with('#')
+                            && b.len() >= 5
+                            && (b[0] == b'-' || b[0] == b'+')
+                            && b[1..4].eq_ignore_ascii_case(b"qs:")
+                    });
+                if valid {
+                    report.supported += 1;
+                } else {
+                    report.unsupported += 1;
+                    report.findings.push(Finding {
+                        line: l.line_no,
+                        status: FindingStatus::Unsupported,
+                        rule_id: "LHT-CACHE-001",
+                        directive: name.clone(),
+                        raw: trimmed.to_string(),
+                        message:
+                            "Invalid CacheKeyModify syntax (expected -qs:<param> or +qs:<param>)"
+                                .to_string(),
+                        suggestion: "Use e.g. 'CacheKeyModify -qs:fbclid'.".to_string(),
+                    });
+                }
+            }
             "lscache" => {
                 report.unsupported += 1;
                 report.findings.push(Finding {
@@ -3175,6 +3202,8 @@ RewriteRule ^api/(.*)$ http://127.0.0.1:8080/$1 [P,L]
 <IfModule LiteSpeed>
     CacheLookup on
     CacheLookup public on
+    CacheKeyModify -qs:fbclid
+    CacheKeyModify -qs:utm*
     RewriteEngine On
     RewriteRule .* - [E=Cache-Control:no-autoflush]
     RewriteRule .* - [E=Cache-Control:max-age=360,E="cache-vary:xf_style_id,xf_language_id,P"]
@@ -3187,7 +3216,14 @@ RewriteRule ^api/(.*)$ http://127.0.0.1:8080/$1 [P,L]
         let rep = audit_content("lscache/.htaccess", lscache_ht);
         assert_eq!(rep.unsupported, 0, "findings: {:?}", rep.findings);
         assert_eq!(rep.partial, 0, "findings: {:?}", rep.findings);
-        assert!(rep.supported >= 8);
+        assert!(rep.supported >= 10);
+
+        let bad_ckm = audit_content(
+            "bad_ckm/.htaccess",
+            "CacheKeyModify\nCacheKeyModify # comment\nCacheKeyModify \"\"\nCacheKeyModify nonsense\nCacheKeyModify -qs:fbclid # trailing\n",
+        );
+        assert_eq!(bad_ckm.unsupported, 5, "findings: {:?}", bad_ckm.findings);
+        assert_eq!(bad_ckm.findings[0].rule_id, "LHT-CACHE-001");
 
         let litemage_ht = "<IfModule LiteSpeed>\nLiteMage on\n</IfModule>\n";
         let lm_rep = audit_content("litemage/.htaccess", litemage_ht);

@@ -18,7 +18,8 @@ Apache .htaccess compatibility module for OpenLiteSpeed, plus the `litehttpd-con
 
 ## Features
 
-- **132 .htaccess directives (Verified against Live Apache 2.4)** -- Header (`set`/`always`/`append`/`merge`/`add`/`unset`/`edit`/`edit*`), Redirect (`Redirect`, `RedirectPermanent`, `RedirectTemp`, `RedirectMatch` with query-string preservation), RewriteRule/RewriteCond (`[QSD]`, `[QSA]`, `[E=verifycaptcha]`), SetEnv, Expires, php\_value/php\_flag, Options (`-Indexes`, `-FollowSymLinks`), `Require expr`/`not expr`, `<RequireNone>`/`<RequireAll>`/`<RequireAny>`, `AuthGroupFile` + `Require group`, hardened AuthType Basic (`$apr1$`/`{SHA}`/`crypt` + bcrypt cost cap, HMAC-keyed positive cache & confined auth file loading via `HTACCESS_VHROOT` / `LITEHTTPD_AUTH_ALLOWED_DIRS`), DirectoryIndex, FilesMatch, ESI, 5D BotChallenge + ALTCHA v1, RateLimit (`action=challenge|ban`), RFC 9421 `VerifiedBot` + `BOT_SCORE`, per-directory `AIPolicy` + `AIPolicyVerify` (`Content-Signal` + RSL `Link` + `402`/`403`/PoW), LSCache, ModSecurity bridge, and more — backed by our blocking real Apache 2.4 differential suite ([COMPATIBILITY_SCOREBOARD.md](COMPATIBILITY_SCOREBOARD.md))
+- **132 .htaccess directives (76/76 Passing: 70 Shared Apache 2.4 Differential + 6 Native Extensions)** -- Header (`set`/`always`/`append`/`merge`/`add`/`unset`/`edit`/`edit*`, with `onsuccess` scoped to `2xx`/`304`), Redirect (`Redirect`, `RedirectPermanent`, `RedirectTemp`, `RedirectMatch` with RFC 3986 query-string & `#fragment` preservation and fail-closed PCRE2 limit guard), RewriteRule/RewriteCond (`[QSD]`, `[QSA]`, `[E=verifycaptcha]`), SetEnv, Expires, `AddDefaultCharset` (MIME-scoped + unified `<Files>`/`<FilesMatch>`/`<If>` & child `Off` override), php\_value/php\_flag, Options (`-Indexes`, `-FollowSymLinks`), `<If>` nested containers (`<FilesMatch>`/`<Limit>`/`<If>`), `Require expr`/`not expr`, `<RequireNone>`/`<RequireAll>`/`<RequireAny>`, `AuthGroupFile` + `Require group`, hardened AuthType Basic (`$apr1$`/`{SHA}`/`crypt` + bcrypt cost cap, HMAC-keyed positive cache & confined auth file loading via `HTACCESS_VHROOT` / `LITEHTTPD_AUTH_ALLOWED_DIRS`), DirectoryIndex, FilesMatch (64-slot PCRE2 JIT cache), ESI, 5D BotChallenge + ALTCHA v1, RateLimit (`action=challenge|ban`), RFC 9421 `VerifiedBot` + `BOT_SCORE`, per-directory `AIPolicy` + `AIPolicyVerify` (`Content-Signal` + RSL `Link` + `402`/`403`/PoW), LSCache, ModSecurity bridge, and more — backed by our blocking 76-case real Apache 2.4 differential suite (`67/70` exact + `3` documented intentional divergences + `6/6` native extensions; [COMPATIBILITY_SCOREBOARD.md](COMPATIBILITY_SCOREBOARD.md))
+- **Default Post-Quantum TLS 1.3 & HTTP/3 (`X25519MLKEM768`)** -- LiteHTTPD-Full links `BoringSSL 0.20260713.0` + `lsquic 4.12.1` with hybrid `X25519MLKEM768` (NIST FIPS 203 ML-KEM-768 + X25519) enabled by default across TCP TLS 1.3 and QUIC HTTP/3, verified by build-time binary symbol gates and live OpenSSL 3.5 dual-`SslContext` (`:7080` + `:8443`) handshake + classical `X25519` fallback tests (`+0.225 ms` P50 overhead on fresh handshakes)
 - **RFC 9421 Web Bot Auth, Trusted Crawler CIDRs & Programmable `BOT_SCORE`** -- Pure-`std` Rust RFC 8941/9421 Ed25519 signature verifier (`Signature-Input` + `Signature` + mandatory `Signature-Agent` binding, `strict`/`compat` assurance, optional `LHTvb4` SHM nonce replay defense) + per-bot merged official IPv4/IPv6 CIDR bundle (`/etc/litehttpd/verified-bots.conf`, synced via `litehttpd-update-verified-bots`), right-to-left multi-hop `LITEHTTPD_TRUSTED_PROXIES` peeling, 7 write-protected `VERIFIED_BOT*` / `BOT_SCORE*` env vars, and `AIPolicyVerify` (`spoof-deny | spoof-challenge | require-verified`) ([docs/verified-bot-auth.md](docs/verified-bot-auth.md))
 - **Ed25519 Policy Integrity & Atomic LKG Hot-Reload (`litehttpd-policy`)** -- Pure-`std` Rust RFC 8032 PureEd25519 `.htaccess.sig` verification (`LHTSIG-V1` binding `domain` + canonical `scope` + monotonic `version` + `expires` + `sha256`, zero OpenSSL/BoringSSL dependency), optional root-owned read-only manifest (`required=1`, `min_version`) blocking double-deletion and rollback, and atomic Last-Known-Good (`LITEHTTPD_ON_POLICY_ERROR=last-known-good`) retaining verified policies on post-boot tamper/syntax errors ([docs/policy-integrity.md](docs/policy-integrity.md))
 - **Per-Directory `AIPolicy` (Declaration + Runtime Enforcement)** -- Configure `AIPolicy search=allow ai-train=payment ai-input=challenge`, `AIPolicySignal On`, `AIPolicyLicense /licenses/rsl.xml`, `AIPolicyExempt`, and `AIPolicyBot` per directory: exports `AI_BOT_CATEGORY`/`AI_BOT_NAME`/`AI_POLICY_ACTION` to `<If>` & `Require expr`, emits tri-state `Content-Signal` + lossless deduplicated RSL `Link` + `Vary: User-Agent`, and enforces `402 Payment Required`, `403`, or isolated 3-state `BotChallenge` PoW ([docs/ai-policy.md](docs/ai-policy.md))
@@ -47,7 +48,7 @@ curl -s https://rpms.litehttpd.com/setup.sh | bash
 dnf install openlitespeed-litehttpd
 
 # Or download RPM directly from https://rpms.litehttpd.com/
-rpm -ivh openlitespeed-litehttpd-1.9.6-1.litehttpd.el9.x86_64.rpm
+rpm -ivh openlitespeed-litehttpd-1.9.6-2.litehttpd.el9.x86_64.rpm
 
 # Restart OLS
 /usr/local/lsws/bin/lswsctrl restart
@@ -252,7 +253,22 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
 
 ## Performance
 
-### Benchmark Results (v2.0.0, Linode 4C/8G EL9, WordPress, PHP 8.3, MariaDB 10.11)
+### Benchmark Results (`v2.14.0` / OLS `1.9.6`, 8 vCPU KVM: 4C Server / 4C `wrk`, AlmaLinux 9, 5 × 20s Median, 0 Errors)
+
+| Scenario | Apache 2.4 (`mpm_event`) | **LiteHTTPD-Full `v2.14.0`** | Stock OLS `1.9.6` |
+| :--- | :--- | :--- | :--- |
+| Static 4 KB (no `.htaccess`) | 72,276 RPS (`67.1 MB` RSS) | **61,353 RPS** (**`49.3 MB` RSS**, `-26.5%`) | 197,521 RPS (`46.1 MB`) |
+| Static 4 KB (4-line `.htaccess`) | 62,754 RPS (P99 `1.38 ms`) | **57,036 RPS** (P99 **`1.33 ms`**, `50.4 MB`) | *N/A (ignores ACL/Header)* |
+| **Static 4 KB (200-line WP `.htaccess`)** | 20,509 RPS (P99 `133.24 ms`, `87.1 MB`) | **17,313 RPS** (**P99 `4.43 ms`**, **`55.5 MB`**) | *N/A (ignores ACL/Header)* |
+| `Require all denied` (`403`) | 69,531 RPS (P99 `2.36 ms`) | **63,419 RPS** (**P99 `1.23 ms`**) | *N/A (**returns 200**)* |
+| `RewriteRule [R=301]` | 67,097 RPS (P99 `0.95 ms`) | **87,579 RPS** (**+30.5% vs Apache**) | 396,150 RPS (P99 `0.26 ms`) |
+| Static Zstd `1.6.0` (`.lzs`, 64 KB JS) | — | **60,378 RPS** (`P50 0.740 ms`, `-83.8%` wire) | — |
+| Native 5D Defense (`RateLimit` 429 / `BotChallenge`) | — | **52,748 / 50,307 RPS** (`P99 < 1.6 ms`) | — |
+| TLS 1.3 PQC (`X25519MLKEM768` vs `X25519` fresh) | — | **P50 `0.816 ms` (`+0.225 ms`)**, `4,206 /s` | — |
+
+Full tables (including Brotli/Gzip comparison and archived `v2.0.3` Linode 4C/8G WordPress PHP baseline): [docs/src/content/docs/performance/benchmark.md](docs/src/content/docs/performance/benchmark.md).
+
+### Archived WordPress Full-Stack & Plugin Parity (v2.0.3, Linode 4C/8G EL9, PHP 8.3)
 
 #### Functional Compatibility
 

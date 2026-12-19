@@ -150,6 +150,7 @@ RUN set -eux; \
     strings "$PB" | grep -q 'parse_rewrite_rules'; \
     strings "$PB" | grep -q 'readApacheConf'; \
     strings "$PB" | grep -q 'zstdCompressLevel'; \
+    strings "$PB" | grep -Fq 'X25519MLKEM768'; \
     NEEDED_OUT="$(readelf -d "$PB")"; \
     ! printf "%s\n" "$NEEDED_OUT" | grep -F "(NEEDED)" | grep -iq "libzstd"; \
     if [ "${OLS_RPM_BUILD_MODE}" = package ]; then \

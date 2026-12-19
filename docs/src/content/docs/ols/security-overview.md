@@ -12,7 +12,8 @@ OpenLiteSpeed provides security at multiple levels:
 3. **Access control** -- IP-based restrictions at server, vhost, and context levels
 4. **reCAPTCHA** -- server-level bot mitigation
 5. **Security headers** -- HTTP response headers for browser-side protection
-6. **LiteHTTPD module** -- `.htaccess`-based security directives (Require, Order/Allow/Deny, Header)
+6. **Post-Quantum TLS 1.3 & HTTP/3** -- default `X25519MLKEM768` hybrid key exchange via BoringSSL `0.20260713.0` + `lsquic 4.12.1` in LiteHTTPD-Full (see [SSL / TLS](/ols/ssl/))
+7. **LiteHTTPD module** -- `.htaccess`-based security directives (`Require`, `Order`/`Allow`/`Deny`, `Header`, `BotChallenge`, ALTCHA v1, `AIPolicy`, RFC 9421 Web Bot Auth)
 
 ## Built-in Protections
 
@@ -101,9 +102,13 @@ HTTP security headers instruct browsers to enable protections like HSTS, CSP, an
 
 See [Security Headers](/ols/security-headers/) for examples.
 
+## Post-Quantum Transport Security (PQC)
+
+LiteHTTPD-Full (`openlitespeed-litehttpd`) links BoringSSL `0.20260713.0` and `lsquic 4.12.1` with hybrid post-quantum key exchange (**`X25519MLKEM768`**, NIST FIPS 203 ML-KEM-768 + X25519) enabled by default on both TLS 1.3 (TCP) and HTTP/3 (QUIC) listeners, mitigating "harvest now, decrypt later" attacks while automatically falling back to classical `X25519` for legacy clients. Public WebPKI server certificates and short-lived Ed25519 signing keys remain classical (algorithm-agile) pending CA/browser PQC certificate standardization. See [SSL / TLS](/ols/ssl/#post-quantum-cryptography-x25519mlkem768) for verification commands and handshake overhead benchmarks.
+
 ## LiteHTTPD Module Security Features
 
-When the LiteHTTPD module (`ols_htaccess.so`) is installed, you gain `.htaccess`-based security controls that are familiar to Apache administrators:
+When the LiteHTTPD module (`litehttpd_htaccess.so`) is installed, you gain `.htaccess`-based security controls that are familiar to Apache administrators:
 
 ### Authentication and Authorization
 

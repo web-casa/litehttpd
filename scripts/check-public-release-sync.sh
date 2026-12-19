@@ -101,7 +101,10 @@ for file in .gitattributes CMakeLists.txt CHANGELOG.md COMPATIBILITY.md COMPATIB
 done
 
 rm -rf "$tmpdir/after/private-packaging" "$tmpdir/after/packaging/debian"
-rm -f "$tmpdir/after/docs/rpm-build-lessons.md" "$tmpdir/after/.env"
+rm -f "$tmpdir/after/docs/rpm-build-lessons.md" "$tmpdir/after/.env" \
+    "$tmpdir/after/scripts/vm-e2e-round.sh" \
+    "$tmpdir/after/scripts/.bench-baseline" \
+    "$tmpdir/after/scripts/.bench-baseline.local"
 find "$tmpdir/after" -name .git -prune -o -type d \
     \( -name node_modules -o -name dist -o -name out -o -name build \
        -o -name 'build-*' -o -name target -o -name __pycache__ \
@@ -121,6 +124,7 @@ leaked_public="$(
            -o -path "$tmpdir/before/packaging/debian" -o -path "$tmpdir/before/packaging/debian/*" \
            -o -name 'build-*-deb.sh' -o -name 'verify-deb-in-container.sh' \
            -o -name 'build-apt-repo.sh' -o -name 'verify-apt-repo-in-container.sh' \
+           -o -name 'vm-e2e-round.sh' -o -name '.bench-baseline*' \
            -o -name '*.deb' -o -name '.env' \) \
         -print
 )"
@@ -128,6 +132,33 @@ if [ -n "$leaked_public" ]; then
     printf 'FATAL: private-only paths present in public-repo/litehttpd:\n%s\n' "$leaked_public" >&2
     exit 1
 fi
+
+# Content-level anti-leak scan using private-only blocklist (never synced publicly).
+blocklist="$tmpdir/private/private-packaging/public-sync-blocklist.regex"
+if [ ! -f "$blocklist" ]; then
+    fail "missing private anti-leak blocklist at $REF_SHA: private-packaging/public-sync-blocklist.regex"
+fi
+tr -d '\r' <"$blocklist" | grep -Ev '^[[:space:]]*(#|$)' >"$tmpdir/blocklist.ere" || true
+[ -s "$tmpdir/blocklist.ere" ] || fail "anti-leak blocklist is empty at $REF_SHA"
+pat_rc=0
+grep -E -f "$tmpdir/blocklist.ere" /dev/null >/dev/null 2>&1 || pat_rc=$?
+if [ "$pat_rc" -gt 1 ]; then
+    fail "invalid regex in anti-leak blocklist at $REF_SHA (grep rc=$pat_rc)"
+fi
+for scan_root in "$tmpdir/before" "$tmpdir/after"; do
+    scan_rc=0
+    infra_hits="$(
+        grep -rnEI --exclude-dir=.git -f "$tmpdir/blocklist.ere" "$scan_root"
+    )" || scan_rc=$?
+    if [ "$scan_rc" -gt 1 ]; then
+        fail "anti-leak grep failed on $scan_root (rc=$scan_rc)"
+    fi
+    if [ "$scan_rc" -eq 0 ] && [ -n "$infra_hits" ]; then
+        printf 'FATAL: internal infrastructure references present in %s (file:line):\n' "$scan_root" >&2
+        printf '%s\n' "$infra_hits" | cut -d: -f1,2 | sed 's/^/  /' >&2
+        exit 1
+    fi
+done
 
 diff_status=0
 diff -ruN "$tmpdir/before" "$tmpdir/after" >"$tmpdir/public-sync.patch" || diff_status="$?"

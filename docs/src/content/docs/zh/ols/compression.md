@@ -1,11 +1,11 @@
 ---
 title: "压缩"
-description: "在 OpenLiteSpeed 1.9.5+ 上配置 Gzip、Brotli 与 Zstd 静态压缩"
+description: "在 OpenLiteSpeed 1.9.6 / LiteHTTPD-Full 上配置 Gzip、Brotli 与静态 Zstd 1.6.0（.lzs）压缩"
 ---
 
 ## 概述
 
-OpenLiteSpeed 1.9.5+ 支持 **Gzip**、**Brotli** 和 **Zstd**（静态 `.lzs` 缓存）三种 HTTP 响应压缩方式。压缩可显著减少带宽消耗并加快 HTML、CSS、JavaScript、JSON、SVG 等文本类资源的加载速度。
+OpenLiteSpeed 1.9.6 支持 **Gzip**、**Brotli** 和 **Zstd**（静态 `.lzs` 缓存）三种 HTTP 响应压缩方式。压缩可显著减少带宽消耗并加快 HTML、CSS、JavaScript、JSON、SVG 等文本类资源的加载速度。
 
 ## 启用压缩
 
@@ -52,7 +52,7 @@ tuning {
 | `gzipMaxFileSize` | 10M | 压缩的最大文件大小 |
 | `gzipMinFileSize` | 300 | 压缩的最小文件大小（跳过过小文件） |
 
-## OLS 1.9.5+ 静态 Zstd 压缩（`.lzs`）
+## OLS 1.9.6 静态 Zstd 压缩（`.lzs`）
 
 LiteHTTPD-Full 已静态链接 `libzstd 1.6.0`（`-DWITH_ZSTD=ON`，无运行时 `libzstd.so` 依赖），并在 RPM 全新安装时自动写入 Zstd 静态压缩配置：
 
@@ -60,6 +60,16 @@ LiteHTTPD-Full 已静态链接 `libzstd 1.6.0`（`-DWITH_ZSTD=ON`，无运行时
 - **关键默认值提醒**：上游 OLS 默认将 `zstdAutoUpdateStatic` 设为 `0`。如果不显式配置 `zstdAutoUpdateStatic 1`，OLS 不会在首次访问静态文件时自动生成 `.lzs` 缓存。
 - **虚拟主机开关**：若在 vhost 中单独覆盖压缩设置，请确认未关闭 `enableZstd 1`。
 - **当前能力边界**：OpenLiteSpeed 1.9.6 当前仅支持**静态文件**的 Zstd（`.lzs`）压缩；动态（PHP/反代）响应的流式 Zstd 压缩尚未在上游 OLS 1.9.6 中启用，动态内容仍继续使用 Brotli（`br`）或 Gzip（`gzip`）。
+
+### 静态压缩实测对比（64 KB 真实 JS 资源）
+测试环境：LiteHTTPD-Full `v2.14.0`（OLS `1.9.6`，4 核服务端 / 4 核 `wrk -t4 -c50 -d20s` 严格绑核，5 轮中位数，0 错误，`Intel Xeon E-2288G` KVM，AlmaLinux 9）：
+
+| 压缩方式 | 传输体积（原始 65,536 B） | 节省带宽 | 吞吐量 (RPS) | P50 延迟 | P99 延迟 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| 原文（`identity`） | 65,536 B | 0.0% | 56,088.0 | 0.880 ms | 1.47 ms |
+| Gzip（`.gz`，Level 6） | 10,441 B | -84.1% | 58,263.6 | 0.806 ms | 1.41 ms |
+| Brotli（`.br`，Level 6） | 9,052 B | -86.2% | 61,237.2 | 0.839 ms | 1.27 ms |
+| **静态 Zstd 1.6.0（`.lzs`，Level 3）** | **10,648 B** | **-83.8%** | **60,378.2** | **0.740 ms** | **1.38 ms** |
 
 ## 压缩级别
 

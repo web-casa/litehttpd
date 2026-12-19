@@ -1,21 +1,28 @@
 ---
 title: 兼容性测试结果
-description: 4 种引擎的 .htaccess 兼容性横向测试与 LiteHTTPD v2.13.0（132 条指令）覆盖说明
+description: 76 项真实 Apache 2.4 差分一致性与原生扩展实测及 LiteHTTPD v2.14.0（132 条指令）兼容性说明
 ---
 
-## 当前版本覆盖能力（LiteHTTPD v2.13.0 / OLS 1.9.6）
+## 当前版本覆盖能力（LiteHTTPD v2.14.0 / OLS 1.9.6）
 
-LiteHTTPD **v2.13.0** 基于 OpenLiteSpeed **1.9.6**，已注册 **132 条 `DIR_*` 原生指令**（`tests/check_consistency.sh` 管线缺口为 `0`），并通过纯 `std` Rust 解析器承接 `.htaccess`、`ap_expr`、ESI 流与密码学边缘防御。
+LiteHTTPD **v2.14.0** 基于 OpenLiteSpeed **1.9.6**，已注册 **132 条 `DIR_*` 原生指令**（`tests/check_consistency.sh` 管线缺口为 `0`），并通过 **76 项真实 Apache 2.4 差分一致性与扩展测试**（9 大指令家族 `67/70` `shared` 项完全一致 + `3` 项已建档有意差异 + `6/6` `litehttpd_only` 原生扩展全通过，详见 [`COMPATIBILITY_SCOREBOARD.md`](https://github.com/web-casa/litehttpd/blob/main/COMPATIBILITY_SCOREBOARD.md)）。
 
-| 能力维度 | LiteHTTPD-Full (v2.13.0) | LiteHTTPD-Thin | 原版 OLS 1.9.6 |
+| 能力维度 | LiteHTTPD-Full (v2.14.0) | LiteHTTPD-Thin | 原版 OLS 1.9.6 |
 |---|---|---|---|
-| 已注册 Apache 指令 | **132 条（`DIR_*`）** | 116 条（LSIAPI 钩子） | 仅 Rewrite 子集 |
+| 已注册 Apache 指令 | **132 条（`DIR_*`）** | **132 条（`DIR_*`）**（LSIAPI 钩子 + 内置 PCRE2 重写） | 仅 Rewrite 子集 |
+| 真 Apache 2.4 差分套件 | **76/76 全通过**（67/70 精确一致 + 3 有意差异 + 6/6 扩展） | **76/76 全通过** | ACL/Header/Auth 失效 |
 | `Require` / `FilesMatch` / `.htpasswd` 鉴权 | 原生故障闭合 403 | 原生故障闭合 403 | 静默忽略（返回 200） |
 | `Options -Indexes` 禁止列目录 | 模块内原生 403 | 模块内原生 403 | 需全局 vhost 手动配置 |
-| `RewriteEngine` / `RewriteCond` / `RewriteRule` | 经 OLS 1.9.6 补丁原生执行 | 交由 OLS 处理 | 仅部分子集 |
-| 目录级 `php_value` / `php_flag` | 经 LSIAPI 补丁原生生效 | 不支持 | 静默忽略 |
-| `Header`、`Expires`、`LSCache`、`ESI` | 原生支持 | 原生支持 | 部分支持 |
-| 5D 边缘防御（ModSec / ALTCHA / RFC 9421 / AI 策略） | 原生 C11 + Rust | 原生 C11 + Rust | 无内置 |
+| `RewriteEngine` / `RewriteCond` / `RewriteRule` | 经 OLS 1.9.6 补丁（`0002`）原生执行 | 模块内置 PCRE2 引擎直接执行 | 仅部分子集 |
+| 目录级 `php_value` / `php_flag` | 经 LSIAPI 补丁（`0001`）原生生效 | LSAPI 环境变量降级 | 静默忽略 |
+| `Header`（`onsuccess`/`always`）、`Expires`、`AddDefaultCharset`、`ESI` | 原生支持（严格对齐 Apache 2.4 语义） | 原生支持（严格对齐 Apache 2.4 语义） | 部分支持 |
+| 5D 边缘防御（ModSec 3.0.18 / ALTCHA / RFC 9421 / AI 策略 / PQC TLS） | 原生 C11 + 纯 `std` Rust + BoringSSL PQC | 原生 C11 + 纯 `std` Rust | 无内置 |
+
+### v2.14.0 补齐的 4 项 Apache 2.4 边界语义
+- **`<If>` 内嵌容器递归执行**：`<If>`/`<ElseIf>`/`<Else>` 内部嵌套 `<Files>`、`<FilesMatch>`、`<Limit>`、`<LimitExcept>` 及嵌套 `<If>` 现可在响应阶段递归执行（最大深度 16）。
+- **`Header`（onsuccess）与 `Header always` 语义分离**：当响应状态码 `>= 400` 时自动跳过非 `always` 的 `Header` 指令，仅发射 `Header always`，与 Apache `mod_headers` 完全一致。
+- **`RedirectMatch` 查询字符串保留**：与 `Redirect` 共享统一查询串拼接逻辑，自动保留入站 `?query` 并正确插入 `#fragment` 之前，超长时按 `414` 故障闭合。
+- **`AddDefaultCharset` 作用域与子目录 `Off` 覆写**：严格限定仅作用于无 `charset=` 参数的 `text/plain` 与 `text/html`，`On` 展开为 `iso-8859-1`，并采用“后声明优先”支持子目录 `Off` 覆写父目录 `UTF-8`。
 
 ## WordPress + 19 个插件差异测试（历史跨引擎基线）
 
@@ -37,7 +44,7 @@ LiteHTTPD **v2.13.0** 基于 OpenLiteSpeed **1.9.6**，已注册 **132 条 `DIR_
 | AddCharset | 是 | 是 | 否 | 是 |
 
 :::note
-上表中的 "LiteHTTPD-Full" 指应用了全部 3 个 OLS 补丁的 Full 版本（`openlitespeed-litehttpd`）。LiteHTTPD-Thin（`litehttpd`）在 ACL、`Options -Indexes`、`Header` 与 `Expires` 测试中可获得完全一致的拦截结果；完整的 `RewriteRule` 与 `php_value` 转发需要 Full 版本。
+上表中的 "LiteHTTPD-Full" 指应用了全部 3 个 OLS 补丁的 Full 版本（`openlitespeed-litehttpd`）。LiteHTTPD-Thin（`litehttpd`）在 ACL、`Options -Indexes`、`Header`、`Expires` 以及内置 PCRE2 `RewriteRule` 执行中均可获得一致的拦截与路由结果；OLS 原生 `RewriteEngine` 快速路径、逐请求 `php_value`/`php_flag` 与 `readApacheConf` 需要 Full 版本。
 :::
 
 ## 跨引擎匹配率

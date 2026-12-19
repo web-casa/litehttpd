@@ -1,11 +1,11 @@
 ---
 title: "Compression"
-description: "Configuring Gzip, Brotli, and Zstd static compression on OpenLiteSpeed 1.9.5+"
+description: "Configuring Gzip, Brotli, and static Zstd 1.6.0 (.lzs) compression on OpenLiteSpeed 1.9.6 / LiteHTTPD-Full"
 ---
 
 ## Overview
 
-OpenLiteSpeed 1.9.5+ supports **Gzip**, **Brotli**, and **Zstd** (static `.lzs` cache) compression for HTTP responses. Compression reduces bandwidth usage and improves page load times for text-based content like HTML, CSS, JavaScript, JSON, and SVG.
+OpenLiteSpeed 1.9.6 supports **Gzip**, **Brotli**, and **Zstd** (static `.lzs` cache) compression for HTTP responses. Compression reduces bandwidth usage and improves page load times for text-based content like HTML, CSS, JavaScript, JSON, and SVG.
 
 ## Enable Compression
 
@@ -52,7 +52,7 @@ tuning {
 | `gzipMaxFileSize` | 10M | Maximum file size to compress |
 | `gzipMinFileSize` | 300 | Minimum file size to compress (skip tiny files) |
 
-## Static Zstd Compression (`.lzs`) on OLS 1.9.5+
+## Static Zstd Compression (`.lzs`) on OLS 1.9.6
 
 LiteHTTPD-Full links static `libzstd 1.6.0` (`-DWITH_ZSTD=ON`, zero runtime `libzstd.so` dependency) and configures Zstd static auto-compression on fresh RPM installs:
 
@@ -60,6 +60,16 @@ LiteHTTPD-Full links static `libzstd 1.6.0` (`-DWITH_ZSTD=ON`, zero runtime `lib
 - **Critical default**: Upstream OLS defaults `zstdAutoUpdateStatic` to `0`. Unless `zstdAutoUpdateStatic 1` is present in `tuning {}`, OLS will not automatically generate `.lzs` files on first request.
 - **VHost toggle**: Inside a virtual host, ensure `enableZstd 1` is not disabled if you override compression per vhost.
 - **Current limitation**: OpenLiteSpeed 1.9.6 supports **static** Zstd (`.lzs`) responses. Streaming Zstd compression for dynamic (PHP/proxy) responses is not yet implemented in upstream OLS 1.9.6 — dynamic responses continue to use Brotli (`br`) or Gzip (`gzip`).
+
+### Measured Static Compression Performance (64 KB Realistic JS Bundle)
+Measured on LiteHTTPD-Full `v2.14.0` (OLS `1.9.6`, 4 pinned workers vs. 4 pinned `wrk -t4 -c50 -d20s` threads, 5-run median, 0 errors, `Intel Xeon E-2288G` KVM, AlmaLinux 9):
+
+| Encoding | Wire Size (vs. 65,536 B) | Bandwidth Saved | Throughput (RPS) | P50 Latency | P99 Latency |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Plain (`identity`) | 65,536 B | 0.0% | 56,088.0 | 0.880 ms | 1.47 ms |
+| Gzip (`.gz`, level 6) | 10,441 B | -84.1% | 58,263.6 | 0.806 ms | 1.41 ms |
+| Brotli (`.br`, level 6) | 9,052 B | -86.2% | 61,237.2 | 0.839 ms | 1.27 ms |
+| **Static Zstd 1.6.0 (`.lzs`, level 3)** | **10,648 B** | **-83.8%** | **60,378.2** | **0.740 ms** | **1.38 ms** |
 
 ## Compression Levels
 

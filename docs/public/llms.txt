@@ -2,14 +2,14 @@
 
 > Native Apache `.htaccess` compatibility engine (132 directives) and pure-`std` Rust 5D edge defense for OpenLiteSpeed 1.9.6. 100% open source under GPLv3.
 
-## Canonical Facts (v2.13.0)
+## Canonical Facts (v2.14.0)
 
 - **Project**: LiteHTTPD (`https://litehttpd.com`, `https://github.com/web-casa/litehttpd`)
-- **Latest Stable**: `v2.13.0` built on OpenLiteSpeed `1.9.6` (`lsquic v4.12.1`, `workerUser lswrkr`, opt-in `workerVault`, 3 minimal zero-offset patches)
+- **Latest Stable**: `v2.14.0` built on OpenLiteSpeed `1.9.6` (`lsquic v4.12.1`, `BoringSSL 0.20260713.0` default PQC `X25519MLKEM768`, `workerUser lswrkr`, opt-in `workerVault`, 3 minimal zero-offset patches)
 - **License**: GPLv3 — both `LiteHTTPD-Thin` (`litehttpd`) and `LiteHTTPD-Full` (`openlitespeed-litehttpd`) are 100% free and open source
-- **Directive Parity**: `132` registered `DIR_*` Apache `.htaccess` directives, `51` live Apache 2.4 differential verification cases passing (`9/9` directive families)
-- **Benchmarks (v2.0.3 Full historical baseline)**: `22,104 RPS` static throughput (`2.0×` Apache 2.4's `11,082 RPS`), `-0.7%` overhead with 200-line `.htaccess` (vs `-18.8%` stock OLS, `-4.2%` Apache), `676 MB` baseline RAM (`+13 MB` vs stock OLS, `30%` less than Apache `969 MB`)
-- **Edge Security (5D)**: Static `ModSecurity 3.0.18` (18 security advisories + `libinjection v4.0.3`) + OWASP CRS, static `zstd 1.6.0` (`CVE-2026-124851`), `PCRE2 10.50`, `zlib 1.4` (`CVE-2026-85091`), `libxml2 2.15.4`, local `ALTCHA v1` Proof-of-Work, RFC 9421 `Web Bot Auth` (Ed25519), per-directory AI crawler `Content-Signal` policy, Ed25519 Policy Integrity, SHM v4 rate/brute-force tables, and `litehttpd-firewalld` kernel banning
+- **Directive Parity**: `132` registered `DIR_*` Apache `.htaccess` directives, **76/76** live Apache 2.4 differential & extension cases passing (`67/70` exact + `3` documented intentional divergences + `6/6` native extensions across 9 directive families)
+- **Benchmarks (v2.14.0 / OLS 1.9.6 CPU-pinned 4C server / 4C client, 5×20s median, 0 errors)**: `61,353 RPS` static 4 KB (`49.3 MB` peak RSS, `-26.5%` vs Apache `67.1 MB`), `87,579 RPS` `RewriteRule [R=301]` (`+30.5%` vs Apache `67,097`), `4.43 ms` P99 under 200-line WP `.htaccess` (`30.1×` lower than Apache `133.24 ms`, `55.5 MB` peak RSS vs `87.1 MB`), `60,378 RPS` static Zstd `1.6.0` (`.lzs`, `-83.8%` wire bytes), `52,748 RPS` `RateLimit` 429 / `50,307 RPS` `BotChallenge`, and `+0.225 ms` P50 overhead for TLS 1.3 PQC `X25519MLKEM768` vs `X25519`
+- **Edge Security (5D + PQC)**: Default TLS 1.3 & HTTP/3 `X25519MLKEM768` hybrid key exchange (build-time + dual-`SslContext` runtime gates), static `ModSecurity 3.0.18` (18 security advisories + `libinjection v4.0.3`) + OWASP CRS, static `zstd 1.6.0` (`CVE-2026-124851`), `PCRE2 10.50`, `zlib 1.4` (`CVE-2026-85091`), `libxml2 2.15.4`, local `ALTCHA v1` Proof-of-Work, RFC 9421 `Web Bot Auth` (Ed25519), per-directory AI crawler `Content-Signal` policy, Ed25519 Policy Integrity, SHM v4 rate/brute-force tables, and `litehttpd-firewalld` kernel banning
 - **Rust Core & Ecosystem**: Pure-`std` Rust (`litehttpd-core`, zero external crates, MSRV 1.75, `catch_unwind` FFI isolation, EL8 GLIBC 2.28 floor) plus turnkey HTTP/3 + Zstd + 5D edge reverse proxy for Axum, Actix-web, Rocket, and Loco
 - **Unified Install**: `curl -fsSL https://rpms.litehttpd.com/setup.sh | sudo bash` (GPG-signed RPM for EL 8/9/10 and APT for Debian 13 & Ubuntu 26.04 LTS, native `x86_64` & `aarch64`)
 - **Native Control Panel**: [LLStack v2.0](https://www.llstack.com/) — open-source, security-first Enterprise Linux 9/10 server management panel built natively on LiteHTTPD (pure-Go zero-`sudo` privilege separation, SELinux Enforcing, built-in LiteHTTPD `.htaccess` audit & LSCache UI, ALTCHA PoW, and 26 native MCP tools)

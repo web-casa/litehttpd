@@ -85,15 +85,55 @@ static void normalize_relative_redirect(char *url_buf, int *url_len)
         return;
     if (strncasecmp(url_buf, "http://", 7) == 0 || strncasecmp(url_buf, "https://", 8) == 0)
         return;
-    if (url_buf[0] == '/' && (url_buf[1] == '/' || url_buf[1] == '\\')) {
+    if ((url_buf[0] == '/' || url_buf[0] == '\\') && (url_buf[1] == '/' || url_buf[1] == '\\')) {
         int skip = 0;
-        while (skip + 1 < *url_len && (url_buf[skip + 1] == '/' || url_buf[skip + 1] == '\\'))
+        while (skip < *url_len && (url_buf[skip] == '/' || url_buf[skip] == '\\'))
             skip++;
-        if (skip > 0) {
-            memmove(url_buf, url_buf + skip, (size_t)(*url_len - skip + 1));
-            *url_len -= skip;
-        }
+        /* Collapse entire leading run of '/' and '\' into a single '/' */
+        url_buf[0] = '/';
+        memmove(url_buf + 1, url_buf + skip, (size_t)(*url_len - skip + 1));
+        *url_len = 1 + (*url_len - skip);
     }
+}
+
+/* Preserve incoming query string (Apache mod_alias semantics) unless the
+ * redirect target URL already contains '?'. Inserts '?<qs>' before any '#'
+ * fragment and fails closed with HTTP 414 if the combined URL would overflow. */
+static int append_redirect_query_string(lsi_session_t *session, char *url_buf, size_t buf_cap,
+                                        int *url_len, const char *label)
+{
+    if (!url_buf || !url_len || *url_len < 0)
+        return 0;
+    if (memchr(url_buf, '?', (size_t)*url_len))
+        return 0;
+
+    int qs_len = 0;
+    const char *qs = lsi_session_get_query_string(session, &qs_len);
+    if (!qs || qs_len <= 0)
+        return 0;
+
+    if ((size_t)(*url_len) + 1 + (size_t)qs_len >= buf_cap) {
+        lsi_log(session, LSI_LOG_WARN,
+                "[htaccess] %s target + query string exceeded buffer limit — rejecting (414)",
+                label);
+        lsi_session_set_status(session, 414);
+        lsi_session_end_resp(session);
+        return -1;
+    }
+
+    char *hash = (char *)memchr(url_buf, '#', (size_t)*url_len);
+    if (hash) {
+        size_t frag_len = (size_t)(url_buf + *url_len - hash);
+        memmove(hash + 1 + qs_len, hash, frag_len + 1);
+        hash[0] = '?';
+        memcpy(hash + 1, qs, (size_t)qs_len);
+    } else {
+        url_buf[*url_len] = '?';
+        memcpy(url_buf + *url_len + 1, qs, (size_t)qs_len);
+        url_buf[*url_len + 1 + qs_len] = '\0';
+    }
+    *url_len += 1 + qs_len;
+    return 0;
 }
 
 int exec_redirect(lsi_session_t *session, const htaccess_directive_t *dir)
@@ -185,31 +225,9 @@ int exec_redirect(lsi_session_t *session, const htaccess_directive_t *dir)
 
         /* Preserve incoming query string (Apache mod_alias semantics) unless
          * the target URL already contains '?' */
-        if (!memchr(url_buf, '?', (size_t)url_len)) {
-            int qs_len = 0;
-            const char *qs = lsi_session_get_query_string(session, &qs_len);
-            if (qs && qs_len > 0) {
-                if (url_len + 1 + qs_len >= (int)sizeof(url_buf)) {
-                    lsi_log(session, LSI_LOG_WARN,
-                            "[htaccess] Redirect target + query string exceeded buffer limit — "
-                            "rejecting (414)");
-                    lsi_session_set_status(session, 414);
-                    lsi_session_end_resp(session);
-                    return 1;
-                }
-                char *hash = (char *)memchr(url_buf, '#', (size_t)url_len);
-                if (hash) {
-                    size_t frag_len = (size_t)(url_buf + url_len - hash);
-                    memmove(hash + 1 + qs_len, hash, frag_len + 1);
-                    hash[0] = '?';
-                    memcpy(hash + 1, qs, (size_t)qs_len);
-                } else {
-                    url_buf[url_len] = '?';
-                    memcpy(url_buf + url_len + 1, qs, (size_t)qs_len);
-                    url_buf[url_len + 1 + qs_len] = '\0';
-                }
-                url_len += 1 + qs_len;
-            }
+        if (append_redirect_query_string(session, url_buf, sizeof(url_buf), &url_len, "Redirect") !=
+            0) {
+            return 1;
         }
 
         /* Reject URLs containing CR/LF (header injection defense) — fail closed */
@@ -293,16 +311,19 @@ int exec_redirect_match(lsi_session_t *session, const htaccess_directive_t *dir)
         return -1; /* Invalid regex */
     }
 
-    /* Match against NUL-terminated URI copy; HIT_LIMIT/ERROR must not look like match. */
+    /* Match against NUL-terminated URI copy; HIT_LIMIT/ERROR must fail closed (500)
+     * so ReDoS-shaped URIs cannot bypass RedirectMatch 403/410 security rules. */
     memset(matches, -1, sizeof(matches));
     rc = htre_exec(rep, sc->uri_nul, MAX_CAPTURES, matches);
     if (rc == HTRE_HIT_LIMIT || rc == HTRE_ERROR) {
         free(sc);
-        lsi_log(session, LSI_LOG_WARN,
-                "[htaccess] RedirectMatch: regex resource limit hit for %s, "
-                "rule skipped",
-                pattern);
-        return 0;
+        lsi_log(
+            session, LSI_LOG_WARN,
+            "[htaccess] RedirectMatch: regex resource limit/error for %s — failing closed (500)",
+            pattern);
+        lsi_session_set_status(session, 500);
+        lsi_session_end_resp(session);
+        return 1; /* Fail-closed short-circuit */
     }
     if (rc != HTRE_MATCH) {
         free(sc);
@@ -329,6 +350,14 @@ int exec_redirect_match(lsi_session_t *session, const htaccess_directive_t *dir)
     }
 
     url_len = (int)strlen(sc->url_buf);
+
+    /* Preserve incoming query string (Apache mod_alias semantics) unless
+     * the target URL already contains '?' */
+    if (append_redirect_query_string(session, sc->url_buf, sizeof(sc->url_buf), &url_len,
+                                     "RedirectMatch") != 0) {
+        free(sc);
+        return 1;
+    }
 
     /* Reject URLs containing CR/LF (header injection defense) — fail closed */
     if (memchr(sc->url_buf, '\r', (size_t)url_len) || memchr(sc->url_buf, '\n', (size_t)url_len)) {

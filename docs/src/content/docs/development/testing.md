@@ -7,12 +7,13 @@ description: Test infrastructure and how to run tests
 
 | Suite | Count | Framework | Coverage |
 |-------|-------|-----------|----------|
-| Real Apache 2.4 Differential Conformance | 51 cases (47 `shared` + 4 `litehttpd_only`) | `tests/e2e/compare/conformance.py` | Live Apache 2.4 vs OLS side-by-side comparison across 9 directive families (`COMPATIBILITY_SCOREBOARD.md`) |
-| C/C++ Unit, Property, Compat, Confconv & Explain | 1,313+ | GoogleTest / RapidCheck | Parser, executors, native rewrite `[QSD]`, dirwalker (`AllowOverrideList`), SHM, security gates, confconv, `litehttpd-explain` |
-| Rust `litehttpd-core` | 44 | `cargo test --offline` | ALTCHA v1, ESI + chunked HTTP, `ap_expr`, crypto/Auth, BotChallenge, 6-module deterministic mutation fuzz |
-| Rust `litehttpd-audit` | 12 | `cargo test --offline` | 120-directive coverage, `ap_expr` parity (incl. `Require expr`), `LHT-STRUCT-001`, `LHT-CFG-001`, `LHT-SEC-001`, SARIF 2.1.0, `explain` passthrough |
-| Rust `litehttpd-firewalld` | 49 | `cargo test --offline` | CIDR canonical/overlap/protected guards, 3-state backend, persistence, `SO_PEERCRED` UDS ops, metrics |
-| Cross-language Clang libFuzzer | 6 targets | libFuzzer + ASan/UBSan | `fuzz_parser`, `fuzz_cidr`, `fuzz_redirect`, `fuzz_rewrite_native`, `fuzz_header`, `fuzz_rust_ffi` |
+| Real Apache 2.4 Differential Conformance | 76 cases (70 `shared` + 6 `litehttpd_only`) | `tests/e2e/compare/conformance.py` | Live Apache 2.4 vs OLS side-by-side comparison across 9 directive families (`COMPATIBILITY_SCOREBOARD.md`) |
+| C/C++ Unit, Property, Compat, Confconv & Explain | 1,390+ | GoogleTest / RapidCheck | Parser, executors, native rewrite `[QSD]`, dirwalker (`AllowOverrideList`), SHM, security gates, confconv, `litehttpd-explain`, `.so` export allowlist (`scripts/check-so-exports.sh`) |
+| Rust `litehttpd-core` | 65 | `cargo test --offline` (incl. `rustc 1.75.0` MSRV) | RFC 9421 Web Bot Auth, Ed25519 policy integrity, `AIPolicy`, ALTCHA v1, ESI + chunked HTTP, `ap_expr`, crypto/Auth, BotChallenge, deterministic mutation fuzz |
+| Rust `litehttpd-audit` | 16 | `cargo test --offline` (incl. `rustc 1.75.0` MSRV) | 132-directive coverage, `ap_expr` parity (`Require expr`), `LHT-AI-001`, `LHT-BOT-001`, `LHT-STRUCT-001`, `LHT-CFG-001`, `LHT-SEC-001`, SARIF 2.1.0, `explain` passthrough |
+| Rust `litehttpd-policy` | 4 | `cargo test --offline` (incl. `rustc 1.75.0` MSRV) | Ed25519 `.htaccess` policy signing/verification/manifest + RFC 9421 bot bundle signing |
+| Rust `litehttpd-firewalld` | 52 | `cargo test --offline` (incl. `rustc 1.75.0` MSRV) | CIDR canonical/overlap/protected guards, 3-state backend, persistence, capacity cap, `SO_PEERCRED` UDS ops, metrics |
+| Cross-language Clang libFuzzer | 9 targets | libFuzzer + ASan/UBSan | `fuzz_parser`, `fuzz_cidr`, `fuzz_redirect`, `fuzz_rewrite_native`, `fuzz_header`, `fuzz_rust_ffi`, `fuzz_policysig`, `fuzz_aipolicy`, `fuzz_webbotauth` |
 
 ## Running Tests
 

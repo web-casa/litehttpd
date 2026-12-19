@@ -9,22 +9,22 @@
 |---|---|---|
 | **1. Internal `DIR_*` Directive Types** | `132` | Total `directive_type_t` enumerators in `include/htaccess_directive.h` (0 consistency gaps) |
 | **2. Apache 2.4 Differential Families (L1/L2/L3)** | `9/9` families passing | Real Apache 2.4 vs LiteHTTPD normalized side-by-side comparison |
-| **3. Differential Test Cases (`shared`)** | `44/47` exact match (+ `3` documented intentional divergences, `0` failures) | L1: `22/22` · L2: `16/16` · L3: `9/9` |
-| **4. LiteHTTPD Native Extensions (`litehttpd_only`)** | `4/4` passing | Edge defense (`BotChallenge`, `RateLimit`), `CacheEnable`, `SecRuleEngine`, `EsiEnable` |
+| **3. Differential Test Cases (`shared`)** | `67/70` exact match (+ `3` documented intentional divergences, `0` failures) | L1: `22/22` · L2: `37/37` · L3: `11/11` |
+| **4. LiteHTTPD Native Extensions (`litehttpd_only`)** | `6/6` passing | Edge defense (`BotChallenge`, `RateLimit`), `CacheEnable`, `SecRuleEngine`, `EsiEnable` |
 
 ## Apache 2.4 Differential Scoreboard by Directive Family
 
 | Directive Family | L1 (Basic) | L2 (Production) | L3 (Advanced) | Intentional Div. | Result |
 |---|---|---|---|---|---|
 | Server Governance (`AllowOverride` union `AllowOverrideList`) | — | — | 2/2 | 0 | **PASS** |
-| Auth & Access Control (`Require`, `expr`, `<RequireNone>`, `AuthGroupFile`) | 5/5 | 3/3 | 7/7 | 2 | **PASS** |
-| Containers & Conditionals (`<Files>`, `<FilesMatch>`, `<Limit*>`, `<If>`) | 3/3 | 2/2 | — | 0 | **PASS** |
-| Environment Variables (`SetEnv`, `SetEnvIf`, `BrowserMatch`) | 1/1 | — | — | 0 | **PASS** |
-| Expires & MIME (`Expires*`, `ForceType`, `AddType`, `AddDefaultCharset`) | 1/1 | 1/1 | — | 0 | **PASS** |
-| Headers (`Header`, `RequestHeader`) | 1/1 | 4/4 | — | 1 | **PASS** |
-| Options, DirectoryIndex, ErrorDocument & Inheritance | 2/2 | 1/1 | — | 0 | **PASS** |
-| Redirects (`Redirect`, `RedirectPermanent`, `RedirectTemp`, `RedirectMatch`) | 4/4 | 1/1 | — | 0 | **PASS** |
-| Rewrite Engine (`RewriteRule`, `RewriteCond`, Flags Matrix) | 5/5 | 4/4 | — | 0 | **PASS** |
+| Auth & Access Control (`Require`, `expr`, `<RequireNone>`, `AuthGroupFile`) | 5/5 | 9/9 | 7/7 | 2 | **PASS** |
+| Containers & Conditionals (`<Files>`, `<FilesMatch>`, `<Limit*>`, `<If>`) | 3/3 | 5/5 | 1/1 | 0 | **PASS** |
+| Environment Variables (`SetEnv`, `SetEnvIf`, `BrowserMatch`) | 1/1 | 1/1 | — | 0 | **PASS** |
+| Expires & MIME (`Expires*`, `ForceType`, `AddType`, `AddDefaultCharset`) | 1/1 | 5/5 | — | 0 | **PASS** |
+| Headers (`Header`, `RequestHeader`) | 1/1 | 7/7 | — | 1 | **PASS** |
+| Options, DirectoryIndex, ErrorDocument & Inheritance | 2/2 | 3/3 | — | 0 | **PASS** |
+| Redirects (`Redirect`, `RedirectPermanent`, `RedirectTemp`, `RedirectMatch`) | 4/4 | 2/2 | — | 0 | **PASS** |
+| Rewrite Engine (`RewriteRule`, `RewriteCond`, Flags Matrix) | 5/5 | 5/5 | 1/1 | 0 | **PASS** |
 
 ## Documented Intentional Divergences (Never Hidden)
 
@@ -55,31 +55,54 @@
 | `AUTH-13` | `shared` | `auth_require` | `L3` | Standalone Require not expr fails closed (Apache 500 vs LiteHTTPD 403) | `500` | `403` | **INTENTIONAL_DIVERGENCE** |
 | `AUTH-14` | `shared` | `auth_require` | `L3` | <RequireAll> + Require all granted + <RequireNone><Require valid-user> allows anonymous (200, no 401!) | `200` | `200` | **PASS** |
 | `AUTH-15` | `shared` | `auth_require` | `L3` | <RequireAll> + Require valid-user + <RequireNone><Require user bob> allows alice (200) | `200` | `200` | **PASS** |
+| `AUTH-16` | `shared` | `auth_require` | `L2` | Require ip {CLIENT_IP} permits matching client source IP (200) | `200` | `200` | **PASS** |
+| `AUTH-17` | `shared` | `auth_require` | `L2` | <RequireAll> + Require all granted + Require not ip {CLIENT_IP} denies client (403) | `403` | `403` | **PASS** |
+| `AUTH-18` | `shared` | `auth_require` | `L2` | SetEnvIf + Require env ALLOW_ME grants request when env matches (200) | `200` | `200` | **PASS** |
+| `AUTH-19` | `shared` | `auth_require` | `L2` | SetEnvIf + Require env ALLOW_ME denies request when env is unset (403) | `403` | `403` | **PASS** |
+| `AUTH-20` | `shared` | `auth_require` | `L2` | Legacy Order/Allow + AuthType Basic + Satisfy Any bypasses Basic auth for allowed IP (200) | `200` | `200` | **PASS** |
+| `AUTH-21` | `shared` | `auth_require` | `L2` | Legacy Order/Allow + AuthType Basic + Satisfy All still challenges allowed IP (401) | `401` | `401` | **PASS** |
 | `CNT-01` | `shared` | `containers` | `L1` | <Files> blocks secret.env while allowing public.txt | `403` | `403` | **PASS** |
 | `CNT-02` | `shared` | `containers` | `L1` | <FilesMatch> regex sets custom header on matching extensions | `200` | `200` | **PASS** |
 | `CNT-03` | `shared` | `containers` | `L1` | <IfModule mod_headers.c> positive and <!mod_headers.c> negated | `200` | `200` | **PASS** |
 | `CNT-04` | `shared` | `containers` | `L2` | <LimitExcept GET HEAD> denies POST with 403 while permitting GET | `403` | `403` | **PASS** |
 | `CNT-05` | `shared` | `containers` | `L2` | <If>/<ElseIf>/<Else> ap_expr conditional header selection | `200` | `200` | **PASS** |
+| `CNT-06` | `shared` | `containers` | `L2` | <Limit POST> denies POST requests with 403 | `403` | `403` | **PASS** |
+| `CNT-07` | `shared` | `containers` | `L2` | <Limit POST> permits GET requests with 200 | `200` | `200` | **PASS** |
+| `CNT-08` | `shared` | `containers` | `L3` | <FilesMatch> containing nested <If> applies response header when both match | `200` | `200` | **PASS** |
+| `CNT-09` | `shared` | `containers` | `L2` | <If>/<ElseIf>/<Else> falls through to <Else> branch when prior predicates fail | `200` | `200` | **PASS** |
 | `ENV-01` | `shared` | `env_vars` | `L1` | SetEnv, SetEnvIf, SetEnvIfNoCase, and BrowserMatch visible to PHP | `200` | `200` | **PASS** |
+| `ENV-02` | `shared` | `env_vars` | `L2` | SetEnvIfNoCase case-insensitive header match with exact expected_probe assertion | `200` | `200` | **PASS** |
 | `EXP-01` | `shared` | `expires_mime` | `L1` | ExpiresActive On + ExpiresByType text/css emits max-age=3600 and Expires | `200` | `200` | **PASS** |
 | `EXP-02` | `shared` | `expires_mime` | `L2` | ForceType text/plain overrides response Content-Type | `200` | `200` | **PASS** |
+| `EXP-03` | `shared` | `expires_mime` | `L2` | AddType text/plain .custom + AddDefaultCharset UTF-8 emits text/plain;charset=utf-8 | `200` | `200` | **PASS** |
+| `EXP-04` | `shared` | `expires_mime` | `L2` | ExpiresActive On + ExpiresDefault emits max-age=600 and Expires header | `200` | `200` | **PASS** |
+| `EXP-05` | `shared` | `expires_mime` | `L2` | AddDefaultCharset Off in child overrides parent UTF-8 | `200` | `200` | **PASS** |
+| `EXP-06` | `shared` | `expires_mime` | `L2` | AddDefaultCharset UTF-8 leaves text/css charset-free (Apache MIME scope) | `200` | `200` | **PASS** |
 | `EXT-01` | `litehttpd_only` | `litehttpd_extensions` | `L3` | CacheEnable public / emits X-LiteSpeed-Cache-Control header | — | `200` | **PASS** |
 | `EXT-02` | `litehttpd_only` | `litehttpd_extensions` | `L3` | BotChallenge On challenges non-exempt client with Math.imul PoW page | — | `200` | **PASS** |
 | `EXT-03` | `litehttpd_only` | `litehttpd_extensions` | `L3` | BotChallengeExempt bypasses PoW gate for matching User-Agent | — | `200` | **PASS** |
 | `EXT-04` | `litehttpd_only` | `litehttpd_extensions` | `L3` | SecRuleEngine Off bridges cleanly without breaking request serving | — | `200` | **PASS** |
+| `EXT-05` | `litehttpd_only` | `litehttpd_extensions` | `L3` | RateLimit 2/10s action=throttle permits first 2 requests and throttles 3rd with 429 | — | `429` | **PASS** |
+| `EXT-06` | `litehttpd_only` | `litehttpd_extensions` | `L3` | EsiEnable On evaluates <esi:include> fragment inline on dynamic PHP HTML response | — | `200` | **PASS** |
 | `HDR-01` | `shared` | `headers` | `L1` | Header set / always set / append / merge / unset | `200` | `200` | **PASS** |
 | `HDR-02` | `shared` | `headers` | `L2` | Header edit and Header edit* regex rewriting | `200` | `200` | **PASS** |
 | `HDR-03` | `shared` | `headers` | `L2` | Conditional Header set ... env=VAR with SetEnvIf | `200` | `200` | **PASS** |
 | `HDR-04` | `shared` | `headers` | `L2` | RequestHeader set injects HTTP_* header visible to PHP backend | `200` | `200` | **PASS** |
 | `HDR-05` | `shared` | `headers` | `L2` | RequestHeader unset strips incoming value (Apache deletes key vs stock OLS clears to empty string) | `200` | `200` | **INTENTIONAL_DIVERGENCE** |
+| `HDR-06` | `shared` | `headers` | `L2` | Header always set applies on 403 error while plain Header set (onsuccess) is suppressed | `403` | `403` | **PASS** |
+| `HDR-07a` | `shared` | `headers` | `L2` | Negated env condition Header set ... env=!SKIP_HDR fires when env is unset | `200` | `200` | **PASS** |
+| `HDR-07b` | `shared` | `headers` | `L2` | Negated env condition Header set ... env=!SKIP_HDR suppresses header when env is set | `200` | `200` | **PASS** |
 | `OPT-01` | `shared` | `options_dirindex` | `L1` | Options -Indexes returns 403 on directory without index file | `403` | `403` | **PASS** |
 | `OPT-02` | `shared` | `options_dirindex` | `L1` | DirectoryIndex serves custom landing file | `200` | `200` | **PASS** |
 | `OPT-03` | `shared` | `options_dirindex` | `L2` | Multi-level inheritance: child overrides parent Header and replaces parent Require | `403` | `403` | **PASS** |
+| `OPT-04` | `shared` | `options_dirindex` | `L2` | ErrorDocument 404 serves custom local error page body with HTTP 404 | `404` | `404` | **PASS** |
+| `OPT-05` | `shared` | `options_dirindex` | `L2` | FallbackResource routes missing path to front-controller probe.php | `200` | `200` | **PASS** |
 | `RDR-01` | `shared` | `redirects` | `L1` | Redirect 301 explicit permanent redirect | `301` | `301` | **PASS** |
 | `RDR-02` | `shared` | `redirects` | `L1` | RedirectPermanent with path suffix and query string preservation | `301` | `301` | **PASS** |
 | `RDR-03` | `shared` | `redirects` | `L1` | RedirectTemp (302) with suffix preservation | `302` | `302` | **PASS** |
 | `RDR-04` | `shared` | `redirects` | `L1` | Redirect 410 (gone) non-3xx status without Location | `410` | `410` | **PASS** |
 | `RDR-05` | `shared` | `redirects` | `L2` | RedirectMatch 301 with regex backreference $1 | `301` | `301` | **PASS** |
+| `RDR-06` | `shared` | `redirects` | `L2` | RedirectMatch 302 with regex capture preserves incoming query string | `302` | `302` | **PASS** |
 | `RW-01` | `shared` | `rewrites` | `L1` | RewriteRule front-controller with RewriteCond !-f !-d and [QSA,L] | `200` | `200` | **PASS** |
 | `RW-02` | `shared` | `rewrites` | `L1` | RewriteCond !-f serves existing static file directly | `200` | `200` | **PASS** |
 | `RW-03` | `shared` | `rewrites` | `L1` | RewriteRule [R=301,NC,L] case-insensitive external redirect | `301` | `301` | **PASS** |
@@ -89,3 +112,5 @@
 | `RW-07` | `shared` | `rewrites` | `L2` | RewriteRule [QSD,QSA,L] discards incoming query while keeping substitution query | `200` | `200` | **PASS** |
 | `RW-08` | `shared` | `rewrites` | `L2` | RewriteRule [R=302,QSD,L] discards incoming query string on redirect | `302` | `302` | **PASS** |
 | `RW-09` | `shared` | `rewrites` | `L2` | RewriteCond [OR,NC] with RewriteRule [E=RW_FLAG:hit,L] | `200` | `200` | **PASS** |
+| `RW-10` | `shared` | `rewrites` | `L2` | RewriteCond %{QUERY_STRING} triggers [R=302,QSD,L] redirect | `302` | `302` | **PASS** |
+| `RW-11` | `shared` | `rewrites` | `L3` | Multi-level subdirectory RewriteOptions inherit inherits parent RewriteRule | `302` | `302` | **PASS** |

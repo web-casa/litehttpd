@@ -199,6 +199,9 @@ set(OLS_ONLY_MODULE_SOURCES
     src/htaccess_stream.c
     src/lsiapi_shim.c
     src/mod_htaccess.c
+    src/mod_htaccess_esi.c
+    src/mod_htaccess_helpers.c
+    src/mod_htaccess_resp.c
 )
 
 # Shared compile options helper for core objects, .so, and CLI binaries

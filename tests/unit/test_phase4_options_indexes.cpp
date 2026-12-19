@@ -24,6 +24,7 @@
 
 extern "C" {
 #include "htaccess_expr.h"
+#include "htaccess_parser.h"
 #include "ls.h"
 
 extern lsi_module_t litehttpd_htaccess;
@@ -1691,6 +1692,265 @@ TEST_F(Phase4OptionsIndexesTest,
     s_custom_idx.set_request_uri("/emptydir/welcome.txt");
     EXPECT_EQ(run_hook_at(LSI_HKPT_HTTP_AUTH, s_custom_idx.handle()), LSI_OK);
     EXPECT_EQ(s_custom_idx.get_status_code(), 200);
+}
+
+TEST_F(Phase4OptionsIndexesTest, WordPressHomepageLSCachePreservedWhileIndexAclStillVetoes)
+{
+    /* Realistic WordPress + LiteSpeed Cache 7.x root with Options -Indexes,
+     * <FilesMatch> hardening (non-matching index.php), BotChallengePreset ai-bots,
+     * CacheKeyModify, and wp-content/uploads/.htaccess descendant. */
+    write_file_str(root_ + "/index.php", "<?php echo 'wp';\n");
+    write_file_str(root_ + "/wp-config.php", "<?php // secret\n");
+    mksub("wp-content");
+    std::string uploads = mksub("wp-content/uploads");
+    write_file_str(uploads + "/.htaccess", "Options -Indexes\n"
+                                           "<FilesMatch \"\\.php$\">\n"
+                                           "    Require all denied\n"
+                                           "</FilesMatch>\n");
+    write_file_str(root_ + "/.htaccess",
+                   "<IfModule LiteSpeed>\n"
+                   "CacheLookup on\n"
+                   "RewriteEngine On\n"
+                   "RewriteRule .* - [E=Cache-Control:no-autoflush]\n"
+                   "CacheKeyModify -qs:fbclid\n"
+                   "CacheKeyModify -qs:gclid\n"
+                   "</IfModule>\n"
+                   "Options -Indexes\n"
+                   "<FilesMatch \"^(\\.htaccess|wp-config\\.php|xmlrpc\\.php)$\">\n"
+                   "    Require all denied\n"
+                   "</FilesMatch>\n"
+                   "BotChallenge On\n"
+                   "BotChallengeMode on-demand\n"
+                   "BotChallengePreset ai-bots\n"
+                   "BotChallengeConnLimit 50000\n"
+                   "RewriteEngine On\n"
+                   "RewriteBase /\n"
+                   "RewriteRule ^index\\.php$ - [L]\n"
+                   "RewriteCond %{REQUEST_FILENAME} !-f\n"
+                   "RewriteCond %{REQUEST_FILENAME} !-d\n"
+                   "RewriteRule . /index.php [L]\n");
+
+    /* Verify CacheKeyModify produces zero unknown_directives and zero hard_errors */
+    htaccess_parse_diag_t diag = {};
+    std::string ht_content;
+    {
+        std::ifstream ifs(root_ + "/.htaccess");
+        ht_content.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+    }
+    htaccess_directive_t *parsed = nullptr;
+    ASSERT_EQ(htaccess_parse_ex(ht_content.c_str(), ht_content.size(), ".htaccess", &parsed, &diag),
+              HTACCESS_PARSE_OK);
+    ASSERT_NE(parsed, nullptr);
+    EXPECT_EQ(diag.hard_errors, 0);
+    EXPECT_EQ(diag.unknown_directives, 0);
+    htaccess_directives_free(parsed);
+
+    /* Malformed CacheKeyModify inputs (empty, comment, empty quotes, nonsense, trailing #)
+     * must all record hard syntax errors cleanly, matching litehttpd-audit. */
+    const char *bad_ckm_cases[] = {
+        "CacheKeyModify\n",
+        "CacheKeyModify # comment\n",
+        "CacheKeyModify \"\"\n",
+        "CacheKeyModify nonsense\n",
+        "CacheKeyModify -qs:fbclid # trailing\n",
+    };
+    for (const char *bad_ckm : bad_ckm_cases) {
+        htaccess_parse_diag_t bad_diag = {};
+        htaccess_directive_t *bad_parsed = nullptr;
+        (void)htaccess_parse_ex(bad_ckm, strlen(bad_ckm), ".htaccess", &bad_parsed, &bad_diag);
+        EXPECT_GT(bad_diag.hard_errors, 0) << "Expected syntax error for: " << bad_ckm;
+        htaccess_directives_free(bad_parsed);
+    }
+
+    /* Valid CacheKeyModify sandwiched between RewriteCond and RewriteRule preserves RewriteCond */
+    {
+        const char *sandwich = "RewriteEngine On\n"
+                               "RewriteCond %{QUERY_STRING} ^go=1$\n"
+                               "CacheKeyModify -qs:fbclid\n"
+                               "RewriteRule ^test$ /target [L]\n";
+        htaccess_parse_diag_t sdiag = {};
+        htaccess_directive_t *sparsed = nullptr;
+        ASSERT_EQ(htaccess_parse_ex(sandwich, strlen(sandwich), ".htaccess", &sparsed, &sdiag),
+                  HTACCESS_PARSE_OK);
+        EXPECT_EQ(sdiag.hard_errors, 0);
+        EXPECT_EQ(sdiag.unknown_directives, 0);
+        const htaccess_directive_t *rw = sparsed;
+        while (rw && rw->type != DIR_REWRITE_RULE)
+            rw = rw->next;
+        ASSERT_NE(rw, nullptr);
+        EXPECT_NE(rw->data.rewrite_rule.conditions, nullptr);
+        htaccess_directives_free(sparsed);
+    }
+
+    mod_htaccess_cleanup(&litehttpd_htaccess);
+    ASSERT_EQ(litehttpd_htaccess.init_pf(&litehttpd_htaccess), LSI_OK);
+
+    /* 1. Homepage GET / MUST NOT veto early LSCache (modcache stays unset, cache-control is
+     *    only no-autoflush — NOT no-cache!) */
+    MockSession s_home;
+    s_home.set_doc_root(root_);
+    s_home.set_client_ip("10.0.0.1");
+    s_home.set_method("GET");
+    s_home.set_request_uri("/");
+    s_home.set_status_code(200);
+    s_home.add_existing_file(root_ + "/index.php");
+    EXPECT_EQ(run_hook_at(LSI_HKPT_URI_MAP, s_home.handle()), LSI_OK);
+    EXPECT_FALSE(s_home.has_env_var("modcache"));
+    EXPECT_NE(s_home.get_env_var("cache-control"), "no-cache");
+
+    /* 2. Protected /wp-config.php is still denied (403) */
+    MockSession s_cfg;
+    s_cfg.set_doc_root(root_);
+    s_cfg.set_client_ip("10.0.0.1");
+    s_cfg.set_method("GET");
+    s_cfg.set_request_uri("/wp-config.php");
+    s_cfg.set_status_code(200);
+    s_cfg.add_existing_file(root_ + "/wp-config.php");
+    EXPECT_EQ(run_uri_map(s_cfg.handle()), LSI_DENY);
+    EXPECT_EQ(s_cfg.get_status_code(), 403);
+
+    /* 3. Empty directory with Options -Indexes still vetoes early LSCache (modcache=0) */
+    MockSession s_up;
+    s_up.set_doc_root(root_);
+    s_up.set_client_ip("10.0.0.1");
+    s_up.set_method("GET");
+    s_up.set_request_uri("/wp-content/uploads/");
+    s_up.set_status_code(200);
+    EXPECT_EQ(run_hook_at(LSI_HKPT_URI_MAP, s_up.handle()), LSI_OK);
+    EXPECT_EQ(s_up.get_env_var("modcache"), "0");
+    EXPECT_EQ(s_up.get_env_var("cache-control"), "no-cache");
+
+    /* 4. <FilesMatch "\.php$"> matching existing index.php MUST STILL veto early LSCache */
+    std::string sub_php_acl = mksub("php_acl_dir");
+    write_file_str(sub_php_acl + "/index.php", "<?php echo 'secret';\n");
+    write_file_str(sub_php_acl + "/.htaccess", "<FilesMatch \"\\.php$\">\n"
+                                               "    Require ip 10.0.0.1\n"
+                                               "</FilesMatch>\n");
+    /* 5. Symlinked index.php MUST STILL veto early LSCache (fail-closed) */
+    std::string sub_sym_idx = mksub("sym_idx_dir");
+    write_file_str(sub_sym_idx + "/real.php", "<?php echo 'real';\n");
+    ASSERT_EQ(symlink((sub_sym_idx + "/real.php").c_str(), (sub_sym_idx + "/index.php").c_str()),
+              0);
+    write_file_str(sub_sym_idx + "/.htaccess", "Options -Indexes\n");
+
+    mod_htaccess_cleanup(&litehttpd_htaccess);
+    ASSERT_EQ(litehttpd_htaccess.init_pf(&litehttpd_htaccess), LSI_OK);
+
+    MockSession s_php_acl;
+    s_php_acl.set_doc_root(root_);
+    s_php_acl.set_client_ip("203.0.113.99");
+    s_php_acl.set_method("GET");
+    s_php_acl.set_request_uri("/php_acl_dir/");
+    s_php_acl.set_status_code(200);
+    s_php_acl.add_existing_file(sub_php_acl + "/index.php");
+    EXPECT_EQ(run_hook_at(LSI_HKPT_URI_MAP, s_php_acl.handle()), LSI_OK);
+    EXPECT_EQ(s_php_acl.get_env_var("modcache"), "0");
+    EXPECT_EQ(s_php_acl.get_env_var("cache-control"), "no-cache");
+
+    MockSession s_sym;
+    s_sym.set_doc_root(root_);
+    s_sym.set_client_ip("10.0.0.1");
+    s_sym.set_method("GET");
+    s_sym.set_request_uri("/sym_idx_dir/");
+    s_sym.set_status_code(200);
+    s_sym.add_existing_file(sub_sym_idx + "/index.php");
+    EXPECT_EQ(run_hook_at(LSI_HKPT_URI_MAP, s_sym.handle()), LSI_OK);
+    EXPECT_EQ(s_sym.get_env_var("modcache"), "0");
+    EXPECT_EQ(s_sym.get_env_var("cache-control"), "no-cache");
+
+    /* 6. DirectoryIndex disabled + Options -Indexes alongside index.php MUST veto early LSCache */
+    std::string sub_di_off = mksub("di_disabled_dir");
+    write_file_str(sub_di_off + "/index.php", "<?php echo 'unused';\n");
+    write_file_str(sub_di_off + "/.htaccess", "DirectoryIndex disabled\nOptions -Indexes\n");
+
+    /* 7. Custom vhost indexFiles (welcome.txt) alongside dummy index.html: store-time veto in
+     *    on_http_auth prevents authorized clients from ever populating public LSCache, while
+     *    unauthorized clients receive 403 */
+    std::string sub_custom_alongside = mksub("custom_idx_with_html");
+    write_file_str(sub_custom_alongside + "/index.html", "<h1>dummy</h1>\n");
+    write_file_str(sub_custom_alongside + "/welcome.txt", "secret-welcome\n");
+    write_file_str(sub_custom_alongside + "/.htaccess", "CacheLookup on\n"
+                                                        "<Files \"welcome.txt\">\n"
+                                                        "    Require ip 10.0.0.1\n"
+                                                        "</Files>\n");
+
+    /* 8. Vhost subdirectory indexFiles (private/index.html) alongside parent index.html:
+     *    store-time veto in on_http_auth prevents authorized clients from populating LSCache,
+     *    while unauthorized clients receive 403 */
+    std::string sub_parent_with_idx = mksub("parent_with_idx");
+    std::string sub_parent_priv = mksub("parent_with_idx/private");
+    write_file_str(sub_parent_with_idx + "/index.html", "<h1>parent</h1>\n");
+    write_file_str(sub_parent_with_idx + "/.htaccess", "CacheLookup on\n");
+    write_file_str(sub_parent_priv + "/index.html", "<h1>private</h1>\n");
+    write_file_str(sub_parent_priv + "/.htaccess", "Require ip 10.0.0.1\n");
+
+    mod_htaccess_cleanup(&litehttpd_htaccess);
+    ASSERT_EQ(litehttpd_htaccess.init_pf(&litehttpd_htaccess), LSI_OK);
+
+    MockSession s_di_off;
+    s_di_off.set_doc_root(root_);
+    s_di_off.set_client_ip("10.0.0.1");
+    s_di_off.set_method("GET");
+    s_di_off.set_request_uri("/di_disabled_dir/");
+    s_di_off.set_status_code(200);
+    s_di_off.add_existing_file(sub_di_off + "/index.php");
+    EXPECT_EQ(run_hook_at(LSI_HKPT_URI_MAP, s_di_off.handle()), LSI_OK);
+    EXPECT_EQ(s_di_off.get_env_var("modcache"), "0");
+    EXPECT_EQ(s_di_off.get_env_var("cache-control"), "no-cache");
+
+    MockSession s_cust_allow;
+    s_cust_allow.set_doc_root(root_);
+    s_cust_allow.set_client_ip("10.0.0.1");
+    s_cust_allow.set_method("GET");
+    s_cust_allow.set_request_uri("/custom_idx_with_html/");
+    s_cust_allow.set_status_code(200);
+    s_cust_allow.add_existing_file(sub_custom_alongside + "/index.html");
+    s_cust_allow.add_existing_file(sub_custom_alongside + "/welcome.txt");
+    EXPECT_EQ(run_uri_map(s_cust_allow.handle()), LSI_OK);
+    s_cust_allow.set_request_uri("/custom_idx_with_html/welcome.txt");
+    EXPECT_EQ(run_hook_at(LSI_HKPT_HTTP_AUTH, s_cust_allow.handle()), LSI_OK);
+    EXPECT_EQ(s_cust_allow.get_env_var("modcache"), "0");
+    EXPECT_EQ(s_cust_allow.get_env_var("cache-control"), "no-cache");
+
+    MockSession s_cust_deny;
+    s_cust_deny.set_doc_root(root_);
+    s_cust_deny.set_client_ip("203.0.113.99");
+    s_cust_deny.set_method("GET");
+    s_cust_deny.set_request_uri("/custom_idx_with_html/");
+    s_cust_deny.set_status_code(200);
+    s_cust_deny.add_existing_file(sub_custom_alongside + "/index.html");
+    s_cust_deny.add_existing_file(sub_custom_alongside + "/welcome.txt");
+    EXPECT_EQ(run_uri_map(s_cust_deny.handle()), LSI_OK);
+    s_cust_deny.set_request_uri("/custom_idx_with_html/welcome.txt");
+    EXPECT_EQ(run_hook_at(LSI_HKPT_HTTP_AUTH, s_cust_deny.handle()), LSI_DENY);
+    EXPECT_EQ(s_cust_deny.get_status_code(), 403);
+
+    MockSession s_sub_allow;
+    s_sub_allow.set_doc_root(root_);
+    s_sub_allow.set_client_ip("10.0.0.1");
+    s_sub_allow.set_method("GET");
+    s_sub_allow.set_request_uri("/parent_with_idx/");
+    s_sub_allow.set_status_code(200);
+    s_sub_allow.add_existing_file(sub_parent_with_idx + "/index.html");
+    s_sub_allow.add_existing_file(sub_parent_priv + "/index.html");
+    EXPECT_EQ(run_uri_map(s_sub_allow.handle()), LSI_OK);
+    s_sub_allow.set_request_uri("/parent_with_idx/private/index.html");
+    EXPECT_EQ(run_hook_at(LSI_HKPT_HTTP_AUTH, s_sub_allow.handle()), LSI_OK);
+    EXPECT_EQ(s_sub_allow.get_env_var("modcache"), "0");
+    EXPECT_EQ(s_sub_allow.get_env_var("cache-control"), "no-cache");
+
+    MockSession s_sub_deny;
+    s_sub_deny.set_doc_root(root_);
+    s_sub_deny.set_client_ip("203.0.113.99");
+    s_sub_deny.set_method("GET");
+    s_sub_deny.set_request_uri("/parent_with_idx/");
+    s_sub_deny.set_status_code(200);
+    s_sub_deny.add_existing_file(sub_parent_with_idx + "/index.html");
+    s_sub_deny.add_existing_file(sub_parent_priv + "/index.html");
+    EXPECT_EQ(run_uri_map(s_sub_deny.handle()), LSI_OK);
+    s_sub_deny.set_request_uri("/parent_with_idx/private/index.html");
+    EXPECT_EQ(run_hook_at(LSI_HKPT_HTTP_AUTH, s_sub_deny.handle()), LSI_DENY);
+    EXPECT_EQ(s_sub_deny.get_status_code(), 403);
 }
 
 } // namespace

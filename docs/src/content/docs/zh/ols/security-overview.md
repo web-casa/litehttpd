@@ -12,7 +12,8 @@ OpenLiteSpeed 在多个层面提供安全保护：
 3. **访问控制** -- 服务器级、虚拟主机级和上下文级的 IP 限制
 4. **reCAPTCHA** -- 服务器级机器人防护
 5. **安全响应头** -- 用于浏览器端保护的 HTTP 响应头
-6. **LiteHTTPD 模块** -- 基于 `.htaccess` 的安全指令（Require、Order/Allow/Deny、Header）
+6. **抗量子 TLS 1.3 与 HTTP/3（PQC）** -- LiteHTTPD-Full 基于 BoringSSL `0.20260713.0` + `lsquic 4.12.1` 默认启用 `X25519MLKEM768` 混合密钥交换（详见 [SSL / TLS](/zh/ols/ssl/)）
+7. **LiteHTTPD 模块** -- 基于 `.htaccess` 的安全指令（`Require`、`Order`/`Allow`/`Deny`、`Header`、`BotChallenge`、ALTCHA v1、`AIPolicy`、RFC 9421 爬虫验签）
 
 ## 内置保护
 
@@ -101,9 +102,13 @@ HTTP 安全响应头指示浏览器启用 HSTS、CSP 和框架嵌入限制等保
 
 详见 [安全响应头](/zh/ols/security-headers/)。
 
+## 抗量子传输安全（PQC）
+
+LiteHTTPD-Full（`openlitespeed-litehttpd`）静态集成 BoringSSL `0.20260713.0` 与 `lsquic 4.12.1`，在 TLS 1.3（TCP）与 HTTP/3（QUIC）监听器上默认启用 **`X25519MLKEM768`**（NIST FIPS 203 ML-KEM-768 + X25519）混合密钥交换，用于抵御“先窃取、后解密（Harvest Now, Decrypt Later）”威胁，并对旧版客户端自动平滑回退到经典 `X25519`。公网 WebPKI 证书与短期 Ed25519 签名密钥仍保持经典密码学（支持算法敏捷演进），等待主流 CA 与浏览器生态标准化。验真命令与握手开销实测详见 [SSL / TLS](/zh/ols/ssl/#抗量子加密x25519mlkem768)。
+
 ## LiteHTTPD 模块安全功能
 
-安装 LiteHTTPD 模块（`ols_htaccess.so`）后，可使用 Apache 管理员熟悉的基于 `.htaccess` 的安全控制：
+安装 LiteHTTPD 模块（`litehttpd_htaccess.so`）后，可使用 Apache 管理员熟悉的基于 `.htaccess` 的安全控制：
 
 ### 认证与授权
 

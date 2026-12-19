@@ -24,7 +24,7 @@ description: Feature-by-feature comparison of Apache, Stock OLS, LiteHTTPD, and 
 | Options -Indexes | Yes | No (returns 404) | **Yes** | Yes |
 | FilesMatch ACL | Yes | No | **Yes** | Yes |
 | AuthType Basic | Yes | No | **Yes** | Yes |
-| RewriteRule [R=301] | Yes | No (returns 404) | **Yes** | Yes |
+| RewriteRule [R=301] | Yes | Yes (via `RewriteFile` / `autoLoadHtaccess`) | **Yes** | Yes |
 | ExpiresByType | Yes | Partial | **Yes** | Yes |
 | If/ElseIf/Else | Yes | No | **Yes** | Yes |
 | php_value/php_flag | Yes | No | **Yes** (patch) | Yes |
@@ -38,38 +38,30 @@ Stock OLS processes `.htaccess` files for RewriteRule only (via `RewriteFile`). 
 
 ---
 
-## Performance (4 vCPU, 8 GB RAM, AlmaLinux 9)
+## Performance (8 vCPU KVM: 4C Server / 4C `wrk`, AlmaLinux 9, `v2.14.0` / OLS `1.9.6`)
 
-### Static File Throughput (Requests/sec)
+### Core HTTP & `.htaccess` Throughput (5 × 20s Median, 0 Errors)
 
-| Scenario | Apache | LiteHTTPD | Stock OLS | LSWS |
-|----------|--------|-----------|-----------|------|
-| No .htaccess | 11,082 | **22,104** | 23,242 | 24,786 |
-| Simple .htaccess (4 lines) | 13,020 | **37,038** | 75,908 | 83,779 |
-| Complex .htaccess (~20 lines) | 12,700 | **34,115** | 80,413 | 78,458 |
-| WordPress .htaccess (~200 lines) | 10,618 | **21,960** | 18,883 | 20,306 |
+| Scenario | Apache 2.4 (`mpm_event`) | **LiteHTTPD-Full `v2.14.0`** | Stock OLS `1.9.6` |
+| :--- | :--- | :--- | :--- |
+| Static 4 KB (no `.htaccess`) | 72,276 RPS (P99 1.00 ms) | **61,353 RPS** (P99 1.30 ms) | 197,521 RPS (P99 0.60 ms) |
+| Static 4 KB (4-line `.htaccess`) | 62,754 RPS (P99 1.38 ms) | **57,036 RPS** (P99 **1.33 ms**) | *N/A — ignores Header/Expires/Options* |
+| **Static 4 KB (200-line WP `.htaccess`)** | 20,509 RPS (P99 133.24 ms) | **17,313 RPS** (**P99 4.43 ms**, 30× lower) | *N/A — ignores ACL/Header/Expires* |
+| `Require all denied` (`403`) | 69,531 RPS (P99 2.36 ms) | **63,419 RPS** (**P99 1.23 ms**) | *N/A — security bypass (returns 200)* |
+| `RewriteRule [R=301]` | 67,097 RPS (P99 0.95 ms) | **87,579 RPS** (**+30.5% vs Apache**) | 396,150 RPS (P99 0.26 ms) |
 
 :::caution
-Stock OLS and LSWS show higher RPS on simple/complex .htaccess because they do not actually execute the ACL/Header directives. Their security rules silently fail.
+**Stock OLS** shows higher raw RPS on `.htaccess` tests only because it does **not** execute ACL, `Header`, `Expires`, or `Options -Indexes` directives — security rules silently fail (returning HTTP `200`). **LSWS Enterprise** *does* enforce `.htaccess` natively (closed-source commercial license); see [Benchmark Results](/performance/benchmark/) for full Zstd `1.6.0`, 5D defense, and TLS 1.3 PQC (`X25519MLKEM768`) measurements.
 :::
 
-### .htaccess Parsing Overhead
+### Resource & Tail-Latency Footprint (4 Pinned Server Cores)
 
-| Engine | No .htaccess | 200-line .htaccess | Overhead |
-|--------|-------------|-------------------|----------|
-| Apache | 11,082 | 10,618 | **-4.2%** |
-| LiteHTTPD | 22,104 | 21,960 | **-0.7%** |
-| Stock OLS | 23,242 | 18,883 | -18.8% |
-| LSWS | 24,786 | 20,306 | -18.1% |
-
-### Resource Usage
-
-| Metric | Apache | LiteHTTPD | Stock OLS | LSWS |
-|--------|--------|-----------|-----------|------|
-| Baseline memory | 969 MB | **676 MB** | 663 MB | 819 MB |
-| Module overhead | -- | **+13 MB** | -- | +156 MB |
-| Peak CPU (static) | 98.5% | **66.0%** | 48.1% | 38.8% |
-| RPS per CPU% | 525 | **1,324** | 1,890 | 1,265 |
+| Metric | Apache 2.4 | **LiteHTTPD-Full `v2.14.0`** | Stock OLS `1.9.6` |
+| :--- | ---: | ---: | ---: |
+| Peak RSS (no `.htaccess` -> 200-line `.htaccess`) | 67.1 → 87.1 MB | **49.3 → 55.5 MB** (**-36% vs Apache**) | 46.1 → 48.1 MB |
+| Module RSS overhead vs Stock OLS | — | **+3.2 to +7.4 MB** | — |
+| 200-line `.htaccess` P99 latency | 133.24 ms | **4.43 ms** (**30.1× lower**) | *N/A (rules ignored)* |
+| Default TLS 1.3 & HTTP/3 PQC (`X25519MLKEM768`) | External OpenSSL config | **Built-in (`+0.225 ms` P50)** | BoringSSL built-in |
 
 ---
 
@@ -102,5 +94,5 @@ Stock OLS and LSWS show higher RPS on simple/complex .htaccess because they do n
 | Docker/container environments where OLS binary cannot be replaced | **LiteHTTPD-Thin** |
 
 :::note
-LiteHTTPD data in the tables above represents the Full edition (installed via `openlitespeed-litehttpd` RPM). LiteHTTPD-Thin provides the same performance but without RewriteRule execution or php_value support, as it runs on stock OLS without patches.
+LiteHTTPD data in the tables above represents the Full edition (`openlitespeed-litehttpd` RPM/DEB). **LiteHTTPD-Thin** (`litehttpd`) runs on unmodified stock OLS and still enforces all 132 directives — including ACLs, `Header`, `Options -Indexes`, 5D defense, and **built-in PCRE2 `RewriteRule` execution** — while OLS-native `RewriteEngine` fast-path, per-request `php_value`/`php_flag`, static Zstd `1.6.0`, and `readApacheConf` require the Full edition.
 :::

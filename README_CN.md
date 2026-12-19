@@ -4,7 +4,7 @@
 
 > **RPM 仓库**: [rpms.litehttpd.com](https://rpms.litehttpd.com/) · **文档**: [docs.litehttpd.com](https://docs.litehttpd.com/) · **源代码**: [GitHub](https://github.com/web-casa/litehttpd)
 
-为 OpenLiteSpeed 提供完整的 Apache .htaccess 兼容支持。**132 种指令类型**（经真实 Apache 2.4 差分记分板 [COMPATIBILITY_SCOREBOARD.md](COMPATIBILITY_SCOREBOARD.md) 持续验证），内置纯 `std` Rust RFC 9421 Web Bot Auth + 官方爬虫 CIDR 身份核验 + 可编程 `BOT_SCORE`、Ed25519 `.htaccess` 策略签名校验与 LKG 原子热更新、目录级 `AIPolicy` + `AIPolicyVerify`、离线策略模拟器 `litehttpd-explain`、原生 5 维人机防御 + 纯 `std` Rust ALTCHA v1 引擎，100% WordPress 兼容，静态文件性能比 Apache 快 2.5 倍。
+为 OpenLiteSpeed 提供完整的 Apache `.htaccess` 兼容支持。**132 种指令类型**（经 **76/76** 真实 Apache 2.4 差分记分板 [COMPATIBILITY_SCOREBOARD.md](COMPATIBILITY_SCOREBOARD.md) 持续验证：70 项双引擎对照含 67 精确一致 + 3 项有意差异，以及 6 项原生扩展），默认启用 **TLS 1.3 & HTTP/3 抗量子混合密钥交换（`X25519MLKEM768`）**，内置纯 `std` Rust RFC 9421 Web Bot Auth + 官方爬虫 CIDR 身份核验 + 可编程 `BOT_SCORE`、Ed25519 `.htaccess` 策略签名校验与 LKG 原子热更新、目录级 `AIPolicy` + `AIPolicyVerify`、离线策略模拟器 `litehttpd-explain`、原生 5 维人机防御 + 纯 `std` Rust ALTCHA v1 引擎，200 行生产 WordPress `.htaccess` P99 尾延迟比 Apache 2.4 低 **30.1 倍**、峰值内存低 **36.3%**。
 
 ## 快速安装
 
@@ -18,7 +18,8 @@ RPM 包含：基于 OLS 1.9.6 的打补丁二进制（含 `lsquic v4.12.1`、`wo
 
 ## 功能特性
 
-- **132 种 .htaccess 指令类型（真 Apache 2.4 差分认证）** — Header（`set`/`always`/`append`/`merge`/`add`/`unset`/`edit`/`edit*`）、Redirect（`Redirect`/`RedirectPermanent`/`RedirectTemp`/`RedirectMatch`，含查询串保留）、RewriteRule/RewriteCond（含 `[QSD]`、`[QSA]`、`[E=verifycaptcha]`）、SetEnv、Expires、php_value/php_flag、Options（含 `-Indexes` / `-FollowSymLinks`）、`Require expr`/`not expr`、`<RequireNone>`/`<RequireAll>`/`<RequireAny>`、`AuthGroupFile` + `Require group`、加固版 AuthType Basic（bcrypt cost 上限 + 正向 HMAC 缓存 + `HTACCESS_VHROOT`/`LITEHTTPD_AUTH_ALLOWED_DIRS` 路径边界）、DirectoryIndex、FilesMatch、ESI、5 维 BotChallenge + ALTCHA v1、RateLimit（`action=challenge|ban`）、RFC 9421 `VerifiedBot` + `BOT_SCORE`、目录级 `AIPolicy` + `AIPolicyVerify`（`Content-Signal` + RSL `Link` + `402`/`403`/PoW）、LSCache、ModSecurity 桥接等；完整实测见 [COMPATIBILITY_SCOREBOARD.md](COMPATIBILITY_SCOREBOARD.md)
+- **132 种 .htaccess 指令类型（76/76 套件全通过：70 项双引擎差分 + 6 项原生扩展）** — Header（`set`/`always`/`append`/`merge`/`add`/`unset`/`edit`/`edit*`，`onsuccess` 严格限定于 `2xx`/`304`）、Redirect（`Redirect`/`RedirectPermanent`/`RedirectTemp`/`RedirectMatch`，按 RFC 3986 保留查询串与 `#fragment` 且命中 PCRE2 资源上限 fail-closed）、RewriteRule/RewriteCond（含 `[QSD]`、`[QSA]`、`[E=verifycaptcha]`）、SetEnv、Expires、`AddDefaultCharset`（MIME 作用域与跨 `<Files>`/`<FilesMatch>`/`<If>`/子目录 `Off` 统一覆写）、php_value/php_flag、Options（含 `-Indexes` / `-FollowSymLinks`）、`<If>` 嵌套容器（`<FilesMatch>`/`<Limit>`/`<If>`）、`Require expr`/`not expr`、`<RequireNone>`/`<RequireAll>`/`<RequireAny>`、`AuthGroupFile` + `Require group`、加固版 AuthType Basic（bcrypt cost 上限 + 正向 HMAC 缓存 + `HTACCESS_VHROOT`/`LITEHTTPD_AUTH_ALLOWED_DIRS` 路径边界）、DirectoryIndex、FilesMatch（64 槽 PCRE2 JIT 缓存）、ESI、5 维 BotChallenge + ALTCHA v1、RateLimit（`action=challenge|ban`）、RFC 9421 `VerifiedBot` + `BOT_SCORE`、目录级 `AIPolicy` + `AIPolicyVerify`（`Content-Signal` + RSL `Link` + `402`/`403`/PoW）、LSCache、ModSecurity 桥接等；完整 76 项实测见 [COMPATIBILITY_SCOREBOARD.md](COMPATIBILITY_SCOREBOARD.md)
+- **默认抗量子 TLS 1.3 & HTTP/3（`X25519MLKEM768`）** — LiteHTTPD-Full 静态集成 `BoringSSL 0.20260713.0` + `lsquic 4.12.1`，默认启用混合抗量子密钥交换 `X25519MLKEM768`（NIST FIPS 203 ML-KEM-768 + X25519）并支持旧客户端平滑回退经典 `X25519`，具备全链路构建态符号门禁与 OpenSSL 3.5 双 `SslContext`（`:7080` + `:8443`）实测握手验证（纯新建握手 P50 增量仅 `+0.225 ms`）
 - **RFC 9421 Web Bot Auth、官方爬虫 CIDR 与可编程 `BOT_SCORE`** — 纯 `std` Rust RFC 8941/9421 Ed25519 验签（强制 `Signature-Agent` 绑定、`strict`/`compat` 双模式、可选 `LHTvb4` 共享内存防重放）+ 每爬虫独立合并 IPv4/IPv6 CIDR 信任包（`/etc/litehttpd/verified-bots.conf`，配 `litehttpd-update-verified-bots` 零重定向供应链同步）、右向左多跳 `LITEHTTPD_TRUSTED_PROXIES` 剥离、7 个防篡改 `VERIFIED_BOT*`/`BOT_SCORE*` 环境变量及 `AIPolicyVerify` 防伪造联动（详见 [docs/verified-bot-auth.md](docs/verified-bot-auth.md)）
 - **Ed25519 策略签名完整性与 LKG 原子热更新（`litehttpd-policy`）** — 纯 `std` Rust RFC 8032 PureEd25519 签名验证（`LHTSIG-V1` 强绑定 `domain` + `scope` + 单调 `version` + `expires` + `sha256`，零 OpenSSL/BoringSSL 依赖）、可选只读 Manifest 防双删与防回滚，以及 `LITEHTTPD_ON_POLICY_ERROR=last-known-good` 在被篡改或语法错误时无缝回退保留上一份已验证策略（详见 [docs/policy-integrity.md](docs/policy-integrity.md)）
 - **目录级 `AIPolicy`（声明 + 运行时执行一体化）** — 按目录配置 `AIPolicy search=allow ai-train=payment ai-input=challenge`、`AIPolicySignal On`、`AIPolicyLicense /licenses/rsl.xml`、`AIPolicyExempt` 与 `AIPolicyBot`：早阶段向 `<If>`/`Require expr` 导出 `AI_BOT_CATEGORY`/`AI_BOT_NAME`/`AI_POLICY_ACTION`，自动发送三态 `Content-Signal` + 无损去重 RSL `Link` + `Vary: User-Agent`，并强制执行 `402 Payment Required`、`403` 或隔离三态 `BotChallenge` PoW（详见 [docs/ai-policy.md](docs/ai-policy.md)）
@@ -46,16 +47,20 @@ RPM 包含：基于 OLS 1.9.6 的打补丁二进制（含 `lsquic v4.12.1`、`wo
 
 ## 性能
 
-基准测试：Linode 4C/8G，AlmaLinux 9，WordPress，PHP 8.3
+### 核隔离基准实测（`v2.14.0` / OLS `1.9.6`，8 vCPU KVM 4C 服务端 / 4C `wrk`，AlmaLinux 9，5 × 20s 中位数，0 错误）
 
-| 指标 | Apache 2.4 | OLS-Full | 原版 OLS |
-|------|-----------|----------|----------|
-| 静态文件 RPS | 23,909 | **58,891** | 63,140 |
-| PHP RPS | 274 | **292** | 258 |
-| .htaccess 功能 | 10/10 | **10/10** | 6/10 |
-| 服务器 RSS | 618 MB | **449 MB** | 320 MB |
+| 场景 | Apache 2.4 (`mpm_event`) | **LiteHTTPD-Full `v2.14.0`** | 原版 OLS `1.9.6` |
+| :--- | :--- | :--- | :--- |
+| 静态 4 KB（无 `.htaccess`） | 72,276 RPS（`67.1 MB` RSS） | **61,353 RPS**（**`49.3 MB` RSS**，`-26.5%`） | 197,521 RPS（`46.1 MB`） |
+| 静态 4 KB（4 行 `.htaccess`） | 62,754 RPS（P99 `1.38 ms`） | **57,036 RPS**（P99 **`1.33 ms`**，`50.4 MB`） | *N/A（忽略 ACL/Header）* |
+| **静态 4 KB（200 行 WP `.htaccess`）** | 20,509 RPS（P99 `133.24 ms`，`87.1 MB`） | **17,313 RPS**（**P99 `4.43 ms`**，**`55.5 MB`**） | *N/A（忽略 ACL/Header）* |
+| `Require all denied`（`403`） | 69,531 RPS（P99 `2.36 ms`） | **63,419 RPS**（**P99 `1.23 ms`**） | *N/A（**返回 200 绕过**）* |
+| `RewriteRule [R=301]` | 67,097 RPS（P99 `0.95 ms`） | **87,579 RPS**（**较 Apache +30.5%**） | 396,150 RPS（P99 `0.26 ms`） |
+| 静态 Zstd `1.6.0`（`.lzs`，64 KB JS） | — | **60,378 RPS**（`P50 0.740 ms`，带宽 `-83.8%`） | — |
+| 原生 5D 防御（`RateLimit` 429 / `BotChallenge`） | — | **52,748 / 50,307 RPS**（`P99 < 1.6 ms`） | — |
+| TLS 1.3 PQC（`X25519MLKEM768` 纯新建握手） | — | **P50 `0.816 ms`（`+0.225 ms`）**，`4,206 次/秒` | — |
 
-WordPress 插件兼容性：**9/9 与 Apache 结果一致**（Wordfence、Yoast SEO、W3 Total Cache、WP Super Cache、All In One Security、Redirection、WPS Hide Login、Disable XML-RPC、iThemes Security、HTTP Headers）。
+历史 WordPress PHP 整栈对照（v2.0.3，Linode 4C/8G，PHP 8.3）：未缓存 PHP `292 RPS`（Apache `274` / 原版 OLS `258`），WordPress 插件兼容性 **9/9 与 Apache 一致**。完整测试报告见 [benchmark.md](docs/src/content/docs/zh/performance/benchmark.md)。
 
 ## 与 CyberPanel .htaccess 模块对比
 
@@ -81,7 +86,7 @@ cmake --build build -j$(nproc)
 
 ## 测试
 
-包含 1,313+ C/C++ 测试（CTest）、105+ 纯 `std` Rust 单元/变异模糊/UDS 集成测试、6 路跨语言 Clang libFuzzer 套件（`-DBUILD_FUZZING=ON`）以及真实 Apache 2.4 vs OLS 差分一致性套件（`tests/e2e/compare/conformance.py`，51 用例，详见 [COMPATIBILITY_SCOREBOARD.md](COMPATIBILITY_SCOREBOARD.md)）：
+包含 1,390+ C/C++ 测试（CTest Debug + ASan/LSan/UBSan）、137 个纯 `std` Rust 单元/变异模糊/UDS 集成测试（含真实 `rustc 1.75.0` MSRV 门禁）、`.so` 动态导出基线（399 符号 0 漂移）、9 路跨语言 Clang libFuzzer 套件（`-DBUILD_FUZZING=ON`）以及真实 Apache 2.4 vs OLS 差分一致性套件（`tests/e2e/compare/conformance.py`，76 用例全通过：70 项双引擎对照 + 6 项原生扩展，详见 [COMPATIBILITY_SCOREBOARD.md](COMPATIBILITY_SCOREBOARD.md)）：
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Debug

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-LiteHTTPD v2.10.0 Real Apache 2.4 Differential Conformance Engine.
+LiteHTTPD Real Apache 2.4 Differential Conformance Engine.
 
 Deploys isolated fixtures into both Apache 2.4 and OpenLiteSpeed + LiteHTTPD,
 waits deterministically for health probes, executes every case against both
@@ -34,7 +34,7 @@ foreach ($_SERVER as $k => $v) {
 }
 ksort($req_headers);
 $env = [];
-foreach (["APP_ENV", "MATCHED", "NOCASE_HIT", "BROWSER_HIT", "RW_FLAG", "COND_HIT", "BLOCKED_ENV", "AOL_ENV"] as $ek) {
+foreach (["APP_ENV", "MATCHED", "NOCASE_HIT", "BROWSER_HIT", "RW_FLAG", "ALLOW_ME", "SKIP_HDR", "CASE_HIT", "ENV_TEST"] as $ek) {
     if (isset($_SERVER[$ek])) {
         $env[$ek] = $_SERVER[$ek];
     } elseif (getenv($ek) !== false) {
@@ -47,6 +47,7 @@ echo json_encode([
     "script" => basename($_SERVER["SCRIPT_NAME"] ?? ""),
     "query_string" => $_SERVER["QUERY_STRING"] ?? "",
     "method" => $_SERVER["REQUEST_METHOD"] ?? "",
+    "remote_addr" => $_SERVER["REMOTE_ADDR"] ?? "",
     "remote_user" => $_SERVER["REMOTE_USER"] ?? "",
     "env" => $env,
     "req_headers" => $req_headers,
@@ -117,6 +118,7 @@ def deploy_fixtures(
     engine: str,
     apache_extra_conf: Optional[Path] = None,
     ols_extra_conf: Optional[Path] = None,
+    client_ip: Optional[str] = None,
 ) -> None:
     """Write isolated per-case fixtures into host_root for one engine."""
     base = host_root / "_conformance"
@@ -126,6 +128,15 @@ def deploy_fixtures(
 
     # Health probe
     safe_write(base / "_probe" / "probe.php", PROBE_PHP)
+
+    def render_tokens(text: str, cdir_rel: str) -> str:
+        out = text.replace("{DOCROOT}", internal_docroot.rstrip("/"))
+        out = out.replace(
+            "{CASE_DIR}", f"{internal_docroot.rstrip('/')}/_conformance/{cdir_rel}"
+        )
+        if client_ip:
+            out = out.replace("{CLIENT_IP}", client_ip)
+        return out
 
     apache_dir_blocks: List[str] = []
     ols_ctx_blocks: List[str] = []
@@ -143,10 +154,7 @@ def deploy_fixtures(
 
         # Write static / php / auth files
         for rel_file, content in case.get("files", {}).items():
-            resolved = content.replace("{DOCROOT}", internal_docroot.rstrip("/"))
-            resolved = resolved.replace(
-                "{CASE_DIR}", f"{internal_docroot.rstrip('/')}/_conformance/{cdir_rel}"
-            )
+            resolved = render_tokens(content, cdir_rel)
             if rel_file == "__PROBE_PHP__":
                 safe_write(cdir / "probe.php", PROBE_PHP)
             else:
@@ -157,17 +165,11 @@ def deploy_fixtures(
         # Write root or nested .htaccess files
         htaccess = case.get("htaccess")
         if htaccess is not None:
-            resolved = htaccess.replace("{DOCROOT}", internal_docroot.rstrip("/"))
-            resolved = resolved.replace(
-                "{CASE_DIR}", f"{internal_docroot.rstrip('/')}/_conformance/{cdir_rel}"
-            )
+            resolved = render_tokens(htaccess, cdir_rel)
             safe_write(cdir / ".htaccess", resolved, mode=0o644)
 
         for sub_rel, sub_ht in case.get("extra_htaccess", {}).items():
-            resolved = sub_ht.replace("{DOCROOT}", internal_docroot.rstrip("/"))
-            resolved = resolved.replace(
-                "{CASE_DIR}", f"{internal_docroot.rstrip('/')}/_conformance/{cdir_rel}"
-            )
+            resolved = render_tokens(sub_ht, cdir_rel)
             safe_write(cdir / sub_rel / ".htaccess", resolved, mode=0o644)
 
         # Optional per-directory server config (AllowOverride / AllowOverrideList)
@@ -247,7 +249,7 @@ def http_request(
         conn.close()
 
 
-def wait_for_probe(base_url: str, label: str, timeout_sec: float = 30.0) -> None:
+def wait_for_probe(base_url: str, label: str, timeout_sec: float = 30.0) -> Dict[str, Any]:
     deadline = time.monotonic() + timeout_sec
     last_err = ""
     while time.monotonic() < deadline:
@@ -256,12 +258,26 @@ def wait_for_probe(base_url: str, label: str, timeout_sec: float = 30.0) -> None
             if r["status"] == 200:
                 data = json.loads(r["body"])
                 if data.get("ok") is True:
-                    return
+                    return data
             last_err = f"HTTP {r['status']} body={r['body'][:120]}"
         except Exception as exc:
             last_err = str(exc)
         time.sleep(0.25)
     raise RuntimeError(f"Health probe failed for {label} ({base_url}): {last_err}")
+
+
+def patch_client_ip_in_tree(host_root: Path, client_ip: str) -> int:
+    """Replace literal {CLIENT_IP} tokens in deployed .htaccess files under _conformance."""
+    base = host_root / "_conformance"
+    patched = 0
+    if not base.is_dir():
+        return 0
+    for ht in base.rglob(".htaccess"):
+        txt = ht.read_text(encoding="utf-8")
+        if "{CLIENT_IP}" in txt:
+            ht.write_text(txt.replace("{CLIENT_IP}", client_ip), encoding="utf-8")
+            patched += 1
+    return patched
 
 
 def normalize_location(loc: Optional[str]) -> Optional[str]:
@@ -371,8 +387,14 @@ def evaluate_shared_case(
         ap_v = header_joined(ap_resp, hname)
         ols_v = header_joined(ols_resp, hname)
         if mode == "exact":
-            if ap_v != ols_v:
+            if ap_v is None and ols_v is None:
+                diffs.append(f"header {hname}: missing from both apache and litehttpd")
+            elif ap_v != ols_v:
                 diffs.append(f"header {hname}: apache={ap_v!r} vs litehttpd={ols_v!r}")
+            elif isinstance(hspec, dict) and "value" in hspec and ols_v != hspec["value"]:
+                diffs.append(
+                    f"header {hname}: expected={hspec['value']!r} got apache={ap_v!r} litehttpd={ols_v!r}"
+                )
         elif mode == "present":
             if bool(ap_v) != bool(ols_v) or not ols_v:
                 diffs.append(f"header {hname} presence: apache={bool(ap_v)} vs litehttpd={bool(ols_v)}")
@@ -408,26 +430,41 @@ def evaluate_shared_case(
         ols_ct = normalize_content_type(header_joined(ols_resp, "content-type"), chk_cs)
         if ap_ct != ols_ct:
             diffs.append(f"content-type: apache={ap_ct!r} vs litehttpd={ols_ct!r}")
+        if "expected_content_type" in cmp_cfg:
+            exp_ct = normalize_content_type(cmp_cfg["expected_content_type"], chk_cs)
+            if ap_ct != exp_ct or ols_ct != exp_ct:
+                diffs.append(
+                    f"expected_content_type={exp_ct!r} got apache={ap_ct!r} litehttpd={ols_ct!r}"
+                )
 
-    # 7. Controlled PHP probe field comparison
+    # 7. Controlled PHP probe field comparison (+ optional expected_probe exact assertions)
     probe_keys = cmp_cfg.get("php_probe")
-    if probe_keys:
+    expected_probe = cmp_cfg.get("expected_probe") or {}
+    if probe_keys or expected_probe:
         try:
             ap_j = json.loads(ap_resp["body"])
             ols_j = json.loads(ols_resp["body"])
         except Exception as exc:
             diffs.append(f"php_probe JSON decode error: {exc}")
         else:
-            for k in probe_keys:
-                if "." in k:
-                    top, sub = k.split(".", 1)
-                    ap_val = ap_j.get(top, {}).get(sub)
-                    ols_val = ols_j.get(top, {}).get(sub)
-                else:
-                    ap_val = ap_j.get(k)
-                    ols_val = ols_j.get(k)
+            def _extract_probe(obj: Dict[str, Any], key: str) -> Any:
+                if "." in key:
+                    top, sub = key.split(".", 1)
+                    return obj.get(top, {}).get(sub)
+                return obj.get(key)
+
+            for k in (probe_keys or []):
+                ap_val = _extract_probe(ap_j, k)
+                ols_val = _extract_probe(ols_j, k)
                 if ap_val != ols_val:
                     diffs.append(f"probe.{k}: apache={ap_val!r} vs litehttpd={ols_val!r}")
+            for k, exp_v in expected_probe.items():
+                ap_val = _extract_probe(ap_j, k)
+                ols_val = _extract_probe(ols_j, k)
+                if ap_val != exp_v:
+                    diffs.append(f"apache probe.{k}={ap_val!r} expected={exp_v!r}")
+                if ols_val != exp_v:
+                    diffs.append(f"litehttpd probe.{k}={ols_val!r} expected={exp_v!r}")
 
     # 8. Body assertions
     for needle in cmp_cfg.get("body_contains", []):
@@ -447,9 +484,14 @@ def evaluate_shared_case(
 def evaluate_litehttpd_only_case(
     case: Dict[str, Any],
     ols_resp: Dict[str, Any],
+    status_history: Optional[List[int]] = None,
 ) -> Tuple[str, List[str]]:
     cmp_cfg = case.get("compare", {})
     diffs: List[str] = []
+    if "expected_statuses" in cmp_cfg:
+        exp_seq = cmp_cfg["expected_statuses"]
+        if status_history != exp_seq:
+            diffs.append(f"statuses={status_history} expected={exp_seq}")
     if "expected_status" in cmp_cfg and ols_resp["status"] != cmp_cfg["expected_status"]:
         diffs.append(
             f"status={ols_resp['status']} expected={cmp_cfg['expected_status']}"
@@ -565,9 +607,11 @@ def main() -> int:
     ap.add_argument("--deploy-apache-root", default=None, help="Host path to Apache docroot")
     ap.add_argument("--apache-internal-docroot", default="/var/www/html", help="Apache internal DocumentRoot")
     ap.add_argument("--apache-extra-conf", default=None, help="Output path for Apache <Directory> AllowOverrideList conf")
+    ap.add_argument("--apache-client-ip", default=None, help="Client IP seen by Apache for {CLIENT_IP} fixtures")
     ap.add_argument("--deploy-ols-root", default=None, help="Host path to OLS docroot")
     ap.add_argument("--ols-internal-docroot", default="/var/www/vhosts/localhost/html", help="OLS internal DocumentRoot")
     ap.add_argument("--ols-extra-conf", default=None, help="Output path for OLS context AllowOverrideList conf")
+    ap.add_argument("--ols-client-ip", default=None, help="Client IP seen by OLS for {CLIENT_IP} fixtures")
     ap.add_argument("--deploy-only", action="store_true", help="Deploy fixtures & exit without HTTP probing")
     ap.add_argument("--apache-url", default=None, help="Apache 2.4 base URL (e.g. http://127.0.0.1:18080)")
     ap.add_argument("--ols-url", default=None, help="OLS+LiteHTTPD base URL (e.g. http://127.0.0.1:18081)")
@@ -586,6 +630,7 @@ def main() -> int:
             args.apache_internal_docroot,
             "apache",
             apache_extra_conf=Path(args.apache_extra_conf) if args.apache_extra_conf else None,
+            client_ip=args.apache_client_ip,
         )
     if args.deploy_ols_root:
         deploy_fixtures(
@@ -594,6 +639,7 @@ def main() -> int:
             args.ols_internal_docroot,
             "ols",
             ols_extra_conf=Path(args.ols_extra_conf) if args.ols_extra_conf else None,
+            client_ip=args.ols_client_ip,
         )
 
     if args.deploy_only:
@@ -604,8 +650,14 @@ def main() -> int:
         print("error: --apache-url and --ols-url are required unless --deploy-only is set", file=sys.stderr)
         return 1
 
-    wait_for_probe(args.apache_url, "Apache 2.4", timeout_sec=args.health_timeout)
-    wait_for_probe(args.ols_url, "OpenLiteSpeed + LiteHTTPD", timeout_sec=args.health_timeout)
+    ap_probe = wait_for_probe(args.apache_url, "Apache 2.4", timeout_sec=args.health_timeout)
+    ols_probe = wait_for_probe(args.ols_url, "OpenLiteSpeed + LiteHTTPD", timeout_sec=args.health_timeout)
+
+    # In single-shot mode (deploy + run), resolve {CLIENT_IP} dynamically from live probes.
+    if args.deploy_apache_root and not args.apache_client_ip and ap_probe.get("remote_addr"):
+        patch_client_ip_in_tree(Path(args.deploy_apache_root), ap_probe["remote_addr"])
+    if args.deploy_ols_root and not args.ols_client_ip and ols_probe.get("remote_addr"):
+        patch_client_ip_in_tree(Path(args.deploy_ols_root), ols_probe["remote_addr"])
 
     results: List[Dict[str, Any]] = []
     families: Dict[str, Dict[str, Any]] = {}
@@ -643,7 +695,17 @@ def main() -> int:
         )
 
         ap_resp: Optional[Dict[str, Any]] = None
-        ols_resp = http_request(args.ols_url, method, req_path, req_headers, auth_pair)
+        repeat = int(req.get("repeat", 1))
+        if suite == "shared" and (repeat > 1 or "expected_statuses" in case.get("compare", {})):
+            raise SystemExit(
+                f"ERROR: shared case {case['id']} cannot use repeat>1 or expected_statuses "
+                "(only supported for litehttpd_only cases)"
+            )
+        status_history: List[int] = []
+        ols_resp: Dict[str, Any] = {}
+        for _ in range(max(1, repeat)):
+            ols_resp = http_request(args.ols_url, method, req_path, req_headers, auth_pair)
+            status_history.append(ols_resp["status"])
 
         if suite == "shared":
             ap_resp = http_request(args.apache_url, method, req_path, req_headers, auth_pair)
@@ -670,7 +732,7 @@ def main() -> int:
                 by_level[lvl]["total"] += 1
                 by_level[lvl]["failed"] += 1
         else:
-            tag, diffs = evaluate_litehttpd_only_case(case, ols_resp)
+            tag, diffs = evaluate_litehttpd_only_case(case, ols_resp, status_history=status_history)
             lht_total += 1
             if tag == "PASS":
                 lht_passed += 1

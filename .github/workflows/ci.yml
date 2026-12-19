@@ -97,6 +97,7 @@ jobs:
         run: |
           test -f build/litehttpd_htaccess.so
           file build/litehttpd_htaccess.so | grep "shared object"
+          bash scripts/check-so-exports.sh build/litehttpd_htaccess.so
           test -x build/litehttpd-explain
           build/litehttpd-explain --version
 
@@ -211,6 +212,12 @@ jobs:
 
       - name: Run blocking differential conformance suite and verify scoreboard sync
         run: |
+          AP_IP="$(curl -sf http://127.0.0.1:80/_conformance/_probe/probe.php | python3 -c 'import sys, json; print(json.load(sys.stdin)["remote_addr"])')"
+          OLS_IP="$(curl -sf http://127.0.0.1:18081/_conformance/_probe/probe.php | python3 -c 'import sys, json; print(json.load(sys.stdin)["remote_addr"])')"
+          [ -n "$AP_IP" ] && [ -n "$OLS_IP" ]
+          echo "Resolved dynamic client IPs: apache=$AP_IP ols=$OLS_IP"
+          sudo find /var/www/html/_conformance -name .htaccess -exec sed -i "s/{CLIENT_IP}/${AP_IP}/g" {} +
+          docker exec lht-conf-ols find /var/www/vhosts/localhost/html/_conformance -name .htaccess -exec sed -i "s/{CLIENT_IP}/${OLS_IP}/g" {} +
           mkdir -p conformance-artifacts
           python3 tests/e2e/compare/conformance.py \
             --suite tests/e2e/compare/suites/v3_conformance.json \
@@ -341,6 +348,26 @@ jobs:
 
       - name: Run unit & UDS integration tests
         run: |
+          grep -Fxq 'version = 3' rust/Cargo.lock
+          grep -Fxq 'version = 3' firewalld/Cargo.lock
+          cargo test --offline --manifest-path firewalld/Cargo.toml
+          cargo test --offline --manifest-path rust/Cargo.toml --workspace
+
+  # ── Job 4b2: Rust MSRV 1.75.0 offline contract ─────────────────────
+  rust-msrv:
+    name: Rust MSRV 1.75.0
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Rust 1.75.0 (MSRV)
+        uses: dtolnay/rust-toolchain@1.75.0
+
+      - name: Verify Cargo.lock v3 & offline MSRV build/tests
+        run: |
+          rustc --version
+          cargo --version
           grep -Fxq 'version = 3' rust/Cargo.lock
           grep -Fxq 'version = 3' firewalld/Cargo.lock
           cargo test --offline --manifest-path firewalld/Cargo.toml

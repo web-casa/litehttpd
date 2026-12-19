@@ -12,7 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define HTRE_CACHE_SLOTS 16
+/* 64 slots per tag avoids LRU thrashing on production .htaccess files
+ * containing 17+ SetEnvIf / RewriteCond / RedirectMatch patterns. */
+#define HTRE_CACHE_SLOTS 64
 #define HTRE_PAT_MAX 512
 #define HTRE_SUBJECT_MAX 8192
 #define HTRE_MATCH_LIMIT 100000
@@ -167,9 +169,9 @@ int htre_exec(const htre_regex_t *re, const char *subject, size_t nmatch, htre_m
     if (len > HTRE_SUBJECT_MAX)
         return HTRE_ERROR;
 
-    size_t ovecsize = (nmatch ? nmatch : 1) * 2;
     if (nmatch > HTRE_MAX_GROUPS)
         nmatch = HTRE_MAX_GROUPS;
+    size_t ovecsize = (nmatch ? nmatch : 1) * 2;
 
     pcre2_match_data *md = pcre2_match_data_create(ovecsize, NULL);
     if (!md)

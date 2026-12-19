@@ -420,6 +420,22 @@ static int exec_header_edit(lsi_session_t *session, const htaccess_directive_t *
     return rc;
 }
 
+static int is_header_always_type(directive_type_t type)
+{
+    switch (type) {
+    case DIR_HEADER_ALWAYS_SET:
+    case DIR_HEADER_ALWAYS_UNSET:
+    case DIR_HEADER_ALWAYS_APPEND:
+    case DIR_HEADER_ALWAYS_MERGE:
+    case DIR_HEADER_ALWAYS_ADD:
+    case DIR_HEADER_ALWAYS_EDIT:
+    case DIR_HEADER_ALWAYS_EDIT_STAR:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 int exec_header(lsi_session_t *session, const htaccess_directive_t *dir)
 {
     if (!session || !dir || !dir->name)
@@ -432,6 +448,20 @@ int exec_header(lsi_session_t *session, const htaccess_directive_t *dir)
         unsigned char c = (unsigned char)*p;
         if (c <= 0x20 || c >= 0x7f || c == ':')
             return LSI_ERROR;
+    }
+
+    /* Reject non-header directive types before status filtering */
+    if (!htaccess_is_header_directive(dir->type))
+        return LSI_ERROR;
+
+    /* Apache mod_headers condition semantics:
+     * - `Header always ...` applies to all responses including redirects and 4xx/5xx errors.
+     * - Plain `Header ...` (onsuccess) applies to 2xx success responses and 304 Not Modified;
+     *   status 0 (unset in isolated unit tests) is treated as success. */
+    if (!is_header_always_type(dir->type)) {
+        int status = lsi_session_get_status(session);
+        if (status != 0 && !(status >= 200 && status < 300) && status != 304)
+            return LSI_OK;
     }
 
     /* Check env=VAR condition */

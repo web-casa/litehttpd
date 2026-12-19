@@ -169,10 +169,10 @@ const tracks = [
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{title}</title>
     <meta name="description" content={description} />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2.13.0" />
-    <link rel="icon" type="image/png" href="/favicon-96x96.png?v=2.13.0" sizes="96x96" />
-    <link rel="shortcut icon" href="/favicon.ico?v=2.13.0" />
-    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=2.13.0" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2.14.0" />
+    <link rel="icon" type="image/png" href="/favicon-96x96.png?v=2.14.0" sizes="96x96" />
+    <link rel="shortcut icon" href="/favicon.ico?v=2.14.0" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=2.14.0" />
     <link rel="manifest" href="/site.webmanifest" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -248,7 +248,7 @@ const tracks = [
     <div class="top-corners">
       <div class="corner-left">
         <span class="corner-hi">{isZh ? "开源 · GPLv3" : "Open Source"}</span>
-        <span class="corner-ver">v2.13.0</span>
+        <span class="corner-ver">v2.14.0</span>
       </div>
       <a href={`${prefix}/getting-started/installation/`} class="corner-status">
         <span class="status-dot" aria-hidden="true"></span>
@@ -325,7 +325,7 @@ const tracks = [
         <div class="hero-meta-line">
           <div>
             <span class="ml-k">{isZh ? "版本" : "Engine"}</span>
-            <span class="ml-v">LiteHTTPD v2.13.0 · OLS 1.9.6</span>
+            <span class="ml-v">LiteHTTPD v2.14.0 · OLS 1.9.6</span>
           </div>
           <div>
             <span class="ml-k">{isZh ? "指令一致性" : "Conformance"}</span>
@@ -439,17 +439,17 @@ const tracks = [
                   <span>{isZh ? "重写与核心 79" : "Rewrite & Core 79"}</span>
                 </div>
                 <p class="b-title">{isZh ? "已验证 .htaccess 指令类型" : "Verified .htaccess directive types"}</p>
-                <p class="b-sub">{isZh ? "v2.13.0 · 解析/执行/打印 0 缺口" : "v2.13.0 · 0 gaps across parser & executors"}</p>
+                <p class="b-sub">{isZh ? "v2.14.0 · 76/76 差分与扩展用例通过 · 0 缺口" : "v2.14.0 · 76/76 conformance cases · 0 gaps"}</p>
               </div>
             </div>
 
-            <!-- Top Mid: Butter Yellow — 22,104 RPS -->
+            <!-- Top Mid: Butter Yellow — 87,579 RPS -->
             <div class="b-card b-yel">
-              <div class="b-num" data-count-to="22104" data-format="comma" aria-label="22,104">22,104</div>
+              <div class="b-num" data-count-to="87579" data-format="comma" aria-label="87,579">87,579</div>
               <div class="b-bottom">
-                <p class="b-title">{isZh ? "静态吞吐量 (RPS)" : "Static file RPS"}</p>
+                <p class="b-title">{isZh ? "RewriteRule 301 吞吐 (RPS)" : "RewriteRule 301 RPS"}</p>
                 <p class="b-sub">
-                  {isZh ? "Apache 11,082 的 2.0× · 历史基准 v2.0.3" : "2.0× Apache (11,082) · v2.0.3 benchmark"} ·{" "}
+                  {isZh ? "较 Apache +30.5% · OLS 1.9.6 绑核实测" : "+30.5% vs Apache · OLS 1.9.6 pinned"} ·{" "}
                   <a href={`${prefix}/performance/benchmark/`}>{isZh ? "报告 ↗" : "Report ↗"}</a>
                 </p>
               </div>
@@ -491,29 +491,29 @@ const tracks = [
               </div>
             </div>
 
-            <!-- Bottom Left: Ice Blue — -0.7% Overhead -->
+            <!-- Bottom Left: Ice Blue — 4.43 ms P99 -->
             <div class="b-card b-blue">
-              <div class="b-num" aria-label="-0.7%">-0.7%</div>
+              <div class="b-num" aria-label="4.43 ms">4.43 ms</div>
               <div class="b-bottom">
                 <div class="b-pills">
-                  <span>Apache -4.2%</span>
-                  <span>OLS -18.8%</span>
+                  <span>Apache 133.24 ms</span>
+                  <span>{isZh ? "低 30.1× 尾延迟" : "30.1× lower P99"}</span>
                 </div>
-                <p class="b-title">{isZh ? "200 行 .htaccess 开销" : "200-line .htaccess overhead"}</p>
-                <p class="b-sub">{isZh ? "mtime 缓存复用 · 历史基准 v2.0.3" : "mtime stat cache · v2.0.3 benchmark"}</p>
+                <p class="b-title">{isZh ? "200 行 WP .htaccess P99 延迟" : "200-line WP .htaccess P99"}</p>
+                <p class="b-sub">{isZh ? "64 槽 PCRE2 JIT 缓存 · v2.14.0 实测" : "64-slot PCRE2 cache · v2.14.0 benchmark"}</p>
               </div>
             </div>
 
-            <!-- Bottom Mid: Soft Pink — 676 MB -->
+            <!-- Bottom Mid: Soft Pink — 55.5 MB -->
             <div class="b-card b-pink b-span2">
-              <div class="b-num" data-count-to="676" data-suffix=" MB" aria-label="676 MB">676 MB</div>
+              <div class="b-num" data-count-to="55.5" data-suffix=" MB" aria-label="55.5 MB">55.5 MB</div>
               <div class="b-bottom">
                 <div class="b-pills">
-                  <span>{isZh ? "较 Apache (969 MB) 节省 30%" : "30% less RAM vs Apache (969 MB)"}</span>
-                  <span>{isZh ? "较原版 OLS 仅 +13 MB" : "+13 MB over stock OLS"}</span>
+                  <span>{isZh ? "较 Apache (87.1 MB) 节省 36%" : "36% less RAM vs Apache (87.1 MB)"}</span>
+                  <span>{isZh ? "PQC TLS 1.3 +0.225 ms" : "PQC TLS 1.3 +0.225 ms"}</span>
                 </div>
-                <p class="b-title">{isZh ? "极低基线内存占用" : "Lean baseline memory footprint"}</p>
-                <p class="b-sub">{isZh ? "历史基准 v2.0.3 Full · 同测试集对比" : "Historical v2.0.3 Full baseline"}</p>
+                <p class="b-title">{isZh ? "极低峰值 RSS 内存占用" : "Lean peak RSS footprint"}</p>
+                <p class="b-sub">{isZh ? "v2.14.0 Full · 200 行 .htaccess 5×20s 压测" : "v2.14.0 Full · 200-line .htaccess 5×20s run"}</p>
               </div>
             </div>
           </div>

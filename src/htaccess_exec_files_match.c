@@ -36,8 +36,10 @@
 
 /* ------------------------------------------------------------------ */
 /*  Thread-local regex cache for FilesMatch patterns                   */
+/*  64 slots prevents 0%-hit FIFO thrashing on WordPress/security      */
+/*  .htaccess files that commonly declare 5-20 <FilesMatch> blocks.    */
 /* ------------------------------------------------------------------ */
-#define FM_REGEX_CACHE_SLOTS 4
+#define FM_REGEX_CACHE_SLOTS 64
 
 static __thread struct {
     unsigned long hash;
@@ -74,7 +76,7 @@ static pcre2_code *fm_get_cached_regex(const char *pattern)
         for (int i = 0; i < FM_REGEX_CACHE_SLOTS - 1; i++)
             fm_cache[i] = fm_cache[i + 1];
         slot = FM_REGEX_CACHE_SLOTS - 1;
-        fm_cache[slot].valid = 0;
+        memset(&fm_cache[slot], 0, sizeof(fm_cache[slot]));
     }
     int errorcode = 0;
     PCRE2_SIZE erroroffset = 0;
@@ -186,17 +188,9 @@ static int dispatch_child(lsi_session_t *session, const htaccess_directive_t *ch
         return exec_add_charset(session, child, filename);
 
     case DIR_ADD_DEFAULT_CHARSET:
-        if (child->value && strcasecmp(child->value, "Off") != 0) {
-            int ct_len = 0;
-            const char *ct = lsi_session_get_resp_content_type(session, &ct_len);
-            if (ct && ct_len > 5 && strncasecmp(ct, "text/", 5) == 0 &&
-                !strcasestr(ct, "charset=")) {
-                char buf[256];
-                int blen = snprintf(buf, sizeof(buf), "%.*s; charset=%s", ct_len, ct, child->value);
-                if (blen > 0 && blen < (int)sizeof(buf))
-                    lsi_session_set_resp_content_type(session, buf, blen);
-            }
-        }
+        /* Deferred to unified post-container AddDefaultCharset resolution in
+         * on_send_resp_header() so FilesMatch/If Off and charset overrides
+         * follow Apache merge semantics without duplicate header writes. */
         return LSI_OK;
 
     case DIR_REQUEST_HEADER_SET:

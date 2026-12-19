@@ -19,6 +19,13 @@ CHANGELOG_NOTE="${RELEASE_VERSION_CHANGELOG_NOTE:-Release metadata and final rel
 MANIFEST_DIR="${RELEASE_VERSION_MANIFEST_DIR:-}"
 TARGET_FILES=(
     "packaging/openlitespeed-litehttpd.spec"
+    "packaging/litehttpd.spec"
+    "firewalld/Cargo.toml"
+    "firewalld/Cargo.lock"
+    "rust/litehttpd-core/Cargo.toml"
+    "rust/litehttpd-audit/Cargo.toml"
+    "rust/litehttpd-policy/Cargo.toml"
+    "rust/Cargo.lock"
     "CHANGELOG.md"
 )
 
@@ -205,24 +212,51 @@ check_target_files_clean() {
 }
 
 apply_version_update() {
-    local spec_file="$1"
-    local changelog_file="$2"
-    local old_version="$3"
-    local new_version="$4"
-    local release_date="$5"
-    local changelog_mode="$6"
-    local changelog_note="$7"
+    local base_dir="$1"
+    local old_version="$2"
+    local new_version="$3"
+    local release_date="$4"
+    local changelog_mode="$5"
+    local changelog_note="$6"
+    local cargo_file
 
     OLD_VERSION="$old_version" NEW_VERSION="$new_version" perl -0pi -e '
         s/^(%global[ \t]+litehttpd_version[ \t]+)\Q$ENV{OLD_VERSION}\E\b/${1}$ENV{NEW_VERSION}/m
             or die "litehttpd_version not found\n";
-    ' "$spec_file"
+        s/^(Release:[ \t]+)([1-9][0-9]*)(\.litehttpd%\{\?dist\})/$1 . ($2 + 1) . $3/me
+            or die "openlitespeed-litehttpd.spec Release not found\n";
+    ' "$base_dir/packaging/openlitespeed-litehttpd.spec"
+
+    OLD_VERSION="$old_version" NEW_VERSION="$new_version" perl -0pi -e '
+        s/^(Version:[ \t]+)\Q$ENV{OLD_VERSION}\E\b/${1}$ENV{NEW_VERSION}/m
+            or die "litehttpd.spec Version not found\n";
+    ' "$base_dir/packaging/litehttpd.spec"
+
+    for cargo_file in \
+        "$base_dir/firewalld/Cargo.toml" \
+        "$base_dir/rust/litehttpd-core/Cargo.toml" \
+        "$base_dir/rust/litehttpd-audit/Cargo.toml" \
+        "$base_dir/rust/litehttpd-policy/Cargo.toml"; do
+        OLD_VERSION="$old_version" NEW_VERSION="$new_version" perl -0pi -e '
+            s/^(version[ \t]*=[ \t]*")\Q$ENV{OLD_VERSION}\E(")/${1}$ENV{NEW_VERSION}${2}/m
+                or die "Cargo.toml version not found\n";
+        ' "$cargo_file"
+    done
+
+    for cargo_file in \
+        "$base_dir/firewalld/Cargo.lock" \
+        "$base_dir/rust/Cargo.lock"; do
+        OLD_VERSION="$old_version" NEW_VERSION="$new_version" perl -0pi -e '
+            my $count = s/^(name = "litehttpd-[a-z0-9-]+"\nversion = ")\Q$ENV{OLD_VERSION}\E(")/${1}$ENV{NEW_VERSION}${2}/mg;
+            $count > 0 or die "Cargo.lock litehttpd package version not found\n";
+        ' "$cargo_file"
+    done
 
     if [ "$changelog_mode" = "replace" ]; then
         OLD_VERSION="$old_version" NEW_VERSION="$new_version" RELEASE_DATE="$release_date" perl -0pi -e '
             s/^## \[\Q$ENV{OLD_VERSION}\E\] - [0-9]{4}-[0-9]{2}-[0-9]{2}/## [$ENV{NEW_VERSION}] - $ENV{RELEASE_DATE}/m
                 or die "top changelog heading not found\n";
-        ' "$changelog_file"
+        ' "$base_dir/CHANGELOG.md"
     else
         OLD_VERSION="$old_version" NEW_VERSION="$new_version" RELEASE_DATE="$release_date" CHANGELOG_NOTE="$changelog_note" perl -0pi -e '
             my $note = $ENV{CHANGELOG_NOTE};
@@ -232,7 +266,7 @@ apply_version_update() {
                 . "- $note\n\n";
             s/^(## \[\Q$ENV{OLD_VERSION}\E\] - [0-9]{4}-[0-9]{2}-[0-9]{2})/$section$1/m
                 or die "top changelog heading not found\n";
-        ' "$changelog_file"
+        ' "$base_dir/CHANGELOG.md"
     fi
 }
 
@@ -240,43 +274,35 @@ print_dry_run_diff() {
     local old_version="$1"
     local new_version="$2"
     local release_date="$3"
-    local tmpdir
+    local tmpdir file
     local diff_status=0
 
     tmpdir="$(mktemp -d)"
-    mkdir -p "$tmpdir/packaging"
-    cp packaging/openlitespeed-litehttpd.spec "$tmpdir/packaging/openlitespeed-litehttpd.spec"
-    cp CHANGELOG.md "$tmpdir/CHANGELOG.md"
+    for file in "${TARGET_FILES[@]}"; do
+        mkdir -p "$tmpdir/$(dirname "$file")"
+        cp "$file" "$tmpdir/$file"
+    done
 
     apply_version_update \
-        "$tmpdir/packaging/openlitespeed-litehttpd.spec" \
-        "$tmpdir/CHANGELOG.md" \
+        "$tmpdir" \
         "$old_version" \
         "$new_version" \
         "$release_date" \
         "$CHANGELOG_MODE" \
         "$CHANGELOG_NOTE"
 
-    diff -u \
-        --label packaging/openlitespeed-litehttpd.spec \
-        --label packaging/openlitespeed-litehttpd.spec \
-        packaging/openlitespeed-litehttpd.spec \
-        "$tmpdir/packaging/openlitespeed-litehttpd.spec" || diff_status="$?"
-    case "$diff_status" in
-        0|1) ;;
-        *) fail "diff failed with status $diff_status" ;;
-    esac
-
-    diff_status=0
-    diff -u \
-        --label CHANGELOG.md \
-        --label CHANGELOG.md \
-        CHANGELOG.md \
-        "$tmpdir/CHANGELOG.md" || diff_status="$?"
-    case "$diff_status" in
-        0|1) ;;
-        *) fail "diff failed with status $diff_status" ;;
-    esac
+    for file in "${TARGET_FILES[@]}"; do
+        diff_status=0
+        diff -u \
+            --label "$file" \
+            --label "$file" \
+            "$file" \
+            "$tmpdir/$file" || diff_status="$?"
+        case "$diff_status" in
+            0|1) ;;
+            *) fail "diff failed for $file with status $diff_status" ;;
+        esac
+    done
 
     rm -rf "$tmpdir"
 }
@@ -405,8 +431,7 @@ fi
 if [ "$MODE" = "write" ]; then
     check_target_files_clean
     apply_version_update \
-        packaging/openlitespeed-litehttpd.spec \
-        CHANGELOG.md \
+        "." \
         "$current_version" \
         "$TARGET_VERSION" \
         "$RELEASE_DATE" \

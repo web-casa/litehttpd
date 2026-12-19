@@ -1,5 +1,5 @@
 %global ols_version  1.9.6
-%global litehttpd_version 2.13.0
+%global litehttpd_version 2.14.1
 %global install_dir  /usr/local/lsws
 %global third_party_commit 0ef87715ec57d67d01964cb45e21532b0c97a12b
 %global php_version 7.4.33
@@ -46,7 +46,7 @@
 
 Name:           openlitespeed-litehttpd
 Version:        %{ols_version}
-Release:        1.litehttpd%{?dist}
+Release:        3.litehttpd%{?dist}
 Summary:        OpenLiteSpeed with LiteHTTPD patches (fully static, like official)
 AutoReqProv:    no
 
@@ -1052,6 +1052,17 @@ if printf "%s\n" "$NEEDED_OUT" | grep -F "(NEEDED)" | grep -iq "libzstd"; then
 fi
 echo "OK: static Zstd verified (CMakeCache + USE_ZSTD + zero DT_NEEDED libzstd)"
 
+# Mandatory BoringSSL PQC X25519MLKEM768 hybrid key-exchange gate
+PQC_STRINGS="$(mktemp)"
+strings dist/bin/openlitespeed > "$PQC_STRINGS"
+grep -Fq "X25519MLKEM768" "$PQC_STRINGS" || {
+    rm -f "$PQC_STRINGS"
+    echo "FATAL: BoringSSL PQC X25519MLKEM768 support missing from openlitespeed binary!"
+    exit 1
+}
+rm -f "$PQC_STRINGS"
+echo "OK: BoringSSL PQC X25519MLKEM768 verified in compiled binary"
+
 # Save patched binary to build dir (not /tmp, avoids race on shared hosts)
 SAVE_DIR=%{_builddir}/litehttpd-artifacts
 mkdir -p $SAVE_DIR
@@ -1422,12 +1433,21 @@ if ! grep -Eq '^[[:space:]]*/etc/litehttpd/policy-pubkeys\.txt[[:space:]]+/etc/l
 LHTVAULT
 fi
 
-P1=$(strings %{buildroot}%{install_dir}/bin/openlitespeed | grep -c "set_php_config_value")
-P2=$(strings %{buildroot}%{install_dir}/bin/openlitespeed | grep -c "parse_rewrite_rules")
-P3=$(strings %{buildroot}%{install_dir}/bin/openlitespeed | grep -c "readApacheConf")
-echo "=== Final binary verification: P1=$P1 P2=$P2 P3=$P3 ==="
+FINAL_STRINGS="$(mktemp)"
+strings %{buildroot}%{install_dir}/bin/openlitespeed > "$FINAL_STRINGS"
+P1=$(grep -Fc "set_php_config_value" "$FINAL_STRINGS" || true)
+P2=$(grep -Fc "parse_rewrite_rules" "$FINAL_STRINGS" || true)
+P3=$(grep -Fc "readApacheConf" "$FINAL_STRINGS" || true)
+ZSTD_CFG=$(grep -Fc "zstdCompressLevel" "$FINAL_STRINGS" || true)
+PQC_KEM=$(grep -Fc "X25519MLKEM768" "$FINAL_STRINGS" || true)
+rm -f "$FINAL_STRINGS"
+echo "=== Final binary verification: P1=$P1 P2=$P2 P3=$P3 ZSTD=$ZSTD_CFG PQC=$PQC_KEM ==="
 [ "$P1" -ge 1 ] && [ "$P2" -ge 1 ] && [ "$P3" -ge 1 ] || \
     { echo "FATAL: Patches missing!"; exit 1; }
+[ "$ZSTD_CFG" -ge 1 ] || \
+    { echo "FATAL: Static zstd support (zstdCompressLevel) missing!"; exit 1; }
+[ "$PQC_KEM" -ge 1 ] || \
+    { echo "FATAL: BoringSSL PQC X25519MLKEM768 missing!"; exit 1; }
 
 %pre
 getent group lsadm > /dev/null || groupadd -r lsadm
@@ -1630,6 +1650,14 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Sat Dec 19 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.6-2.litehttpd
+- LiteHTTPD 2.14.0 on OpenLiteSpeed 1.9.6 (Modularization, 76-Case Apache 2.4 Conformance, PQC Gates & Hot-Path Fix):
+  - Enforced build-time X25519MLKEM768 post-quantum TLS 1.3 / HTTP/3 symbol verification across RPM, DEB, tarball, and CI gates
+  - Modularized src/mod_htaccess.c (4 C11 TUs) and firewalld/src/main.rs (6 pure-std Rust modules) with frozen 399-symbol .so export allowlist, real Rust 1.75.0 MSRV CI gate, and hardened persistence/shutdown
+  - Fixed verified Apache 2.4 edge cases (<If> nested containers, Header onsuccess 2xx/304 scope, RedirectMatch query-string preservation & PCRE2 fail-closed, AddDefaultCharset MIME scope & cross-container Off override) and expanded live Apache 2.4 differential suite to 76/76 cases
+  - Expanded per-worker PCRE2 regex caches (FM_REGEX_CACHE_SLOTS 4->64, HTRE_CACHE_SLOTS 16->64) eliminating 0%-hit JIT thrashing on WordPress .htaccess files with 5+ <FilesMatch> blocks
+  - Monotonic EVR bump (1.9.6-2.litehttpd) for clean dnf upgrade over 1.9.6-1.litehttpd
+
 * Fri Dec 18 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.6-1.litehttpd
 - LiteHTTPD 2.13.0 on OpenLiteSpeed 1.9.6 (Full Upstream Security & Dependency Refresh):
   - Rebased OpenLiteSpeed to v1.9.6 (lsquic v4.12.1, dedicated workerUser lswrkr,

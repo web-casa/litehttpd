@@ -1,8 +1,8 @@
 # LiteHTTPD (OLS .htaccess 模块) 兼容性报告
 
-> 基于 LiteHTTPD **v2.13.0**（OpenLiteSpeed 1.9.6 补丁版 + 原版 OLS Thin 模式）与真实 Apache 2.4 差分一致性套件的实测结果。
-> 完整实时记分板见 [**COMPATIBILITY_SCOREBOARD.md**](COMPATIBILITY_SCOREBOARD.md)（每次 CI 自动对真实 Apache 2.4 与 OLS 跑 51 项差分验证并阻断回归）。
-> 更新日期：2026-12-18
+> 基于 LiteHTTPD **v2.14.0**（OpenLiteSpeed 1.9.6 补丁版 + 原版 OLS Thin 模式）与真实 Apache 2.4 差分一致性套件的实测结果。
+> 完整实时记分板见 [**COMPATIBILITY_SCOREBOARD.md**](COMPATIBILITY_SCOREBOARD.md)（每次 CI 自动对真实 Apache 2.4 与 OLS 跑 76 项差分验证并阻断回归）。
+> 更新日期：2026-12-19
 
 ---
 
@@ -10,9 +10,9 @@
 
 | 项目 | 结果 |
 |------|------|
-| 真 Apache 2.4 差分一致性记分板 | **9/9 指令家族全部通过**（`shared`: **44/47** 完全一致 + **3** 项已建档有意差异，**0** 失败；`litehttpd_only`: **4/4** 通过，详见 [COMPATIBILITY_SCOREBOARD.md](COMPATIBILITY_SCOREBOARD.md)） |
-| C/C++ 单元 / 属性 / 兼容 / Confconv / Explain 测试 | 1,386/1,386 通过（Debug + ASan/LSan/UBSan） |
-| Pure-`std` Rust 单元 / 变异模糊 / UDS 集成测试 | 136/136 通过（`litehttpd-core` 65 + `litehttpd-audit` 16 + `litehttpd-policy` 4 + `litehttpd-firewalld` 51）+ 1,000 组 OpenSSL 3.5.5 Ed25519 互操作差分测试 |
+| 真 Apache 2.4 差分一致性记分板 | **9/9 指令家族全部通过**（`shared`: **67/70** 完全一致 + **3** 项已建档有意差异，**0** 失败；`litehttpd_only`: **6/6** 通过，总计 **76/76**，详见 [COMPATIBILITY_SCOREBOARD.md](COMPATIBILITY_SCOREBOARD.md)） |
+| C/C++ 单元 / 属性 / 兼容 / Confconv / Explain 测试 | 1,390/1,390 通过（Debug + ASan/LSan/UBSan），`.so` 导出基线 399 符号 0 漂移 |
+| Pure-`std` Rust 单元 / 变异模糊 / UDS 集成测试 | 137/137 通过（`litehttpd-core` 65 + `litehttpd-audit` 16 + `litehttpd-policy` 4 + `litehttpd-firewalld` 52，同步在真实 `ubuntu:22.04` `rustc 1.75.0` MSRV 验证）+ 1,000 组 OpenSSL 3.5.5 Ed25519 互操作差分测试 |
 | 跨语言 Clang libFuzzer 套件 | 9 目标全通过（`fuzz_parser`, `fuzz_cidr`, `fuzz_redirect`, `fuzz_rewrite_native`, `fuzz_header`, `fuzz_rust_ffi`, `fuzz_policysig`, `fuzz_aipolicy`, `fuzz_webbotauth`），CI `fuzz-smoke` 阻断门禁 |
 | 真实 OLS 容器 E2E 套件 | `E2E-1` – `E2E-15`（含 v2.12.0 RFC 9421 Web Bot Auth + `LHTvb4` 防重放 + `BOT_SCORE` + `AIPolicyVerify` + CL8 指标、v2.11.0 目录级 `AIPolicy` + Ed25519 `litehttpd-policy` 签名、v2.10.0 `Require expr`/`<RequireNone>`/`AuthGroupFile`/`RedirectPermanent`/`Header edit`/`litehttpd-explain`、真实 `nftables` CIDR、5D BotChallenge/HTTPS ALTCHA v1、动态 Chunked ESI、SHM Metrics、`[QSD]`、`litehttpd-audit`） |
 | WordPress 生态插件验证 | LiteSpeed Cache 7.7、WP-Optimize 4.5.0、W3 Total Cache 2.9.1、All In One WP Security 5.4.6、Sucuri Security、Wordfence、Yoast SEO、Rank Math SEO、Redirection、Safe Redirect Manager、ShortPixel、EWWW |
@@ -942,34 +942,35 @@ virtualhost site-b {
 
 ---
 
-## 10. 测试覆盖与质量保证（v2.10.0）
+## 10. 测试覆盖与质量保证（v2.14.0）
 
 ### 10.1 测试概览
 
-LiteHTTPD v2.10.0 实行 C/C++ + Pure-`std` Rust + 跨语言 Clang libFuzzer + 真 Apache 2.4 差分一致性 + 真实容器 E2E 五层质量门禁：
+LiteHTTPD v2.14.0 实行 C/C++ + Pure-`std` Rust（MSRV `1.75.0`）+ 跨语言 Clang libFuzzer + 真 Apache 2.4 差分一致性 + 真实容器 E2E & PQC 双端口握手五层质量门禁：
 
 | 测试套件 | 规模 | 验证方式 | 状态 |
 |---------|------|---------|------|
-| 真 Apache 2.4 差分一致性套件 | 51 用例（47 `shared` + 4 `litehttpd_only`） | `tests/e2e/compare/conformance.py` 实测 Apache 2.4 vs OLS（44/47 精确一致 + 3 项有意差异，0 失败） | ✅ 100% 通过 |
-| C/C++ 单元 / 属性 / 兼容 / Confconv / Explain 测试 | 1,313 | Debug + ASan/LSan/UBSan (`ctest`) | ✅ 100% 通过 |
-| Rust `litehttpd-core`（含 6 模块变异模糊） | 44 | `cargo test --offline --locked` + `LHT_FUZZ_ITERS=10000` (60k 迭代) | ✅ 100% 通过 |
-| Rust `litehttpd-audit` | 12 | 120 指令完整映射 + `ap_expr` 对齐（含 `Require expr`）+ `LHT-STRUCT`/`CFG`/`SEC-001` + SARIF 2.1.0 + `explain` 透传 | ✅ 100% 通过 |
-| Rust `litehttpd-firewalld` | 49 | CIDR 规范/非重叠/保护护栏 + 三态后端 + UDS `SO_PEERCRED` + Metrics | ✅ 100% 通过 |
-| 跨语言 Clang libFuzzer | 6 目标 | `-DBUILD_FUZZING=ON`（`fuzz_parser`, `fuzz_cidr`, `fuzz_redirect`, `fuzz_rewrite_native`, `fuzz_header`, `fuzz_rust_ffi`），CI `fuzz-smoke` 阻断门禁 | ✅ 100% 通过 |
-| Release 零警告与栈帧审计 | 全部 C 目标（含 `litehttpd_core_objs` 与 `litehttpd-explain`） | GCC `-O2 -Werror -Werror=frame-larger-than=8192`（全仓最大栈帧 `4,592 B`） | ✅ 0 警告 |
-| 真实容器矩阵与 E2E | `E2E-1`–`E2E-13` + `ubuntu:22.04` (MSRV 1.75) + `almalinux:8` (GLIBC 2.28) | 真实 OLS + v2.10.0 一致性指令 + `litehttpd-explain` + `nftables` CIDR + HTTPS ALTCHA v1 + Chunked ESI + `[QSD]` + Audit | ✅ 100% 通过 |
+| 真 Apache 2.4 差分一致性套件 | 76 用例（70 `shared` + 6 `litehttpd_only`） | `tests/e2e/compare/conformance.py` 实测 Apache 2.4 vs OLS（67/70 精确一致 + 3 项有意差异 + 6/6 原生扩展，0 失败） | ✅ 100% 通过 |
+| C/C++ 单元 / 属性 / 兼容 / Confconv / Explain 测试 | 1,390 | Debug + ASan/LSan/UBSan (`ctest`) + 399 符号 `.so` 导出冻结 | ✅ 100% 通过 |
+| Rust `litehttpd-core`（含 6 模块变异模糊） | 65 | `cargo test --offline --locked`（含 `ubuntu:22.04` `rustc 1.75.0` MSRV） | ✅ 100% 通过 |
+| Rust `litehttpd-audit` | 16 | 132 指令完整映射 + `ap_expr` 对齐 + `LHT-AI-001`/`LHT-BOT-001`/`LHT-STRUCT`/`CFG`/`SEC-001` + SARIF 2.1.0 + `explain` 透传 | ✅ 100% 通过 |
+| Rust `litehttpd-policy` | 4 | PureEd25519 `.htaccess` 签名/Manifest + RFC 9421 爬虫信任包签名 | ✅ 100% 通过 |
+| Rust `litehttpd-firewalld` | 52 | 6 模块拆分 + CIDR 规范/非重叠/保护护栏 + `op_lock` 串行持久化 + 容量上限 + UDS `SO_PEERCRED` + Metrics | ✅ 100% 通过 |
+| 跨语言 Clang libFuzzer | 9 目标 | `-DBUILD_FUZZING=ON`（`fuzz_parser`, `fuzz_cidr`, `fuzz_redirect`, `fuzz_rewrite_native`, `fuzz_header`, `fuzz_rust_ffi`, `fuzz_policysig`, `fuzz_aipolicy`, `fuzz_webbotauth`） | ✅ 100% 通过 |
+| Release 零警告与栈帧审计 | 全部 C 目标（含 `litehttpd_core_objs` 与 `litehttpd-explain`） | GCC `-O2 -Werror -Werror=frame-larger-than=8192` | ✅ 0 警告 |
+| 真实容器矩阵、E2E 与 PQC 门禁 | `E2E-1`–`E2E-15` + `ubuntu:22.04` (MSRV 1.75) + `almalinux:8` (GLIBC 2.28) + `debian:13`/`ubuntu:26.04` PQC 双端口 | 真实 OLS 1.9.6 + 双 `SslContext`（`:7080` + `:8443`）TLS 1.3 `X25519MLKEM768` / `X25519` 回退握手 | ✅ 100% 通过 |
 
 ### 10.2 四引擎对照与功能覆盖
 
 | 指令类别 | 兼容状态 | 说明 |
 |---------|---------|------|
-| Headers / RequestHeader | ✅ 完全兼容 | 含 `edit` / `edit*` / `always` / `env=` |
-| Access Control (ACL) / `Require` / `<FilesMatch>` | ✅ 完全兼容 | `URI_MAP` 阶段对静态与 PHP 统一生效；IPv4/IPv6 CIDR + `::ffff:` |
+| Headers / RequestHeader | ✅ 完全兼容 | 含 `edit` / `edit*` / `always` / `env=`；普通 `Header`（`onsuccess`）严格限定在 `2xx`/`304` 生效 |
+| Access Control (ACL) / `Require` / `<FilesMatch>` | ✅ 完全兼容 | `URI_MAP` 阶段对静态与 PHP 统一生效；IPv4/IPv6 CIDR + `::ffff:`；64 槽 PCRE2 JIT 缓存 |
 | Authentication (`AuthType Basic`) | ✅ 完全兼容 | `$apr1$` / `{SHA}` / `crypt_r` + bcrypt cost 上限 + HMAC 缓存 |
 | RewriteRule / RewriteCond / RewriteBase / FallbackResource | ✅ 完全兼容 | Full 模式走 OLS 补丁 fast-path，Thin 模式走内置 PCRE2 引擎（含 `[QSD]` 与原子链式 `path`/`query`） |
-| Conditionals (`<If>`/`<ElseIf>`/`<Else>` + `ap_expr`) | ✅ 完全兼容 | Rust `litehttpd-core` 单趟 AST 解析器 |
-| Redirect / RedirectMatch / ErrorDocument | ✅ 完全兼容 | `URI_MAP` 阶段可在 404 前拦截重定向 |
-| Expires / LSCache / ESI | ✅ 完全兼容 | Rust 流式 ESI + RFC 9112 Chunked 动态 ESI（64 KiB 上限） |
+| Conditionals (`<If>`/`<ElseIf>`/`<Else>` + `ap_expr`) | ✅ 完全兼容 | Rust `litehttpd-core` 单趟 AST 解析器，支持嵌套 `<Files>`/`<FilesMatch>`/`<Limit>`/`<If>` |
+| Redirect / RedirectMatch / ErrorDocument | ✅ 完全兼容 | `URI_MAP` 阶段拦截；`RedirectMatch` 保留查询串并按 RFC 3986 规范插入 `#fragment` 之前（区别于 Apache `mod_alias` 拼接在 `#` 后的行为，属于有意 RFC 3986 规范化） |
+| Expires / MIME / `AddDefaultCharset` / LSCache / ESI | ✅ 完全兼容 | `AddDefaultCharset` 仅作用于无 `charset=` 的 `text/plain` 与 `text/html`，统一跨 `<Files>`/`<FilesMatch>`/`<If>` 与子目录 `Off` 合并；Rust 流式 ESI + RFC 9112 Chunked 动态 ESI |
 | 5D BotChallenge / ALTCHA v1 / RateLimit / BruteForce | ✅ 完全兼容 | 零 CDN SHA-256 ALTCHA v1 + `litehttpd-firewalld` 单 IP 与 CIDR 内核封禁 |
 | PHP Config (`php_value`/`php_flag`) | ✅ Full 完全兼容 / Thin 降级 | Full 模式经 `0001` 补丁直传 LSPHP，含 `PHP_INI_SYSTEM` 黑名单 |
 
@@ -979,12 +980,13 @@ LiteHTTPD v2.10.0 实行 C/C++ + Pure-`std` Rust + 跨语言 Clang libFuzzer + �
 # 1. C/C++ Debug & ASan/LSan/UBSan
 cmake -B build -DCMAKE_BUILD_TYPE=Debug && cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure -j$(nproc)
+bash scripts/check-so-exports.sh build/litehttpd_htaccess.so
 
 # 2. Pure-std Rust 测试与 Lint（严格离线 + Cargo.lock v3）
 cargo test --offline --locked --manifest-path rust/Cargo.toml --workspace
 cargo test --offline --locked --manifest-path firewalld/Cargo.toml
 
-# 3. 跨语言 Clang libFuzzer（6 目标）
+# 3. 跨语言 Clang libFuzzer（9 目标）
 cmake -B build-fuzz -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=OFF -DBUILD_FUZZING=ON
 cmake --build build-fuzz -j$(nproc)
@@ -998,27 +1000,28 @@ litehttpd-explain --root /var/www/vhosts/my-site/html --uri /api/orders --expect
 ### 10.4 生产环境部署建议
 
 1. 迁移前使用 `litehttpd-audit --strict` 扫描站点 `.htaccess`，提前定位不支持的 server-scope 指令、未闭合容器、越界参数与安全隐患（如 `Options +Indexes`、Web 根目录内的 `.htpasswd`）。
-2. 优先选用 **LiteHTTPD-Full**（`openlitespeed-litehttpd` RPM/DEB）以获得 OLS 1.9.6 原生 `RewriteEngine`、逐请求 `php_value`、静态 `zstd 1.6.0` 与 `libmodsecurity 3.0.18`。
+2. 优先选用 **LiteHTTPD-Full**（`openlitespeed-litehttpd` RPM/DEB）以获得 OLS 1.9.6 原生 `RewriteEngine`、逐请求 `php_value`、静态 `zstd 1.6.0`、`libmodsecurity 3.0.18` 与默认抗量子 TLS 1.3（`X25519MLKEM768`）。
 3. 如需内核级抗爆破与网段封禁，启用 `litehttpd-firewalld.service` 并配置 `LITEHTTPD_FW_PROTECTED_IPS`（支持单 IP 与规范化 CIDR）以及可选的回环 `LITEHTTPD_METRICS_LISTEN=127.0.0.1:9199`。
 
 ---
 
 ## 11. 性能与优化
 
-### 11.1 性能对比
+### 11.1 性能对比（`v2.14.0` / OLS `1.9.6` 绑核实测）
 
-基于 Linode 4C/8G、AlmaLinux 9、WordPress + PHP 8.3 实测（性能基线采集自 OLS 1.9.5，OLS 1.9.6 尚未重采基准）：
+基于隔离 8 vCPU KVM（`Intel Xeon E-2288G`，4 核服务端 / 4 核 `wrk`，AlmaLinux 9，5 × 20s 中位数，0 socket 错误；完整数据含 Zstd 1.6.0、5D 防御与 TLS 1.3 PQC 见 [基准测试文档](docs/src/content/docs/zh/performance/benchmark.md)）：
 
-| 指标 | Apache 2.4 | LiteHTTPD-Full (OLS 1.9.5 基线) | 原版 OLS |
-|------|-----------|---------------------------|----------|
-| 静态文件 RPS | 23,909 | **58,891** | 63,140 |
-| PHP RPS | 274 | **292** | 258 |
-| `.htaccess` 核心覆盖 | 10/10 | **10/10** | 6/10 |
-| 服务器 RSS | 618 MB | **449 MB** | 320 MB |
+| 指标 | Apache 2.4 (`mpm_event`) | **LiteHTTPD-Full `v2.14.0` (OLS 1.9.6)** | 原版 OLS `1.9.6` |
+|------|-------------------------:|----------------------------------------:|-----------------:|
+| 4 KB 静态文件（无 `.htaccess`） | 72,276 RPS (`67.1 MB`) | **61,353 RPS (`49.3 MB`)** | 197,521 RPS (`46.1 MB`) |
+| 4 KB + 4 行 `.htaccess` | 62,754 RPS (P99 `1.38 ms`) | **57,036 RPS (P99 `1.33 ms`, `50.4 MB`)** | N/A（忽略安全/头指令） |
+| **4 KB + 200 行 WP `.htaccess`** | 20,509 RPS (P99 `133.24 ms`, `87.1 MB`) | **17,313 RPS (P99 `4.43 ms`, `55.5 MB`)** | N/A（忽略安全/头指令） |
+| `RewriteRule [R=301]` | 67,097 RPS | **87,579 RPS (+30.5%)** | 396,150 RPS |
+| TLS 1.3 新建握手（`X25519` → `X25519MLKEM768`） | — | `5,617.4 /s` (`0.591 ms`) → **`4,205.8 /s` (`0.816 ms`, `+0.225 ms`)** | — |
 
 ### 11.2 缓存与共享内存机制
 
-1. **指令树内存缓存** — 解析后的 `.htaccess` 指令树按 `mtime` 缓存，文件变更热重载。
+1. **指令树与 64 槽 PCRE2 JIT 缓存** — 解析后的 `.htaccess` 指令树按 `mtime` 缓存，per-worker `FM_REGEX_CACHE_SLOTS = 64` 与 `HTRE_CACHE_SLOTS = 64` 消除多 `<FilesMatch>` 站点的 JIT 重编译颠簸。
 2. **SHM v4 安全状态与无锁指标页** — BruteForce / RateLimit / BotChallenge 状态与 Master-`mmap` `0640` 无锁原子指标页（`/run/litehttpd/metrics.shm`），热路径零系统调用、零锁。
 
 ---
@@ -1036,6 +1039,12 @@ litehttpd-explain --root /var/www/vhosts/my-site/html --uri /api/orders --expect
 
 ## 13. 更新日志
 
+### v2.14.0 (2026-12-19)
+- ✅ 工程模块化与门禁加固：`firewalld/src/main.rs` 拆分为 6 个纯 `std` Rust 模块并新增真实 `rustc 1.75.0` MSRV CI 门禁；`src/mod_htaccess.c` 拆分为 4 个 C11 编译单元 + 隐藏可见性头文件与 399 符号 `.so` 导出基线门禁
+- ✅ Apache 2.4 兼容修复与 76 项实时差分套件：修复 `<If>` 嵌套容器（含失败闭合错误传播）、`Header onsuccess`（`2xx`/`304` 语义）、`RedirectMatch` 查询串与 RFC 3986 `#fragment` 保留及 PCRE2 限制 fail-closed、`AddDefaultCharset` 跨容器统一作用域与 `Off` 覆写；实时差分记分板扩充至 76/76 全通过（67/70 精确一致 + 3 项有意差异 + 6/6 原生扩展）
+- ✅ 抗量子 TLS 1.3 (`X25519MLKEM768`) 6 处构建门禁 + DEB 双 `SslContext`（`:7080` + `:8443`）运行时握手与 `X25519` 回退门禁
+- ✅ 热路径 PCRE2 缓存扩容（`FM_REGEX_CACHE_SLOTS 4 → 64`、`HTRE_CACHE_SLOTS 16 → 64`，200 行 WP `.htaccess` 提速 3.54×）与 OLS `1.9.6` 绑核基准全面刷新
+
 ### v2.10.0 (2026-11-30)
 - ✅ 补齐 5 项 Apache 2.4 一致性缺口（116 → 120 种 `DIR_*` 指令，0 一致性缺口）：`Require expr`/`not expr`、`<RequireNone>`、`AuthGroupFile` + `Require group`（泛化 `HTACCESS_VHROOT`/`LITEHTTPD_AUTH_ALLOWED_DIRS` 边界保护）、`RedirectPermanent`/`RedirectTemp`（含查询串保留）、`AllowOverride` ∪ `AllowOverrideList`
 - ✅ 发布独立 C11 离线策略模拟器 `litehttpd-explain`（与 `litehttpd_htaccess.so` 共享 `litehttpd_core_objs` 对象库，10 阶段追踪、JSON/文本输出、CI 断言门禁、凭据脱敏与 `litehttpd-audit explain` 透传）
@@ -1051,6 +1060,6 @@ litehttpd-explain --root /var/www/vhosts/my-site/html --uri /api/orders --expect
 
 ---
 
-**文档版本：** v2.10.0
-**最后更新：** 2026-11-30
+**文档版本：** v2.14.0
+**最后更新：** 2026-12-19
 **项目状态：** ✅ 生产就绪

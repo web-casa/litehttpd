@@ -49,8 +49,13 @@ done
 cd "$ROOT"
 
 ols_version="$(awk '/^%global[[:space:]]+ols_version[[:space:]]+/ {print $3; exit}' packaging/openlitespeed-litehttpd.spec)"
+ols_release="$(awk '/^Release:[[:space:]]+/ {print $2; exit}' packaging/openlitespeed-litehttpd.spec)"
 release_version="$(awk '/^%global[[:space:]]+litehttpd_version[[:space:]]+/ {print $3; exit}' packaging/openlitespeed-litehttpd.spec)"
 module_version="$(awk '/^Version:[[:space:]]+/ {print $2; exit}' packaging/litehttpd.spec)"
+firewalld_version="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ {print $2; exit}' firewalld/Cargo.toml)"
+rust_core_version="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ {print $2; exit}' rust/litehttpd-core/Cargo.toml)"
+rust_audit_version="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ {print $2; exit}' rust/litehttpd-audit/Cargo.toml)"
+rust_policy_version="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ {print $2; exit}' rust/litehttpd-policy/Cargo.toml)"
 changelog_version="$(awk '/^## \[[0-9]+\.[0-9]+\.[0-9]+\]/ {sub(/^## \[/, ""); sub(/\].*/, ""); print; exit}' CHANGELOG.md)"
 directive_count="$(awk '
     /typedef enum/ { in_enum=1 }
@@ -62,16 +67,43 @@ directive_count="$(awk '
             line=substr(line, RSTART + RLENGTH)
         }
     }
-    in_enum && /DIR_COUNT/ { in_enum=0 }
+    in_enum && /\}[[:space:]]*directive_type_t;/ { in_enum=0 }
     END { for (name in seen) count++; print count + 0 }
 ' include/htaccess_directive.h)"
 
 [ -n "$ols_version" ] || fail "could not read OLS version from openlitespeed spec"
+printf '%s\n' "$ols_version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || \
+    fail "unexpected OLS version format: $ols_version"
+printf '%s\n' "$ols_release" | grep -Eq '^[1-9][0-9]*\.litehttpd%\{\?dist\}$' || \
+    fail "openlitespeed-litehttpd.spec Release must match <N>.litehttpd%{?dist}, got: $ols_release"
 [ -n "$release_version" ] || fail "could not read litehttpd release version from openlitespeed spec"
 [ -n "$module_version" ] || fail "could not read module version from litehttpd spec"
 [ -n "$changelog_version" ] || fail "could not read top changelog version"
 [ "$module_version" = "$release_version" ] || \
     fail "litehttpd.spec module version $module_version does not match release version $release_version"
+[ "$firewalld_version" = "$release_version" ] || \
+    fail "firewalld/Cargo.toml version $firewalld_version does not match release version $release_version"
+[ "$rust_core_version" = "$release_version" ] || \
+    fail "rust/litehttpd-core/Cargo.toml version $rust_core_version does not match release version $release_version"
+[ "$rust_audit_version" = "$release_version" ] || \
+    fail "rust/litehttpd-audit/Cargo.toml version $rust_audit_version does not match release version $release_version"
+[ "$rust_policy_version" = "$release_version" ] || \
+    fail "rust/litehttpd-policy/Cargo.toml version $rust_policy_version does not match release version $release_version"
+
+for lockfile in firewalld/Cargo.lock rust/Cargo.lock; do
+    [ -f "$lockfile" ] || fail "missing lockfile: $lockfile"
+    lock_mismatch="$(awk -v expected="$release_version" '
+        /^name = "litehttpd-[a-z0-9-]+"/ { pkg=$0; gsub(/^name = "|"/, "", pkg); next }
+        pkg != "" && /^version = "/ {
+            ver=$0; gsub(/^version = "|"/, "", ver)
+            if (ver != expected) print pkg "=" ver
+            pkg=""
+        }
+    ' "$lockfile")"
+    [ -z "$lock_mismatch" ] || \
+        fail "$lockfile litehttpd package version mismatch (expected $release_version): $lock_mismatch"
+done
+
 [ "$changelog_version" = "$release_version" ] || \
     fail "CHANGELOG top version $changelog_version does not match release version $release_version"
 
@@ -84,8 +116,8 @@ if [ -n "$TAG" ]; then
         fail "release tag $TAG does not match release version $release_version"
 fi
 
-if [ "$directive_count" -lt 80 ]; then
-    fail "directive count unexpectedly low: $directive_count"
+if [ "$directive_count" -lt 132 ]; then
+    fail "directive count unexpectedly low (expected >= 132): $directive_count"
 fi
 
 grep -Fq "Apache .htaccess compatibility module for OpenLiteSpeed (${directive_count} directive types" \

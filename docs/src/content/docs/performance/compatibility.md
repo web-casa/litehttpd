@@ -1,21 +1,28 @@
 ---
 title: Compatibility Results
-description: Apache .htaccess compatibility results across 4 web engines and LiteHTTPD v2.13.0 (132 directives)
+description: Apache .htaccess compatibility results across 76 live Apache 2.4 differential & extension cases and LiteHTTPD v2.14.0 (132 directives)
 ---
 
-## Current Release Coverage (LiteHTTPD v2.13.0 / OLS 1.9.6)
+## Current Release Coverage (LiteHTTPD v2.14.0 / OLS 1.9.6)
 
-LiteHTTPD **v2.13.0** builds on OpenLiteSpeed **1.9.6** with **132 registered `DIR_*` directives**, zero pipeline gaps (`tests/check_consistency.sh` = `0` gaps), and pure-`std` Rust parsers for `.htaccess`, `ap_expr`, ESI streams, and cryptographic edge defense.
+LiteHTTPD **v2.14.0** builds on OpenLiteSpeed **1.9.6** with **132 registered `DIR_*` directives**, zero pipeline gaps (`tests/check_consistency.sh` = `0` gaps), and **76 live Apache 2.4 differential & extension cases passing** (`67/70` exact `shared` matches + `3` documented intentional divergences + `6/6` native `litehttpd_only` extensions across 9 directive families; see [`COMPATIBILITY_SCOREBOARD.md`](https://github.com/web-casa/litehttpd/blob/main/COMPATIBILITY_SCOREBOARD.md)).
 
-| Capability Area | LiteHTTPD-Full (v2.13.0) | LiteHTTPD-Thin | Stock OLS 1.9.6 |
+| Capability Area | LiteHTTPD-Full (v2.14.0) | LiteHTTPD-Thin | Stock OLS 1.9.6 |
 |---|---|---|---|
-| Registered Apache directives | **132 (`DIR_*`)** | 116 (LSIAPI hooks) | Rewrite subset only |
+| Registered Apache directives | **132 (`DIR_*`)** | **132 (`DIR_*`)** (LSIAPI hooks + native PCRE2 rewrite) | Rewrite subset only |
+| Live Apache 2.4 differential suite | **76/76 passing** (`67/70` exact + 3 intentional + `6/6` ext) | **76/76 passing** | Fails ACL/Header/Auth |
 | `Require` / `FilesMatch` / `.htpasswd` ACL | Native fail-closed 403 | Native fail-closed 403 | Ignored (returns 200) |
 | `Options -Indexes` | Native 403 in-module | Native 403 in-module | Requires global vhost config |
-| `RewriteEngine` / `RewriteCond` / `RewriteRule` | Native via OLS 1.9.6 patch | Delegated to OLS | Partial subset |
-| Per-directory `php_value` / `php_flag` | Native via LSIAPI patch | Not supported | Ignored |
-| `Header`, `Expires`, `LSCache`, `ESI` | Native | Native | Partial |
-| 5D Edge Defense (ModSec, ALTCHA, RFC 9421, AI Policy) | Native C11 + Rust | Native C11 + Rust | Not built-in |
+| `RewriteEngine` / `RewriteCond` / `RewriteRule` | Native via OLS 1.9.6 patch (`0002`) | Built-in PCRE2 native rewrite engine | Partial subset |
+| Per-directory `php_value` / `php_flag` | Native via LSIAPI patch (`0001`) | LSAPI env fallback | Ignored |
+| `Header` (`onsuccess`/`always`), `Expires`, `AddDefaultCharset`, `ESI` | Native (Apache 2.4 semantics) | Native (Apache 2.4 semantics) | Partial |
+| 5D Edge Defense (ModSec 3.0.18, ALTCHA, RFC 9421, AI Policy, PQC TLS) | Native C11 + pure-`std` Rust + BoringSSL PQC | Native C11 + pure-`std` Rust | Not built-in |
+
+### Apache 2.4 Edge-Case Fixes Added in v2.14.0
+- **Nested containers inside `<If>`**: `<Files>`, `<FilesMatch>`, `<Limit>`, `<LimitExcept>`, and nested `<If>` blocks inside `<If>`/`<ElseIf>`/`<Else>` now execute response-phase directives recursively (depth cap 16).
+- **`Header` onsuccess vs `Header always` on errors**: non-`always` `Header` directives are skipped on `>= 400` error responses while `Header always` continues to emit, matching Apache `mod_headers`.
+- **`RedirectMatch` query-string preservation**: `RedirectMatch` now preserves incoming query strings and inserts them before `#fragment` anchors (matching `Redirect` and Apache `mod_alias`), failing closed with `414` on overflow.
+- **`AddDefaultCharset` Apache 2.4 MIME scoping & child `Off` override**: scoped strictly to `text/plain` and `text/html` without existing `charset=`, expands `On` to `iso-8859-1`, and honors child `AddDefaultCharset Off` overriding a parent `UTF-8`.
 
 ## WordPress + 19 Plugins Differential Test (Historical Cross-Engine Baseline)
 
@@ -37,7 +44,7 @@ Tested side-by-side against Apache 2.4 using a real WordPress site with 19 produ
 | AddCharset | Yes | Yes | No | Yes |
 
 :::note
-"LiteHTTPD-Full" refers to the Full edition (`openlitespeed-litehttpd`) with all 3 OLS patches applied. LiteHTTPD-Thin (`litehttpd`) achieves identical results for ACL, `Options -Indexes`, `Header`, and `Expires` tests, while full `RewriteRule` and `php_value` forwarding require the Full edition.
+"LiteHTTPD-Full" refers to the Full edition (`openlitespeed-litehttpd`) with all 3 OLS patches applied. LiteHTTPD-Thin (`litehttpd`) achieves identical results for ACL, `Options -Indexes`, `Header`, `Expires`, and built-in PCRE2 `RewriteRule` execution; OLS-native `RewriteEngine` fast-path, per-request `php_value`/`php_flag`, and `readApacheConf` require the Full edition.
 :::
 
 ## Cross-Engine Match Rate

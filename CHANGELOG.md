@@ -2,6 +2,44 @@
 
 All notable changes to litehttpd will be documented in this file.
 
+## [2.14.1] - 2026-12-19
+
+### Changed
+- Fix WordPress/LSCache homepage (/) early cache veto with standard .htaccess hardening (<FilesMatch>, Options -Indexes, BotChallengePreset, uploads/.htaccess), add store-time cache veto for custom/subdir vhost indexFiles in on_http_auth, and align OLS-native CacheKeyModify parsing across C and litehttpd-audit.
+
+## [2.14.0] - 2026-12-19
+
+Engineering modularization, expanded live Apache 2.4 conformance (`76/76`), end-to-end Post-Quantum TLS (`X25519MLKEM768`) verification gates, hot-path regex cache fix (`3.54×` speedup on multi-`<FilesMatch>` WordPress `.htaccess`), cross-review fail-closed hardening, and refreshed CPU-pinned OLS `1.9.6` benchmarks:
+
+### Architecture Modularization & Toolchain Contracts (D1)
+- **`firewalld` Rust Modularization & Real `rustc 1.75.0` MSRV CI Gate**:
+  - Split `firewalld/src/main.rs` (3,911 lines) into 6 pure-`std` modules (`sys.rs`, `state.rs`, `auth.rs`, `protocol.rs`, `cli.rs`, `main.rs`) with documented `op_lock -> state` lock ordering, in-lock sweep persistence (eliminating flush/sweep snapshot race), bounded graceful shutdown drain (`active_conns`), startup expired-rule `unblock` & transient-error DB preservation, and configurable ban-table capacity cap (`LITEHTTPD_FW_MAX_ENTRIES`, default `100,000`).
+  - Added `rust-version = "1.75"` across all 4 crates (`litehttpd-core`, `litehttpd-audit`, `litehttpd-policy`, `litehttpd-firewalld`) and added a blocking `rust-msrv` (`dtolnay/rust-toolchain@1.75.0`) CI job alongside `Cargo.lock` `version = 3` verification (`137/137` Rust tests passing on `rustc 1.75.0`).
+- **`src/mod_htaccess.c` C11 Split & Frozen `.so` Dynamic Export Gate**:
+  - Split `src/mod_htaccess.c` (8,739 lines) into 4 C11 translation units (`mod_htaccess.c`, `mod_htaccess_esi.c`, `mod_htaccess_helpers.c`, `mod_htaccess_resp.c`) plus hidden-visibility `src/mod_htaccess_internal.h` (`LHT_INTERNAL`), and converted all remaining bare `req_cache_store()` request-phase exits to fail-closed `req_cache_store_or_deny()`.
+  - Froze the 399-symbol `.so` dynamic export allowlist (`tests/so_export_allowlist.txt`) and wired `scripts/check-so-exports.sh` into CI (narrowing Rust `_ZN` filtering strictly to `17h<16-hex>E` hashes so unexpected C++ exports are caught; 0 drift, 0 `pcre2_*` leaks).
+
+### Apache 2.4 Conformance Fixes & 76-Case Differential Suite (D2)
+- Fixed verified Apache 2.4 edge cases & cross-review security findings with dedicated unit tests (`1,390/1,390` CTest passing on Debug & ASan/LSan/UBSan):
+  1. Recursive response-phase execution of `<Files>`, `<FilesMatch>`, `<Limit>`, `<LimitExcept>`, and nested `<If>` inside `<If>`/`<ElseIf>`/`<Else>` (depth cap 16), with fail-closed `500` error propagation on regex/nesting errors.
+  2. `Header` (`onsuccess`) scoped to `2xx`/`304` responses while `Header always` emits on redirects (`3xx`) and errors (`4xx`/`5xx`), matching `mod_headers`.
+  3. `RedirectMatch` RFC 3986 query-string preservation before `#fragment` via shared helper with `Redirect` (414 fail-closed on overflow), normalized leading `/\evil` & `\\evil` open-redirect defense, and fail-closed HTTP `500` when hitting PCRE2 `HTRE_HIT_LIMIT`/`HTRE_ERROR`.
+  4. `AddDefaultCharset` scoped strictly to `text/plain` & `text/html` without existing `charset=`, expanding `On` to `iso-8859-1`, and unified post-container resolution so `<Files>`, `<FilesMatch>`, `<If>`, and child `Off` directives cleanly override outer charsets.
+- Upgraded `tests/e2e/compare/conformance.py` (`{CLIENT_IP}` dynamic probe patching, `expected_probe`, strict non-null header presence/value checks, `expected_content_type`, `repeat`/`expected_statuses` validation) and expanded `tests/e2e/compare/suites/v3_conformance.json` from 51 to **76 cases** — **76/76 passing** against live Apache 2.4 (`67/70` exact `shared` + `3` documented intentional divergences + `6/6` `litehttpd_only`, `0` failures).
+
+### Post-Quantum Cryptography (`X25519MLKEM768`) Gates & Docs (P1 / P2)
+- Added build-time `X25519MLKEM768` binary symbol verification across all 6 packaging & CI checkpoints (`openlitespeed-litehttpd.spec`, `build-ols-deb.sh`, `build-release-ols-artifacts.sh`, `release.yml`, `Dockerfile.custom-ols`, `check-release-matrix.sh`).
+- Upgraded `private-packaging/debian/verify-deb-in-container.sh` to verify live TLS 1.3 `X25519MLKEM768` negotiation AND classical `X25519` fallback on **both** `:7080` (WebAdmin) and `:8443` (frontend `SslContext`), verified in `debian:13` (`OpenSSL 3.5.10`) and `ubuntu:26.04` (`OpenSSL 3.5.5`).
+- Added EN/ZH Post-Quantum TLS 1.3 & HTTP/3 documentation (`ols/ssl.md`, `ols/security-overview.md`) with honest classical-certificate boundaries, one-liner verification commands, and measured handshake overhead.
+
+### Hot-Path Regex Cache Fix & OLS `1.9.6` Benchmark Refresh (D3)
+- Expanded per-worker PCRE2 caches (`FM_REGEX_CACHE_SLOTS` `4 → 64` in `src/htaccess_exec_files_match.c`, `HTRE_CACHE_SLOTS` `16 → 64` in `src/htaccess_regex.c`), eliminating 0%-hit JIT thrashing on WordPress `.htaccess` files with `>= 5` `<FilesMatch>` blocks (**3.54×** throughput improvement on 200-line WP `.htaccess`).
+- Completed CPU-pinned (`4C server / 4C client`, `wrk 5 × 20s` median, 0 errors) OLS `1.9.6` benchmarks across Apache 2.4 (`mpm_event`), Stock OLS `1.9.6`, and LiteHTTPD-Full `v2.14.0` (including Static Zstd `1.6.0`, 5D Defense, and OpenSSL `3.5.10` TLS 1.3 PQC vs classical handshakes) and replaced contradictory `v2.0.3` benchmark docs.
+
+### Release Hygiene & Anti-Leak Hardening
+- Hardened `public-repo/sync.sh` and `scripts/check-public-release-sync.sh` to strip private bench/E2E scripts and run content-level anti-leak scanning via private blocklist; wired strict sync verification into `.github/workflows/release.yml`.
+- Upgraded `scripts/bump-release-version.sh` and `scripts/check-release-metadata.sh` (`ols_version`, monotonic `Release:` EVR `1.9.6-2.litehttpd`, all 4 `Cargo.toml` versions, `Cargo.lock version = 3`, `directive_count >= 132`), and hardened `scripts/bench.sh`.
+
 ## [2.13.0] - 2026-12-18
 
 Full upstream runtime and static-dependency security refresh on **OpenLiteSpeed `1.9.6`**:

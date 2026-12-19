@@ -69,8 +69,8 @@ PASS=0; WARN=0
 
 # --- Step 4: Check executor coverage ---
 echo ""
-echo "--- Executor coverage (mod_htaccess.c + exec_*.c) ---"
-EXEC_FILES=$(find "$ROOT/src" -name "htaccess_exec_*.c" -o -name "mod_htaccess.c")
+echo "--- Executor coverage (mod_htaccess*.c + exec_*.c) ---"
+EXEC_FILES=$(find "$ROOT/src" -name "htaccess_exec_*.c" -o -name "mod_htaccess*.c")
 for t in $ENUM_TYPES; do
     found="no"
     for f in $EXEC_FILES; do

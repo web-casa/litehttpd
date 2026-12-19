@@ -26,10 +26,16 @@ extern "C" {
 #include "htaccess_directive.h"
 #include "htaccess_dirwalker.h"
 #include "htaccess_exec_auth.h"
+#include "htaccess_exec_files_match.h"
+#include "htaccess_exec_header.h"
 #include "htaccess_exec_redirect.h"
 #include "htaccess_exec_require.h"
 #include "htaccess_parser.h"
 #include "htaccess_printer.h"
+#include "htaccess_regex.h"
+
+extern lsi_module_t MNAME;
+extern int mod_htaccess_cleanup(lsi_module_t *);
 }
 
 namespace {
@@ -784,4 +790,349 @@ TEST(V3CodexReviewHardening, RedirectMatchTruncationAndOversizedUriFailClosed)
 
     free(dir.data.redirect.pattern);
     free(dir.value);
+}
+
+/* ================================================================== */
+/*  v2.14.0 D2a Apache 2.4 Compatibility Fixes (4 regressions)        */
+/* ================================================================== */
+
+TEST(V214ApacheCompat, HeaderOnsuccessSkippedOnErrorsWhileAlwaysEmitted)
+{
+    htaccess_directive_t hdr_onsuccess;
+    memset(&hdr_onsuccess, 0, sizeof(hdr_onsuccess));
+    hdr_onsuccess.type = DIR_HEADER_SET;
+    hdr_onsuccess.name = strdup("X-Onsuccess");
+    hdr_onsuccess.value = strdup("ok-only");
+
+    htaccess_directive_t hdr_always;
+    memset(&hdr_always, 0, sizeof(hdr_always));
+    hdr_always.type = DIR_HEADER_ALWAYS_SET;
+    hdr_always.name = strdup("X-Always");
+    hdr_always.value = strdup("every-status");
+
+    /* 1. On HTTP 403, plain Header set is skipped; Header always set fires */
+    {
+        MockSession s;
+        s.set_status_code(403);
+        EXPECT_EQ(exec_header(s.handle(), &hdr_onsuccess), LSI_OK);
+        EXPECT_EQ(exec_header(s.handle(), &hdr_always), LSI_OK);
+        EXPECT_FALSE(s.has_response_header("X-Onsuccess"));
+        EXPECT_EQ(s.get_response_header("X-Always"), "every-status");
+    }
+
+    /* 2. On HTTP 200, both apply */
+    {
+        MockSession s;
+        s.set_status_code(200);
+        EXPECT_EQ(exec_header(s.handle(), &hdr_onsuccess), LSI_OK);
+        EXPECT_EQ(exec_header(s.handle(), &hdr_always), LSI_OK);
+        EXPECT_EQ(s.get_response_header("X-Onsuccess"), "ok-only");
+        EXPECT_EQ(s.get_response_header("X-Always"), "every-status");
+    }
+
+    /* 3. On HTTP 302/301 redirect and 100, plain Header is skipped; Header always fires */
+    for (int st : {100, 301, 302, 500}) {
+        MockSession s;
+        s.set_status_code(st);
+        EXPECT_EQ(exec_header(s.handle(), &hdr_onsuccess), LSI_OK);
+        EXPECT_EQ(exec_header(s.handle(), &hdr_always), LSI_OK);
+        EXPECT_FALSE(s.has_response_header("X-Onsuccess")) << "status=" << st;
+        EXPECT_EQ(s.get_response_header("X-Always"), "every-status") << "status=" << st;
+    }
+
+    /* 4. On HTTP 304 Not Modified and unset status (0), plain Header applies */
+    for (int st : {0, 304}) {
+        MockSession s;
+        if (st != 0)
+            s.set_status_code(st);
+        EXPECT_EQ(exec_header(s.handle(), &hdr_onsuccess), LSI_OK);
+        EXPECT_EQ(s.get_response_header("X-Onsuccess"), "ok-only") << "status=" << st;
+    }
+
+    free(hdr_onsuccess.name);
+    free(hdr_onsuccess.value);
+    free(hdr_always.name);
+    free(hdr_always.value);
+}
+
+TEST(V214ApacheCompat, RedirectMatchPreservesQueryStringAndFragment)
+{
+    htaccess_directive_t dir;
+    memset(&dir, 0, sizeof(dir));
+    dir.type = DIR_REDIRECT_MATCH;
+    dir.data.redirect.status_code = 302;
+    dir.data.redirect.pattern = strdup("^/old/(.*)$");
+    dir.value = strdup("/new/$1");
+
+    /* 1. Preserves incoming query string */
+    {
+        MockSession s;
+        s.set_request_uri("/old/page");
+        s.set_query_string("a=1&b=2");
+        EXPECT_EQ(exec_redirect_match(s.handle(), &dir), 1);
+        EXPECT_EQ(s.get_status_code(), 302);
+        EXPECT_EQ(s.get_response_header("Location"), "/new/page?a=1&b=2");
+    }
+
+    /* 2. Inserts query string before '#' fragment */
+    free(dir.value);
+    dir.value = strdup("/new/$1#sec");
+    {
+        MockSession s;
+        s.set_request_uri("/old/doc");
+        s.set_query_string("k=v");
+        EXPECT_EQ(exec_redirect_match(s.handle(), &dir), 1);
+        EXPECT_EQ(s.get_response_header("Location"), "/new/doc?k=v#sec");
+    }
+
+    /* 3. Does not duplicate query string when target already has '?' */
+    free(dir.value);
+    dir.value = strdup("/new/$1?fixed=1");
+    {
+        MockSession s;
+        s.set_request_uri("/old/item");
+        s.set_query_string("ignored=2");
+        EXPECT_EQ(exec_redirect_match(s.handle(), &dir), 1);
+        EXPECT_EQ(s.get_response_header("Location"), "/new/item?fixed=1");
+    }
+
+    /* 4. Normalizes protocol-relative leading slashes/backslashes (//, /\, \\, ///) */
+    free(dir.data.redirect.pattern);
+    free(dir.value);
+    dir.data.redirect.pattern = strdup("^/bounce/(.*)$");
+    dir.value = strdup("$1");
+    for (const char *evil : {"//evil.com/p", "/\\evil.com/p", "\\\\evil.com/p", "///evil.com/p"}) {
+        MockSession s;
+        std::string uri = std::string("/bounce/") + evil;
+        s.set_request_uri(uri);
+        EXPECT_EQ(exec_redirect_match(s.handle(), &dir), 1);
+        EXPECT_EQ(s.get_status_code(), 302);
+        EXPECT_EQ(s.get_response_header("Location"), "/evil.com/p") << "input=" << evil;
+    }
+
+    /* 5. ReDoS pattern hitting PCRE2 match_limit fails closed with HTTP 500 (never fail-open) */
+    free(dir.data.redirect.pattern);
+    free(dir.value);
+    dir.data.redirect.status_code = 403;
+    dir.data.redirect.pattern = strdup("^(a+)+$");
+    dir.value = nullptr;
+    {
+        MockSession s;
+        std::string redos_uri = "/" + std::string(40, 'a') + "!";
+        /* Pattern lacks leading '/', anchor against a+ inside path */
+        free(dir.data.redirect.pattern);
+        dir.data.redirect.pattern = strdup("^/(a+)+$");
+        s.set_request_uri(redos_uri);
+        EXPECT_EQ(exec_redirect_match(s.handle(), &dir), 1);
+        EXPECT_EQ(s.get_status_code(), 500);
+    }
+
+    free(dir.data.redirect.pattern);
+    free(dir.value);
+}
+
+TEST(V214ApacheCompat, IfNestedFilesMatchAndAddDefaultCharsetScopeAndOverride)
+{
+    mock_lsiapi::reset_global_state();
+    htaccess_cache_init(64);
+    MNAME.init_pf(&MNAME);
+
+    lsi_callback_pf req_cb = nullptr;
+    lsi_callback_pf resp_cb = nullptr;
+    for (int i = 0; MNAME.serverhook && MNAME.serverhook[i].cb != nullptr; i++) {
+        if (MNAME.serverhook[i].index == LSI_HKPT_URI_MAP)
+            req_cb = MNAME.serverhook[i].cb;
+        else if (MNAME.serverhook[i].index == LSI_HKPT_SEND_RESP_HEADER)
+            resp_cb = MNAME.serverhook[i].cb;
+    }
+    ASSERT_NE(req_cb, nullptr);
+    ASSERT_NE(resp_cb, nullptr);
+
+    ScopedTmpTree tree;
+    tree.mkdir_rel("sub");
+    tree.write_file(".htaccess", "AddDefaultCharset UTF-8\n"
+                                 "<If \"%{HTTP:X-Mode} == 'on'\">\n"
+                                 "  <FilesMatch \"\\.txt$\">\n"
+                                 "    Header set X-Nested-FM \"hit\"\n"
+                                 "  </FilesMatch>\n"
+                                 "</If>\n");
+    tree.write_file("sub/.htaccess", "AddDefaultCharset Off\n");
+    tree.write_file("a.txt", "hello\n");
+    tree.write_file("style.css", "body{}\n");
+    tree.write_file("sub/b.txt", "world\n");
+
+    auto run_req_resp = [&](MockSession &s, const char *uri, const char *ct, const char *hdr_mode) {
+        s.set_doc_root(tree.root());
+        s.set_request_uri(uri);
+        s.set_method("GET");
+        s.set_status_code(200);
+        if (hdr_mode)
+            s.add_request_header("X-Mode", hdr_mode);
+        lsi_param_t p = {};
+        p.session = s.handle();
+        EXPECT_EQ(req_cb(&p), LSI_OK);
+        s.add_response_header("Content-Type", ct);
+        EXPECT_EQ(resp_cb(&p), LSI_OK);
+    };
+
+    /* 1. <If> + nested <FilesMatch> applies Header AND text/plain gets UTF-8 */
+    {
+        MockSession s;
+        run_req_resp(s, "/a.txt", "text/plain", "on");
+        EXPECT_EQ(s.get_response_header("X-Nested-FM"), "hit");
+        EXPECT_EQ(s.get_response_header("Content-Type"), "text/plain; charset=UTF-8");
+    }
+
+    /* 2. text/css MUST NOT receive AddDefaultCharset; non-matching .css skips nested FilesMatch */
+    {
+        MockSession s;
+        run_req_resp(s, "/style.css", "text/css", "on");
+        EXPECT_FALSE(s.has_response_header("X-Nested-FM"));
+        EXPECT_EQ(s.get_response_header("Content-Type"), "text/css");
+    }
+
+    /* 3. Child subdirectory AddDefaultCharset Off overrides parent UTF-8 */
+    {
+        MockSession s;
+        run_req_resp(s, "/sub/b.txt", "text/plain", "off");
+        EXPECT_FALSE(s.has_response_header("X-Nested-FM"));
+        EXPECT_EQ(s.get_response_header("Content-Type"), "text/plain");
+    }
+
+    /* 4. <If> / <FilesMatch> AddDefaultCharset Off and charset override beat outer UTF-8 */
+    tree.mkdir_rel("cond_adc");
+    tree.write_file("cond_adc/.htaccess", "AddDefaultCharset UTF-8\n"
+                                          "<FilesMatch \"\\.nochar$\">\n"
+                                          "  AddDefaultCharset Off\n"
+                                          "</FilesMatch>\n"
+                                          "<If \"%{HTTP:X-Mode} == 'off'\">\n"
+                                          "  AddDefaultCharset Off\n"
+                                          "</If>\n"
+                                          "<ElseIf \"%{HTTP:X-Mode} == 'latin'\">\n"
+                                          "  AddDefaultCharset ISO-8859-1\n"
+                                          "</ElseIf>\n");
+    tree.write_file("cond_adc/p.txt", "x\n");
+    tree.write_file("cond_adc/q.nochar", "x\n");
+    {
+        MockSession s;
+        run_req_resp(s, "/cond_adc/p.txt", "text/plain", "off");
+        EXPECT_EQ(s.get_response_header("Content-Type"), "text/plain");
+    }
+    {
+        MockSession s;
+        run_req_resp(s, "/cond_adc/p.txt", "text/plain", "latin");
+        EXPECT_EQ(s.get_response_header("Content-Type"), "text/plain; charset=ISO-8859-1");
+    }
+    {
+        MockSession s;
+        run_req_resp(s, "/cond_adc/q.nochar", "text/plain", "none");
+        EXPECT_EQ(s.get_response_header("Content-Type"), "text/plain");
+    }
+
+    /* 5. Nested invalid <FilesMatch> inside <If> / <Files> fails closed with HTTP 500 */
+    tree.mkdir_rel("bad_fm");
+    tree.write_file("bad_fm/.htaccess", "<If \"%{HTTP:X-Mode} == 'bad'\">\n"
+                                        "  <FilesMatch \"[unclosed\">\n"
+                                        "    Header set X-Should-Fail \"1\"\n"
+                                        "  </FilesMatch>\n"
+                                        "</If>\n"
+                                        "<Files \"err.txt\">\n"
+                                        "  <FilesMatch \"[unclosed2\">\n"
+                                        "    Header set X-Should-Fail2 \"1\"\n"
+                                        "  </FilesMatch>\n"
+                                        "</Files>\n");
+    tree.write_file("bad_fm/ok.txt", "ok\n");
+    tree.write_file("bad_fm/err.txt", "err\n");
+    {
+        MockSession s;
+        run_req_resp(s, "/bad_fm/ok.txt", "text/plain", "bad");
+        EXPECT_EQ(s.get_status_code(), 500);
+        EXPECT_FALSE(s.has_response_header("X-Should-Fail"));
+    }
+    {
+        MockSession s;
+        run_req_resp(s, "/bad_fm/err.txt", "text/plain", "none");
+        EXPECT_EQ(s.get_status_code(), 500);
+        EXPECT_FALSE(s.has_response_header("X-Should-Fail2"));
+    }
+
+    mod_htaccess_cleanup(&MNAME);
+}
+
+TEST(V214ConformanceFixes, RegexAndFilesMatchCacheNoThrashing)
+{
+    /* Verify htre_get_cached holds 64 distinct patterns without thrashing,
+     * handles >64 eviction cleanly, and clamps oversized nmatch safely. */
+    htre_thread_cleanup();
+    std::vector<htre_regex_t *> first_ptrs;
+    for (int i = 0; i < 64; i++) {
+        std::string pat = "^pattern_" + std::to_string(i) + "_[0-9]+$";
+        htre_regex_t *re = htre_get_cached(1, pat.c_str(), 0, nullptr, 0);
+        ASSERT_NE(re, nullptr);
+        first_ptrs.push_back(re);
+    }
+    for (int i = 0; i < 64; i++) {
+        std::string pat = "^pattern_" + std::to_string(i) + "_[0-9]+$";
+        htre_regex_t *re = htre_get_cached(1, pat.c_str(), 0, nullptr, 0);
+        EXPECT_EQ(re, first_ptrs[i]) << "htre cache thrashed at pattern " << i;
+    }
+    /* Trigger LRU eviction beyond 64 slots + oversized nmatch clamp */
+    for (int i = 64; i < 80; i++) {
+        std::string pat = "^pattern_" + std::to_string(i) + "_([0-9]+)$";
+        htre_regex_t *re = htre_get_cached(1, pat.c_str(), 0, nullptr, 0);
+        ASSERT_NE(re, nullptr);
+        htre_match_t m[HTRE_MAX_GROUPS];
+        std::string subj = "pattern_" + std::to_string(i) + "_42";
+        EXPECT_EQ(htre_exec(re, subj.c_str(), 100, m), HTRE_MATCH);
+    }
+    htre_thread_cleanup();
+
+    /* Verify >64 <FilesMatch> patterns exercise full FIFO eviction + invalid pattern
+     * failure after eviction without dangling pointers or leaks under ASan/LSan. */
+    for (int i = 0; i < 80; i++) {
+        std::string pat = "\\.evict" + std::to_string(i) + "$";
+        std::string fn = "file.evict" + std::to_string(i);
+        EXPECT_EQ(fm_regex_matches(pat.c_str(), fn.c_str()), 1);
+    }
+    EXPECT_EQ(fm_regex_matches("[invalid_after_evict", "file.txt"), -1);
+    EXPECT_EQ(fm_regex_matches("\\.evict79$", "file.evict79"), 1);
+    fm_regex_cache_cleanup();
+
+    mock_lsiapi::reset_global_state();
+    htaccess_cache_init(64);
+    MNAME.init_pf(&MNAME);
+
+    ScopedTmpTree tree;
+    std::string ht;
+    for (int i = 0; i < 12; i++) {
+        ht += "<FilesMatch \"\\.ext" + std::to_string(i) + "$\">\n";
+        ht += "  Header set X-FM-Hit \"m" + std::to_string(i) + "\"\n";
+        ht += "</FilesMatch>\n";
+    }
+    tree.write_file(".htaccess", ht);
+    tree.write_file("sample.ext11", "ok");
+
+    lsi_callback_pf req_cb = nullptr;
+    lsi_callback_pf resp_cb = nullptr;
+    for (int i = 0; MNAME.serverhook && MNAME.serverhook[i].cb != nullptr; i++) {
+        if (MNAME.serverhook[i].index == LSI_HKPT_URI_MAP)
+            req_cb = MNAME.serverhook[i].cb;
+        else if (MNAME.serverhook[i].index == LSI_HKPT_SEND_RESP_HEADER)
+            resp_cb = MNAME.serverhook[i].cb;
+    }
+    ASSERT_NE(req_cb, nullptr);
+    ASSERT_NE(resp_cb, nullptr);
+
+    MockSession s;
+    s.set_doc_root(tree.root());
+    s.set_request_uri("/sample.ext11");
+    s.set_method("GET");
+    s.set_status_code(200);
+    lsi_param_t p = {};
+    p.session = s.handle();
+    ASSERT_EQ(req_cb(&p), LSI_OK);
+    ASSERT_EQ(resp_cb(&p), LSI_OK);
+    EXPECT_EQ(s.get_response_header("X-FM-Hit"), "m11");
+
+    mod_htaccess_cleanup(&MNAME);
 }

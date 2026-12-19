@@ -44,7 +44,7 @@ Status: v2 (Phase 4 remediation). Each patch has a verified contract and mainten
   custom OLS.
 
 ## OLS version strategy
-- Target release version: **OpenLiteSpeed 1.9.5** (verified zero-fuzz, zero-offset apply via
+- Target release version: **OpenLiteSpeed 1.9.6** (verified zero-fuzz, zero-offset apply via
   `OLS_SOURCE_DIR=... bash tests/check_patches.sh`).
 - The versioned `litehttpd_get_abi_info()` handshake validates magic, version, and per-feature
   `offsetof(lsi_api_t, ...)` bounds so minor OLS upgrades fail closed instead of reading past
