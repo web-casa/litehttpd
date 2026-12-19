@@ -1039,18 +1039,36 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                 }
             }
         } else {
-            free(orig_tdir);
-            /* If OLS HSPS_FILE_MAP found NO matching vhost indexFiles entry in a
-             * non-empty directory with Options -Indexes, deny autoindex/404 listing
-             * with HTTP 403 (early URI_MAP already vetoed LSCache for unresolved
-             * Options -Indexes directories so mod_cache cannot skip processFileMap). */
-            if (rctx->indexes_state < 0) {
+            /* When mod_cache got an LSCache HIT at URI_MAP -10, OLS assigns
+             * handler type "module" and skips HSPS_FILE_MAP (leaving URI on the
+             * directory path, e.g. "/"). Allow that cache HIT through ONLY when
+             * early/request hooks did not veto cache, no DirectoryIndex override
+             * is present, and orig_tdir contains a regular non-symlink local
+             * common index file; otherwise enforce Options -Indexes with 403. */
+            const char *ht = lsi_session_get_req_handler_type(session);
+            int req_handler_reg =
+                (g_api && g_api->is_req_handler_registered &&
+                 g_api->is_req_handler_registered((const lsi_session_t *)session) > 0)
+                    ? 1
+                    : 0;
+            const htaccess_directive_t *cached_dirs = req_cache_get(session);
+            int safe_local = (orig_tdir && dir_has_safe_local_index(session, orig_tdir)) ? 1 : 0;
+            int has_di = dirs_has_directory_index(cached_dirs, 0);
+            int is_lscache_module_hit =
+                ((req_handler_reg || (ht && strcasecmp(ht, "module") == 0)) &&
+                 !rctx->rewrite_cache_veto && !rctx->esi_cache_veto && safe_local && !has_di);
+            if (rctx->indexes_state < 0 && !is_lscache_module_hit) {
                 lsi_log(session, LSI_LOG_DEBUG,
-                        "mod_htaccess: directory listing denied by Options -Indexes");
+                        "mod_htaccess: directory listing denied by Options -Indexes "
+                        "(reg=%d ht=%s rw_veto=%d esi_veto=%d safe_local=%d has_di=%d)",
+                        req_handler_reg, ht ? ht : "(null)", rctx->rewrite_cache_veto,
+                        rctx->esi_cache_veto, safe_local, has_di);
+                free(orig_tdir);
                 lsi_session_set_status(session, 403);
                 lsi_session_end_resp(session);
                 return LSI_DENY;
             }
+            free(orig_tdir);
         }
     }
 

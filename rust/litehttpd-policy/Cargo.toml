@@ -1,6 +1,6 @@
 [package]
 name = "litehttpd-policy"
-version = "2.14.1"
+version = "2.14.2"
 edition = "2021"
 rust-version = "1.75"
 description = "Offline Ed25519 keygen, .htaccess signer, verifier, and manifest generator for LiteHTTPD"

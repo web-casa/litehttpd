@@ -1,5 +1,5 @@
 %global ols_version  1.9.6
-%global litehttpd_version 2.14.1
+%global litehttpd_version 2.14.2
 %global install_dir  /usr/local/lsws
 %global third_party_commit 0ef87715ec57d67d01964cb45e21532b0c97a12b
 %global php_version 7.4.33
@@ -46,7 +46,7 @@
 
 Name:           openlitespeed-litehttpd
 Version:        %{ols_version}
-Release:        3.litehttpd%{?dist}
+Release:        4.litehttpd%{?dist}
 Summary:        OpenLiteSpeed with LiteHTTPD patches (fully static, like official)
 AutoReqProv:    no
 

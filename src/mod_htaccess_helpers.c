@@ -2442,7 +2442,7 @@ LHT_INTERNAL int uri_filename_is_common_index(const char *uri, int uri_len)
     return 0;
 }
 
-static int dirs_has_directory_index(const htaccess_directive_t *list, int depth)
+LHT_INTERNAL int dirs_has_directory_index(const htaccess_directive_t *list, int depth)
 {
     if (!list || depth > 32)
         return 0;

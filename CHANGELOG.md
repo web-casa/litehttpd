@@ -2,6 +2,11 @@
 
 All notable changes to litehttpd will be documented in this file.
 
+## [2.14.2] - 2026-12-19
+
+### Changed
+- Fix HTTP_AUTH Options -Indexes false 403 on cached directory LSCache HITs by checking g_api->is_req_handler_registered(session) alongside safe local index verification.
+
 ## [2.14.1] - 2026-12-19
 
 ### Changed

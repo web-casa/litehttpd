@@ -1786,7 +1786,9 @@ TEST_F(Phase4OptionsIndexesTest, WordPressHomepageLSCachePreservedWhileIndexAclS
     ASSERT_EQ(litehttpd_htaccess.init_pf(&litehttpd_htaccess), LSI_OK);
 
     /* 1. Homepage GET / MUST NOT veto early LSCache (modcache stays unset, cache-control is
-     *    only no-autoflush — NOT no-cache!) */
+     *    only no-autoflush — NOT no-cache!), AND a subsequent LSCache HIT (handler="module"
+     *    leaving URI at "/") MUST pass on_http_auth with 200 instead of 403, while a non-module
+     *    unresolved directory request still receives 403 under Options -Indexes. */
     MockSession s_home;
     s_home.set_doc_root(root_);
     s_home.set_client_ip("10.0.0.1");
@@ -1797,6 +1799,23 @@ TEST_F(Phase4OptionsIndexesTest, WordPressHomepageLSCachePreservedWhileIndexAclS
     EXPECT_EQ(run_hook_at(LSI_HKPT_URI_MAP, s_home.handle()), LSI_OK);
     EXPECT_FALSE(s_home.has_env_var("modcache"));
     EXPECT_NE(s_home.get_env_var("cache-control"), "no-cache");
+    /* Simulate mod_cache HIT at URI_MAP -10 setting handler type "module" */
+    s_home.set_req_handler_type("module");
+    EXPECT_EQ(run_uri_map(s_home.handle()), LSI_OK);
+    EXPECT_EQ(run_hook_at(LSI_HKPT_HTTP_AUTH, s_home.handle()), LSI_OK);
+    EXPECT_EQ(s_home.get_status_code(), 200);
+
+    /* Without module handler (unresolved directory listing), HTTP_AUTH still returns 403 */
+    MockSession s_home_nomod;
+    s_home_nomod.set_doc_root(root_);
+    s_home_nomod.set_client_ip("10.0.0.1");
+    s_home_nomod.set_method("GET");
+    s_home_nomod.set_request_uri("/");
+    s_home_nomod.set_status_code(200);
+    s_home_nomod.add_existing_file(root_ + "/index.php");
+    EXPECT_EQ(run_uri_map(s_home_nomod.handle()), LSI_OK);
+    EXPECT_EQ(run_hook_at(LSI_HKPT_HTTP_AUTH, s_home_nomod.handle()), LSI_DENY);
+    EXPECT_EQ(s_home_nomod.get_status_code(), 403);
 
     /* 2. Protected /wp-config.php is still denied (403) */
     MockSession s_cfg;
