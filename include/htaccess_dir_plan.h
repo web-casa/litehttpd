@@ -147,6 +147,7 @@ typedef struct htaccess_dir_plan_s {
     int policy_error_mode;
     int policy_strict_unknown;
     uint64_t trust_ctx_hash;
+    uint64_t mod_cfg_gen;
     uint64_t ctx_hash; /* Context digest for Early -> Main handoff validation */
     uint64_t key_hash;
 
@@ -203,6 +204,7 @@ typedef struct {
     uint64_t keyring_gen;
     uint64_t manifest_gen;
     uint64_t trust_ctx_hash;
+    uint64_t mod_cfg_gen;
     uint64_t ctx_hash;
     uint64_t key_hash;
 } htaccess_dirwalk_ctx_t;

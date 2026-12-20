@@ -48,6 +48,12 @@ func main() {
 		err = cmdTakeover7080(args)
 	case "status":
 		err = cmdStatus(args)
+	case "proxy":
+		err = cmdProxy(args, os.Stdout)
+	case "sites":
+		err = cmdSites(args, os.Stdout)
+	case "doctor":
+		err = cmdDoctor(args, os.Stdout)
 	case "version", "-v", "--version":
 		fmt.Printf("litehttpd-admin %s (%s, release_webui=%v)\n", version, runtime.Version(), webui.IsReleaseUI())
 	case "help", "-h", "--help":
@@ -58,6 +64,13 @@ func main() {
 		os.Exit(2)
 	}
 	if err != nil {
+		var exitErr exitCodeError
+		if errors.As(err, &exitErr) {
+			if exitErr.msg != "" {
+				fmt.Fprintf(os.Stderr, "error: %s\n", exitErr.msg)
+			}
+			os.Exit(exitErr.code)
+		}
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
@@ -73,6 +86,11 @@ Usage:
   litehttpd-admin reset-password [--config ...] [--user admin]
   litehttpd-admin takeover-7080 [--config ...] [--revert]
   litehttpd-admin status [--config ...]
+  litehttpd-admin proxy add <domain> <target> [--config ...] [--profile ...] [--https auto|off] [--streaming] [--dry-run] [--json]
+  litehttpd-admin proxy list [--config ...] [--json]
+  litehttpd-admin proxy test <domain-or-target> [--config ...] [--sse] [--ws] [--json]
+  litehttpd-admin sites list [--config ...] [--json]
+  litehttpd-admin doctor [--config ...] [--json]
   litehttpd-admin version
 `, version)
 }

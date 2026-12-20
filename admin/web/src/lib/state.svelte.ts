@@ -1,15 +1,39 @@
-import { setCSRFToken } from './api';
+import { api, setCSRFToken } from './api';
 import { getDict, type Dict } from './i18n';
-import type { HealthResponse, Locale, Theme, ToastMessage, ViewId } from './types';
+import type {
+  Capabilities,
+  ConfigField,
+  ConfigTestResult,
+  HealthResponse,
+  Locale,
+  QuickActionKind,
+  Theme,
+  ThemeMode,
+  ToastMessage,
+  ViewId,
+} from './types';
 
-function readInitialTheme(): Theme {
+function readInitialThemeMode(): ThemeMode {
   try {
-    const saved = localStorage.getItem('litehttpd.theme');
-    if (saved === 'light' || saved === 'dark') return saved;
+    const saved = localStorage.getItem('litehttpd.themeMode');
+    if (saved === 'system' || saved === 'light' || saved === 'dark') {
+      return saved;
+    }
+    const legacy = localStorage.getItem('litehttpd.theme');
+    if (legacy === 'light' || legacy === 'dark') {
+      return legacy;
+    }
   } catch {
-    // ignore
+    // ignore storage errors
   }
-  return 'dark';
+  return 'system';
+}
+
+function readSystemDark(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  return window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
 
 function readInitialLocale(): Locale {
@@ -19,22 +43,50 @@ function readInitialLocale(): Locale {
   } catch {
     // ignore
   }
-  return typeof navigator !== 'undefined' && navigator.language.toLowerCase().startsWith('zh') ? 'zh' : 'en';
+  return typeof navigator !== 'undefined' && navigator.language.toLowerCase().startsWith('zh')
+    ? 'zh'
+    : 'en';
+}
+
+export function resolveViewFromHash(rawHash: string): ViewId | null {
+  const h = rawHash.replace(/^#\/?/, '').trim().toLowerCase();
+  // Backward-compatible aliases from v3.0
+  if (h === 'ols') return 'server';
+  if (h === 'settings') return 'system';
+  if (
+    h === 'dashboard' ||
+    h === 'proxies' ||
+    h === 'sites' ||
+    h === 'traffic' ||
+    h === 'defense' ||
+    h === 'htaccess' ||
+    h === 'server' ||
+    h === 'system'
+  ) {
+    return h;
+  }
+  return null;
 }
 
 function readInitialView(): ViewId {
   if (typeof window === 'undefined') return 'dashboard';
-  const h = window.location.hash.replace(/^#\/?/, '').trim();
-  if (h === 'dashboard' || h === 'defense' || h === 'htaccess' || h === 'ols' || h === 'sites' || h === 'settings') {
-    return h;
-  }
-  return 'dashboard';
+  return resolveViewFromHash(window.location.hash) ?? 'dashboard';
 }
 
 let toastSeq = 1;
+let mediaBound = false;
 
 export class AppState {
-  theme = $state<Theme>(readInitialTheme());
+  themeMode = $state<ThemeMode>(readInitialThemeMode());
+  systemDark = $state<boolean>(readSystemDark());
+  resolvedTheme = $derived<Theme>(
+    this.themeMode === 'system' ? (this.systemDark ? 'dark' : 'light') : this.themeMode,
+  );
+  // Backward-compatible getter for legacy views until Wave 3B completes
+  get theme(): Theme {
+    return this.resolvedTheme;
+  }
+
   locale = $state<Locale>(readInitialLocale());
   view = $state<ViewId>(readInitialView());
   mobileMenuOpen = $state(false);
@@ -47,27 +99,77 @@ export class AppState {
   version = $state('');
   health = $state.raw<HealthResponse | null>(null);
 
+  capabilities = $state.raw<Capabilities | null>(null);
+  fieldMeta = $state<Record<string, ConfigField>>({});
+
+  // Cross-view deep-link context
+  selectedSiteForDetail = $state<string | null>(null);
+  selectedSiteForDefense = $state<string | null>(null);
+  selectedSiteForHtaccess = $state<string | null>(null);
+  selectedSystemTab = $state<'logs' | 'certs' | 'panel' | 'audit' | null>(null);
+  quickActionModal = $state<QuickActionKind | null>(null);
+
+  // Global topbar OLS action state
+  olsTesting = $state(false);
+  olsReloading = $state(false);
+  lastConfigTest = $state.raw<ConfigTestResult | null>(null);
+
+  // Optional live sidebar counters updated by views
+  siteCount = $state<number | null>(null);
+  proxyCount = $state<number | null>(null);
+  banCount = $state<number | null>(null);
+
   toasts = $state<ToastMessage[]>([]);
 
   t: Dict = $derived(getDict(this.locale));
 
-  setTheme(next: Theme) {
-    this.theme = next;
-    document.documentElement.dataset.theme = next;
+  constructor() {
+    this.bindSystemThemeListener();
+  }
+
+  bindSystemThemeListener() {
+    if (mediaBound || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    mediaBound = true;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const handler = (ev: MediaQueryListEvent) => {
+      this.systemDark = ev.matches;
+      if (this.themeMode === 'system') {
+        document.documentElement.dataset.theme = ev.matches ? 'dark' : 'light';
+      }
+    };
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', handler);
+    }
+  }
+
+  setThemeMode(next: ThemeMode) {
+    this.themeMode = next;
+    const resolved: Theme = next === 'system' ? (this.systemDark ? 'dark' : 'light') : next;
+    if (typeof document !== 'undefined') {
+      document.documentElement.dataset.theme = resolved;
+    }
     try {
-      localStorage.setItem('litehttpd.theme', next);
+      localStorage.setItem('litehttpd.themeMode', next);
     } catch {
       // ignore
     }
   }
 
+  setTheme(next: Theme) {
+    this.setThemeMode(next);
+  }
+
   toggleTheme() {
-    this.setTheme(this.theme === 'dark' ? 'light' : 'dark');
+    this.setThemeMode(this.resolvedTheme === 'dark' ? 'light' : 'dark');
   }
 
   setLocale(next: Locale) {
     this.locale = next;
-    document.documentElement.lang = next;
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = next === 'zh' ? 'zh-CN' : 'en';
+    }
     try {
       localStorage.setItem('litehttpd.locale', next);
     } catch {
@@ -82,8 +184,62 @@ export class AppState {
   navigate(next: ViewId) {
     this.view = next;
     this.mobileMenuOpen = false;
-    if (window.location.hash !== `#${next}`) {
+    if (typeof window !== 'undefined' && window.location.hash !== `#${next}`) {
       window.location.hash = next;
+    }
+  }
+
+  openSiteDetail(siteName: string) {
+    this.selectedSiteForDetail = siteName;
+    this.navigate('sites');
+  }
+
+  openSiteDefense(siteName: string) {
+    this.selectedSiteForDefense = siteName;
+    this.navigate('defense');
+  }
+
+  openSiteHtaccess(siteName: string) {
+    this.selectedSiteForHtaccess = siteName;
+    this.navigate('htaccess');
+  }
+
+  openSystemTab(tab: 'logs' | 'certs' | 'panel' | 'audit') {
+    this.selectedSystemTab = tab;
+    this.navigate('system');
+  }
+
+  openQuickAction(kind: QuickActionKind) {
+    this.quickActionModal = kind;
+    if (kind === 'proxy') {
+      this.navigate('proxies');
+    } else if (kind === 'site') {
+      this.navigate('sites');
+    } else if (kind === 'listener') {
+      this.navigate('traffic');
+    }
+  }
+
+  clearQuickAction() {
+    this.quickActionModal = null;
+  }
+
+  getFieldMeta(key: string): ConfigField | null {
+    const normalized = key.trim().toLowerCase();
+    return this.fieldMeta[normalized] ?? null;
+  }
+
+  async loadBootstrapMeta() {
+    const [capRes, fieldsRes] = await Promise.allSettled([api.capabilities(), api.metaFields()]);
+    if (capRes.status === 'fulfilled') {
+      this.capabilities = capRes.value;
+    }
+    if (fieldsRes.status === 'fulfilled') {
+      const map: Record<string, ConfigField> = {};
+      for (const f of fieldsRes.value.fields ?? []) {
+        map[f.key.toLowerCase()] = f;
+      }
+      this.fieldMeta = map;
     }
   }
 
@@ -111,9 +267,11 @@ export class AppState {
     if (this.toasts.length > 5) {
       this.toasts.shift();
     }
-    window.setTimeout(() => {
-      this.dismissToast(id);
-    }, durationMs);
+    if (typeof window !== 'undefined') {
+      window.setTimeout(() => {
+        this.dismissToast(id);
+      }, durationMs);
+    }
   }
 
   dismissToast(id: number) {

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/web-casa/litehttpd/admin/internal/cli"
 	"github.com/web-casa/litehttpd/admin/internal/shm"
@@ -64,23 +65,15 @@ type Document struct {
 }
 
 // Parse builds a lossless CST preserving comments, blank lines, indentation,
-// unknown directives, and nested blocks. Refuses malformed/unbalanced braces.
+// heredocs, unknown directives, and nested blocks. Refuses malformed/unbalanced braces.
 func Parse(src string) (*Document, error) {
 	lines := splitLinesPreserveEOL(src)
 	doc := &Document{}
 	stack := []*[]*Node{&doc.Nodes}
 
-	for _, line := range lines {
-		eol := ""
-		body := line
-		if strings.HasSuffix(body, "\r\n") {
-			eol = "\r\n"
-			body = strings.TrimSuffix(body, "\r\n")
-		} else if strings.HasSuffix(body, "\n") {
-			eol = "\n"
-			body = strings.TrimSuffix(body, "\n")
-		}
-
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		body, eol := splitEOL(line)
 		trimmed := strings.TrimSpace(body)
 		indent := body[:len(body)-len(strings.TrimLeft(body, " \t"))]
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
@@ -93,46 +86,26 @@ func Parse(src string) (*Document, error) {
 			continue
 		}
 
-		openCount, closeCount := countUnquotedBraces(body)
+		// Handle OLS heredoc directives, e.g., `rules <<<END_rules ... END_rules`
+		if key, val := splitKV(trimmed); key != "" {
+			if marker, ok := extractHeredocMarker(val); ok {
+				node, consumed, err := consumeHeredoc(lines, i, indent, key, val, marker)
+				if err != nil {
+					return nil, err
+				}
+				*stack[len(stack)-1] = append(*stack[len(stack)-1], node)
+				i = consumed
+				continue
+			}
+		}
+
+		scan := scanUnquotedBraces(body)
+		openCount, closeCount := len(scan.opens), len(scan.closes)
 		// Single-line block, e.g., `module foo { ls_enabled 1 }`
-		if openCount == 1 && closeCount == 1 && strings.IndexByte(trimmed, '{') < strings.LastIndexByte(trimmed, '}') {
-			noComment := stripInlineComment(trimmed)
-			if !strings.HasSuffix(noComment, "}") {
-				return nil, fmt.Errorf("%w: unexpected trailing tokens on single-line block: %q", ErrUnbalancedBraces, trimmed)
-			}
-			openIdx := strings.IndexByte(noComment, '{')
-			closeIdx := strings.LastIndexByte(noComment, '}')
-			header := strings.TrimSpace(noComment[:openIdx])
-			inner := strings.TrimSpace(noComment[openIdx+1 : closeIdx])
-			key, val := splitKV(header)
-			if key == "" {
-				return nil, fmt.Errorf("%w: empty block header: %q", ErrUnbalancedBraces, trimmed)
-			}
-			blockNL := eol
-			if blockNL == "" {
-				blockNL = "\n"
-			}
-			blk := &Node{
-				Kind:       NodeBlock,
-				Raw:        line,
-				Indent:     indent,
-				Key:        key,
-				Value:      val,
-				OpenLine:   indent + header + " {" + blockNL,
-				CloseLine:  indent + "}" + blockNL,
-				Newline:    eol,
-				SingleLine: true,
-			}
-			if inner != "" {
-				ik, iv := splitKV(inner)
-				blk.Children = append(blk.Children, &Node{
-					Kind:    NodeDirective,
-					Raw:     indent + "  " + inner + blockNL,
-					Indent:  indent + "  ",
-					Key:     ik,
-					Value:   iv,
-					Newline: blockNL,
-				})
+		if openCount == 1 && closeCount == 1 && scan.opens[0] < scan.closes[0] {
+			blk, err := parseSingleLineBlock(line, indent, body, trimmed, eol)
+			if err != nil {
+				return nil, err
 			}
 			*stack[len(stack)-1] = append(*stack[len(stack)-1], blk)
 			continue
@@ -143,21 +116,9 @@ func Parse(src string) (*Document, error) {
 		}
 
 		if openCount == 1 {
-			if !strings.HasSuffix(stripInlineComment(body), "{") {
-				return nil, fmt.Errorf("%w: opening brace must end header line: %q", ErrUnbalancedBraces, trimmed)
-			}
-			header := strings.TrimSpace(trimmed[:strings.IndexByte(trimmed, '{')])
-			key, val := splitKV(header)
-			if key == "" {
-				return nil, fmt.Errorf("%w: empty block header: %q", ErrUnbalancedBraces, trimmed)
-			}
-			blk := &Node{
-				Kind:     NodeBlock,
-				Indent:   indent,
-				Key:      key,
-				Value:    val,
-				OpenLine: line,
-				Newline:  eol,
+			blk, err := parseOpenBlock(line, indent, body, trimmed, eol)
+			if err != nil {
+				return nil, err
 			}
 			*stack[len(stack)-1] = append(*stack[len(stack)-1], blk)
 			stack = append(stack, &blk.Children)
@@ -171,7 +132,6 @@ func Parse(src string) (*Document, error) {
 			if len(stack) <= 1 {
 				return nil, fmt.Errorf("%w: stray closing brace", ErrUnbalancedBraces)
 			}
-			// Pop current block child slice and find its owning block node.
 			stack = stack[:len(stack)-1]
 			parent := *stack[len(stack)-1]
 			blk := parent[len(parent)-1]
@@ -194,6 +154,216 @@ func Parse(src string) (*Document, error) {
 		return nil, fmt.Errorf("%w: %d unclosed block(s)", ErrUnbalancedBraces, len(stack)-1)
 	}
 	return doc, nil
+}
+
+func splitEOL(line string) (body, eol string) {
+	if strings.HasSuffix(line, "\r\n") {
+		return strings.TrimSuffix(line, "\r\n"), "\r\n"
+	}
+	if strings.HasSuffix(line, "\n") {
+		return strings.TrimSuffix(line, "\n"), "\n"
+	}
+	return line, ""
+}
+
+func parseSingleLineBlock(line, indent, body, trimmed, eol string) (*Node, error) {
+	noComment := stripInlineComment(body)
+	if !strings.HasSuffix(noComment, "}") {
+		return nil, fmt.Errorf("%w: unexpected trailing tokens on single-line block: %q", ErrUnbalancedBraces, trimmed)
+	}
+	scan := scanUnquotedBraces(noComment)
+	if len(scan.opens) != 1 || len(scan.closes) != 1 || scan.opens[0] >= scan.closes[0] {
+		return nil, fmt.Errorf("%w: ambiguous braces on single-line block: %q", ErrUnbalancedBraces, trimmed)
+	}
+	openIdx := scan.opens[0]
+	closeIdx := scan.closes[0]
+	header := strings.TrimSpace(noComment[:openIdx])
+	inner := strings.TrimSpace(noComment[openIdx+1 : closeIdx])
+	key, val := splitKV(header)
+	if key == "" {
+		return nil, fmt.Errorf("%w: empty block header: %q", ErrUnbalancedBraces, trimmed)
+	}
+	blockNL := eol
+	if blockNL == "" {
+		blockNL = "\n"
+	}
+	blk := &Node{
+		Kind:       NodeBlock,
+		Raw:        line,
+		Indent:     indent,
+		Key:        key,
+		Value:      val,
+		OpenLine:   indent + header + " {" + blockNL,
+		CloseLine:  indent + "}" + blockNL,
+		Newline:    eol,
+		SingleLine: true,
+	}
+	if inner != "" {
+		ik, iv := splitKV(inner)
+		blk.Children = append(blk.Children, &Node{
+			Kind:    NodeDirective,
+			Raw:     indent + "  " + inner + blockNL,
+			Indent:  indent + "  ",
+			Key:     ik,
+			Value:   iv,
+			Newline: blockNL,
+		})
+	}
+	return blk, nil
+}
+
+func parseOpenBlock(line, indent, body, trimmed, eol string) (*Node, error) {
+	noComment := stripInlineComment(body)
+	if !strings.HasSuffix(noComment, "{") {
+		return nil, fmt.Errorf("%w: opening brace must end header line: %q", ErrUnbalancedBraces, trimmed)
+	}
+	scan := scanUnquotedBraces(noComment)
+	if len(scan.opens) != 1 {
+		return nil, fmt.Errorf("%w: ambiguous opening braces on line: %q", ErrUnbalancedBraces, trimmed)
+	}
+	header := strings.TrimSpace(noComment[:scan.opens[0]])
+	key, val := splitKV(header)
+	if key == "" {
+		return nil, fmt.Errorf("%w: empty block header: %q", ErrUnbalancedBraces, trimmed)
+	}
+	return &Node{
+		Kind:     NodeBlock,
+		Indent:   indent,
+		Key:      key,
+		Value:    val,
+		OpenLine: line,
+		Newline:  eol,
+	}, nil
+}
+
+func extractHeredocMarker(val string) (string, bool) {
+	if !strings.HasPrefix(val, "<<<") {
+		return "", false
+	}
+	marker := val[3:]
+	if marker == "" {
+		return "", false
+	}
+	for i := 0; i < len(marker); i++ {
+		c := marker[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			continue
+		}
+		return "", false
+	}
+	return marker, true
+}
+
+func consumeHeredoc(lines []string, startIdx int, indent, key, openVal, marker string) (*Node, int, error) {
+	var rawBuf strings.Builder
+	var valBuf strings.Builder
+	rawBuf.WriteString(lines[startIdx])
+	valBuf.WriteString(openVal)
+	_, openEOL := splitEOL(lines[startIdx])
+	if openEOL == "" {
+		return nil, 0, fmt.Errorf("%w: unterminated heredoc %s", ErrUnbalancedBraces, marker)
+	}
+	valBuf.WriteString(openEOL)
+
+	for j := startIdx + 1; j < len(lines); j++ {
+		rawBuf.WriteString(lines[j])
+		body, eol := splitEOL(lines[j])
+		valBuf.WriteString(body)
+		if strings.TrimSpace(body) == marker {
+			return &Node{
+				Kind:    NodeDirective,
+				Raw:     rawBuf.String(),
+				Indent:  indent,
+				Key:     key,
+				Value:   valBuf.String(),
+				Newline: eol,
+			}, j, nil
+		}
+		valBuf.WriteString(eol)
+	}
+	return nil, 0, fmt.Errorf("%w: unterminated heredoc %s", ErrUnbalancedBraces, marker)
+}
+
+func parseHeredoc(val string) (marker, body string, ok bool) {
+	firstNL := strings.IndexByte(val, '\n')
+	if firstNL < 0 {
+		return "", "", false
+	}
+	openLine := strings.TrimSuffix(val[:firstNL], "\r")
+	marker, ok = extractHeredocMarker(strings.TrimSpace(openLine))
+	if !ok {
+		return "", "", false
+	}
+	rest := val[firstNL+1:]
+	lastNL := strings.LastIndexByte(rest, '\n')
+	if lastNL < 0 {
+		if strings.TrimSpace(strings.TrimSuffix(rest, "\r")) == marker {
+			return marker, "", true
+		}
+		return "", "", false
+	}
+	closing := strings.TrimSpace(strings.TrimSuffix(rest[lastNL+1:], "\r"))
+	if closing != marker {
+		return "", "", false
+	}
+	return marker, stripTrailingCRPerLine(rest[:lastNL]), true
+}
+
+func stripTrailingCRPerLine(s string) string {
+	if !strings.ContainsRune(s, '\r') {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	for i, l := range lines {
+		lines[i] = strings.TrimSuffix(l, "\r")
+	}
+	return strings.Join(lines, "\n")
+}
+
+// SafeHeredocMarker returns a heredoc terminator derived from base that does
+// not collide with any trimmed line inside body.
+func SafeHeredocMarker(base, body string) string {
+	return safeHeredocMarker(base, body)
+}
+
+func safeHeredocMarker(base, body string) string {
+	marker := base
+	for suffix := 2; heredocContainsMarker(body, marker); suffix++ {
+		marker = fmt.Sprintf("%s_%d", base, suffix)
+	}
+	return marker
+}
+
+func heredocContainsMarker(body, marker string) bool {
+	for _, line := range strings.Split(body, "\n") {
+		if strings.TrimSpace(strings.TrimSuffix(line, "\r")) == marker {
+			return true
+		}
+	}
+	return false
+}
+
+func formatHeredocDirective(indent, key, baseMarker, body, nl string) (value, raw string, err error) {
+	if strings.ContainsAny(body, "\x00\r") {
+		return "", "", errors.New("heredoc body contains forbidden control character")
+	}
+	if nl == "" {
+		nl = "\n"
+	}
+	marker := safeHeredocMarker(baseMarker, body)
+	var valBuf strings.Builder
+	valBuf.WriteString("<<<")
+	valBuf.WriteString(marker)
+	valBuf.WriteString(nl)
+	if body != "" {
+		valBuf.WriteString(body)
+		valBuf.WriteString(nl)
+	}
+	valBuf.WriteString(indent)
+	valBuf.WriteString(marker)
+
+	raw = indent + key + " " + valBuf.String() + nl
+	return valBuf.String(), raw, nil
 }
 
 // Render serializes the CST back to exact text.
@@ -250,7 +420,13 @@ func splitLinesPreserveEOL(s string) []string {
 	return out
 }
 
-func countUnquotedBraces(line string) (open, closed int) {
+type braceScan struct {
+	opens  []int
+	closes []int
+}
+
+func scanUnquotedBraces(line string) braceScan {
+	var scan braceScan
 	var quote byte
 	for i := 0; i < len(line); i++ {
 		ch := line[i]
@@ -266,16 +442,16 @@ func countUnquotedBraces(line string) (open, closed int) {
 		}
 		switch ch {
 		case '#':
-			return open, closed
+			return scan
 		case '"', '\'':
 			quote = ch
 		case '{':
-			open++
+			scan.opens = append(scan.opens, i)
 		case '}':
-			closed++
+			scan.closes = append(scan.closes, i)
 		}
 	}
-	return open, closed
+	return scan
 }
 
 func stripInlineComment(line string) string {
@@ -378,6 +554,7 @@ func SetDirective(nodes *[]*Node, indent, key, value string) error {
 		n.Raw = n.Indent + n.Key + pad + value + nl
 		return nil
 	}
+	ensureLastNodeNewline(*nodes)
 	line := indent + key + " " + value + "\n"
 	*nodes = append(*nodes, &Node{
 		Kind:    NodeDirective,
@@ -388,6 +565,68 @@ func SetDirective(nodes *[]*Node, indent, key, value string) error {
 		Newline: "\n",
 	})
 	return nil
+}
+
+func ensureLastNodeNewline(nodes []*Node) {
+	if len(nodes) == 0 {
+		return
+	}
+	const fallbackNL = "\n"
+	last := nodes[len(nodes)-1]
+	switch last.Kind {
+	case NodeRaw, NodeDirective:
+		if last.Raw != "" && !strings.HasSuffix(last.Raw, "\n") {
+			nl := last.Newline
+			if nl == "" {
+				nl = fallbackNL
+			}
+			last.Raw += nl
+			last.Newline = nl
+		}
+	case NodeBlock:
+		if last.SingleLine && !last.Dirty {
+			if last.Raw != "" && !strings.HasSuffix(last.Raw, "\n") {
+				nl := last.Newline
+				if nl == "" {
+					nl = fallbackNL
+				}
+				last.Raw += nl
+				last.Newline = nl
+			}
+			return
+		}
+		if last.CloseLine != "" && !strings.HasSuffix(last.CloseLine, "\n") {
+			nl := last.Newline
+			if nl == "" {
+				nl = fallbackNL
+			}
+			last.CloseLine += nl
+			last.Newline = nl
+		}
+	}
+}
+
+func (d *Document) clone() *Document {
+	if d == nil {
+		return nil
+	}
+	return &Document{Nodes: cloneNodes(d.Nodes)}
+}
+
+func cloneNodes(nodes []*Node) []*Node {
+	if nodes == nil {
+		return nil
+	}
+	out := make([]*Node, len(nodes))
+	for i, n := range nodes {
+		if n == nil {
+			continue
+		}
+		cp := *n
+		cp.Children = cloneNodes(n.Children)
+		out[i] = &cp
+	}
+	return out
 }
 
 func setBlockDirective(blk *Node, key, value string) error {
@@ -407,510 +646,81 @@ func computePadding(key, indent, raw string) string {
 	return ws
 }
 
-// ServerTuning represents key OLS performance tuning directives.
-type ServerTuning struct {
-	HTTPDWorkers       string `json:"httpd_workers"`
-	MaxConnections     string `json:"max_connections"`
-	MaxSSLConnections  string `json:"max_ssl_connections"`
-	EnableGzipCompress string `json:"enable_gzip_compress"`
-	EnableBrCompress   string `json:"enable_br_compress"`
-}
-
-// GetServerTuning reads tuning fields from httpd_config.conf top level or `tuning` block.
-func (d *Document) GetServerTuning() ServerTuning {
-	scope := d.Nodes
-	if tb := d.FindBlock("tuning", ""); tb != nil {
-		scope = append(append([]*Node(nil), d.Nodes...), tb.Children...)
+func isSafeOLSName(name string) bool {
+	if name == "" || len(name) > 128 {
+		return false
 	}
-	get := func(k string) string { v, _ := GetDirective(scope, k); return v }
-	return ServerTuning{
-		HTTPDWorkers:       get("httpdWorkers"),
-		MaxConnections:     get("maxConnections"),
-		MaxSSLConnections:  get("maxSSLConnections"),
-		EnableGzipCompress: get("enableGzipCompress"),
-		EnableBrCompress:   get("enableBrCompress"),
-	}
-}
-
-// SetServerTuning writes non-empty tuning fields safely.
-func (d *Document) SetServerTuning(t ServerTuning) error {
-	if t.HTTPDWorkers != "" {
-		if err := SetDirective(&d.Nodes, "", "httpdWorkers", t.HTTPDWorkers); err != nil {
-			return err
+	for _, r := range name {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' || r == '_' || r == '-' || r == ':' {
+			continue
 		}
+		return false
 	}
-	tb := d.FindBlock("tuning", "")
-	for _, kv := range [][2]string{
-		{"maxConnections", t.MaxConnections},
-		{"maxSSLConnections", t.MaxSSLConnections},
-		{"enableGzipCompress", t.EnableGzipCompress},
-		{"enableBrCompress", t.EnableBrCompress},
-	} {
+	return true
+}
+
+func ensureTopBlock(d *Document, key, val string) *Node {
+	if blk := d.FindBlock(key, val); blk != nil {
+		return blk
+	}
+	open := "\n" + key + " {\n"
+	if val != "" {
+		open = "\n" + key + " " + val + " {\n"
+	}
+	blk := &Node{
+		Kind:      NodeBlock,
+		Key:       key,
+		Value:     val,
+		OpenLine:  open,
+		CloseLine: "}\n",
+		Newline:   "\n",
+	}
+	ensureLastNodeNewline(d.Nodes)
+	d.Nodes = append(d.Nodes, blk)
+	return blk
+}
+
+func setBlockDirectives(blk *Node, pairs [][2]string) error {
+	for _, kv := range pairs {
 		if kv[1] == "" {
 			continue
 		}
-		if tb != nil {
-			if err := setBlockDirective(tb, kv[0], kv[1]); err != nil {
-				return err
-			}
-		} else {
-			if err := SetDirective(&d.Nodes, "", kv[0], kv[1]); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// ExtProcessor summarizes an OLS extprocessor block.
-type ExtProcessor struct {
-	Name        string `json:"name"`
-	Type        string `json:"type"`
-	Address     string `json:"address"`
-	MaxConns    string `json:"max_conns"`
-	Instances   string `json:"instances"`
-	PersistConn string `json:"persist_conn"`
-	Backlog     string `json:"backlog"`
-	ChildrenEnv string `json:"php_lsapi_children"`
-}
-
-// ListExtProcessors enumerates all extprocessor blocks in the document.
-func (d *Document) ListExtProcessors() []ExtProcessor {
-	var out []ExtProcessor
-	for _, n := range d.Nodes {
-		if n.Kind != NodeBlock || !strings.EqualFold(n.Key, "extprocessor") {
-			continue
-		}
-		ep := ExtProcessor{Name: n.Value}
-		ep.Type, _ = GetDirective(n.Children, "type")
-		ep.Address, _ = GetDirective(n.Children, "address")
-		ep.MaxConns, _ = GetDirective(n.Children, "maxConns")
-		ep.Instances, _ = GetDirective(n.Children, "instances")
-		ep.PersistConn, _ = GetDirective(n.Children, "persistConn")
-		ep.Backlog, _ = GetDirective(n.Children, "backlog")
-		for _, ch := range n.Children {
-			if ch.Kind == NodeDirective && strings.EqualFold(ch.Key, "env") {
-				if strings.HasPrefix(ch.Value, "PHP_LSAPI_CHILDREN=") {
-					ep.ChildrenEnv = strings.TrimPrefix(ch.Value, "PHP_LSAPI_CHILDREN=")
-				}
-			}
-		}
-		out = append(out, ep)
-	}
-	return out
-}
-
-// UpdateExtProcessor mutates a named extprocessor block in place.
-func (d *Document) UpdateExtProcessor(ep ExtProcessor) error {
-	blk := d.FindBlock("extprocessor", ep.Name)
-	if blk == nil {
-		return fmt.Errorf("extprocessor %q not found", ep.Name)
-	}
-	for _, kv := range [][2]string{
-		{"maxConns", ep.MaxConns},
-		{"instances", ep.Instances},
-		{"persistConn", ep.PersistConn},
-		{"backlog", ep.Backlog},
-	} {
-		if kv[1] != "" {
-			if err := setBlockDirective(blk, kv[0], kv[1]); err != nil {
-				return err
-			}
-		}
-	}
-	if ep.ChildrenEnv != "" {
-		if err := ValidateDirectiveValue(ep.ChildrenEnv); err != nil {
-			return err
-		}
-		found := false
-		for _, ch := range blk.Children {
-			if ch.Kind != NodeDirective || !strings.EqualFold(ch.Key, "env") || !strings.HasPrefix(ch.Value, "PHP_LSAPI_CHILDREN=") {
-				continue
-			}
-			nl := ch.Newline
-			if nl == "" {
-				nl = "\n"
-			}
-			ch.Value = "PHP_LSAPI_CHILDREN=" + ep.ChildrenEnv
-			ch.Raw = ch.Indent + ch.Key + computePadding(ch.Key, ch.Indent, ch.Raw) + ch.Value + nl
-			blk.Dirty = true
-			found = true
-			break
-		}
-		if !found {
-			blk.Children = append(blk.Children, &Node{
-				Kind:    NodeDirective,
-				Indent:  "  ",
-				Key:     "env",
-				Value:   "PHP_LSAPI_CHILDREN=" + ep.ChildrenEnv,
-				Raw:     "  env PHP_LSAPI_CHILDREN=" + ep.ChildrenEnv + "\n",
-				Newline: "\n",
-			})
-			blk.Dirty = true
-		}
-	}
-	return nil
-}
-
-// DefenseConfig represents editable `module litehttpd_htaccess` parameters.
-type DefenseConfig struct {
-	Enabled        string            `json:"enabled"`
-	StatCacheTTLMS string            `json:"stat_cache_ttl_ms"`
-	BotChallenge   string            `json:"bot_challenge"`
-	ALTCHA         string            `json:"altcha"`
-	RateLimit      string            `json:"rate_limit"`
-	AIPolicy       string            `json:"ai_policy"`
-	VerifiedBot    string            `json:"verified_bot"`
-	PolicySignMode string            `json:"policy_sign_mode"`
-	ExtraParams    map[string]string `json:"extra_params,omitempty"`
-}
-
-// GetDefenseConfig extracts litehttpd_htaccess module settings and param entries.
-func (d *Document) GetDefenseConfig() DefenseConfig {
-	cfg := DefenseConfig{Enabled: "0", ExtraParams: map[string]string{}}
-	mod := d.FindBlock("module", "litehttpd_htaccess")
-	if mod == nil {
-		return cfg
-	}
-	if v, ok := GetDirective(mod.Children, "ls_enabled"); ok {
-		cfg.Enabled = v
-	}
-	for _, ch := range mod.Children {
-		if ch.Kind != NodeDirective || !strings.EqualFold(ch.Key, "param") {
-			continue
-		}
-		k, v := splitKV(ch.Value)
-		switch k {
-		case "HTAccessStatCacheTTL":
-			cfg.StatCacheTTLMS = v
-		case "BotChallenge":
-			cfg.BotChallenge = v
-		case "ALTCHA":
-			cfg.ALTCHA = v
-		case "RateLimit":
-			cfg.RateLimit = v
-		case "AIPolicy":
-			cfg.AIPolicy = v
-		case "VerifiedBot":
-			cfg.VerifiedBot = v
-		case "PolicySignMode":
-			cfg.PolicySignMode = v
-		default:
-			if k != "" {
-				cfg.ExtraParams[k] = v
-			}
-		}
-	}
-	return cfg
-}
-
-// SetDefenseConfig updates or creates `module litehttpd_htaccess` preserving unknown params.
-func (d *Document) SetDefenseConfig(cfg DefenseConfig) error {
-	mod := d.FindBlock("module", "litehttpd_htaccess")
-	if mod == nil {
-		mod = &Node{
-			Kind:      NodeBlock,
-			Key:       "module",
-			Value:     "litehttpd_htaccess",
-			OpenLine:  "\nmodule litehttpd_htaccess {\n",
-			CloseLine: "}\n",
-			Newline:   "\n",
-		}
-		d.Nodes = append(d.Nodes, mod)
-	}
-	if cfg.Enabled != "" {
-		if err := setBlockDirective(mod, "ls_enabled", cfg.Enabled); err != nil {
-			return err
-		}
-	}
-	updates := []struct{ k, v string }{
-		{"HTAccessStatCacheTTL", cfg.StatCacheTTLMS},
-		{"BotChallenge", cfg.BotChallenge},
-		{"ALTCHA", cfg.ALTCHA},
-		{"RateLimit", cfg.RateLimit},
-		{"AIPolicy", cfg.AIPolicy},
-		{"VerifiedBot", cfg.VerifiedBot},
-		{"PolicySignMode", cfg.PolicySignMode},
-	}
-	for _, u := range updates {
-		if u.v == "" {
-			continue
-		}
-		if err := setModuleParam(mod, u.k, u.v); err != nil {
+		if err := setBlockDirective(blk, kv[0], kv[1]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func setModuleParam(mod *Node, paramKey, paramVal string) error {
-	if err := ValidateDirectiveValue(paramKey); err != nil {
+func updateBlockHeaderValue(blk *Node, newVal string) error {
+	if err := ValidateDirectiveValue(newVal); err != nil {
 		return err
 	}
-	if err := ValidateDirectiveValue(paramVal); err != nil {
-		return err
+	nl := blk.Newline
+	if nl == "" {
+		nl = "\n"
 	}
-	for _, ch := range mod.Children {
-		if ch.Kind == NodeDirective && strings.EqualFold(ch.Key, "param") {
-			k, _ := splitKV(ch.Value)
-			if k == paramKey {
-				nl := ch.Newline
-				if nl == "" {
-					nl = "\n"
-				}
-				ch.Value = paramKey + " " + paramVal
-				ch.Raw = ch.Indent + ch.Key + computePadding(ch.Key, ch.Indent, ch.Raw) + ch.Value + nl
-				mod.Dirty = true
-				return nil
-			}
-		}
-	}
-	mod.Children = append(mod.Children, &Node{
-		Kind:    NodeDirective,
-		Indent:  "  ",
-		Key:     "param",
-		Value:   paramKey + " " + paramVal,
-		Raw:     "  param " + paramKey + " " + paramVal + "\n",
-		Newline: "\n",
-	})
-	mod.Dirty = true
+	blk.Value = newVal
+	blk.OpenLine = blk.Indent + blk.Key + " " + newVal + " {" + nl
+	blk.Dirty = true
 	return nil
 }
 
-// ListenerInfo summarizes an OLS listener block.
-type ListenerInfo struct {
-	Name    string   `json:"name"`
-	Address string   `json:"address"`
-	Secure  string   `json:"secure"`
-	Maps    []string `json:"maps"`
-}
-
-// ListListeners lists all listener blocks.
-func (d *Document) ListListeners() []ListenerInfo {
-	var out []ListenerInfo
-	for _, n := range d.Nodes {
-		if n.Kind != NodeBlock || !strings.EqualFold(n.Key, "listener") {
-			continue
-		}
-		li := ListenerInfo{Name: n.Value, Maps: []string{}}
-		li.Address, _ = GetDirective(n.Children, "address")
-		li.Secure, _ = GetDirective(n.Children, "secure")
-		for _, ch := range n.Children {
-			if ch.Kind == NodeDirective && strings.EqualFold(ch.Key, "map") {
-				li.Maps = append(li.Maps, ch.Value)
-			}
-		}
-		out = append(out, li)
+func removeBlock(nodes *[]*Node, key, val string) bool {
+	if strings.TrimSpace(val) == "" {
+		return false
 	}
-	return out
-}
-
-// VHostInfo summarizes a virtualhost block in httpd_config.conf.
-type VHostInfo struct {
-	Name   string `json:"name"`
-	VHRoot string `json:"vh_root"`
-	Config string `json:"config_file"`
-}
-
-// ListVHosts lists all virtualhost blocks.
-func (d *Document) ListVHosts() []VHostInfo {
-	var out []VHostInfo
-	for _, n := range d.Nodes {
-		if n.Kind != NodeBlock || !strings.EqualFold(n.Key, "virtualhost") {
-			continue
-		}
-		vi := VHostInfo{Name: n.Value}
-		vi.VHRoot, _ = GetDirective(n.Children, "vhRoot")
-		vi.Config, _ = GetDirective(n.Children, "configFile")
-		out = append(out, vi)
-	}
-	return out
-}
-
-// AddVHostBlock registers a virtualhost block if absent.
-func (d *Document) AddVHostBlock(name, vhRoot, confFile string) {
-	if d.FindBlock("virtualhost", name) != nil {
-		return
-	}
-	d.Nodes = append(d.Nodes, &Node{
-		Kind:      NodeBlock,
-		Key:       "virtualhost",
-		Value:     name,
-		OpenLine:  fmt.Sprintf("\nvirtualhost %s {\n", name),
-		CloseLine: "}\n",
-		Newline:   "\n",
-		Children: []*Node{
-			{Kind: NodeDirective, Indent: "  ", Key: "vhRoot", Value: vhRoot, Raw: "  vhRoot " + vhRoot + "\n", Newline: "\n"},
-			{Kind: NodeDirective, Indent: "  ", Key: "configFile", Value: confFile, Raw: "  configFile " + confFile + "\n", Newline: "\n"},
-			{Kind: NodeDirective, Indent: "  ", Key: "allowSymbolLink", Value: "0", Raw: "  allowSymbolLink 0\n", Newline: "\n"},
-			{Kind: NodeDirective, Indent: "  ", Key: "enableScript", Value: "1", Raw: "  enableScript 1\n", Newline: "\n"},
-			{Kind: NodeDirective, Indent: "  ", Key: "restrained", Value: "1", Raw: "  restrained 1\n", Newline: "\n"},
-			{Kind: NodeDirective, Indent: "  ", Key: "setUIDMode", Value: "2", Raw: "  setUIDMode 2\n", Newline: "\n"},
-		},
-	})
-}
-
-// RemoveVHostBlock removes a virtualhost block and any listener maps targeting it.
-func (d *Document) RemoveVHostBlock(name string) bool {
+	kept := make([]*Node, 0, len(*nodes))
 	removed := false
-	kept := make([]*Node, 0, len(d.Nodes))
-	for _, n := range d.Nodes {
-		if n.Kind == NodeBlock && strings.EqualFold(n.Key, "virtualhost") && n.Value == name {
+	for _, n := range *nodes {
+		if n.Kind == NodeBlock && strings.EqualFold(n.Key, key) && strings.EqualFold(n.Value, val) {
 			removed = true
 			continue
 		}
-		if n.Kind == NodeBlock && strings.EqualFold(n.Key, "listener") {
-			keptChildren := make([]*Node, 0, len(n.Children))
-			for _, ch := range n.Children {
-				if ch.Kind == NodeDirective && strings.EqualFold(ch.Key, "map") {
-					vk, _ := splitKV(ch.Value)
-					if vk == name {
-						continue
-					}
-				}
-				keptChildren = append(keptChildren, ch)
-			}
-			n.Children = keptChildren
-		}
 		kept = append(kept, n)
 	}
-	d.Nodes = kept
+	*nodes = kept
 	return removed
-}
-
-// EnsureListenerMap adds `map <vhost> <domains>` to a listener whose address matches
-// the target port (e.g. "80" or "443"), creating the listener block if absent.
-// New maps are inserted before any catch-all wildcard map (e.g. `map Example *`)
-// so domain-specific vhosts are never shadowed.
-func (d *Document) EnsureListenerMap(listenerName, address, secure, vhostName, domains string) {
-	targetPort := ParsePort(address)
-	var listener *Node
-	for _, n := range d.Nodes {
-		if n.Kind == NodeBlock && strings.EqualFold(n.Key, "listener") {
-			addr, _ := GetDirective(n.Children, "address")
-			if targetPort > 0 && ParsePort(addr) == targetPort {
-				listener = n
-				break
-			}
-		}
-	}
-	if listener == nil {
-		listener = &Node{
-			Kind:      NodeBlock,
-			Key:       "listener",
-			Value:     listenerName,
-			OpenLine:  fmt.Sprintf("\nlistener %s {\n", listenerName),
-			CloseLine: "}\n",
-			Newline:   "\n",
-			Children: []*Node{
-				{Kind: NodeDirective, Indent: "  ", Key: "address", Value: address, Raw: "  address " + address + "\n", Newline: "\n"},
-				{Kind: NodeDirective, Indent: "  ", Key: "secure", Value: secure, Raw: "  secure " + secure + "\n", Newline: "\n"},
-			},
-		}
-		d.Nodes = append(d.Nodes, listener)
-	}
-	wildcardIdx := -1
-	for i, ch := range listener.Children {
-		if ch.Kind == NodeDirective && strings.EqualFold(ch.Key, "map") {
-			vk, _ := splitKV(ch.Value)
-			if vk == vhostName {
-				nl := ch.Newline
-				if nl == "" {
-					nl = "\n"
-				}
-				ch.Value = vhostName + " " + domains
-				ch.Raw = ch.Indent + ch.Key + computePadding(ch.Key, ch.Indent, ch.Raw) + ch.Value + nl
-				listener.Dirty = true
-				return
-			}
-			if wildcardIdx < 0 && isCatchAllMap(ch.Value) {
-				wildcardIdx = i
-			}
-		}
-	}
-	mapNode := &Node{
-		Kind:    NodeDirective,
-		Indent:  "  ",
-		Key:     "map",
-		Value:   vhostName + " " + domains,
-		Raw:     "  map " + vhostName + " " + domains + "\n",
-		Newline: "\n",
-	}
-	if wildcardIdx >= 0 {
-		listener.Children = append(listener.Children, nil)
-		copy(listener.Children[wildcardIdx+1:], listener.Children[wildcardIdx:])
-		listener.Children[wildcardIdx] = mapNode
-	} else {
-		listener.Children = append(listener.Children, mapNode)
-	}
-	listener.Dirty = true
-}
-
-func isCatchAllMap(val string) bool {
-	_, doms := splitKV(val)
-	for _, tok := range strings.FieldsFunc(doms, func(r rune) bool {
-		return r == ',' || r == ' ' || r == '\t'
-	}) {
-		if tok == "*" {
-			return true
-		}
-	}
-	return false
-}
-
-// EnsureACMEContext injects the managed HTTP-01 static context bypassing .htaccess and rewrites.
-func (d *Document) EnsureACMEContext(challengeDir string) error {
-	ctxPath := "/.well-known/acme-challenge/"
-	ctxBlk := d.FindBlock("context", ctxPath)
-	if ctxBlk == nil {
-		ctxBlk = &Node{
-			Kind:      NodeBlock,
-			Key:       "context",
-			Value:     ctxPath,
-			OpenLine:  fmt.Sprintf("\ncontext %s {\n", ctxPath),
-			CloseLine: "}\n",
-			Newline:   "\n",
-		}
-		d.Nodes = append(d.Nodes, ctxBlk)
-	}
-	for _, kv := range [][2]string{
-		{"type", "static"},
-		{"location", challengeDir},
-		{"allowBrowse", "1"},
-		{"enableRewrite", "0"},
-		{"autoLoadHtaccess", "0"},
-		{"allowOverride", "0"},
-	} {
-		if err := setBlockDirective(ctxBlk, kv[0], kv[1]); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// UpdateVHostSSL configures vhssl certificate paths inside a vhconf.conf document.
-func (d *Document) UpdateVHostSSL(certPath, keyPath string) error {
-	sslBlk := d.FindBlock("vhssl", "")
-	if sslBlk == nil {
-		sslBlk = &Node{
-			Kind:      NodeBlock,
-			Key:       "vhssl",
-			OpenLine:  "\nvhssl {\n",
-			CloseLine: "}\n",
-			Newline:   "\n",
-		}
-		d.Nodes = append(d.Nodes, sslBlk)
-	}
-	for _, kv := range [][2]string{
-		{"keyFile", keyPath},
-		{"certFile", certPath},
-		{"certChain", "1"},
-	} {
-		if err := setBlockDirective(sslBlk, kv[0], kv[1]); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // ReadConfigWithETag reads an OLS config file safely and returns its bytes, SHA-256 ETag, and FileInfo.
@@ -949,13 +759,129 @@ type ApplyResult struct {
 
 // Transaction executes the 6-step zero-crash atomic apply + step 7 epoch bump.
 type Transaction struct {
-	Store      *store.Store
-	CLI        *cli.Runner
-	ErrorLog   string
-	MetricsSHM string
-	ProbeFn    func(ctx context.Context) error
-	SkipTest   bool
-	SkipReload bool
+	Store        *store.Store
+	CLI          *cli.Runner
+	OLSRoot      string
+	AllowedRoots []string
+	ErrorLog     string
+	MetricsSHM   string
+	ProbeFn      func(ctx context.Context) error
+	SkipTest     bool
+	SkipReload   bool
+}
+
+// EnsureAllowedRoot registers an absolute trusted root directory on t if not
+// already present.
+func (t *Transaction) EnsureAllowedRoot(path string) error {
+	if t == nil {
+		return errors.New("transaction is nil")
+	}
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" || !filepath.IsAbs(trimmed) {
+		return fmt.Errorf("allowed root must be an absolute path: %q", path)
+	}
+	clean := filepath.Clean(trimmed)
+	for _, existing := range t.AllowedRoots {
+		if filepath.Clean(existing) == clean {
+			return nil
+		}
+	}
+	t.AllowedRoots = append(t.AllowedRoots, clean)
+	return nil
+}
+
+func (t *Transaction) allowedRoots() ([]string, error) {
+	if t == nil {
+		return nil, errors.New("transaction is nil")
+	}
+	if len(t.AllowedRoots) > 0 {
+		out := make([]string, 0, len(t.AllowedRoots))
+		for _, r := range t.AllowedRoots {
+			trimmed := strings.TrimSpace(r)
+			if trimmed == "" {
+				continue
+			}
+			if !filepath.IsAbs(trimmed) {
+				return nil, fmt.Errorf("allowed root must be absolute: %q", r)
+			}
+			out = append(out, filepath.Clean(trimmed))
+		}
+		if len(out) == 0 {
+			return nil, errors.New("allowed roots contains no valid paths")
+		}
+		return out, nil
+	}
+	if strings.TrimSpace(t.OLSRoot) != "" {
+		if !filepath.IsAbs(t.OLSRoot) {
+			return nil, fmt.Errorf("OLSRoot must be absolute: %q", t.OLSRoot)
+		}
+		return []string{filepath.Join(filepath.Clean(t.OLSRoot), "conf")}, nil
+	}
+	return nil, nil
+}
+
+func resolveConfinedTarget(targetPath string, roots []string) (rootDir, relPath string, err error) {
+	if !filepath.IsAbs(targetPath) {
+		return "", "", fmt.Errorf("target path must be absolute: %q", targetPath)
+	}
+	clean := filepath.Clean(targetPath)
+	if len(roots) == 0 {
+		return filepath.Dir(clean), filepath.Base(clean), nil
+	}
+	bestRoot := ""
+	bestRel := ""
+	for _, root := range roots {
+		rel, rerr := filepath.Rel(root, clean)
+		if rerr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+			continue
+		}
+		if len(root) > len(bestRoot) {
+			bestRoot = root
+			bestRel = rel
+		}
+	}
+	if bestRoot == "" {
+		return "", "", fmt.Errorf("path %q is outside allowed transaction roots", clean)
+	}
+	return bestRoot, bestRel, nil
+}
+
+func readRegularBoundedRoot(rootDir, relPath string, maxBytes int64) (data []byte, info os.FileInfo, err error) {
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = root.Close() }() //nolint:errcheck // best-effort root close
+	return readRegularBoundedOpenRoot(root, relPath, maxBytes)
+}
+
+func readRegularBoundedOpenRoot(root *os.Root, relPath string, maxBytes int64) (data []byte, info os.FileInfo, err error) {
+	f, err := root.OpenFile(relPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = f.Close() }() //nolint:errcheck // best-effort file close
+	info, err = f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%s is not a regular file", relPath)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink != 1 {
+		return nil, nil, fmt.Errorf("%s has unexpected link count %d", relPath, st.Nlink)
+	}
+	if info.Size() > maxBytes {
+		return nil, nil, fmt.Errorf("%s exceeds max size %d", relPath, maxBytes)
+	}
+	data, err = io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, nil, fmt.Errorf("%s exceeds max size %d", relPath, maxBytes)
+	}
+	return data, info, nil
 }
 
 // Apply runs:
@@ -968,19 +894,26 @@ type Transaction struct {
 // 7. shm.BumpPolicyEpoch on success
 func (t *Transaction) Apply(ctx context.Context, req ApplyRequest) (ApplyResult, error) {
 	var res ApplyResult
-	if !filepath.IsAbs(req.TargetPath) {
-		return res, errors.New("target path must be absolute")
+	roots, err := t.allowedRoots()
+	if err != nil {
+		return res, err
+	}
+	rootDir, relPath, err := resolveConfinedTarget(req.TargetPath, roots)
+	if err != nil {
+		return res, err
 	}
 
-	err := t.Store.LockFile(olsLockName, func() error {
+	err = t.Store.LockFile(olsLockName, func() error {
 		// Step 1: read current file & check ETag drift.
-		origBytes, origETag, origInfo, rerr := ReadConfigWithETag(req.TargetPath)
+		origBytes, origInfo, rerr := readRegularBoundedRoot(rootDir, relPath, MaxConfigBytes)
+		origETag := ""
 		if rerr != nil {
 			if !errors.Is(rerr, os.ErrNotExist) {
 				return fmt.Errorf("read target config: %w", rerr)
 			}
 			origBytes = nil
-			origETag = ""
+		} else {
+			origETag = store.SHA256Hex(origBytes)
 		}
 		if req.ExpectedETag != "" && origETag != req.ExpectedETag {
 			return fmt.Errorf("%w: expected %s, got %s", ErrETagConflict, req.ExpectedETag, origETag)
@@ -988,15 +921,15 @@ func (t *Transaction) Apply(ctx context.Context, req ApplyRequest) (ApplyResult,
 		res.PrevETag = origETag
 
 		// Step 2: parse & round-trip verify + litehttpd-audit on temp copy.
-		if _, err := VerifyRoundTrip(req.Candidate); err != nil {
-			return err
+		if _, verr := VerifyRoundTrip(req.Candidate); verr != nil {
+			return verr
 		}
 		if t.CLI != nil {
-			tmpDir, err := os.MkdirTemp(t.Store.Dir(), "audit-cand-*")
-			if err != nil {
-				res.AuditErr = err.Error()
+			tmpDir, terr := os.MkdirTemp(t.Store.Dir(), "audit-cand-*")
+			if terr != nil {
+				res.AuditErr = terr.Error()
 				if req.StrictAudit {
-					return fmt.Errorf("%w: failed to create temp audit dir: %w", ErrAuditBlocked, err)
+					return fmt.Errorf("%w: failed to create temp audit dir: %w", ErrAuditBlocked, terr)
 				}
 			} else {
 				candFile := filepath.Join(tmpDir, filepath.Base(req.TargetPath))
@@ -1028,9 +961,9 @@ func (t *Transaction) Apply(ctx context.Context, req ApplyRequest) (ApplyResult,
 
 		// Step 3: save full snapshot including uid/gid/mode.
 		if origBytes != nil {
-			meta, err := t.Store.SaveSnapshot(req.TargetPath, origBytes, origInfo, req.Note)
-			if err != nil {
-				return fmt.Errorf("save snapshot: %w", err)
+			meta, serr := t.Store.SaveSnapshot(req.TargetPath, origBytes, origInfo, req.Note)
+			if serr != nil {
+				return fmt.Errorf("save snapshot: %w", serr)
 			}
 			res.SnapshotID = meta.ID
 		}
@@ -1054,11 +987,11 @@ func (t *Transaction) Apply(ctx context.Context, req ApplyRequest) (ApplyResult,
 
 			var rbErrs []string
 			if origBytes == nil {
-				if rerr := removeConfined(req.TargetPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				if rerr := removeInRoot(rootDir, relPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 					rbErrs = append(rbErrs, "remove new target: "+rerr.Error())
 				}
 			} else {
-				if _, werr := atomicWriteConfined(req.TargetPath, origBytes, perm, uid, gid); werr != nil {
+				if _, werr := atomicWriteInRoot(rootDir, relPath, origBytes, perm, uid, gid, true); werr != nil {
 					rbErrs = append(rbErrs, "restore config: "+werr.Error())
 				}
 			}
@@ -1080,28 +1013,28 @@ func (t *Transaction) Apply(ctx context.Context, req ApplyRequest) (ApplyResult,
 		}
 
 		// Step 4: atomic write with fsync(file) + owner/mode + rename + fsync(dir).
-		if renamed, err := atomicWriteConfined(req.TargetPath, []byte(req.Candidate), perm, uid, gid); err != nil {
+		if renamed, werr := atomicWriteInRoot(rootDir, relPath, []byte(req.Candidate), perm, uid, gid, false); werr != nil {
 			if renamed {
 				restore(false)
 			} else if res.SnapshotID != "" {
 				_ = t.Store.DeleteSnapshot(res.SnapshotID) //nolint:errcheck // best-effort cleanup of unused pre-rename snapshot
 				res.SnapshotID = ""
 			}
-			return fmt.Errorf("install candidate config: %w", err)
+			return fmt.Errorf("install candidate config: %w", werr)
 		}
 
 		// Step 5: openlitespeed -t (tolerating [WARN]-only exit 1).
 		if !t.SkipTest && t.CLI != nil {
-			testRes, err := t.CLI.TestOLSConfig(ctx)
+			testRes, terr := t.CLI.TestOLSConfig(ctx)
 			res.ConfigTest = testRes
-			if err != nil || !testRes.OK {
+			if terr != nil || !testRes.OK {
 				restore(false)
 				suffix := "rolled back"
 				if !res.RolledBack {
 					suffix = "rollback FAILED: " + res.RollbackErr
 				}
-				if err != nil {
-					return fmt.Errorf("openlitespeed -t failed (%s): %w", suffix, err)
+				if terr != nil {
+					return fmt.Errorf("openlitespeed -t failed (%s): %w", suffix, terr)
 				}
 				return fmt.Errorf("openlitespeed -t rejected config (%s): %s", suffix, strings.Join(testRes.Errors, "; "))
 			}
@@ -1111,23 +1044,23 @@ func (t *Transaction) Apply(ctx context.Context, req ApplyRequest) (ApplyResult,
 
 		// Step 6: lswsctrl reload + loopback/error-log health probe.
 		if !t.SkipReload && t.CLI != nil {
-			out, err := t.CLI.ReloadOLS(ctx)
+			out, relErr := t.CLI.ReloadOLS(ctx)
 			res.ReloadOut = out
-			if err != nil {
+			if relErr != nil {
 				restore(true)
 				suffix := "rolled back"
 				if !res.RolledBack {
 					suffix = "rollback FAILED: " + res.RollbackErr
 				}
-				return fmt.Errorf("lswsctrl reload failed (%s): %w", suffix, err)
+				return fmt.Errorf("lswsctrl reload failed (%s): %w", suffix, relErr)
 			}
-			if err := t.probeHealth(ctx, errLogOffset, req.Candidate); err != nil {
+			if perr := t.probeHealth(ctx, errLogOffset, req.Candidate); perr != nil {
 				restore(true)
 				suffix := "rolled back"
 				if !res.RolledBack {
 					suffix = "rollback FAILED: " + res.RollbackErr
 				}
-				return fmt.Errorf("post-reload health probe failed (%s): %w", suffix, err)
+				return fmt.Errorf("post-reload health probe failed (%s): %w", suffix, perr)
 			}
 		}
 
@@ -1135,7 +1068,7 @@ func (t *Transaction) Apply(ctx context.Context, req ApplyRequest) (ApplyResult,
 
 		// Step 7: bump policy_epoch in CL9 SHM (best-effort if OLS not running / pre-CL9).
 		if t.MetricsSHM != "" {
-			if epoch, err := shm.BumpPolicyEpoch(t.MetricsSHM); err == nil {
+			if epoch, eerr := shm.BumpPolicyEpoch(t.MetricsSHM); eerr == nil {
 				res.PolicyEpoch = epoch
 				res.EpochBumped = true
 			}
@@ -1162,89 +1095,112 @@ func (t *Transaction) Rollback(ctx context.Context, snapshotID, expectedETag str
 }
 
 func removeConfined(targetPath string) error {
-	dir := filepath.Dir(targetPath)
-	base := filepath.Base(targetPath)
-	root, err := os.OpenRoot(dir)
+	return removeInRoot(filepath.Dir(targetPath), filepath.Base(targetPath))
+}
+
+func removeInRoot(rootDir, relPath string) error {
+	root, err := os.OpenRoot(rootDir)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = root.Close() }() //nolint:errcheck // best-effort dir handle close
-	return root.Remove(base)
+	return root.Remove(relPath)
 }
 
-func atomicWriteConfined(targetPath string, data []byte, perm os.FileMode, uid, gid int) (renamed bool, err error) {
-	dir := filepath.Dir(targetPath)
-	base := filepath.Base(targetPath)
-	root, err := os.OpenRoot(dir)
+func atomicWriteInRoot(rootDir, relPath string, data []byte, perm os.FileMode, uid, gid int, bestEffortChown bool) (renamed bool, err error) {
+	root, err := os.OpenRoot(rootDir)
 	if err != nil {
-		return false, fmt.Errorf("open root %s: %w", dir, err)
+		return false, fmt.Errorf("open root %s: %w", rootDir, err)
 	}
 	defer func() { _ = root.Close() }() //nolint:errcheck // best-effort dir handle close
 
+	tmpRel, err := stageTempInRoot(root, relPath, data, perm, uid, gid, bestEffortChown)
+	if err != nil {
+		return false, err
+	}
+	if rerr := root.Rename(tmpRel, relPath); rerr != nil {
+		_ = root.Remove(tmpRel) //nolint:errcheck // best-effort temp cleanup
+		return false, fmt.Errorf("rename %s -> %s: %w", tmpRel, relPath, rerr)
+	}
+	if serr := syncDirInRoot(root, filepath.Dir(relPath)); serr != nil {
+		return true, serr
+	}
+	return true, nil
+}
+
+func stageTempInRoot(root *os.Root, relPath string, data []byte, perm os.FileMode, uid, gid int, bestEffortChown bool) (string, error) {
 	// Layer explicit regular-file and Nlink==1 checks on top of os.OpenRoot.
-	if info, lerr := root.Lstat(base); lerr == nil {
+	if info, lerr := root.Lstat(relPath); lerr == nil {
 		if !info.Mode().IsRegular() {
-			return false, fmt.Errorf("target %s is not a regular file", targetPath)
+			return "", fmt.Errorf("target %s is not a regular file", relPath)
 		}
 		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink != 1 {
-			return false, fmt.Errorf("target %s has unexpected link count %d", targetPath, st.Nlink)
+			return "", fmt.Errorf("target %s has unexpected link count %d", relPath, st.Nlink)
 		}
 	} else if !errors.Is(lerr, os.ErrNotExist) {
-		return false, lerr
+		return "", lerr
 	}
 
+	dirRel := filepath.Dir(relPath)
+	base := filepath.Base(relPath)
 	var randBytes [8]byte
 	if _, rerr := rand.Read(randBytes[:]); rerr != nil {
-		return false, fmt.Errorf("generate temp suffix: %w", rerr)
+		return "", fmt.Errorf("generate temp suffix: %w", rerr)
 	}
 	tmpName := fmt.Sprintf(".%s.tmp-%s", base, hex.EncodeToString(randBytes[:]))
-	f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_WRONLY|os.O_EXCL, perm)
+	tmpRel := tmpName
+	if dirRel != "." {
+		tmpRel = filepath.Join(dirRel, tmpName)
+	}
+	f, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_WRONLY|os.O_EXCL, perm)
 	if err != nil {
-		return false, fmt.Errorf("create temp %s: %w", tmpName, err)
+		return "", fmt.Errorf("create temp %s: %w", tmpRel, err)
 	}
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = root.Remove(tmpName) //nolint:errcheck // best-effort temp cleanup
+			_ = root.Remove(tmpRel) //nolint:errcheck // best-effort temp cleanup
 		}
 	}()
 
 	if _, werr := f.Write(data); werr != nil {
 		_ = f.Close() //nolint:errcheck // best-effort close on error path
-		return false, fmt.Errorf("write temp %s: %w", tmpName, werr)
+		return "", fmt.Errorf("write temp %s: %w", tmpRel, werr)
 	}
 	if uid >= 0 && gid >= 0 && os.Geteuid() == 0 {
-		if cerr := f.Chown(uid, gid); cerr != nil {
+		if cerr := f.Chown(uid, gid); cerr != nil && !bestEffortChown {
 			_ = f.Close() //nolint:errcheck // best-effort close on error path
-			return false, fmt.Errorf("chown temp %s: %w", tmpName, cerr)
+			return "", fmt.Errorf("chown temp %s: %w", tmpRel, cerr)
 		}
 	}
 	if cerr := f.Chmod(perm); cerr != nil {
 		_ = f.Close() //nolint:errcheck // best-effort close on error path
-		return false, fmt.Errorf("chmod temp %s: %w", tmpName, cerr)
+		return "", fmt.Errorf("chmod temp %s: %w", tmpRel, cerr)
 	}
 	if serr := f.Sync(); serr != nil {
 		_ = f.Close() //nolint:errcheck // best-effort close on error path
-		return false, fmt.Errorf("sync temp %s: %w", tmpName, serr)
+		return "", fmt.Errorf("sync temp %s: %w", tmpRel, serr)
 	}
 	if cerr := f.Close(); cerr != nil {
-		return false, fmt.Errorf("close temp %s: %w", tmpName, cerr)
-	}
-	if rerr := root.Rename(tmpName, base); rerr != nil {
-		return false, fmt.Errorf("rename %s -> %s: %w", tmpName, base, rerr)
+		return "", fmt.Errorf("close temp %s: %w", tmpRel, cerr)
 	}
 	cleanup = false
-	renamed = true
+	return tmpRel, nil
+}
 
-	df, err := root.Open(".")
+func syncDirInRoot(root *os.Root, dirRel string) error {
+	if dirRel == "" {
+		dirRel = "."
+	}
+	df, err := root.Open(dirRel)
 	if err != nil {
-		return true, fmt.Errorf("open dir %s for sync: %w", dir, err)
+		return fmt.Errorf("open dir %s for sync: %w", dirRel, err)
 	}
 	defer func() { _ = df.Close() }() //nolint:errcheck // best-effort dir handle close
 	if err := df.Sync(); err != nil {
-		return true, fmt.Errorf("sync dir %s: %w", dir, err)
+		return fmt.Errorf("sync dir %s: %w", dirRel, err)
 	}
-	return true, nil
+	return nil
 }
 
 func (t *Transaction) probeHealth(ctx context.Context, errLogOffset int64, candidate string) error {

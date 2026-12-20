@@ -83,11 +83,12 @@ litehttpd-firewalld metrics --json
 
 另请参阅 [防火墙集成](/zh/ols/firewall/) 与 [监控指标](/zh/ols/metrics/)。
 
-## 5. `litehttpd-admin` — 零 PHP 控制面板 CLI（可选独立包）
+## 5. `litehttpd-admin` — 零 PHP 控制面板与 Agent CLI（可选独立包）
 
-安装可选独立包 `litehttpd-admin`（`v3.0.0+`）后，可使用以下运维子命令：
+安装可选独立包 `litehttpd-admin`（`v3.1.0+`）后，可使用以下运维及 **Agent 友好 JSON CLI** 子命令：
 
 ```bash
+# 面板生命周期与认证管理
 sudo litehttpd-admin takeover-7080            # 从旧版 WebAdmin 接管 7080 端口
 sudo litehttpd-admin takeover-7080 --revert   # 恢复原版 admin_config.conf 备份
 sudo litehttpd-admin setup-token              # 打印一次性初始化令牌
@@ -95,6 +96,15 @@ sudo litehttpd-admin reset-setup              # 重新启用初始化或解除�
 sudo litehttpd-admin reset-password           # 本地重置管理员密码
 sudo litehttpd-admin status                   # 查看守护进程与内嵌 UI 状态
 sudo litehttpd-admin version                  # 查看版本与 release_webui 标记
+
+# Agent 友好 JSON CLI（v3.1.0+）
+sudo litehttpd-admin proxy add chat.example.com 127.0.0.1:8080 \
+  --profile ai-chat --streaming --https auto --dry-run --json
+sudo litehttpd-admin proxy list --json
+sudo litehttpd-admin proxy test chat.example.com --sse --json
+sudo litehttpd-admin proxy test ws.example.com --ws --json
+sudo litehttpd-admin sites list --json
+sudo litehttpd-admin doctor --json            # 只读打开存储 + 实时 PQC 与能力探测
 ```
 
-完整安装、功能与安全架构请参阅 [`litehttpd-admin` 使用指南](/zh/ols/admin-panel/)。
+完整安装、Paper Grid 工作台视图与安全架构请参阅 [`litehttpd-admin` 使用指南](/zh/ols/admin-panel/)。

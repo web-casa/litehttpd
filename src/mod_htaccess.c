@@ -336,11 +336,17 @@ static lsi_serverhook_t server_hooks[] = {
 /*  Module descriptor (19.1)                                           */
 /* ------------------------------------------------------------------ */
 
+static lsi_confparser_t g_mod_confparser = {
+    lht_mod_parse_config,
+    lht_mod_free_config,
+    lht_mod_config_keys,
+};
+
 LSMODULE_EXPORT lsi_module_t MNAME = {
     LSI_MODULE_SIGNATURE,
     mod_htaccess_init,     /* init_pf callback */
     &g_altcha_req_handler, /* reqhandler (registered on-demand for POST ?__lha=verify) */
-    NULL,                  /* config_parser */
+    &g_mod_confparser,     /* config_parser */
     "ols-htaccess v1.0",   /* about */
     server_hooks,          /* serverhook array */
     {0}                    /* reserved */
@@ -479,6 +485,7 @@ int mod_htaccess_cleanup(lsi_module_t *module)
     bc_reset_secret_cache();
     verified_bot_reset_cache_for_test();
     policy_integrity_reset_for_test();
+    lht_mod_config_reset_for_test();
     auth_cache_clear();
     auth_group_cache_clear();
     htaccess_dir_plan_cache_clear();

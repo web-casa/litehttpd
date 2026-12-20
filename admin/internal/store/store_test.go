@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -110,5 +111,20 @@ func TestAtomicWriteSnapshotAndAudit(t *testing.T) {
 		return nil
 	}); ferr != nil || !locked {
 		t.Fatalf("LockFile failed: locked=%v err=%v", locked, ferr)
+	}
+}
+
+func TestOpenReadOnlyDoesNotCreateDir(t *testing.T) {
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+	ro := OpenReadOnly(missingDir)
+	if ro.Dir() != missingDir {
+		t.Fatalf("unexpected Dir: %q", ro.Dir())
+	}
+	var dst map[string]any
+	if err := ro.ReadJSON("sites.json", &dst); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	if _, err := os.Stat(missingDir); !os.IsNotExist(err) {
+		t.Fatalf("OpenReadOnly must not create directory %s (stat err=%v)", missingDir, err)
 	}
 }

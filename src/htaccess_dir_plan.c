@@ -7,6 +7,7 @@
 #include "htaccess_dir_plan.h"
 #include "htaccess_expr.h"
 #include "htaccess_metrics.h"
+#include "htaccess_mod_config.h"
 #include "htaccess_rewrite_native.h"
 
 #include <ctype.h>
@@ -761,8 +762,9 @@ static __thread lht_root_cache_t *g_tls_root_cache = NULL;
 static __thread htaccess_dirwalk_ctx_t *g_tls_dw_ctx = NULL;
 static __thread int g_tls_dw_ctx_in_use = 0;
 #ifndef HTACCESS_UNIT_TEST
-static int g_cached_ttl_valid = 0;
-static int g_cached_ttl_ms = LHT_PLAN_STAT_CACHE_DEFAULT_TTL_MS;
+static __thread int g_cached_ttl_valid = 0;
+static __thread int g_cached_ttl_ms = LHT_PLAN_STAT_CACHE_DEFAULT_TTL_MS;
+static __thread uint64_t g_cached_ttl_gen = 0;
 #endif
 
 static lht_root_cache_t *root_cache_get(void)
@@ -1025,30 +1027,43 @@ static void dw_ctx_release(htaccess_dirwalk_ctx_t *ctx, int is_heap)
     }
 }
 
-static int parse_stat_cache_ttl_env(void)
+static int parse_stat_cache_ttl(void)
 {
     const char *env = getenv("HTACCESS_STAT_CACHE_TTL_MS");
-    if (!env || !env[0])
-        return LHT_PLAN_STAT_CACHE_DEFAULT_TTL_MS;
-    char *ep = NULL;
-    errno = 0;
-    long v = strtol(env, &ep, 10);
-    if (errno != 0 || ep == env || *ep != '\0')
-        return 0; /* Malformed value fails safe by disabling TTL cache */
-    if (v <= 0)
-        return 0;
-    if (v > LHT_PLAN_STAT_CACHE_MAX_TTL_MS)
-        return LHT_PLAN_STAT_CACHE_MAX_TTL_MS;
-    return (int)v;
+    if (env && env[0]) {
+        char *ep = NULL;
+        errno = 0;
+        long v = strtol(env, &ep, 10);
+        if (errno != 0 || ep == env || *ep != '\0')
+            return 0; /* Malformed value fails safe by disabling TTL cache */
+        if (v <= 0)
+            return 0;
+        if (v > LHT_PLAN_STAT_CACHE_MAX_TTL_MS)
+            return LHT_PLAN_STAT_CACHE_MAX_TTL_MS;
+        return (int)v;
+    }
+    int has_ttl = 0;
+    int mod_ttl = 0;
+    lht_mod_config_get_stat_cache_ttl_ms(&has_ttl, &mod_ttl);
+    if (has_ttl) {
+        if (mod_ttl <= 0)
+            return 0;
+        if (mod_ttl > LHT_PLAN_STAT_CACHE_MAX_TTL_MS)
+            return LHT_PLAN_STAT_CACHE_MAX_TTL_MS;
+        return mod_ttl;
+    }
+    return LHT_PLAN_STAT_CACHE_DEFAULT_TTL_MS;
 }
 
 LHT_INTERNAL int htaccess_stat_cache_ttl_ms(void)
 {
 #ifdef HTACCESS_UNIT_TEST
-    return parse_stat_cache_ttl_env();
+    return parse_stat_cache_ttl();
 #else
-    if (!g_cached_ttl_valid) {
-        g_cached_ttl_ms = parse_stat_cache_ttl_env();
+    uint64_t cur_gen = lht_mod_config_generation();
+    if (!g_cached_ttl_valid || g_cached_ttl_gen != cur_gen) {
+        g_cached_ttl_ms = parse_stat_cache_ttl();
+        g_cached_ttl_gen = cur_gen;
         g_cached_ttl_valid = 1;
     }
     return g_cached_ttl_ms;
@@ -1163,7 +1178,8 @@ static int plan_matches_ctx(const htaccess_dir_plan_t *p, const htaccess_dirwalk
            p->aol_hash == ctx->aol_hash && p->policy_sign_mode == (int)ctx->pcfg.sign_mode &&
            p->policy_error_mode == (int)ctx->pcfg.error_mode &&
            p->policy_strict_unknown == ctx->pcfg.strict_unknown &&
-           p->trust_ctx_hash == ctx->trust_ctx_hash && str_opt_equal(p->vhost_id, ctx->vhost_id) &&
+           p->trust_ctx_hash == ctx->trust_ctx_hash && p->mod_cfg_gen == ctx->mod_cfg_gen &&
+           str_opt_equal(p->vhost_id, ctx->vhost_id) &&
            str_opt_equal(p->walk_root, ctx->walk_root) &&
            str_opt_equal(p->doc_root, ctx->doc_root) &&
            str_opt_equal(p->target_dir, ctx->target_dir) &&
@@ -1456,6 +1472,7 @@ static htaccess_dir_plan_t *plan_freeze(const htaccess_dirwalk_ctx_t *ctx,
     plan->policy_error_mode = (int)ctx->pcfg.error_mode;
     plan->policy_strict_unknown = ctx->pcfg.strict_unknown;
     plan->trust_ctx_hash = ctx->trust_ctx_hash;
+    plan->mod_cfg_gen = ctx->mod_cfg_gen;
     plan->ctx_hash = ctx->ctx_hash;
     plan->key_hash = ctx->key_hash;
     plan->directives = merged;
@@ -1536,7 +1553,7 @@ htaccess_dirwalk_plan_get_ex(lsi_session_t *session, const char *doc_root, const
         return NULL;
     }
 
-    if (ctx->skip_all) {
+    if (ctx->skip_all && !lht_mod_config_has_default_directives()) {
         dw_ctx_release(ctx, ctx_heap);
         return NULL;
     }

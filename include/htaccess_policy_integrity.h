@@ -85,6 +85,12 @@ int policy_read_opened_trusted_fd(int fd, const struct stat *st_before, size_t m
                                   htaccess_file_meta_t *out_meta);
 
 /**
+ * Parse policy signing mode string (`off|0`, `verify|on|1|warn`,
+ * `enforce|enforce-root`). Returns 0 on success, -1 on invalid value.
+ */
+LHT_INTERNAL int policy_integrity_parse_sign_mode(const char *val, policy_signing_mode_t *out_mode);
+
+/**
  * Load trusted process/vhost policy integrity configuration.
  * Returns 0 on valid config, -1 on any malformed/unknown setting (caller MUST fail closed).
  */

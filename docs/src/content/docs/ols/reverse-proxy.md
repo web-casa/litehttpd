@@ -8,9 +8,25 @@ description: "Configuring OpenLiteSpeed as a reverse proxy"
 OLS can act as a reverse proxy, forwarding client requests to one or more backend servers. This is useful for:
 
 - Serving Node.js, Python, Go, or Java applications behind OLS
-- SSL termination and HTTP/2 offloading
+- AI chat, LLM inference, and MCP streaming backends (SSE zero-buffer)
+- SSL termination and HTTP/2 + HTTP/3 offloading
 - Serving static files directly while proxying dynamic requests
 - Load balancing across multiple backends
+
+:::tip[Quick Setup in LiteHTTPD `v3.1.0`]
+With the optional [`litehttpd-admin`](/ols/admin-panel/) panel (`v3.1.0+`), you can create and verify reverse proxies in seconds — either via **Reverse Proxies** in the Web UI (two inputs, `/proc/net/tcp(6)` local port discovery with AI service auth warnings such as Ollama `:11434`, 11 behavioral Application Profiles, and live SSE/WebSocket diagnostics) or from the CLI:
+
+```bash
+# Preview or deploy an AI SSE zero-buffer streaming proxy (respBuffer 0, initTimeout 300, addDefaultCharset off)
+sudo litehttpd-admin proxy add chat.example.com 127.0.0.1:8080 \
+  --profile ai-chat --streaming --https auto --dry-run --json
+
+# Verify live SSE streaming or RFC 6455 WebSocket upgrade
+sudo litehttpd-admin proxy test chat.example.com --sse --json
+```
+
+Reverse-proxy `.htaccess` templates in `v3.1.0` omit `Options -Indexes` so requests to `/` never trigger a false HTTP `403` on an empty `docRoot` before `context / { type proxy }` executes.
+:::
 
 ## External Application (Proxy Backend)
 

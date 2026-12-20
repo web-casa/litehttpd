@@ -21,7 +21,7 @@ const (
 	DefaultSitesRoot      = "/var/www"
 	DefaultACMEWebroot    = "/var/www/.litehttpd-acme-webroot"
 	DefaultMetricsSHMPath = "/run/litehttpd/metrics.shm"
-	DefaultFirewalldSock  = "/run/litehttpd/firewalld.sock"
+	DefaultFirewalldSock  = "/run/litehttpd-firewalld/firewall.sock"
 )
 
 var secretPrefixRE = regexp.MustCompile(`^/[A-Za-z0-9._~-]{4,64}$`)

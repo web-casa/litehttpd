@@ -2,12 +2,21 @@ import { mount } from 'svelte';
 import './app.css';
 import App from './App.svelte';
 
-// Apply saved theme synchronously before mount (zero inline script, strict CSP safe).
+// Fallback sync theme resolution in case theme-init.js was skipped in dev or restricted contexts.
 try {
-  const saved = localStorage.getItem('litehttpd.theme');
-  if (saved === 'light' || saved === 'dark') {
-    document.documentElement.dataset.theme = saved;
-  }
+  const savedMode = localStorage.getItem('litehttpd.themeMode');
+  const legacy = localStorage.getItem('litehttpd.theme');
+  const mode =
+    savedMode === 'system' || savedMode === 'light' || savedMode === 'dark'
+      ? savedMode
+      : legacy === 'light' || legacy === 'dark'
+        ? legacy
+        : 'system';
+  const prefersDark =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-color-scheme: dark)').matches;
+  document.documentElement.dataset.theme =
+    mode === 'system' ? (prefersDark ? 'dark' : 'light') : mode;
 } catch {
   // Ignore storage access errors in restricted contexts.
 }

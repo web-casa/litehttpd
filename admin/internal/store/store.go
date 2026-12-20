@@ -63,6 +63,12 @@ func New(stateDir string) (*Store, error) {
 	return &Store{dir: stateDir}, nil
 }
 
+// OpenReadOnly returns a Store handle pointing at stateDir without creating
+// directories or modifying permissions.
+func OpenReadOnly(stateDir string) *Store {
+	return &Store{dir: stateDir}
+}
+
 // Dir returns the store root directory.
 func (s *Store) Dir() string {
 	return s.dir

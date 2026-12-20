@@ -1,19 +1,27 @@
 ---
 title: "litehttpd-admin（零 PHP 控制面板）"
-description: "LiteHTTPD v3.0.0 可选独立零 PHP HTTPS/UDS 控制面板 — 基于纯标准库 Go 1.27.5 与内嵌 Svelte 5 / Vite 8 双语界面。"
+description: "LiteHTTPD v3.1.0 Paper Grid 零 PHP HTTPS/UDS 控制面板 — 完整对等 OpenLiteSpeed 1.9.6 WebAdmin、AI 时代快速反代与 SSE 诊断、双层 5D 防御与 Agent 友好 CLI。"
 ---
 
-**`litehttpd-admin`** 是 **LiteHTTPD `v3.0.0`** 引入的可选独立**零 PHP** HTTPS 与 Unix Domain Socket（UDS）控制面板。基于纯标准库 **Go `1.27.5`**（零第三方 Go 依赖、`CGO_ENABLED=0` 静态 ELF）与内嵌 **`< 67 KB` gzip Svelte `5` / Vite `8`** 中英双语深浅色 UI，为 OpenLiteSpeed 提供更轻量、内存更安全且原生兼容 `SELinux Enforcing` 的现代化控制台。
+**`litehttpd-admin`** 是 **LiteHTTPD `v3.1.0`** 的可选独立**零 PHP** HTTPS 与 Unix Domain Socket（UDS）控制面板。基于纯标准库 **Go `1.27.5`**（零第三方 Go 依赖、`CGO_ENABLED=0` 静态 ELF）与全新设计的 **Svelte `5` / Vite `8` Paper Grid** 界面，提供**完整 OpenLiteSpeed `1.9.6` WebAdmin 对等能力**、**AI 时代快速反向代理与 SSE 流式诊断**、**双层 5D 边缘防御**以及 **Agent 友好的 JSON CLI**。
 
 :::tip
 `litehttpd-admin` 以**独立可选包**形式分发（原生支持 `x86_64` 与 `aarch64`）。安装过程不会强制接管 `7080` 端口；运维人员可按需显式执行 `sudo litehttpd-admin takeover-7080`，并可随时通过 `--revert` 一键回退至原版 WebAdmin。
 :::
 
+## `v3.1.0` 全新特性 — Paper Grid 工作台
+
+- **Paper Grid 界面与零闪烁跟随系统主题**：采用无边框 3 组 8 视图导航（`概览`、`反向代理`、`站点与虚拟主机`、`监听器与后端`、`5D 边缘防御`、`.htaccess 与诊断`、`服务器配置`、`日志与面板`），配备官方 LiteHTTPD Logo、默认跟随系统的 **`System | Light | Dark`** 零闪烁主题（`theme-init.js`，严格 CSP `script-src 'self'`）及 **68 条中英双语行内字段解释（`FieldHint`）**。
+- **AI 时代快速反代与诊断**：「两个输入框即可创建反代」（`域名` + `127.0.0.1:端口` / `uds://`），内置 **11 种行为级应用画像**（含 SSE 零缓冲流式 `respBuffer 0` / `initTimeout 300` / `addDefaultCharset off`）、多后端负载均衡（`type loadbalancer`）、按路径上游目标与真实 `strip_prefix` `RewriteRule`、WebSocket 代理路径持久化、`/proc/net/tcp(6)` 本地端口发现（附 AI 服务未鉴权告警，如 Ollama `:11434`），以及带 SSRF 与云元数据防护的实时上游 / SSE 流式 / RFC 6455 WebSocket / 路由预览诊断。
+- **完整 OpenLiteSpeed `1.9.6` WebAdmin 对等能力**：基于无损 heredoc CST 与多文件原子事务（`ApplyMulti`，可信根目录隔离、锁内 `ExpectedSHA256` 校验与快照回滚），完整覆盖 8 标签页虚拟主机编辑器、`Listeners & Backends` 增删改查（TLS 1.3 PQC `X25519MLKEM768` 与 HTTP/3 QUIC）及 `Server Config`（含 Gzip、Brotli 与 Zstd `1.6.0` `.lzs` 压缩）。
+- **双层 5D 边缘防御**：统一管理 `module litehttpd_htaccess` 全局默认配置（依赖 `v3.1.0` C11 原生 `lsi_confparser_t`）、站点级 `# BEGIN LiteHTTPD 5D Defense` 托管 `.htaccess` 块（5 套预设，无损保留自定义选项），以及通过统一规范路径 `/run/litehttpd-firewalld/firewall.sock` 操控实时 `litehttpd-firewalld` 封禁。
+- **Agent 友好 CLI**：原生支持 `proxy add`/`list`/`test`、`sites list` 与 `doctor --json` 结构化输出。
+
 ## 为什么采用零 PHP 架构？
 
 - **大幅收敛攻击面**：传统 OLS WebAdmin 依赖内置 `admin_php` 运行时与大量 PHP 脚本托管 `:7080`。`litehttpd-admin` 编译为单一静态 Go 二进制，`go.mod` 零第三方 `require` 依赖，彻底移除运行时 PHP 依赖。
 - **原生 LiteHTTPD 遥测**：直接无锁读取 `/run/litehttpd/metrics.shm` Cacheline 0–9，通过 Server-Sent Events（SSE）低开销实时推送指标与日志流。
-- **毫秒级策略失效**：在 `.htaccess` 工作台保存变更后自动递增 SHM Cacheline 9 中的原子 `policy_epoch`（`LHT_METRICS_FEAT_CL9`），无需重启 OLS 即可让全部 Worker 的 `dir_plan_t` 缓存即时生效。
+- **毫秒级策略失效**：在 `.htaccess` 工作台或双层 5D 防御中保存变更后，自动递增 SHM Cacheline 9 中的原子 `policy_epoch`（`LHT_METRICS_FEAT_CL9`），无需重启 OLS 即可让全部 Worker 的 `dir_plan_t` 缓存即时生效。
 - **平滑共存与可逆接管**：安装包绝不自动覆盖旧版 `admin_config.conf`，支持随时显式切换或 `--revert` 回退。
 
 ## 安装方式
@@ -55,39 +63,66 @@ sudo apt install -y litehttpd-admin
 
 4. **打开控制台完成初始化**：访问 `https://<服务器地址>:7080`，输入终端获取的一次性令牌并设置管理员密码（PBKDF2-SHA256，600,000 次迭代）。
 
-## 功能导览
+## 工作台导览（8 大视图）
 
-### 实时 SHM 仪表盘与双语深浅主题
+### 1. 概览（实时 SHM 仪表盘与跟随系统主题）
 
-实时推送 **Cacheline 0–9** SSE 指标（吞吐量、`dir_plan_t` / 短 TTL Stat 缓存命中统计、`policy_epoch`、5D 防御拦截、内存与 Worker 状态），内建 OLS 错误日志实时流、中英双语即时切换与深色/浅色主题。
+实时推送 **Cacheline 0–9** SSE 指标（吞吐量、`dir_plan_t` / 短 TTL Stat 缓存命中统计、`policy_epoch`、5D 防御拦截、内存与 Worker 状态），支持中英双语即时切换与零闪烁 **`System | Light | Dark`** 主题。
 
-![litehttpd-admin 实时仪表盘（深色主题，中文）](../../../../assets/admin/dashboard-dark-zh.png)
+![litehttpd-admin 实时仪表盘（浅色主题，中文）](../../../../assets/admin/dashboard-light-zh.png)
 
-### 受限 `.htaccess` 工作台
+![litehttpd-admin 实时仪表盘（深色主题，英文）](../../../../assets/admin/dashboard-dark-en.png)
 
-在 `os.OpenRoot` 沙箱边界内编辑站点 `.htaccess`，集成 **`litehttpd-audit`** 静态安全检查、**`litehttpd-explain`** 请求模拟，以及保存时跨进程 **`policy_epoch`** 即时失效。
+### 2. 反向代理（AI 时代快速反代与端口发现）
 
-![litehttpd-admin .htaccess 工作台（中文）](../../../../assets/admin/htaccess-workbench-zh.png)
+仅需**两个输入框**（`域名` + `127.0.0.1:端口` 或 `uds://`）即可快速部署生产级反向代理。支持 **11 种应用画像**（`webapp`、`api`、`nextjs`、`ai-chat`、`ai-inference`、`websocket`、`mcp`、`wordpress`、`php-app`、`static`、`spa`）、多后端负载均衡（`type loadbalancer`）、按路由上游目标与真实 `strip_prefix` `RewriteRule`、WebSocket 代理路径持久化。内建 **`/proc/net/tcp(6)` 本地端口发现**，自动标注 AI 服务未鉴权风险（如 Ollama `:11434`）。
 
-### 5D 边缘防御与 `litehttpd-firewalld` 实时封禁管理
+![litehttpd-admin 快速反向代理与端口发现（中文）](../../../../assets/admin/proxy-hosts-zh.png)
 
-实时观测 BotChallenge、ALTCHA v1、RateLimit、AIPolicy 与 RFC 9421 VerifiedBot 拦截态势，并直接通过 `litehttpd-firewalld` Unix Domain Socket 管理 IPv4/IPv6 封禁与解封。
+### 3. 站点与虚拟主机（零漂移发现与 8 标签页详情编辑器）
 
-![litehttpd-admin 5D 防御与 firewalld 管理（中文）](../../../../assets/admin/defense-firewalld-zh.png)
+快速创建静态站点、WordPress、PHP、SPA 与反向代理虚拟主机，内建 **ACME v2 HTTP-01** TLS 自动化与原生/导入 OLS 虚拟主机的零漂移发现。
 
-### 原子 6 步 OLS 配置编辑器
+![litehttpd-admin 站点与虚拟主机列表（英文）](../../../../assets/admin/sites-en.png)
 
-通过「校验 → 语法检查 → 快照备份 → 原子替换 → 平滑重载 → 健康验证」6 步流水线安全编辑 `httpd_config.conf` 与 `vhconf.conf`，内置历史快照与一键回滚。
+点击任意虚拟主机可进入 **8 标签页详情编辑器**：`General`、`Listeners`、`HTTPS & SSL`（支持版本化自定义 PEM 证书导入）、`Contexts`、`Rewrite`、`WebSocket`、`Expires` 与 `Logs/ACL/Raw`。
 
-![litehttpd-admin 原子 OLS 配置编辑器](../../../../assets/admin/ols-config-en.png)
+![litehttpd-admin 8 标签页虚拟主机详情编辑器（英文）](../../../../assets/admin/vhost-detail-en.png)
 
-### 轻量建站向导与 ACME v2 TLS
+### 4. 监听器与后端（TLS 1.3 PQC、HTTP/3 QUIC 与外部处理器）
 
-快速创建静态站点、WordPress 与反向代理虚拟主机，并内置 **ACME v2 HTTP-01** TLS 证书自动签发与续期。
+完整管理 **监听器**（`sslProtocol=24` TLS 1.2+1.3 与 BoringSSL **`X25519MLKEM768`** PQC 能力探测、`enableSpdy=15` HTTP/2 + HTTP/3 QUIC）、**外部处理器**（内置 `backlog <= 100` 钳制校验）与 **脚本处理器**。
 
-![litehttpd-admin 建站向导（中文）](../../../../assets/admin/sites-zh.png)
+![litehttpd-admin 监听器与后端管理（英文）](../../../../assets/admin/traffic-listeners-en.png)
 
-## CLI 子命令参考
+### 5. 5D 边缘防御（双层策略与 `litehttpd-firewalld`）
+
+在同一视图中统一编排三层防护：
+1. **全局模块默认策略**：直接编辑 `module litehttpd_htaccess { param ... }`（`HTAccessStatCacheTTL`、`PolicySignMode`、`BotChallenge*`、`ALTCHA*`、`RateLimit`、`BruteForce*`、`AIPolicy*`、`VerifiedBot*`），在 Worker 内直接生效——即使站点无 `.htaccess` 或配置了 `AllowOverride None`。
+2. **站点级托管 `.htaccess` 块**：管理 `# BEGIN LiteHTTPD 5D Defense` 区块（内置 5 套预设，无损保留自定义选项）。
+3. **实时内核封禁**：通过统一规范路径 `/run/litehttpd-firewalld/firewall.sock` 管理 IPv4/IPv6 `ban` / `unban` / `flush`。
+
+![litehttpd-admin 双层 5D 边缘防御（英文）](../../../../assets/admin/defense-dual-layer-en.png)
+
+### 6. `.htaccess` 与诊断工作台
+
+在 `os.OpenRoot` 沙箱边界内编辑站点 `.htaccess`，集成 **`litehttpd-audit`** 静态安全检查、**`litehttpd-explain`** 请求模拟、保存时跨进程 **`policy_epoch`** 即时失效，以及带 SSRF 与云元数据防护的**上游可达性 / SSE 流式 / RFC 6455 WebSocket / 路由预览**诊断工具。
+
+![litehttpd-admin .htaccess 与诊断工作台（英文）](../../../../assets/admin/htaccess-workbench-en.png)
+
+### 7. 服务器配置（完整 OLS `1.9.6` 对等与 Zstd `1.6.0`）
+
+通过无损 heredoc CST 与多文件原子事务 `ApplyMulti`（含 `ExpectedSHA256` 锁内校验与快照回滚）安全编辑服务器级配置：**常规**、**压缩与 MIME**（Gzip、Brotli、Zstd `1.6.0` `.lzs` 及 `zstdAutoUpdateStatic` 告警与 `compressibleTypes` 标签选择器）、**调优与 QUIC**、**安全与单客户端限制**、**模块**、**原始配置与快照**。
+
+![litehttpd-admin 服务器配置压缩与 MIME（英文）](../../../../assets/admin/server-compression-en.png)
+
+### 8. 日志与面板
+
+实时查看 OLS 错误/访问日志、面板运行状态、环境能力诊断（含 OLS `>= 1.9.6` 的 `has_pqc` 探测）以及语言与主题偏好设置。
+
+![litehttpd-admin 日志与面板系统视图（英文）](../../../../assets/admin/system-logs-en.png)
+
+## CLI 子命令参考（含 Agent 友好 JSON CLI）
 
 | 命令 | 说明 |
 | :--- | :--- |
@@ -97,7 +132,26 @@ sudo apt install -y litehttpd-admin
 | `litehttpd-admin reset-password [--config <path>] [--user admin]` | 在 root 终端本地重置管理员密码 |
 | `litehttpd-admin takeover-7080 [--config <path>] [--revert]` | 显式接管旧版 `admin_php` 的 `7080` 端口，或加 `--revert` 恢复备份 |
 | `litehttpd-admin status [--config <path>]` | 查看版本、内嵌 UI 状态与运行状态 |
+| `litehttpd-admin proxy add <domain> <target> [--profile ...] [--streaming] [--https auto\|off] [--dry-run] [--json]` | 按指定应用画像校验/预览或原子创建反向代理站点 |
+| `litehttpd-admin proxy list [--config <path>] [--json]` | 列出受管的反向代理站点及上游画像 |
+| `litehttpd-admin proxy test <domain-or-target> [--sse\|--ws] [--json]` | 执行上游可达性、SSE 零缓冲流式或 RFC 6455 WebSocket 升级实时诊断 |
+| `litehttpd-admin sites list [--config <path>] [--json]` | 列出已发现的虚拟主机与站点元数据 |
+| `litehttpd-admin doctor [--config <path>] [--json]` | 只读健康诊断（只读打开存储、实时 OLS/模块能力与 PQC 探测） |
 | `litehttpd-admin version` | 打印构建版本、Go 版本与 `release_webui` 标记 |
+
+自动化示例：
+
+```bash
+# 干跑预览 AI 对话 SSE 零缓冲反代配置（不写入磁盘）
+sudo litehttpd-admin proxy add chat.example.com 127.0.0.1:8080 \
+  --profile ai-chat --streaming --dry-run --json
+
+# 实时检测上游 SSE 零缓冲流式传输
+sudo litehttpd-admin proxy test chat.example.com --sse --json
+
+# 只读检查环境与 PQC 能力
+sudo litehttpd-admin doctor --json
+```
 
 更多运维命令行工具（含 `litehttpd-audit --ols-config`、`litehttpd-explain`、`litehttpd-policy`、`litehttpd-firewalld`）请查阅 [CLI 运维工具链](/zh/ols/cli-tools/)。
 
@@ -106,24 +160,25 @@ sudo apt install -y litehttpd-admin
 | 层级 | 防护机制 |
 | :--- | :--- |
 | **运行时与依赖** | 纯标准库 Go `1.27.5`（零 `require` 依赖）、`CGO_ENABLED=0` 静态 ELF、禁止 shell 拼接（固定白名单 `exec.CommandContext`） |
-| **本地 IPC 鉴权** | Unix Domain Socket 上强制校验 `SO_PEERCRED` 对端身份 |
-| **文件系统隔离** | `os.OpenRoot` 路径边界约束，彻底杜绝编辑虚拟主机与配置时的符号链接逃逸与目录穿越 |
-| **认证与会话** | PBKDF2-SHA256（`600,000` 次迭代）、终端专用一次性初始化令牌（绝不走 URL）、失败锁定与本地重置机制 |
-| **浏览器防护** | 双提交 CSRF 校验、严格 Origin/Content-Type 检查、内嵌 `< 67 KB` gzip SPA（零外部 CDN） |
-| **系统级加固** | systemd `ProtectSystem=strict` 沙箱；已在 **`SELinux Enforcing`** 模式下实测通过（**0 AVC 拒绝**） |
+| **本地 IPC 鉴权** | Unix Domain Socket（`/run/litehttpd-firewalld/firewall.sock` / 管理套接字）上强制校验 `SO_PEERCRED` 对端身份 |
+| **文件系统隔离** | `os.OpenRoot` 路径边界约束与可信根目录 `ApplyMulti` 多文件原子事务（锁内 `ExpectedSHA256` 校验） |
+| **认证与会话** | PBKDF2-SHA256（`600,000` 次迭代）、终端专用一次性初始化令牌（绝不走 URL）、加固 `secret_path_prefix` 下的 SPA `308` 斜杠重定向 |
+| **浏览器与 SSRF 防护** | 严格 CSP（`script-src 'self'`）、零闪烁 `theme-init.js`、双提交 CSRF 校验，反代诊断内置 SSRF 与云元数据防护 |
+| **系统级加固** | systemd `ProtectSystem=strict` 与最小范围 `ReadWritePaths`（含 `/run/litehttpd-firewalld/firewall.sock`）；已在 **`SELinux Enforcing`** 模式下实测通过（**0 AVC 拒绝**） |
 
 ## 方案对比：`litehttpd-admin` vs 旧版 OLS WebAdmin vs LLStack v2.0
 
-| 特性 | `litehttpd-admin`（`v3.0.0`） | 旧版 OLS WebAdmin | [LLStack v2.0](https://www.llstack.com/) |
+| 特性 | `litehttpd-admin`（`v3.1.0`） | 旧版 OLS WebAdmin | [LLStack v2.0](https://www.llstack.com/) |
 | :--- | :--- | :--- | :--- |
 | **运行时** | 纯标准库 Go `1.27.5`（零 PHP） | 内置 `admin_php`（PHP） | 纯 Go 双进程权限分离 |
-| **体量** | 单静态 ELF + `< 67 KB` gzip UI | PHP 运行时 + 大量脚本文件 | 全栈服务器管理面板 |
+| **OLS `1.9.6` WebAdmin 对等** | 完整（8 标签页 VHost、监听器、Zstd 压缩、调优、安全） | 支持 | 完整 |
+| **AI 快速反代与 SSE/WS 诊断** | 支持（11 种画像 + 端口发现） | 不支持 | 支持 |
 | **实时 SHM CL0–CL9 SSE** | 支持 | 不支持 | 支持 |
-| **`.htaccess` 工作台与审计/模拟** | 支持（即时 `policy_epoch` 失效） | 不支持 | 支持 |
-| **`litehttpd-firewalld` 实时封禁** | 支持（UDS） | 不支持 | 支持 |
-| **原子 6 步配置回滚** | 支持 | 手动 | 支持 |
+| **双层 5D 防御与 `firewalld`** | 支持（`module litehttpd_htaccess` + `.htaccess` + UDS） | 不支持 | 支持 |
+| **多文件原子回滚（`ApplyMulti`）** | 支持（`ExpectedSHA256` + 快照） | 手动 | 支持 |
+| **Agent 友好 JSON CLI** | 支持（`proxy add/list/test`、`sites list`、`doctor`） | 不支持 | 支持（26 个 MCP 工具） |
 | **ACME v2 HTTP-01 TLS** | 内置 | 手动 | 内置 |
 | **数据库 / 多版本 PHP / 容灾 / MCP** | 不涉及（专注轻量 Web 管理） | 不支持 | 支持（PostgreSQL、MariaDB、WordPress 工具箱、加密容灾、26 个 MCP 工具） |
-| **适用场景** | 轻量单机 LiteHTTPD/OLS 运维 | 旧版兼容 | 全栈企业级 Linux 托管 |
+| **适用场景** | 轻量单机 LiteHTTPD/OLS 运维与 AI 反代托管 | 旧版兼容 | 全栈企业级 Linux 托管 |
 
 如需数据库、多版本 PHP、加密容灾与 MCP 调度等完整服务器面板能力，请参阅 [控制面板](/zh/ols/control-panels/)。

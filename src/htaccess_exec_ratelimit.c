@@ -10,6 +10,7 @@
 #include "ls.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -176,13 +177,48 @@ static int parse_clamped_pos(const char *s, int def_val, int max_val)
     return (int)v;
 }
 
+static int parse_window_secs(const char *s)
+{
+    if (!s || !*s)
+        return 0;
+    errno = 0;
+    char *ep = NULL;
+    long v = strtol(s, &ep, 10);
+    if (ep == s)
+        return 0;
+    int overflow = (errno == ERANGE && v > 0);
+    int neg_or_zero = (v <= 0);
+
+    long mult = 1;
+    if (*ep == 's' || *ep == 'S') {
+        mult = 1;
+        ep++;
+    } else if (*ep == 'm' || *ep == 'M') {
+        mult = 60;
+        ep++;
+    } else if (*ep == 'h' || *ep == 'H') {
+        mult = 3600;
+        ep++;
+    }
+    if (*ep != '\0' && *ep != ' ' && *ep != '\t')
+        return 0; /* Reject invalid suffixes instead of silently truncating. */
+
+    if (overflow)
+        return RL_MAX_WINDOW;
+    if (neg_or_zero)
+        return -1;
+    if (v > (long)RL_MAX_WINDOW / mult)
+        return RL_MAX_WINDOW;
+    return (int)(v * mult);
+}
+
 ratelimit_config_t ratelimit_parse(const char *value)
 {
     ratelimit_config_t cfg = {.requests = 0, .window_secs = 60, .burst = 0, .action = 0};
     if (!value)
         return cfg;
 
-    /* Format: "N/M [burst=B] [action=deny|throttle|log|challenge|ban]" */
+    /* Format: "N/M[s|m|h] [burst=B] [action=deny|throttle|log|challenge|ban]" */
     char buf[256];
     snprintf(buf, sizeof(buf), "%s", value);
 
@@ -190,8 +226,11 @@ ratelimit_config_t ratelimit_parse(const char *value)
     if (!slash)
         return cfg;
     *slash = '\0';
+    int win = parse_window_secs(slash + 1);
+    if (win == 0)
+        return cfg;
     cfg.requests = parse_clamped_pos(buf, 100, RL_MAX_REQUESTS);
-    cfg.window_secs = parse_clamped_pos(slash + 1, 60, RL_MAX_WINDOW);
+    cfg.window_secs = (win < 0) ? 60 : win;
     cfg.burst = 0; /* no implicit 2x multiplier when burst= is omitted */
     cfg.action = RL_ACTION_DENY;
 

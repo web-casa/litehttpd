@@ -1,6 +1,17 @@
-export type ViewId = 'dashboard' | 'defense' | 'htaccess' | 'ols' | 'sites' | 'settings';
-export type Theme = 'dark' | 'light';
-export type Locale = 'en' | 'zh';
+export type ViewId =
+  | 'dashboard'
+  | 'proxies'
+  | 'sites'
+  | 'traffic'
+  | 'defense'
+  | 'htaccess'
+  | 'server'
+  | 'system';
+
+export type ThemeMode = 'system' | 'light' | 'dark';
+export type Theme = 'light' | 'dark';
+export type Locale = 'zh' | 'en';
+export type QuickActionKind = 'proxy' | 'site' | 'listener';
 
 export interface HealthResponse {
   ok: boolean;
@@ -30,6 +41,79 @@ export interface PasswordChangeResponse {
   ok: boolean;
   csrf_token: string;
 }
+
+/* ── Capabilities & Field Metadata ── */
+
+export interface ProxyCapabilities {
+  http: boolean;
+  https_upstream: boolean;
+  websocket: boolean;
+  wss_backend: boolean;
+  load_balancer: boolean;
+  sse_zero_buffer: boolean;
+  grpc: string;
+}
+
+export type EngineMode = 'litehttpd-full' | 'litehttpd-thin' | 'stock-ols';
+
+export interface Capabilities {
+  engine: EngineMode;
+  ols_version: string;
+  module_loaded: boolean;
+  has_zstd_static: boolean;
+  has_pqc: boolean;
+  has_shm_cl9: boolean;
+  has_firewalld: boolean;
+  has_audit_cli: boolean;
+  has_explain_cli: boolean;
+  proxy: ProxyCapabilities;
+  notes?: string[];
+}
+
+export interface ConfigField {
+  key: string;
+  section: string;
+  label_zh: string;
+  label_en: string;
+  desc_zh: string;
+  desc_en: string;
+  unit?: string;
+  default_val: string;
+  recommended_val?: string;
+  min?: number;
+  max?: number;
+  scope: string[];
+  risk_zh?: string;
+  risk_en?: string;
+  config_file: string;
+  reload_mode: string;
+}
+
+export interface EffectiveField {
+  key: string;
+  default: string;
+  server_val: string;
+  vhost_val: string;
+  effective: string;
+  source: 'vhost' | 'server' | 'default';
+}
+
+export type DiscoveredPortCategory = 'app' | 'ai' | 'system' | 'database';
+
+export interface DiscoveredPort {
+  port: number;
+  addrs: string[];
+  pid?: number;
+  process?: string;
+  cmdline?: string;
+  category: DiscoveredPortCategory;
+  label?: string;
+  publish_recommended: boolean;
+  needs_auth_warning: boolean;
+  published_site?: string;
+}
+
+/* ── SHM Telemetry & System Metrics ── */
 
 export interface ShmMetrics {
   available: boolean;
@@ -143,6 +227,8 @@ export interface StreamMetricsEvent {
   system: SystemStats;
 }
 
+/* ── 5D Defense & Firewalld ── */
+
 export interface DefenseConfig {
   enabled: string;
   stat_cache_ttl_ms: string;
@@ -162,11 +248,73 @@ export interface PolicyStatusInfo {
   shm_available: boolean;
 }
 
-export interface DefenseResponse {
+export interface DefenseGlobalResponse {
+  scope?: string;
   etag?: string;
   defense: DefenseConfig;
   policy_status: PolicyStatusInfo;
   warning?: string;
+}
+
+export type DefenseResponse = DefenseGlobalResponse;
+
+export interface SitePolicy {
+  bot_enabled: boolean;
+  bot_mode: string;
+  bot_provider: string;
+  bot_difficulty: number;
+  bot_ttl: number;
+  bot_action: string;
+  bot_escalate: string;
+  bot_preset: string;
+  altcha_max_number: number;
+  altcha_invisible: boolean;
+  rate_limit_enabled: boolean;
+  rate_limit_count: number;
+  rate_limit_window: number;
+  brute_force_enabled: boolean;
+  brute_force_attempts: number;
+  brute_force_window: number;
+  brute_force_action: string;
+  brute_force_protect_path: string;
+  ai_policy_enabled: boolean;
+  ai_search: string;
+  ai_train: string;
+  ai_input: string;
+  ai_signal: boolean;
+  ai_license: string;
+  ai_verify: string;
+  verified_bot_enabled: boolean;
+  verified_bot_sig_policy: string;
+  sec_rule_engine: string;
+}
+
+export interface DefenseSiteResponse {
+  scope: string;
+  policy: SitePolicy;
+  has_block: boolean;
+  preview: string;
+  htaccess_path: string;
+  etag: string;
+  policy_status: PolicyStatusInfo;
+}
+
+export interface DefenseSiteSaveResponse {
+  ok: boolean;
+  scope: string;
+  policy: SitePolicy;
+  preview: string;
+  etag: string;
+  epoch_bumped: boolean;
+  policy_epoch: number;
+  epoch_warning?: string;
+}
+
+export interface DefensePreviewRequest {
+  scope: string;
+  defense?: DefenseConfig;
+  policy?: SitePolicy;
+  preset?: string;
 }
 
 export interface BanEntry {
@@ -193,6 +341,8 @@ export interface FirewalldStatus {
   entries?: BanEntry[];
 }
 
+/* ── .htaccess Workbench, Audit & Explain ── */
+
 export interface HtaccessFileItem {
   site: string;
   doc_root: string;
@@ -214,6 +364,17 @@ export interface HtaccessSaveResponse {
   epoch_bumped: boolean;
   policy_epoch: number;
   epoch_warning?: string;
+}
+
+export interface DirectiveSnippet {
+  id: string;
+  category: string;
+  title_zh: string;
+  title_en: string;
+  desc_zh: string;
+  desc_en: string;
+  code: string;
+  tags?: string[];
 }
 
 export interface AuditFinding {
@@ -324,12 +485,149 @@ export interface ExplainReport {
   assertions?: Array<{ check: string; passed: boolean; detail: string }>;
 }
 
+/* ── OpenLiteSpeed Server Configuration ── */
+
+export interface ServerGeneral {
+  server_name: string;
+  httpd_workers: string;
+  user: string;
+  group: string;
+  priority: string;
+  auto_restart: string;
+  auto_fix_503: string;
+  graceful_restart_timeout: string;
+  in_mem_buf_size: string;
+  swapping_dir: string;
+  show_version_number: string;
+  use_ip_in_proxy_header: string;
+  admin_emails: string;
+  worker_vault: string;
+}
+
+export interface CompressionConfig {
+  enable_gzip_compress: string;
+  enable_dyn_gzip_compress: string;
+  gzip_compress_level: string;
+  gzip_auto_update_static: string;
+  gzip_static_compress_level: string;
+  gzip_min_file_size: string;
+  gzip_max_file_size: string;
+  enable_br_compress: string;
+  br_static_compress_level: string;
+  enable_zstd_compress: string;
+  zstd_compress_level: string;
+  zstd_auto_update_static: string;
+  zstd_static_compress_level: string;
+  compressible_types: string;
+}
+
 export interface ServerTuning {
   httpd_workers: string;
   max_connections: string;
   max_ssl_connections: string;
   enable_gzip_compress: string;
   enable_br_compress: string;
+  conn_timeout?: string;
+  max_keep_alive_req?: string;
+  keep_alive_timeout?: string;
+  smart_keep_alive?: string;
+  snd_buf_size?: string;
+  rcv_buf_size?: string;
+  max_req_url_len?: string;
+  max_req_header_size?: string;
+  max_req_body_size?: string;
+  max_dyn_resp_header_size?: string;
+  max_dyn_resp_size?: string;
+  use_sendfile?: string;
+  enable_mmap?: string;
+  total_in_mem_cache_size?: string;
+  total_mmap_cache_size?: string;
+  quic_enable?: string;
+  quic_shm_dir?: string;
+  quic_versions?: string;
+  quic_max_streams?: string;
+  quic_handshake_timeout?: string;
+  quic_idle_timeout?: string;
+}
+
+export interface AccessControl {
+  allow: string;
+  deny: string;
+}
+
+export interface PerClientConnLimit {
+  static_req_per_sec: string;
+  dyn_req_per_sec: string;
+  out_bandwidth: string;
+  in_bandwidth: string;
+  soft_limit: string;
+  hard_limit: string;
+  grace_period: string;
+  ban_period: string;
+}
+
+export interface FileAccessControl {
+  follow_symbol_link: string;
+  check_symbol_link: string;
+  required_permission_mask: string;
+  restricted_permission_mask: string;
+}
+
+export interface ServerSecurity {
+  access_control: AccessControl;
+  per_client_conn_limit: PerClientConnLimit;
+  file_access_control: FileAccessControl;
+}
+
+export interface ErrorLogConfig {
+  path: string;
+  log_level: string;
+  debug_level: string;
+  rolling_size: string;
+  keep_days: string;
+}
+
+export interface AccessLogConfig {
+  path: string;
+  log_format: string;
+  rolling_size: string;
+  keep_days: string;
+}
+
+export interface ServerLogs {
+  error_log: ErrorLogConfig;
+  access_log: AccessLogConfig;
+}
+
+export interface ModuleConfig {
+  name: string;
+  ls_enabled: string;
+  params?: Record<string, string>;
+  clear_params?: string[];
+}
+
+export interface ServerFullConfig {
+  etag: string;
+  path: string;
+  parse_error: string;
+  general?: ServerGeneral;
+  compression?: CompressionConfig;
+  tuning?: ServerTuning;
+  security?: ServerSecurity;
+  logs?: ServerLogs;
+  modules?: ModuleConfig[];
+}
+
+export interface ServerFullConfigUpdate {
+  expected_etag: string;
+  general?: ServerGeneral;
+  compression?: CompressionConfig;
+  tuning?: ServerTuning;
+  security?: ServerSecurity;
+  logs?: ServerLogs;
+  modules?: ModuleConfig[];
+  strict_audit?: boolean;
+  note?: string;
 }
 
 export interface ExtProcessor {
@@ -341,6 +639,22 @@ export interface ExtProcessor {
   persist_conn: string;
   backlog: string;
   php_lsapi_children: string;
+  resp_buffer?: string;
+  init_timeout?: string;
+  retry_timeout?: string;
+  path?: string;
+  env?: string[];
+  workers?: string;
+  mem_soft_limit?: string;
+  mem_hard_limit?: string;
+  proc_soft_limit?: string;
+  proc_hard_limit?: string;
+}
+
+export interface ScriptHandler {
+  suffix: string;
+  type: string;
+  handler: string;
 }
 
 export interface ListenerInfo {
@@ -350,10 +664,112 @@ export interface ListenerInfo {
   maps: string[];
 }
 
+export interface ListenerMapping {
+  vhost: string;
+  domains: string;
+}
+
+export interface ListenerConfig {
+  name: string;
+  address: string;
+  secure: string;
+  notes?: string;
+  maps: ListenerMapping[];
+  key_file?: string;
+  cert_file?: string;
+  cert_chain?: string;
+  ssl_protocol?: string;
+  ciphers?: string;
+  enable_ecdhe?: string;
+  reneg_protection?: string;
+  enable_spdy?: string;
+  enable_ocsp?: string;
+}
+
+export interface ListenerBinding {
+  listener_name: string;
+  domains: string;
+}
+
 export interface VHostInfo {
   name: string;
   vh_root: string;
   config_file: string;
+}
+
+export interface VHostGeneral {
+  doc_root: string;
+  vh_domain: string;
+  vh_aliases: string;
+  admin_emails: string;
+  enable_gzip: string;
+  enable_br: string;
+  enable_zstd: string;
+  index_files: string;
+  use_server_index: string;
+  auto_index: string;
+}
+
+export interface VHostRewrite {
+  enable: string;
+  auto_load_htaccess: string;
+  log_level: string;
+  rules: string;
+}
+
+export interface VHostContext {
+  uri: string;
+  type: string;
+  location?: string;
+  handler?: string;
+  allow_browse?: string;
+  add_default_charset?: string;
+  extra_headers?: string;
+  enable_expires?: string;
+  expires_default?: string;
+  status_code?: string;
+  strip_prefix?: boolean;
+}
+
+export interface VHostWebSocket {
+  uri: string;
+  address: string;
+}
+
+export interface VHostExpires {
+  enable_expires: string;
+  expires_default: string;
+  expires_by_type: string;
+}
+
+export interface VHostSSL {
+  key_file: string;
+  cert_file: string;
+  cert_chain: string;
+  ssl_protocol: string;
+  ciphers: string;
+  enable_spdy: string;
+  enable_ocsp: string;
+}
+
+export interface VHostLogs {
+  error_log_path: string;
+  error_log_level: string;
+  access_log_path: string;
+  access_log_format: string;
+}
+
+export interface VHostDetail {
+  general: VHostGeneral;
+  rewrite: VHostRewrite;
+  contexts: VHostContext[];
+  websockets: VHostWebSocket[];
+  expires: VHostExpires;
+  ssl: VHostSSL;
+  access_control: AccessControl;
+  logs: VHostLogs;
+  ext_processors: ExtProcessor[];
+  script_handlers: ScriptHandler[];
 }
 
 export interface OLSConfigResponse {
@@ -375,6 +791,12 @@ export interface ConfigTestResult {
   raw: string;
 }
 
+export interface OLSReloadResult {
+  ok: boolean;
+  output: string;
+  error?: string;
+}
+
 export interface ApplyResult {
   prev_etag?: string;
   etag: string;
@@ -389,6 +811,22 @@ export interface ApplyResult {
   epoch_bumped: boolean;
 }
 
+export interface CheckStep {
+  name: string;
+  ok: boolean;
+  message?: string;
+}
+
+export interface MultiApplyResult {
+  snapshot_id?: string;
+  files: string[];
+  check_steps: CheckStep[];
+  reloaded: boolean;
+  rolled_back: boolean;
+  warnings?: string[];
+  error?: string;
+}
+
 export interface SnapshotMeta {
   id: string;
   created_at: string;
@@ -401,20 +839,141 @@ export interface SnapshotMeta {
   note?: string;
 }
 
+/* ── Sites, Reverse Proxies & Certificates ── */
+
 export type SiteTemplate = 'static' | 'wordpress' | 'proxy';
+
+export type AppProfile =
+  | 'webapp'
+  | 'api'
+  | 'nextjs'
+  | 'ai-chat'
+  | 'ai-inference'
+  | 'websocket'
+  | 'mcp'
+  | 'static'
+  | 'spa'
+  | 'wordpress'
+  | 'php'
+  | 'custom';
+
+export interface Backend {
+  scheme: 'http' | 'https' | 'uds';
+  address: string;
+  port?: number;
+  weight?: number;
+  enabled: boolean;
+}
+
+export interface Upstream {
+  name: string;
+  backends: Backend[];
+  resp_buffer?: string;
+  init_timeout?: number;
+  max_conns?: number;
+  persist_conn?: boolean;
+}
+
+export interface Route {
+  id: string;
+  match_type: 'prefix' | 'exact';
+  path: string;
+  action: 'proxy' | 'static' | 'spa' | 'php' | 'redirect' | 'websocket' | 'deny';
+  upstream?: string;
+  target?: string;
+  strip_prefix?: boolean;
+  status_code?: number;
+  websocket?: boolean;
+  extra_headers?: string;
+}
 
 export interface Site {
   name: string;
   domain: string;
+  domains?: string[];
   template: SiteTemplate;
+  profile?: AppProfile | string;
+  managed_state?: 'managed' | 'imported' | 'external';
+  enabled?: boolean;
+  listeners?: string[];
+  upstreams?: Upstream[];
+  routes?: Route[];
+  streaming_mode?: boolean;
+  websocket_path?: string;
+  force_https?: boolean;
+  defense_preset?: string;
   doc_root: string;
   vh_root: string;
   vh_conf_path: string;
   upstream_port?: number;
   ssl_enabled: boolean;
+  ssl_days_left?: number | null;
   cert_path?: string;
   key_path?: string;
   created_at: string;
+}
+
+export interface QuickProxyRequest {
+  name?: string;
+  domain: string;
+  domains?: string[];
+  target?: string;
+  backends?: Backend[];
+  profile?: string;
+  streaming_mode?: boolean;
+  websocket?: boolean;
+  websocket_path?: string;
+  force_https?: boolean;
+  routes?: Route[];
+  listeners?: string[];
+  defense_preset?: string;
+  clear_defense_preset?: boolean;
+  auto_ssl?: boolean;
+  enabled?: boolean;
+}
+
+export interface ProxyResponse extends Site {
+  warnings?: string[];
+}
+
+export interface SiteCreateRequest {
+  name: string;
+  domain: string;
+  domains?: string[];
+  template: SiteTemplate;
+  profile?: string;
+  upstream_port?: number;
+  upstream_target?: string;
+  backends?: Backend[];
+  routes?: Route[];
+  streaming_mode?: boolean;
+  websocket?: boolean;
+  websocket_path?: string;
+  force_https?: boolean;
+  listeners?: string[];
+  defense_preset?: string;
+  auto_ssl?: boolean;
+}
+
+export interface SiteDetail {
+  site: Site;
+  detail: VHostDetail;
+  listener_bindings: ListenerBinding[];
+  vhconf_raw: string;
+  vhconf_etag: string;
+  httpd_etag: string;
+  defense_policy: SitePolicy;
+  has_defense_block: boolean;
+}
+
+export interface SiteDetailUpdate {
+  detail: VHostDetail;
+  listener_bindings?: ListenerBinding[];
+  expected_vh_etag?: string;
+  expected_httpd_etag?: string;
+  defense_policy?: SitePolicy;
+  strict_audit?: boolean;
+  note?: string;
 }
 
 export interface IssuedCert {
@@ -424,6 +983,119 @@ export interface IssuedCert {
   not_after: string;
   reused: boolean;
 }
+
+export interface CertificateInfo {
+  scope: string;
+  source: 'acme' | 'custom' | 'listener';
+  domain: string;
+  sans?: string[];
+  issuer?: string;
+  not_before?: string;
+  not_after?: string;
+  days_remaining: number;
+  valid: boolean;
+  cert_path: string;
+  key_path?: string;
+  error?: string;
+}
+
+export type CertSummary = CertificateInfo;
+
+/* ── Diagnostics & Logs ── */
+
+export interface ProbeResult {
+  target: string;
+  network: string;
+  reachable: boolean;
+  dial_ms: number;
+  status_code?: number;
+  error?: string;
+  diagnosis_zh: string;
+  diagnosis_en: string;
+}
+
+export interface SSETestResult {
+  target: string;
+  status_code?: number;
+  content_type?: string;
+  event_times_ms: number[];
+  buffered: boolean;
+  error?: string;
+  diagnosis_zh: string;
+  diagnosis_en: string;
+}
+
+export interface WSTestResult {
+  target: string;
+  dial_ms: number;
+  tls_ms: number;
+  upgrade_ms: number;
+  status_code?: number;
+  accepted: boolean;
+  error?: string;
+  diagnosis_zh: string;
+  diagnosis_en: string;
+}
+
+export interface RoutePreview {
+  request_path: string;
+  prefix: string;
+  matched: boolean;
+  strip_prefix: boolean;
+  mapped_path: string;
+  upstream_url: string;
+  warnings?: string[];
+}
+
+export interface InspectRequest {
+  site?: string;
+  url?: string;
+  host?: string;
+  path?: string;
+  method?: string;
+  ip?: string;
+  ua?: string;
+  https?: boolean;
+  live_probe?: boolean;
+  run_explain?: boolean;
+}
+
+export interface InspectResult {
+  host: string;
+  path: string;
+  method: string;
+  https: boolean;
+  matched_listener?: ListenerConfig;
+  matched_vhost: string;
+  matched_context?: VHostContext;
+  matched_upstream?: ExtProcessor;
+  route_preview?: RoutePreview;
+  tls_status?: {
+    ssl_enabled: boolean;
+    cert_path?: string;
+    ssl_days_left?: number | null;
+  };
+  explain?: ExplainReport | string;
+  explain_error?: string;
+  live_probe?: ProbeResult;
+  warnings?: string[];
+}
+
+export interface LogEntry {
+  line: number;
+  level?: string;
+  text: string;
+  hint_zh?: string;
+  hint_en?: string;
+}
+
+export interface LogPage {
+  file: string;
+  truncated: boolean;
+  entries: LogEntry[];
+}
+
+/* ── Panel Settings, Audit & UI ── */
 
 export interface Settings {
   ip_allowlist: string[];

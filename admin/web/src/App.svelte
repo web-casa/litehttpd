@@ -4,30 +4,105 @@
   import DashboardView from './lib/components/DashboardView.svelte';
   import DefenseView from './lib/components/DefenseView.svelte';
   import HtaccessView from './lib/components/HtaccessView.svelte';
-  import Icon from './lib/components/Icon.svelte';
+  import Icon, { type IconName } from './lib/components/Icon.svelte';
   import LoginView from './lib/components/LoginView.svelte';
-  import OlsConfigView from './lib/components/OlsConfigView.svelte';
-  import SettingsView from './lib/components/SettingsView.svelte';
+  import Logo from './lib/components/Logo.svelte';
+  import ProxyHostsView from './lib/components/ProxyHostsView.svelte';
+  import ServerConfigView from './lib/components/ServerConfigView.svelte';
   import SetupView from './lib/components/SetupView.svelte';
   import SitesView from './lib/components/SitesView.svelte';
+  import SystemView from './lib/components/SystemView.svelte';
   import ToastHost from './lib/components/ToastHost.svelte';
-  import { appState } from './lib/state.svelte';
-  import type { AuthResponse, SetupStatus, ViewId } from './lib/types';
+  import TrafficView from './lib/components/TrafficView.svelte';
+  import { appState, resolveViewFromHash } from './lib/state.svelte';
+  import type { AuthResponse, SetupStatus, ThemeMode, ViewId } from './lib/types';
 
   type Gate = 'loading' | 'setup' | 'login' | 'ready';
 
   let gate = $state<Gate>('loading');
   let setupStatus = $state.raw<SetupStatus | null>(null);
   let bootError = $state('');
+  let showTestBanner = $state(false);
 
-  const navItems: Array<{ id: ViewId; icon: 'activity' | 'shield' | 'file-code' | 'server' | 'globe' | 'settings' }> = [
-    { id: 'dashboard', icon: 'activity' },
-    { id: 'defense', icon: 'shield' },
-    { id: 'htaccess', icon: 'file-code' },
-    { id: 'ols', icon: 'server' },
-    { id: 'sites', icon: 'globe' },
-    { id: 'settings', icon: 'settings' },
+  interface NavItem {
+    id: ViewId;
+    icon: IconName;
+  }
+
+  interface NavGroup {
+    labelKey: 'appsTraffic' | 'securityRules' | 'serverSystem';
+    items: NavItem[];
+  }
+
+  const navGroups: NavGroup[] = [
+    {
+      labelKey: 'appsTraffic',
+      items: [
+        { id: 'dashboard', icon: 'dashboard' },
+        { id: 'proxies', icon: 'proxy' },
+        { id: 'sites', icon: 'sites' },
+        { id: 'traffic', icon: 'traffic' },
+      ],
+    },
+    {
+      labelKey: 'securityRules',
+      items: [
+        { id: 'defense', icon: 'shield' },
+        { id: 'htaccess', icon: 'code' },
+      ],
+    },
+    {
+      labelKey: 'serverSystem',
+      items: [
+        { id: 'server', icon: 'server' },
+        { id: 'system', icon: 'settings' },
+      ],
+    },
   ];
+
+  const themeOptions: Array<{ mode: ThemeMode; icon: IconName }> = [
+    { mode: 'system', icon: 'monitor' },
+    { mode: 'light', icon: 'sun' },
+    { mode: 'dark', icon: 'moon' },
+  ];
+
+  function themeLabel(mode: ThemeMode): string {
+    if (mode === 'system') return appState.t.topbar.themeSystem;
+    if (mode === 'light') return appState.t.topbar.themeLight;
+    return appState.t.topbar.themeDark;
+  }
+
+  function badgeForNav(id: ViewId): number | null {
+    if (id === 'proxies') return appState.proxyCount;
+    if (id === 'sites') return appState.siteCount;
+    if (id === 'defense') return appState.banCount;
+    return null;
+  }
+
+  let engineLabel = $derived.by(() => {
+    const eng = appState.capabilities?.engine;
+    if (eng === 'litehttpd-full') return appState.t.engine.full;
+    if (eng === 'litehttpd-thin') return appState.t.engine.thin;
+    if (eng === 'stock-ols') return appState.t.engine.stock;
+    return appState.t.engine.checking;
+  });
+
+  let engineTone = $derived.by(() => {
+    const eng = appState.capabilities?.engine;
+    if (eng === 'litehttpd-full') return 'accent';
+    if (eng === 'litehttpd-thin') return 'warn';
+    return 'neutral';
+  });
+
+  let olsStatusText = $derived.by(() => {
+    const ver =
+      appState.capabilities?.ols_version && appState.capabilities.ols_version !== 'unknown'
+        ? `OLS ${appState.capabilities.ols_version}`
+        : 'OLS';
+    if (appState.olsRunning === true) return `${ver} · ${appState.t.topbar.olsOnline}`;
+    if (appState.olsRunning === false) return `${ver} · ${appState.t.topbar.olsOffline}`;
+    return `${ver} · ${appState.t.topbar.olsUnknown}`;
+  });
 
   async function boot() {
     gate = 'loading';
@@ -51,6 +126,7 @@
         const me = await api.me();
         appState.setSession(me.username, me.csrf_token, me.expires_at ?? '');
         gate = 'ready';
+        void appState.loadBootstrapMeta();
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           appState.clearSession();
@@ -66,6 +142,7 @@
   }
 
   onMount(() => {
+    appState.bindSystemThemeListener();
     setUnauthorizedHandler(() => {
       appState.clearSession();
       gate = 'login';
@@ -75,14 +152,14 @@
   });
 
   $effect(() => {
-    document.documentElement.lang = appState.locale;
-    document.documentElement.dataset.theme = appState.theme;
+    document.documentElement.lang = appState.locale === 'zh' ? 'zh-CN' : 'en';
+    document.documentElement.dataset.theme = appState.resolvedTheme;
   });
 
   function handleHashChange() {
-    const h = window.location.hash.replace(/^#\/?/, '').trim();
-    if (h === 'dashboard' || h === 'defense' || h === 'htaccess' || h === 'ols' || h === 'sites' || h === 'settings') {
-      appState.view = h;
+    const resolved = resolveViewFromHash(window.location.hash);
+    if (resolved) {
+      appState.view = resolved;
     }
   }
 
@@ -90,7 +167,6 @@
     appState.setSession(auth.username, auth.csrf_token, auth.expires_at ?? '');
     if (fromSetup) {
       appState.toast('ok', appState.t.setup.success);
-      // Normalize URL away from /setup (preserving any secret_path_prefix!)
       const cleaned = window.location.pathname.replace(/\/setup\/?$/, '/');
       if (cleaned !== window.location.pathname || window.location.search) {
         window.history.replaceState(null, '', `${cleaned}#dashboard`);
@@ -98,6 +174,7 @@
       appState.view = 'dashboard';
     }
     gate = 'ready';
+    void appState.loadBootstrapMeta();
   }
 
   async function handleLogout() {
@@ -107,36 +184,234 @@
       // Clear local session regardless.
     }
     appState.clearSession();
+    appState.capabilities = null;
+    appState.fieldMeta = {};
+    showTestBanner = false;
     gate = 'login';
   }
 
-  let currentNavLabel = $derived(appState.t.nav[appState.view]);
+  async function handleSyntaxCheck() {
+    if (appState.olsTesting) return;
+    appState.olsTesting = true;
+    try {
+      const res = await api.olsTest();
+      appState.lastConfigTest = res;
+      if (!res.ok) {
+        showTestBanner = true;
+        appState.toast('err', appState.t.topbar.syntaxFail, 6000);
+      } else if (res.warnings && res.warnings.length > 0) {
+        showTestBanner = true;
+        appState.toast('warn', appState.t.topbar.syntaxWarn, 5000);
+      } else {
+        showTestBanner = false;
+        appState.toast('ok', appState.t.topbar.syntaxOk);
+      }
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : String(err);
+      appState.toast('err', `${appState.t.topbar.syntaxFail} ${msg}`, 6000);
+    } finally {
+      appState.olsTesting = false;
+    }
+  }
+
+  async function handleGracefulReload() {
+    if (appState.olsReloading) return;
+    appState.olsReloading = true;
+    try {
+      const res = await api.olsReload();
+      if (res.ok) {
+        appState.toast('ok', appState.t.topbar.reloadOk);
+        const h = await api.health().catch(() => null);
+        if (h) {
+          appState.health = h;
+          appState.olsRunning = h.ols_running;
+          appState.shmAvailable = h.shm_available;
+        }
+      } else {
+        appState.toast('err', res.error || res.output || appState.t.topbar.reloadFail, 6000);
+      }
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : String(err);
+      appState.toast('err', `${appState.t.topbar.reloadFail} ${msg}`, 6000);
+    } finally {
+      appState.olsReloading = false;
+    }
+  }
 </script>
 
 <svelte:window onhashchange={handleHashChange} />
 
 {#if gate === 'loading'}
   <div class="boot-screen">
-    <div class="boot-brand">
-      <Icon name="shield" size={26} />
-      <span>{appState.t.brand.name}</span>
-    </div>
-    <div class="dim mono" style="font-size:12px">{appState.t.common.loading}</div>
+    <Logo size={42} />
+    <div class="boot-wordmark">{appState.t.brand.name}</div>
+    <div class="dim mono" style="font-size:12.5px">{appState.t.common.loading}</div>
   </div>
 {:else if gate === 'setup' && setupStatus}
   <SetupView status={setupStatus} onComplete={(auth) => handleAuthSuccess(auth, true)} />
 {:else if gate === 'login'}
   <div class="login-wrap">
     {#if bootError}
-      <div class="boot-banner alert alert-err">
-        <Icon name="alert" size={14} />
+      <div class="boot-banner pg-alert err" role="alert">
+        <Icon name="error" size={15} />
         <span>{bootError}</span>
       </div>
     {/if}
     <LoginView onLogin={(auth) => handleAuthSuccess(auth, false)} />
   </div>
 {:else}
-  <div class="shell">
+  <header class="pg-topbar">
+    <div class="topbar-left">
+      <button
+        type="button"
+        class="pg-btn ghost sm mobile-menu-btn"
+        aria-label={appState.t.topbar.menu}
+        onclick={() => (appState.mobileMenuOpen = !appState.mobileMenuOpen)}
+      >
+        <Icon name={appState.mobileMenuOpen ? 'x' : 'menu'} size={17} />
+      </button>
+
+      <button
+        type="button"
+        class="brand-btn"
+        onclick={() => appState.navigate('dashboard')}
+        aria-label={appState.t.nav.dashboard}
+      >
+        <Logo size={26} />
+        <span class="brand-wordmark">{appState.t.brand.name}</span>
+      </button>
+
+      <span class="topbar-sep hide-md" aria-hidden="true"></span>
+
+      <span class="live-status mono hide-sm" title={olsStatusText}>
+        <span
+          class={[
+            'status-dot',
+            appState.olsRunning === true
+              ? 'ok'
+              : appState.olsRunning === false
+                ? 'err'
+                : 'amber',
+          ]}
+          aria-hidden="true"
+        ></span>
+        <span class="live-status-text">{olsStatusText}</span>
+      </span>
+
+      {#if appState.policyEpoch !== null}
+        <span class="pg-badge accent mono tabular hide-lg">
+          {appState.t.topbar.epoch} #{appState.policyEpoch}
+        </span>
+      {/if}
+    </div>
+
+    <div class="topbar-right">
+      <button
+        type="button"
+        class="pg-btn subtle sm hide-md"
+        disabled={appState.olsTesting}
+        onclick={() => void handleSyntaxCheck()}
+      >
+        <Icon name="check" size={14} />
+        <span>{appState.olsTesting ? appState.t.topbar.syntaxChecking : appState.t.topbar.syntaxCheck}</span>
+      </button>
+
+      <button
+        type="button"
+        class="pg-btn subtle sm hide-sm"
+        disabled={appState.olsReloading}
+        onclick={() => void handleGracefulReload()}
+      >
+        <Icon name="refresh" size={14} />
+        <span>{appState.olsReloading ? appState.t.topbar.reloading : appState.t.topbar.gracefulReload}</span>
+      </button>
+
+      <button
+        type="button"
+        class="pg-btn primary sm"
+        onclick={() => appState.openQuickAction('proxy')}
+      >
+        <Icon name="plus" size={14} />
+        <span class="hide-xs">{appState.t.topbar.quickProxy}</span>
+      </button>
+
+      <div class="theme-seg" role="group" aria-label={appState.t.topbar.themeLabel}>
+        {#each themeOptions as opt (opt.mode)}
+          <button
+            type="button"
+            aria-pressed={appState.themeMode === opt.mode}
+            aria-label={themeLabel(opt.mode)}
+            title={themeLabel(opt.mode)}
+            onclick={() => appState.setThemeMode(opt.mode)}
+          >
+            <Icon name={opt.icon} size={13} />
+            <span class="hide-lg">{themeLabel(opt.mode)}</span>
+          </button>
+        {/each}
+      </div>
+
+      <button
+        type="button"
+        class="pg-btn ghost sm"
+        aria-label="Toggle language"
+        onclick={() => appState.toggleLocale()}
+      >
+        {appState.t.topbar.langSwitch}
+      </button>
+
+      {#if appState.username}
+        <span class="user-chip mono hide-xl" title={appState.username}>{appState.username}</span>
+      {/if}
+
+      <button
+        type="button"
+        class="pg-btn ghost sm"
+        aria-label={appState.t.topbar.logout}
+        title={appState.t.topbar.logout}
+        onclick={() => void handleLogout()}
+      >
+        <Icon name="logout" size={15} />
+        <span class="hide-xl">{appState.t.topbar.logout}</span>
+      </button>
+    </div>
+  </header>
+
+  {#if showTestBanner && appState.lastConfigTest}
+    <div class="test-banner-wrap">
+      <div class={['pg-alert', appState.lastConfigTest.ok ? 'warn' : 'err']} role="status">
+        <Icon name={appState.lastConfigTest.ok ? 'warn' : 'error'} size={15} />
+        <div class="test-banner-body">
+          <strong>
+            {appState.lastConfigTest.ok ? appState.t.topbar.syntaxWarn : appState.t.topbar.syntaxFail}
+          </strong>
+          {#if appState.lastConfigTest.errors?.length}
+            <ul class="test-banner-list mono">
+              {#each appState.lastConfigTest.errors as line, i (i)}
+                <li>{line}</li>
+              {/each}
+            </ul>
+          {/if}
+          {#if appState.lastConfigTest.warnings?.length}
+            <ul class="test-banner-list mono">
+              {#each appState.lastConfigTest.warnings as line, i (i)}
+                <li>{line}</li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
+        <button
+          type="button"
+          class="pg-btn ghost sm"
+          aria-label={appState.t.common.close}
+          onclick={() => (showTestBanner = false)}
+        >
+          <Icon name="x" size={14} />
+        </button>
+      </div>
+    </div>
+  {/if}
+
+  <div class="pg-shell">
     {#if appState.mobileMenuOpen}
       <button
         type="button"
@@ -146,119 +421,77 @@
       ></button>
     {/if}
 
-    <aside class={['rail', { open: appState.mobileMenuOpen }]}>
-      <div class="rail-brand">
-        <div class="rail-mark">
-          <Icon name="shield" size={17} />
+    <nav class={['pg-rail', { open: appState.mobileMenuOpen }]} aria-label="Primary navigation">
+      <div class="rail-mobile-head">
+        <div class="rail-mobile-brand">
+          <Logo size={24} />
+          <span class="brand-wordmark">{appState.t.brand.name}</span>
         </div>
-        <div class="rail-brand-text">
-          <strong>{appState.t.brand.name}</strong>
-          <span>{appState.t.brand.sub}</span>
-        </div>
+        <button
+          type="button"
+          class="pg-btn ghost sm"
+          aria-label={appState.t.common.close}
+          onclick={() => (appState.mobileMenuOpen = false)}
+        >
+          <Icon name="x" size={16} />
+        </button>
       </div>
 
-      <nav class="rail-nav" aria-label="Primary navigation">
-        {#each navItems as item (item.id)}
-          <button
-            type="button"
-            class={['nav-item', { active: appState.view === item.id }]}
-            aria-current={appState.view === item.id ? 'page' : undefined}
-            onclick={() => appState.navigate(item.id)}
-          >
-            <Icon name={item.icon} size={15} />
-            <span>{appState.t.nav[item.id]}</span>
-          </button>
-        {/each}
-      </nav>
+      {#each navGroups as group (group.labelKey)}
+        <div class="nav-group">
+          <div class="nav-group-label">{appState.t.navGroups[group.labelKey]}</div>
+          <ul class="nav-list">
+            {#each group.items as item (item.id)}
+              <li>
+                <button
+                  type="button"
+                  class="nav-item"
+                  aria-current={appState.view === item.id ? 'page' : undefined}
+                  onclick={() => appState.navigate(item.id)}
+                >
+                  <span class="nav-item-main">
+                    <Icon name={item.icon} size={15} />
+                    <span class="nav-item-label">{appState.t.nav[item.id]}</span>
+                  </span>
+                  {#if badgeForNav(item.id) !== null && (badgeForNav(item.id) ?? 0) > 0}
+                    <span class="nav-badge">{badgeForNav(item.id)}</span>
+                  {/if}
+                </button>
+              </li>
+            {/each}
+          </ul>
+        </div>
+      {/each}
 
       <div class="rail-foot">
-        <div class="mono dim" style="font-size:11px">
-          v{appState.version || '3.0.0'}
-        </div>
-        <div class="mono dim" style="font-size:11px">{appState.username}</div>
-      </div>
-    </aside>
-
-    <div class="main-col">
-      <header class="topbar">
-        <div class="topbar-left">
-          <button
-            type="button"
-            class="btn btn-sm btn-ghost mobile-menu-btn"
-            aria-label={appState.t.topbar.menu}
-            onclick={() => (appState.mobileMenuOpen = !appState.mobileMenuOpen)}
-          >
-            <Icon name="menu" size={16} />
-          </button>
-          <span class="topbar-title">{currentNavLabel}</span>
-        </div>
-
-        <div class="topbar-right">
-          <span
-            class={[
-              'badge',
-              appState.olsRunning === true ? 'badge-ok' : appState.olsRunning === false ? 'badge-warn' : 'badge-neutral',
-            ]}
-          >
-            <span class="dot"></span>
-            <span class="hide-xs">
-              {appState.olsRunning === true
-                ? appState.t.topbar.olsOnline
-                : appState.olsRunning === false
-                  ? appState.t.topbar.olsOffline
-                  : appState.t.topbar.olsUnknown}
-            </span>
-          </span>
-
+        <span class={['pg-badge mono', engineTone]}>{engineLabel}</span>
+        <div class="rail-foot-meta mono">
           {#if appState.policyEpoch !== null}
-            <span class="badge badge-accent mono tabular hide-sm">
-              {appState.t.topbar.epoch} #{appState.policyEpoch}
-            </span>
+            <span>policy_epoch #{appState.policyEpoch}</span>
           {/if}
-
-          <button
-            type="button"
-            class="btn btn-sm btn-ghost"
-            aria-label="Toggle language"
-            onclick={() => appState.toggleLocale()}
-          >
-            {appState.t.topbar.langSwitch}
-          </button>
-
-          <button
-            type="button"
-            class="btn btn-sm btn-ghost"
-            aria-label={appState.theme === 'dark' ? appState.t.topbar.themeDark : appState.t.topbar.themeLight}
-            onclick={() => appState.toggleTheme()}
-          >
-            <Icon name={appState.theme === 'dark' ? 'sun' : 'moon'} size={15} />
-          </button>
-
-          <button
-            type="button"
-            class="btn btn-sm btn-ghost"
-            aria-label={appState.t.topbar.logout}
-            onclick={() => void handleLogout()}
-          >
-            <Icon name="logout" size={14} />
-            <span class="hide-sm">{appState.t.topbar.logout}</span>
-          </button>
+          <span>v{appState.version || '3.1.0'}</span>
         </div>
-      </header>
+      </div>
+    </nav>
 
-      <main class="content">
+    <div class="pg-main">
+      <main class="view-host">
         {#if appState.view === 'dashboard'}
           <DashboardView />
+        {:else if appState.view === 'proxies'}
+          <ProxyHostsView />
+        {:else if appState.view === 'sites'}
+          <SitesView />
+        {:else if appState.view === 'traffic'}
+          <TrafficView />
         {:else if appState.view === 'defense'}
           <DefenseView />
         {:else if appState.view === 'htaccess'}
           <HtaccessView />
-        {:else if appState.view === 'ols'}
-          <OlsConfigView />
-        {:else if appState.view === 'sites'}
-          <SitesView />
-        {:else if appState.view === 'settings'}
-          <SettingsView />
+        {:else if appState.view === 'server'}
+          <ServerConfigView />
+        {:else if appState.view === 'system'}
+          <SystemView />
         {/if}
       </main>
     </div>
@@ -274,17 +507,14 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 10px;
-    background: var(--bg-canvas);
+    gap: 12px;
   }
 
-  .boot-brand {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    color: var(--accent);
+  .boot-wordmark {
     font-size: 18px;
-    font-weight: 700;
+    font-weight: 660;
+    letter-spacing: -0.02em;
+    color: var(--ink);
   }
 
   .login-wrap {
@@ -293,196 +523,331 @@
 
   .boot-banner {
     position: fixed;
-    top: 12px;
+    top: 14px;
     left: 50%;
     transform: translateX(-50%);
-    z-index: 40;
-    max-width: 90vw;
+    z-index: 50;
+    max-width: min(560px, calc(100vw - 24px));
+    box-shadow: var(--shadow-float);
   }
 
-  .shell {
-    min-height: 100vh;
-    display: flex;
-    background: var(--bg-canvas);
-  }
-
-  .rail {
-    width: var(--rail-w);
-    flex-shrink: 0;
-    background: var(--bg-surface);
-    border-right: 1px solid var(--border);
-    display: flex;
-    flex-direction: column;
-    position: sticky;
-    top: 0;
-    height: 100vh;
-    z-index: 45;
-  }
-
-  .rail-brand {
-    height: var(--topbar-h);
+  .topbar-left {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 0 14px;
-    border-bottom: 1px solid var(--border);
-  }
-
-  .rail-mark {
-    width: 28px;
-    height: 28px;
-    border-radius: 6px;
-    background: var(--accent-soft);
-    color: var(--accent);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border: 1px solid rgba(56, 189, 248, 0.25);
-  }
-
-  .rail-brand-text {
-    display: flex;
-    flex-direction: column;
-    line-height: 1.15;
-  }
-
-  .rail-brand-text strong {
-    font-size: 13.5px;
-    font-weight: 700;
-  }
-
-  .rail-brand-text span {
-    font-size: 11px;
-    color: var(--text-muted);
-  }
-
-  .rail-nav {
+    gap: 12px;
     flex: 1;
-    padding: 10px 8px;
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    overflow-y: auto;
+    min-width: 0;
   }
 
-  .nav-item {
+  .topbar-right {
     display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .brand-btn {
+    display: inline-flex;
     align-items: center;
     gap: 9px;
-    height: 35px;
-    padding: 0 10px;
-    border-radius: var(--radius-sm);
-    border: 1px solid transparent;
+    padding: 2px 4px 2px 0;
+    border: none;
     background: transparent;
-    color: var(--text-secondary);
-    font-size: 13px;
-    font-weight: 500;
-    text-align: left;
+    color: var(--ink);
+    flex-shrink: 0;
+  }
+
+  .brand-wordmark {
+    font-size: 15px;
+    font-weight: 660;
+    letter-spacing: -0.02em;
     white-space: nowrap;
-    transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
   }
 
-  .nav-item:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
+  .topbar-sep {
+    width: 1px;
+    height: 16px;
+    background: var(--line-strong);
+    flex-shrink: 0;
   }
 
-  .nav-item.active {
-    background: var(--accent-soft);
-    color: var(--accent);
-    border-color: rgba(56, 189, 248, 0.22);
-    font-weight: 600;
-  }
-
-  .rail-foot {
-    padding: 10px 14px;
-    border-top: 1px solid var(--border);
-    display: flex;
+  .live-status {
+    display: inline-flex;
     align-items: center;
-    justify-content: space-between;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--ink-2);
+    min-width: 0;
+  }
+
+  .live-status-text {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+
+  .status-dot.ok {
+    background: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+
+  .status-dot.amber {
+    background: var(--amber);
+    box-shadow: 0 0 0 3px var(--amber-soft);
+  }
+
+  .status-dot.err {
+    background: var(--red);
+    box-shadow: 0 0 0 3px var(--red-soft);
+  }
+
+  .theme-seg {
+    display: inline-flex;
+    align-items: center;
+    background: var(--surface);
+    border-radius: var(--radius-sm);
+    padding: 3px;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .theme-seg button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    min-height: 26px;
+    padding: 3px 8px;
+    border: none;
+    background: transparent;
+    color: var(--ink-2);
+    border-radius: 4px;
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .theme-seg button:hover {
+    color: var(--ink);
+  }
+
+  .theme-seg button[aria-pressed='true'] {
+    background: var(--bg);
+    color: var(--ink);
+    font-weight: 600;
+    box-shadow: var(--shadow-seg);
+  }
+
+  :root[data-theme='dark'] .theme-seg button[aria-pressed='true'] {
+    background: var(--surface-strong);
+  }
+
+  .user-chip {
+    font-size: 12px;
+    color: var(--ink-3);
+    padding: 0 4px;
+    white-space: nowrap;
+  }
+
+  .test-banner-wrap {
+    padding: 12px 20px 0;
+    max-width: 1440px;
+  }
+
+  .test-banner-body {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .test-banner-list {
+    margin: 2px 0 0;
+    padding-left: 16px;
+    font-size: 12px;
+    line-height: 1.5;
+  }
+
+  .mobile-menu-btn {
+    display: none;
+    padding: 4px 6px;
+  }
+
+  .rail-mobile-head {
+    display: none;
   }
 
   .rail-backdrop {
     display: none;
   }
 
-  .main-col {
-    flex: 1;
-    min-width: 0;
+  .nav-group {
     display: flex;
     flex-direction: column;
+    gap: 4px;
   }
 
-  .topbar {
-    height: var(--topbar-h);
-    background: var(--bg-surface);
-    border-bottom: 1px solid var(--border);
+  .nav-group-label {
+    font-size: 12px;
+    font-weight: 560;
+    color: var(--ink-3);
+    padding: 0 12px 4px;
+    letter-spacing: 0.01em;
+  }
+
+  .nav-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .nav-item {
+    position: relative;
+    width: 100%;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0 16px;
-    position: sticky;
-    top: 0;
-    z-index: 30;
-    gap: 10px;
+    gap: 8px;
+    padding: 8px 12px;
+    min-height: 36px;
+    border: none;
+    background: transparent;
+    color: var(--ink-2);
+    font-size: 13.5px;
+    font-weight: 480;
+    text-align: left;
+    border-radius: var(--radius-sm);
+    transition: background-color 120ms ease, color 120ms ease;
   }
 
-  .topbar-left,
-  .topbar-right {
-    display: flex;
+  .nav-item::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 9px;
+    bottom: 9px;
+    width: 2.5px;
+    border-radius: 2px;
+    background: var(--accent);
+    opacity: 0;
+    transition: opacity 140ms ease;
+  }
+
+  .nav-item:hover {
+    color: var(--ink);
+    background: var(--surface);
+  }
+
+  .nav-item[aria-current='page'] {
+    color: var(--ink);
+    font-weight: 600;
+    background: transparent;
+  }
+
+  .nav-item[aria-current='page']::before {
+    opacity: 1;
+  }
+
+  .nav-item-main {
+    display: inline-flex;
     align-items: center;
+    gap: 9px;
+    min-width: 0;
+  }
+
+  .nav-item-label {
+    white-space: nowrap;
+  }
+
+  .nav-badge {
+    font-size: 12px;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-3);
+    flex-shrink: 0;
+  }
+
+  .nav-item[aria-current='page'] .nav-badge {
+    color: var(--accent);
+  }
+
+  .rail-foot {
+    margin-top: auto;
+    padding: 16px 10px 0;
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
     gap: 8px;
   }
 
-  .topbar-title {
-    font-size: 13.5px;
-    font-weight: 600;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  .rail-foot-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 12px;
+    color: var(--ink-3);
   }
 
-  .mobile-menu-btn {
-    display: none;
-  }
-
-  .content {
-    flex: 1;
-    padding: 18px 20px 32px;
-    max-width: 1440px;
+  .view-host {
     width: 100%;
-    margin: 0 auto;
+    min-width: 0;
+  }
+
+  @media (max-width: 1240px) {
+    .hide-xl {
+      display: none;
+    }
+  }
+
+  @media (max-width: 1100px) {
+    .hide-lg {
+      display: none;
+    }
   }
 
   @media (max-width: 960px) {
-    .rail {
-      position: fixed;
-      left: 0;
-      top: 0;
-      bottom: 0;
-      transform: translateX(-100%);
-      transition: transform 0.16s ease;
+    .mobile-menu-btn {
+      display: inline-flex;
     }
 
-    .rail.open {
-      transform: translateX(0);
+    .rail-mobile-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 4px 8px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .rail-mobile-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
     }
 
     .rail-backdrop {
       display: block;
       position: fixed;
       inset: 0;
-      z-index: 40;
+      z-index: 50;
       border: none;
-      background: rgba(5, 8, 13, 0.65);
+      background: var(--backdrop);
     }
+  }
 
-    .mobile-menu-btn {
-      display: inline-flex;
-    }
-
-    .content {
-      padding: 14px 12px 28px;
+  @media (max-width: 820px) {
+    .hide-md {
+      display: none;
     }
   }
 
@@ -492,9 +857,13 @@
     }
   }
 
-  @media (max-width: 420px) {
+  @media (max-width: 440px) {
     .hide-xs {
       display: none;
+    }
+
+    .brand-wordmark {
+      font-size: 14px;
     }
   }
 </style>

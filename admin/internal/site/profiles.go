@@ -1,0 +1,677 @@
+package site
+
+import (
+	"fmt"
+	"net"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"unicode"
+)
+
+var safeOLSNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// Application behavioral profile constants.
+const (
+	ProfileWebApp      = "webapp"
+	ProfileAPI         = "api"
+	ProfileNextJS      = "nextjs"
+	ProfileAIChat      = "ai-chat"
+	ProfileAIInference = "ai-inference"
+	ProfileWebSocket   = "websocket"
+	ProfileMCP         = "mcp"
+	ProfileStatic      = "static"
+	ProfileSPA         = "spa"
+	ProfileWordPress   = "wordpress"
+	ProfilePHP         = "php"
+	ProfileCustom      = "custom"
+)
+
+var validProfiles = map[string]bool{
+	ProfileWebApp:      true,
+	ProfileAPI:         true,
+	ProfileNextJS:      true,
+	ProfileAIChat:      true,
+	ProfileAIInference: true,
+	ProfileWebSocket:   true,
+	ProfileMCP:         true,
+	ProfileStatic:      true,
+	ProfileSPA:         true,
+	ProfileWordPress:   true,
+	ProfilePHP:         true,
+	ProfileCustom:      true,
+}
+
+// ProfileSpec captures default behavioral tuning for an application profile.
+type ProfileSpec struct {
+	Name              string
+	Template          string
+	RespBuffer        string
+	InitTimeout       int
+	MaxConns          int
+	AddDefaultCharset string
+	StreamingMode     bool
+	EnableWebSocket   bool
+	DisableDynCache   bool
+	SPAFallback       bool
+	NeedsAuthWarning  bool
+}
+
+var profileSpecs = map[string]ProfileSpec{
+	ProfileWebApp: {
+		Name:        ProfileWebApp,
+		Template:    TemplateProxy,
+		RespBuffer:  "0",
+		InitTimeout: 60,
+		MaxConns:    100,
+	},
+	ProfileAPI: {
+		Name:              ProfileAPI,
+		Template:          TemplateProxy,
+		RespBuffer:        "0",
+		InitTimeout:       120,
+		MaxConns:          100,
+		AddDefaultCharset: "off",
+	},
+	ProfileNextJS: {
+		Name:            ProfileNextJS,
+		Template:        TemplateProxy,
+		RespBuffer:      "0",
+		InitTimeout:     120,
+		MaxConns:        100,
+		EnableWebSocket: true,
+	},
+	ProfileAIChat: {
+		Name:              ProfileAIChat,
+		Template:          TemplateProxy,
+		RespBuffer:        "0",
+		InitTimeout:       300,
+		MaxConns:          100,
+		AddDefaultCharset: "off",
+		StreamingMode:     true,
+		DisableDynCache:   true,
+	},
+	ProfileAIInference: {
+		Name:              ProfileAIInference,
+		Template:          TemplateProxy,
+		RespBuffer:        "0",
+		InitTimeout:       600,
+		MaxConns:          32,
+		AddDefaultCharset: "off",
+		StreamingMode:     true,
+		DisableDynCache:   true,
+		NeedsAuthWarning:  true,
+	},
+	ProfileWebSocket: {
+		Name:            ProfileWebSocket,
+		Template:        TemplateProxy,
+		RespBuffer:      "0",
+		InitTimeout:     300,
+		MaxConns:        100,
+		EnableWebSocket: true,
+	},
+	ProfileMCP: {
+		Name:              ProfileMCP,
+		Template:          TemplateProxy,
+		RespBuffer:        "0",
+		InitTimeout:       300,
+		MaxConns:          100,
+		AddDefaultCharset: "off",
+		StreamingMode:     true,
+		DisableDynCache:   true,
+	},
+	ProfileStatic: {
+		Name:     ProfileStatic,
+		Template: TemplateStatic,
+	},
+	ProfileSPA: {
+		Name:        ProfileSPA,
+		Template:    TemplateStatic,
+		SPAFallback: true,
+	},
+	ProfileWordPress: {
+		Name:     ProfileWordPress,
+		Template: TemplateWordPress,
+	},
+	ProfilePHP: {
+		Name:     ProfilePHP,
+		Template: TemplateWordPress,
+	},
+	ProfileCustom: {
+		Name:     ProfileCustom,
+		Template: TemplateStatic,
+	},
+}
+
+// ValidateProfile checks whether profile is empty or one of the supported profile names.
+func ValidateProfile(profile string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(profile))
+	if norm == "" {
+		return "", nil
+	}
+	if !validProfiles[norm] {
+		return "", validationf("unsupported profile %q", profile)
+	}
+	return norm, nil
+}
+
+// LookupProfileSpec returns the behavioral defaults for the given profile name.
+func LookupProfileSpec(profile string) (ProfileSpec, bool) {
+	spec, ok := profileSpecs[strings.ToLower(strings.TrimSpace(profile))]
+	return spec, ok
+}
+
+// ApplyProfileDefaults populates missing template, upstream tuning, streaming,
+// and WebSocket defaults on s according to its Profile.
+func ApplyProfileDefaults(s *Site) []string {
+	return applyProfileDefaultsOpts(s, false)
+}
+
+func applyProfileDefaultsOpts(s *Site, streamingExplicit bool) []string {
+	var warnings []string
+	profile := strings.ToLower(strings.TrimSpace(s.Profile))
+	if profile == "" {
+		profile = defaultProfileForTemplate(s.Template)
+		s.Profile = profile
+	}
+	spec, ok := profileSpecs[profile]
+	if !ok {
+		return warnings
+	}
+	if s.Template == "" {
+		if profile == ProfileCustom && len(s.Upstreams) > 0 {
+			s.Template = TemplateProxy
+		} else {
+			s.Template = spec.Template
+		}
+	}
+	if !streamingExplicit && spec.StreamingMode {
+		s.StreamingMode = true
+	}
+	for i := range s.Upstreams {
+		up := &s.Upstreams[i]
+		if up.RespBuffer == "" && spec.RespBuffer != "" {
+			up.RespBuffer = spec.RespBuffer
+		}
+		if up.InitTimeout <= 0 && spec.InitTimeout > 0 {
+			up.InitTimeout = spec.InitTimeout
+		}
+		if up.MaxConns <= 0 && spec.MaxConns > 0 {
+			up.MaxConns = spec.MaxConns
+		}
+		for _, be := range up.Backends {
+			if strings.EqualFold(be.Scheme, "https") && spec.EnableWebSocket {
+				warnings = append(warnings, fmt.Sprintf("backend %s uses https; OLS WSS backend proxying is unverified by default", FormatBackendURL(be)))
+			}
+		}
+	}
+	if spec.NeedsAuthWarning && strings.TrimSpace(s.DefensePreset) == "" {
+		warnings = append(warnings, "ai-inference profile exposes a high-cost backend; configure authentication, IP allowlist, or a defense preset before exposing publicly")
+	}
+	return warnings
+}
+
+func defaultProfileForTemplate(tpl string) string {
+	switch strings.ToLower(strings.TrimSpace(tpl)) {
+	case TemplateProxy:
+		return ProfileWebApp
+	case TemplateWordPress:
+		return ProfileWordPress
+	default:
+		return ProfileStatic
+	}
+}
+
+func hasUnsafeConfigChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.IsSpace(r) || r == '{' || r == '}' || r == '#' {
+			return true
+		}
+	}
+	return false
+}
+
+func validateHost(host string) error {
+	if host == "" || hasUnsafeConfigChars(host) {
+		return validationf("invalid host %q", host)
+	}
+	trimmed := host
+	if strings.HasPrefix(trimmed, "[") || strings.HasSuffix(trimmed, "]") {
+		if !strings.HasPrefix(trimmed, "[") || !strings.HasSuffix(trimmed, "]") {
+			return validationf("invalid bracketed host %q", host)
+		}
+		trimmed = trimmed[1 : len(trimmed)-1]
+	}
+	if ip := net.ParseIP(trimmed); ip != nil {
+		return nil
+	}
+	if strings.Contains(trimmed, ":") {
+		return validationf("invalid host %q", host)
+	}
+	if len(trimmed) > 253 {
+		return validationf("hostname %q too long", host)
+	}
+	labels := strings.Split(trimmed, ".")
+	for _, label := range labels {
+		if label == "" || len(label) > 63 {
+			return validationf("invalid hostname label in %q", host)
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return validationf("invalid hostname label in %q", host)
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' {
+				return validationf("invalid character in hostname %q", host)
+			}
+		}
+	}
+	return nil
+}
+
+func validateUDSSocketPath(sockPath string) error {
+	if sockPath == "" || hasUnsafeConfigChars(sockPath) {
+		return validationf("invalid unix socket path %q", sockPath)
+	}
+	if !strings.HasPrefix(sockPath, "/") {
+		return validationf("unix socket path %q must be absolute", sockPath)
+	}
+	if strings.Contains("/"+sockPath+"/", "/../") {
+		return validationf("unix socket path %q must not contain parent traversal", sockPath)
+	}
+	return nil
+}
+
+func validateSafeOLSName(name string) error {
+	if !safeOLSNameRE.MatchString(name) {
+		return validationf("invalid OLS identifier %q", name)
+	}
+	return nil
+}
+
+func validateWebSocketPath(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if !strings.HasPrefix(raw, "/") || hasUnsafeConfigChars(raw) {
+		return validationf("invalid websocket_path %q: must start with / and contain no whitespace, control chars, or { } #", raw)
+	}
+	return nil
+}
+
+func validateExtraHeaders(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	for _, r := range raw {
+		if r == 0 || r == '\r' || r == 0x7f || (r < 0x20 && r != '\n' && r != '\t') {
+			return validationf("extra_headers contains forbidden control character")
+		}
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed != "" && !strings.Contains(trimmed, "\n") && strings.ContainsAny(trimmed, "{}#") {
+		return validationf("single-line extra_headers contains forbidden character")
+	}
+	return nil
+}
+
+func parseWSTarget(raw string) (Backend, error) {
+	if raw == "" {
+		return Backend{}, validationf("websocket target is required")
+	}
+	if hasUnsafeConfigChars(raw) {
+		return Backend{}, validationf("invalid websocket target %q: forbidden character", raw)
+	}
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "uds://") {
+		sockPath := raw[6:]
+		if err := validateUDSSocketPath(sockPath); err != nil {
+			return Backend{}, err
+		}
+		return Backend{Scheme: "uds", Address: sockPath, Weight: 1, Enabled: true}, nil
+	}
+	withScheme := raw
+	if !strings.Contains(raw, "://") {
+		withScheme = "ws://" + raw
+	}
+	u, err := url.Parse(withScheme)
+	if err != nil || u.Host == "" || u.Opaque != "" || u.User != nil {
+		return Backend{}, validationf("invalid websocket target %q", raw)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "ws" && scheme != "wss" && scheme != "http" && scheme != "https" {
+		return Backend{}, validationf("unsupported websocket scheme %q", u.Scheme)
+	}
+	host := u.Hostname()
+	if err := validateHost(host); err != nil {
+		return Backend{}, err
+	}
+	port := 0
+	if ps := u.Port(); ps != "" {
+		p, perr := strconv.Atoi(ps)
+		if perr != nil || p < 1 || p > 65535 {
+			return Backend{}, validationf("invalid websocket port %q", ps)
+		}
+		port = p
+	} else if scheme == "wss" || scheme == "https" {
+		port = 443
+	} else {
+		port = 80
+	}
+	normScheme := "http"
+	if scheme == "wss" || scheme == "https" {
+		normScheme = "https"
+	}
+	return Backend{Scheme: normScheme, Address: host, Port: port, Weight: 1, Enabled: true}, nil
+}
+
+func validateRedirectTarget(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if hasUnsafeConfigChars(raw) {
+		return validationf("invalid redirect target %q: forbidden character", raw)
+	}
+	if strings.HasPrefix(raw, "/") {
+		if strings.HasPrefix(raw, "//") {
+			return validationf("invalid redirect target %q: protocol-relative path not allowed", raw)
+		}
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.Opaque != "" || u.User != nil {
+		return validationf("invalid redirect target %q", raw)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return validationf("redirect target scheme must be http or https, got %q", u.Scheme)
+	}
+	if err := validateHost(u.Hostname()); err != nil {
+		return err
+	}
+	if ps := u.Port(); ps != "" {
+		if p, perr := strconv.Atoi(ps); perr != nil || p < 1 || p > 65535 {
+			return validationf("invalid redirect port %q", ps)
+		}
+	}
+	return nil
+}
+
+func validateRoutes(routes []Route) ([]Route, error) {
+	if routes == nil {
+		return nil, nil
+	}
+	out := make([]Route, len(routes))
+	for i, rt := range routes {
+		path := rt.Path
+		if path == "" {
+			path = "/"
+		} else if !strings.HasPrefix(path, "/") || hasUnsafeConfigChars(path) {
+			return nil, validationf("route[%d] path %q must start with / and contain no whitespace, control chars, or { } #", i, rt.Path)
+		}
+		if rt.MatchType != "" && rt.MatchType != "prefix" && rt.MatchType != "exact" {
+			return nil, validationf("route[%d] match_type %q must be prefix or exact", i, rt.MatchType)
+		}
+		if rt.Action != "" && hasUnsafeConfigChars(rt.Action) {
+			return nil, validationf("route[%d] action %q contains forbidden characters", i, rt.Action)
+		}
+		action := strings.ToLower(rt.Action)
+		if action == "" {
+			action = "proxy"
+		}
+		switch action {
+		case "proxy", "redirect", "static", "websocket", "deny":
+		default:
+			return nil, validationf("route[%d] unsupported action %q (expected proxy|redirect|static|websocket|deny)", i, rt.Action)
+		}
+		if rt.Upstream != "" {
+			if err := validateSafeOLSName(rt.Upstream); err != nil {
+				return nil, validationf("route[%d] upstream: %w", i, err)
+			}
+		}
+		if rt.Target != "" {
+			if hasUnsafeConfigChars(rt.Target) {
+				return nil, validationf("route[%d] target %q contains forbidden characters", i, rt.Target)
+			}
+			switch action {
+			case "redirect":
+				if err := validateRedirectTarget(rt.Target); err != nil {
+					return nil, validationf("route[%d]: %w", i, err)
+				}
+			case "proxy":
+				if _, err := ParseTarget(rt.Target); err != nil {
+					return nil, validationf("route[%d]: %w", i, err)
+				}
+			case "websocket":
+				if _, err := parseWSTarget(rt.Target); err != nil {
+					return nil, validationf("route[%d]: %w", i, err)
+				}
+			case "static":
+				if !strings.HasPrefix(rt.Target, "/") &&
+					!strings.HasPrefix(rt.Target, "$VH_ROOT/") &&
+					!strings.HasPrefix(rt.Target, "$SERVER_ROOT/") {
+					return nil, validationf("route[%d] static target %q must be absolute or start with $VH_ROOT/ or $SERVER_ROOT/", i, rt.Target)
+				}
+				if strings.Contains("/"+rt.Target+"/", "/../") {
+					return nil, validationf("route[%d] static target %q must not contain parent traversal", i, rt.Target)
+				}
+			}
+		}
+		statusCode := rt.StatusCode
+		if action == "redirect" {
+			if statusCode == 0 {
+				statusCode = 301
+			}
+			switch statusCode {
+			case 301, 302, 307, 308:
+			default:
+				return nil, validationf("route[%d] redirect status_code %d must be 301, 302, 307, or 308", i, statusCode)
+			}
+		}
+		if err := validateExtraHeaders(rt.ExtraHeaders); err != nil {
+			return nil, validationf("route[%d]: %w", i, err)
+		}
+		rt.Path = path
+		rt.Action = action
+		rt.StatusCode = statusCode
+		out[i] = rt
+	}
+	return out, nil
+}
+
+// ParseTarget converts a user target string such as "127.0.0.1:3000",
+// "http://127.0.0.1:3000", "https://api.internal:8443", or "uds:///run/app.sock"
+// into a normalized Backend struct.
+func ParseTarget(raw string) (Backend, error) {
+	if raw == "" {
+		return Backend{}, validationf("upstream target is required")
+	}
+	if hasUnsafeConfigChars(raw) {
+		return Backend{}, validationf("invalid target %q: forbidden control, whitespace, or config delimiter character", raw)
+	}
+	if strings.HasPrefix(strings.ToLower(raw), "uds://") {
+		sockPath := raw[6:]
+		if err := validateUDSSocketPath(sockPath); err != nil {
+			return Backend{}, err
+		}
+		return Backend{
+			Scheme:  "uds",
+			Address: sockPath,
+			Weight:  1,
+			Enabled: true,
+		}, nil
+	}
+	withScheme := raw
+	if !strings.Contains(raw, "://") {
+		withScheme = "http://" + raw
+	}
+	u, err := url.Parse(withScheme)
+	if err != nil || u.Host == "" || u.Opaque != "" || u.User != nil {
+		return Backend{}, validationf("invalid upstream target %q", raw)
+	}
+	if u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+		return Backend{}, validationf("invalid upstream target %q: path, query, and fragment are not allowed", raw)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return Backend{}, validationf("unsupported upstream scheme %q (use http, https, or uds)", u.Scheme)
+	}
+	host := u.Hostname()
+	if err := validateHost(host); err != nil {
+		return Backend{}, err
+	}
+	port := 0
+	if ps := u.Port(); ps != "" {
+		p, perr := strconv.Atoi(ps)
+		if perr != nil || p < 1 || p > 65535 {
+			return Backend{}, validationf("invalid upstream port %q", ps)
+		}
+		port = p
+	} else if scheme == "https" {
+		port = 443
+	} else {
+		port = 80
+	}
+	return Backend{
+		Scheme:  scheme,
+		Address: host,
+		Port:    port,
+		Weight:  1,
+		Enabled: true,
+	}, nil
+}
+
+// FormatBackendURL renders a Backend into an OLS proxy extprocessor address.
+func FormatBackendURL(be Backend) string {
+	scheme := strings.ToLower(strings.TrimSpace(be.Scheme))
+	addr := strings.TrimSpace(be.Address)
+	if scheme == "uds" {
+		if strings.HasPrefix(addr, "uds://") {
+			return addr
+		}
+		return "uds://" + addr
+	}
+	if scheme == "" {
+		scheme = "http"
+	}
+	port := be.Port
+	if port <= 0 {
+		if scheme == "https" {
+			port = 443
+		} else {
+			port = 80
+		}
+	}
+	return scheme + "://" + net.JoinHostPort(strings.Trim(addr, "[]"), strconv.Itoa(port))
+}
+
+// FormatWebSocketAddress renders a Backend for an OLS `websocket <uri> {}` block.
+func FormatWebSocketAddress(be Backend) string {
+	scheme := strings.ToLower(strings.TrimSpace(be.Scheme))
+	addr := strings.TrimSpace(be.Address)
+	if scheme == "uds" {
+		return FormatBackendURL(be)
+	}
+	port := be.Port
+	if port <= 0 {
+		if scheme == "https" {
+			port = 443
+		} else {
+			port = 80
+		}
+	}
+	return net.JoinHostPort(strings.Trim(addr, "[]"), strconv.Itoa(port))
+}
+
+// NormalizeDomainSlug derives a valid OLS/site name slug from a domain name.
+func NormalizeDomainSlug(domain string) string {
+	d := strings.ToLower(strings.TrimSpace(domain))
+	var b strings.Builder
+	prevDash := false
+	for i := 0; i < len(d); i++ {
+		c := d[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+			prevDash = false
+			continue
+		}
+		if b.Len() > 0 && !prevDash {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	slug := strings.Trim(b.String(), "-")
+	if len(slug) > 58 {
+		slug = strings.TrimRight(slug[:58], "-")
+	}
+	if slug == "" {
+		slug = "site"
+	}
+	if len(slug) < 2 {
+		slug += "-1"
+	}
+	return slug
+}
+
+func normalizeBackends(in []Backend) ([]Backend, error) {
+	out := make([]Backend, 0, len(in))
+	for i, be := range in {
+		if be.Address == "" {
+			return nil, validationf("backend[%d] address is required", i)
+		}
+		if hasUnsafeConfigChars(be.Address) {
+			return nil, validationf("backend[%d] address %q contains forbidden control, whitespace, or config delimiter character", i, be.Address)
+		}
+		addr := be.Address
+		scheme := strings.ToLower(strings.TrimSpace(be.Scheme))
+		if scheme == "" {
+			if strings.HasPrefix(strings.ToLower(addr), "uds://") {
+				scheme = "uds"
+				addr = addr[6:]
+			} else {
+				scheme = "http"
+			}
+		} else if scheme == "uds" && strings.HasPrefix(strings.ToLower(addr), "uds://") {
+			addr = addr[6:]
+		}
+		if scheme != "http" && scheme != "https" && scheme != "uds" {
+			return nil, validationf("backend[%d] unsupported scheme %q", i, be.Scheme)
+		}
+		port := be.Port
+		if scheme == "uds" {
+			if err := validateUDSSocketPath(addr); err != nil {
+				return nil, validationf("backend[%d]: %w", i, err)
+			}
+			if port != 0 {
+				return nil, validationf("backend[%d] uds backend must not set port %d", i, port)
+			}
+		} else {
+			if err := validateHost(addr); err != nil {
+				return nil, validationf("backend[%d]: %w", i, err)
+			}
+			if port == 0 {
+				if scheme == "https" {
+					port = 443
+				} else {
+					port = 80
+				}
+			}
+			if port < 1 || port > 65535 {
+				return nil, validationf("backend[%d] port %d out of range 1..65535", i, port)
+			}
+		}
+		weight := be.Weight
+		if weight <= 0 {
+			weight = 1
+		}
+		out = append(out, Backend{
+			Scheme:  scheme,
+			Address: addr,
+			Port:    port,
+			Weight:  weight,
+			Enabled: be.Enabled,
+		})
+	}
+	return out, nil
+}

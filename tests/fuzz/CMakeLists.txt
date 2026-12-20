@@ -23,6 +23,7 @@ add_library(htaccess_fuzz_core STATIC
     ../../src/htaccess_expr.c
     ../../src/htaccess_regex.c
     ../../src/htaccess_metrics.c
+    ../../src/htaccess_mod_config.c
     ../../src/htaccess_esi.c
     ../../src/htaccess_shm.c
     ../../src/ols_native_api.c

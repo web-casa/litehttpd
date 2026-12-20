@@ -17,6 +17,14 @@ extern "C" {
 #include "htaccess_directive.h"
 #include "ls.h"
 
+#ifndef LHT_INTERNAL
+#if defined(__GNUC__) || defined(__clang__)
+#define LHT_INTERNAL __attribute__((visibility("hidden")))
+#else
+#define LHT_INTERNAL
+#endif
+#endif
+
 #define HTACCESS_TRACE_MAX_WALKED 64
 #define HTACCESS_TRACE_MAX_EVENTS 256
 
@@ -101,6 +109,12 @@ htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char
  * for <IfModule [!]name> container evaluation.
  */
 int htaccess_ifmodule_is_supported(const char *raw_name);
+
+/**
+ * Deep-copy a directive linked list including nested containers and expressions.
+ * Internal helper shared by module config snapshotting and dirwalk merging.
+ */
+LHT_INTERNAL htaccess_directive_t *htaccess_directives_clone(const htaccess_directive_t *src);
 
 #ifdef HTACCESS_UNIT_TEST
 /**

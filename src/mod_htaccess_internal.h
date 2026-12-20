@@ -44,6 +44,7 @@
 #include "htaccess_exec_encoding.h"
 #include "htaccess_expr.h"
 #include "htaccess_metrics.h"
+#include "htaccess_mod_config.h"
 #include "htaccess_policy_integrity.h"
 #include "litehttpd_rs.h"
 #include "htaccess_regex.h"

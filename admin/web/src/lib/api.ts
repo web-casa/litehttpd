@@ -3,8 +3,17 @@ import type {
   AuditEvent,
   AuditReport,
   AuthResponse,
+  Capabilities,
+  CertificateInfo,
+  ConfigField,
+  ConfigTestResult,
   DefenseConfig,
-  DefenseResponse,
+  DefenseGlobalResponse,
+  DefensePreviewRequest,
+  DefenseSiteResponse,
+  DefenseSiteSaveResponse,
+  DirectiveSnippet,
+  DiscoveredPort,
   ExplainReport,
   ExtProcessor,
   FirewalldStatus,
@@ -12,17 +21,35 @@ import type {
   HtaccessFileItem,
   HtaccessFileResponse,
   HtaccessSaveResponse,
+  InspectRequest,
+  InspectResult,
   IssuedCert,
+  ListenerConfig,
+  LogPage,
   MetricsResponse,
+  MultiApplyResult,
   OLSConfigResponse,
+  OLSReloadResult,
   PasswordChangeResponse,
+  ProbeResult,
+  ProxyResponse,
+  QuickProxyRequest,
+  RoutePreview,
+  ScriptHandler,
+  ServerFullConfig,
+  ServerFullConfigUpdate,
   ServerTuning,
   Settings,
   SettingsResponse,
   SetupStatus,
   Site,
-  SiteTemplate,
+  SiteCreateRequest,
+  SiteDetail,
+  SiteDetailUpdate,
+  SitePolicy,
   SnapshotMeta,
+  SSETestResult,
+  WSTestResult,
 } from './types';
 
 export class ApiError extends Error {
@@ -106,7 +133,12 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
 
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
-    if (data && typeof data === 'object' && 'error' in data && typeof (data as { error: unknown }).error === 'string') {
+    if (
+      data &&
+      typeof data === 'object' &&
+      'error' in data &&
+      typeof (data as { error: unknown }).error === 'string'
+    ) {
       msg = (data as { error: string }).error;
     }
     if (res.status === 401 && !opts.skipAuthRedirect && onUnauthorized) {
@@ -119,6 +151,7 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
 }
 
 export const api = {
+  /* ── Auth & Health ── */
   health: () => request<HealthResponse>('api/v1/health', { skipAuthRedirect: true }),
   setupStatus: () => request<SetupStatus>('api/v1/setup/status', { skipAuthRedirect: true }),
   setupSubmit: (token: string, username: string, password: string) =>
@@ -142,13 +175,53 @@ export const api = {
       body: { current_password, new_password },
     }),
 
+  /* ── Dashboard & Discovery ── */
   metrics: () => request<MetricsResponse>('api/v1/dashboard/metrics'),
+  capabilities: () => request<Capabilities>('api/v1/capabilities'),
+  metaFields: (section?: string) =>
+    request<{ fields: ConfigField[] }>(
+      section ? `api/v1/meta/fields?section=${encodeURIComponent(section)}` : 'api/v1/meta/fields',
+    ),
+  discoverPorts: () => request<{ ports: DiscoveredPort[] }>('api/v1/discover/ports'),
 
-  defenseGet: () => request<DefenseResponse>('api/v1/defense'),
+  /* ── Reverse Proxies ── */
+  proxiesList: () => request<{ proxies: Site[] }>('api/v1/proxies'),
+  proxiesCreate: (payload: QuickProxyRequest) =>
+    request<ProxyResponse>('api/v1/proxies', {
+      method: 'POST',
+      body: payload,
+    }),
+  proxiesUpdate: (name: string, payload: QuickProxyRequest) =>
+    request<ProxyResponse>(`api/v1/proxies/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      body: payload,
+    }),
+  proxiesDelete: (name: string) =>
+    request<{ ok: boolean }>(`api/v1/proxies/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
+
+  /* ── 5D Defense & Firewalld ── */
+  defenseGet: () => request<DefenseGlobalResponse>('api/v1/defense'),
+  defenseSiteGet: (scope: string) =>
+    request<DefenseSiteResponse>(`api/v1/defense?scope=${encodeURIComponent(scope)}`),
   defensePut: (expected_etag: string, defense: DefenseConfig) =>
     request<ApplyResult>('api/v1/defense', {
       method: 'PUT',
       body: { expected_etag, defense },
+    }),
+  defenseSitePut: (
+    scope: string,
+    payload: { expected_etag?: string; policy?: SitePolicy; preset?: string },
+  ) =>
+    request<DefenseSiteSaveResponse>(`api/v1/defense?scope=${encodeURIComponent(scope)}`, {
+      method: 'PUT',
+      body: payload,
+    }),
+  defensePreview: (payload: DefensePreviewRequest) =>
+    request<{ scope: string; preview: string }>('api/v1/defense/preview', {
+      method: 'POST',
+      body: payload,
     }),
 
   firewalldStatus: () => request<FirewalldStatus>('api/v1/firewalld/status'),
@@ -163,7 +236,13 @@ export const api = {
       method: 'POST',
       body: { ip },
     }),
+  firewalldFlush: (scope = 'all') =>
+    request<{ ok: boolean; scope: string; result: string }>('api/v1/firewalld/flush', {
+      method: 'POST',
+      body: { scope },
+    }),
 
+  /* ── .htaccess Workbench ── */
   htaccessList: () => request<{ files: HtaccessFileItem[] }>('api/v1/htaccess/list'),
   htaccessGet: (site: string, path = '.htaccess') =>
     request<HtaccessFileResponse>(
@@ -192,7 +271,14 @@ export const api = {
       method: 'POST',
       body: payload,
     }),
+  htaccessSnippets: (category?: string) =>
+    request<{ snippets: DirectiveSnippet[] }>(
+      category
+        ? `api/v1/htaccess/snippets?category=${encodeURIComponent(category)}`
+        : 'api/v1/htaccess/snippets',
+    ),
 
+  /* ── OpenLiteSpeed Config, Listeners, ExtProcessors & ScriptHandlers ── */
   olsGet: () => request<OLSConfigResponse>('api/v1/ols/config'),
   olsPut: (payload: {
     expected_etag: string;
@@ -213,27 +299,160 @@ export const api = {
       body: wp_root ? { raw, wp_root } : { raw },
     }),
   olsSnapshots: () => request<{ snapshots: SnapshotMeta[] }>('api/v1/ols/snapshots'),
-  olsRollback: (id: string) =>
+  olsRollback: (id: string, expected_etag?: string) =>
     request<ApplyResult>(`api/v1/ols/snapshots/${encodeURIComponent(id)}/rollback`, {
       method: 'POST',
+      body: expected_etag ? { expected_etag } : {},
     }),
 
+  olsServerGet: () => request<ServerFullConfig>('api/v1/ols/server'),
+  olsServerPut: (payload: ServerFullConfigUpdate) =>
+    request<ApplyResult>('api/v1/ols/server', {
+      method: 'PUT',
+      body: payload,
+    }),
+
+  olsListenersList: () =>
+    request<{ etag: string; listeners: ListenerConfig[] }>('api/v1/ols/listeners'),
+  olsListenerCreate: (listener: ListenerConfig, expected_etag = '') =>
+    request<ApplyResult>('api/v1/ols/listeners', {
+      method: 'POST',
+      body: { expected_etag, listener },
+    }),
+  olsListenerUpdate: (name: string, listener: ListenerConfig, expected_etag = '') =>
+    request<ApplyResult>(`api/v1/ols/listeners/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      body: { expected_etag, listener },
+    }),
+  olsListenerDelete: (name: string, expected_etag = '') =>
+    request<ApplyResult>(`api/v1/ols/listeners/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+      body: expected_etag ? { expected_etag } : {},
+    }),
+
+  olsExtProcessorsList: () =>
+    request<{ etag: string; ext_processors: ExtProcessor[] }>('api/v1/ols/extprocessors'),
+  olsExtProcessorCreate: (ext_processor: ExtProcessor, expected_etag = '') =>
+    request<ApplyResult>('api/v1/ols/extprocessors', {
+      method: 'POST',
+      body: { expected_etag, ext_processor },
+    }),
+  olsExtProcessorUpdate: (name: string, ext_processor: ExtProcessor, expected_etag = '') =>
+    request<ApplyResult>(`api/v1/ols/extprocessors/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      body: { expected_etag, ext_processor },
+    }),
+  olsExtProcessorDelete: (name: string, expected_etag = '') =>
+    request<ApplyResult>(`api/v1/ols/extprocessors/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+      body: expected_etag ? { expected_etag } : {},
+    }),
+
+  olsScriptHandlersList: () =>
+    request<{ etag: string; script_handlers: ScriptHandler[] }>('api/v1/ols/scripthandlers'),
+  olsScriptHandlerCreate: (script_handler: ScriptHandler, expected_etag = '') =>
+    request<ApplyResult>('api/v1/ols/scripthandlers', {
+      method: 'POST',
+      body: { expected_etag, script_handler },
+    }),
+  olsScriptHandlerUpdate: (suffix: string, script_handler: ScriptHandler, expected_etag = '') =>
+    request<ApplyResult>(`api/v1/ols/scripthandlers/${encodeURIComponent(suffix)}`, {
+      method: 'PUT',
+      body: { expected_etag, script_handler },
+    }),
+  olsScriptHandlerDelete: (suffix: string, expected_etag = '') =>
+    request<ApplyResult>(`api/v1/ols/scripthandlers/${encodeURIComponent(suffix)}`, {
+      method: 'DELETE',
+      body: expected_etag ? { expected_etag } : {},
+    }),
+
+  olsTest: () => request<ConfigTestResult>('api/v1/ols/test', { method: 'POST', body: {} }),
+  olsReload: () => request<OLSReloadResult>('api/v1/ols/reload', { method: 'POST', body: {} }),
+
+  /* ── Sites, VHost Detail & Certificates ── */
   sitesList: () => request<{ sites: Site[] }>('api/v1/sites'),
-  sitesCreate: (payload: { name: string; domain: string; template: SiteTemplate; upstream_port?: number }) =>
+  sitesCreate: (payload: SiteCreateRequest) =>
     request<Site>('api/v1/sites', {
       method: 'POST',
       body: payload,
     }),
+  sitesDetailGet: (name: string) =>
+    request<SiteDetail>(`api/v1/sites/${encodeURIComponent(name)}/detail`),
+  sitesDetailPut: (name: string, payload: SiteDetailUpdate) =>
+    request<{ detail: SiteDetail; result: MultiApplyResult }>(
+      `api/v1/sites/${encodeURIComponent(name)}/detail`,
+      {
+        method: 'PUT',
+        body: payload,
+      },
+    ),
+  sitesCustomSSL: (
+    name: string,
+    payload: { cert_pem: string; key_pem: string; chain_pem?: string },
+  ) =>
+    request<{ site: Site; certificate: CertificateInfo }>(
+      `api/v1/sites/${encodeURIComponent(name)}/ssl/custom`,
+      {
+        method: 'POST',
+        body: payload,
+      },
+    ),
   sitesDelete: (name: string) =>
     request<{ ok: boolean }>(`api/v1/sites/${encodeURIComponent(name)}`, {
       method: 'DELETE',
     }),
   sitesSSL: (name: string, force = false) =>
-    request<{ site: Site; certificate: IssuedCert }>(`api/v1/sites/${encodeURIComponent(name)}/ssl`, {
-      method: 'POST',
-      body: { force },
-    }),
+    request<{ site: Site; certificate: IssuedCert }>(
+      `api/v1/sites/${encodeURIComponent(name)}/ssl`,
+      {
+        method: 'POST',
+        body: { force },
+      },
+    ),
+  certsList: () => request<{ certificates: CertificateInfo[] }>('api/v1/certs'),
 
+  /* ── Diagnostics & Logs ── */
+  diagProbe: (target: string) =>
+    request<ProbeResult>('api/v1/diag/probe', {
+      method: 'POST',
+      body: { target },
+    }),
+  diagSSE: (url: string, timeout_sec = 5) =>
+    request<SSETestResult>('api/v1/diag/sse', {
+      method: 'POST',
+      body: { url, timeout_sec },
+    }),
+  diagWS: (url: string) =>
+    request<WSTestResult>('api/v1/diag/ws', {
+      method: 'POST',
+      body: { url },
+    }),
+  diagRoutePreview: (payload: {
+    request_path: string;
+    prefix: string;
+    strip_prefix: boolean;
+    upstream: string;
+  }) =>
+    request<RoutePreview>('api/v1/diag/route-preview', {
+      method: 'POST',
+      body: payload,
+    }),
+  diagInspect: (payload: InspectRequest) =>
+    request<InspectResult>('api/v1/diag/inspect', {
+      method: 'POST',
+      body: payload,
+    }),
+  logs: (params: { file?: string; level?: string; q?: string; lines?: number } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.file) qs.set('file', params.file);
+    if (params.level) qs.set('level', params.level);
+    if (params.q) qs.set('q', params.q);
+    if (params.lines && params.lines > 0) qs.set('lines', String(params.lines));
+    const qstr = qs.toString();
+    return request<LogPage>(qstr ? `api/v1/logs?${qstr}` : 'api/v1/logs');
+  },
+
+  /* ── Panel Settings & Audit Log ── */
   settingsGet: () => request<SettingsResponse>('api/v1/settings'),
   settingsPut: (settings: Settings, issueSSL = false) =>
     request<{ settings: Settings; certificate: IssuedCert | null }>(

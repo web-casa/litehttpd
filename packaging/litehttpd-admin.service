@@ -41,7 +41,7 @@ SystemCallArchitectures=native
 # CAP_SETUID/CAP_SETGID are required by openlitespeed -t and lswsctrl restart
 # when dropping privileges to the configured OLS worker user (e.g. nobody:65534).
 CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_CHOWN CAP_SETUID CAP_SETGID CAP_KILL CAP_NET_BIND_SERVICE
-ReadWritePaths=-/usr/local/lsws/conf -/usr/local/lsws/logs -/usr/local/lsws/cachedata -/usr/local/lsws/admin/conf -/usr/local/lsws/admin/logs -/usr/local/lsws/Example/logs -/usr/local/lsws/DEFAULT/logs -/tmp/lshttpd -/etc/litehttpd -/var/lib/litehttpd-admin -/var/www -/run/litehttpd -/run/litehttpd-admin
+ReadWritePaths=-/usr/local/lsws/conf -/usr/local/lsws/logs -/usr/local/lsws/cachedata -/usr/local/lsws/admin/conf -/usr/local/lsws/admin/logs -/usr/local/lsws/Example/logs -/usr/local/lsws/DEFAULT/logs -/tmp/lshttpd -/etc/litehttpd -/var/lib/litehttpd-admin -/var/www -/run/litehttpd -/run/litehttpd-firewalld -/run/litehttpd-admin
 
 [Install]
 WantedBy=multi-user.target

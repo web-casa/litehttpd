@@ -8,9 +8,25 @@ description: "将 OpenLiteSpeed 配置为反向代理"
 OLS 可以作为反向代理，将客户端请求转发到一个或多个后端服务器。适用场景：
 
 - 在 OLS 后面运行 Node.js、Python、Go 或 Java 应用
-- SSL 终止和 HTTP/2 卸载
+- AI 对话、LLM 推理与 MCP 流式后端（SSE 零缓冲）
+- SSL 终止和 HTTP/2 + HTTP/3 卸载
 - 直接提供静态文件，同时代理动态请求
 - 跨多个后端进行负载均衡
+
+:::tip[LiteHTTPD `v3.1.0` 快速配置]
+安装可选的 [`litehttpd-admin`](/zh/ols/admin-panel/)（`v3.1.0+`）后，可在数秒内完成反向代理创建与诊断：通过 Web UI **反向代理**视图（仅需两个输入框、内置 `/proc/net/tcp(6)` 本地端口发现及 Ollama `:11434` 等 AI 服务未鉴权告警、11 种应用画像与实时 SSE/WebSocket 诊断），或直接通过命令行：
+
+```bash
+# 预览或创建 AI SSE 零缓冲流式反代（自动设置 respBuffer 0、initTimeout 300、addDefaultCharset off）
+sudo litehttpd-admin proxy add chat.example.com 127.0.0.1:8080 \
+  --profile ai-chat --streaming --https auto --dry-run --json
+
+# 实时检测 SSE 零缓冲流式或 RFC 6455 WebSocket 升级
+sudo litehttpd-admin proxy test chat.example.com --sse --json
+```
+
+`v3.1.0` 反代 `.htaccess` 模板已移除 `Options -Indexes`，避免 `mod_htaccess` 在 `context / { type proxy }` 执行前因空 `docRoot` 误返回 HTTP `403`。
+:::
 
 ## 外部应用（代理后端）
 

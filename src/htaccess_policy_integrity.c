@@ -7,6 +7,7 @@
 #endif
 
 #include "htaccess_policy_integrity.h"
+#include "htaccess_mod_config.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -64,9 +65,10 @@ static active_manifest_t g_manifest;
 #ifndef HTACCESS_UNIT_TEST
 typedef struct {
     int loaded;
+    uint64_t mod_cfg_gen;
     policy_integrity_cfg_t cfg;
 } proc_policy_cfg_cache_t;
-static proc_policy_cfg_cache_t g_proc_policy_cfg_cache;
+static __thread proc_policy_cfg_cache_t g_proc_policy_cfg_cache;
 #endif
 
 void policy_meta_from_stat(const struct stat *st, htaccess_file_meta_t *out)
@@ -147,6 +149,30 @@ static int policy_apply_session_domain(lsi_session_t *session, policy_integrity_
     return 0;
 }
 
+LHT_INTERNAL int policy_integrity_parse_sign_mode(const char *val, policy_signing_mode_t *out_mode)
+{
+    if (!val || !val[0] || !out_mode)
+        return -1;
+    if (strcasecmp(val, "off") == 0 || strcmp(val, "0") == 0) {
+        *out_mode = POLICY_SIGN_OFF;
+        return 0;
+    }
+    if (strcasecmp(val, "verify") == 0 || strcasecmp(val, "on") == 0 || strcmp(val, "1") == 0 ||
+        strcasecmp(val, "warn") == 0) {
+        if (strcasecmp(val, "warn") == 0) {
+            lsi_log(NULL, LSI_LOG_INFO,
+                    "[policy] signing mode 'warn' mapped to 'verify' (fail-closed)");
+        }
+        *out_mode = POLICY_SIGN_VERIFY;
+        return 0;
+    }
+    if (strcasecmp(val, "enforce-root") == 0 || strcasecmp(val, "enforce") == 0) {
+        *out_mode = POLICY_SIGN_ENFORCE_ROOT;
+        return 0;
+    }
+    return -1;
+}
+
 static int policy_integrity_load_proc_cfg(lsi_session_t *session, policy_integrity_cfg_t *out)
 {
     out->sign_mode = POLICY_SIGN_OFF;
@@ -161,18 +187,28 @@ static int policy_integrity_load_proc_cfg(lsi_session_t *session, policy_integri
 
     const char *sign_env = getenv("LITEHTTPD_POLICY_SIGNING");
     if (sign_env && sign_env[0]) {
-        if (strcasecmp(sign_env, "off") == 0 || strcmp(sign_env, "0") == 0) {
-            out->sign_mode = POLICY_SIGN_OFF;
-        } else if (strcasecmp(sign_env, "verify") == 0 || strcasecmp(sign_env, "on") == 0 ||
-                   strcmp(sign_env, "1") == 0) {
-            out->sign_mode = POLICY_SIGN_VERIFY;
-        } else if (strcasecmp(sign_env, "enforce-root") == 0) {
-            out->sign_mode = POLICY_SIGN_ENFORCE_ROOT;
-        } else {
+        policy_signing_mode_t parsed_mode = POLICY_SIGN_OFF;
+        if (policy_integrity_parse_sign_mode(sign_env, &parsed_mode) != 0) {
             out->sign_mode = POLICY_SIGN_INVALID;
             lsi_log(session, LSI_LOG_ERROR,
                     "[policy] Invalid LITEHTTPD_POLICY_SIGNING='%s' — failing closed", sign_env);
             return -1;
+        }
+        out->sign_mode = parsed_mode;
+    } else {
+        int has_mode = 0;
+        policy_signing_mode_t mod_mode = POLICY_SIGN_OFF;
+        lht_mod_config_get_policy_sign_mode(&has_mode, &mod_mode);
+        if (has_mode) {
+            if (mod_mode == POLICY_SIGN_OFF || mod_mode == POLICY_SIGN_VERIFY ||
+                mod_mode == POLICY_SIGN_ENFORCE_ROOT) {
+                out->sign_mode = mod_mode;
+            } else {
+                out->sign_mode = POLICY_SIGN_INVALID;
+                lsi_log(session, LSI_LOG_ERROR,
+                        "[policy] Invalid module PolicySignMode — failing closed");
+                return -1;
+            }
         }
     }
 
@@ -269,12 +305,14 @@ int policy_integrity_load_cfg(lsi_session_t *session, policy_integrity_cfg_t *ou
         return -1;
     return policy_apply_session_domain(session, out);
 #else
-    if (!g_proc_policy_cfg_cache.loaded) {
+    uint64_t cur_gen = lht_mod_config_generation();
+    if (!g_proc_policy_cfg_cache.loaded || g_proc_policy_cfg_cache.mod_cfg_gen != cur_gen) {
         policy_integrity_cfg_t tmp;
         memset(&tmp, 0, sizeof(tmp));
         if (policy_integrity_load_proc_cfg(session, &tmp) != 0)
             return -1;
         g_proc_policy_cfg_cache.cfg = tmp;
+        g_proc_policy_cfg_cache.mod_cfg_gen = cur_gen;
         g_proc_policy_cfg_cache.loaded = 1;
     }
     const policy_integrity_cfg_t *src = &g_proc_policy_cfg_cache.cfg;

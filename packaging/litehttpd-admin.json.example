@@ -7,7 +7,7 @@
   "sites_root": "/var/www",
   "acme_webroot": "/var/www/.litehttpd-acme-webroot",
   "metrics_shm_path": "/run/litehttpd/metrics.shm",
-  "firewalld_sock": "/run/litehttpd/firewalld.sock",
+  "firewalld_sock": "/run/litehttpd-firewalld/firewall.sock",
   "secret_path_prefix": "",
   "ip_allowlist": [],
   "panel_domain": "",

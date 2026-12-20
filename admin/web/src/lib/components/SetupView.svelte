@@ -1,8 +1,9 @@
 <script lang="ts">
   import { api, ApiError } from '../api';
   import { appState } from '../state.svelte';
-  import type { AuthResponse, SetupStatus } from '../types';
-  import Icon from './Icon.svelte';
+  import type { AuthResponse, SetupStatus, ThemeMode } from '../types';
+  import Icon, { type IconName } from './Icon.svelte';
+  import Logo from './Logo.svelte';
 
   let {
     status,
@@ -19,6 +20,18 @@
   let busy = $state(false);
   let errorMsg = $state('');
   let nowMs = $state(Date.now());
+
+  const themeOptions: Array<{ mode: ThemeMode; icon: IconName }> = [
+    { mode: 'system', icon: 'monitor' },
+    { mode: 'light', icon: 'sun' },
+    { mode: 'dark', icon: 'moon' },
+  ];
+
+  function themeLabel(mode: ThemeMode): string {
+    if (mode === 'system') return appState.t.topbar.themeSystem;
+    if (mode === 'light') return appState.t.topbar.themeLight;
+    return appState.t.topbar.themeDark;
+  }
 
   // Security: NEVER read token from URL query string; only warn if present.
   let hasQueryToken = $derived.by(() => {
@@ -81,25 +94,29 @@
 
 <div class="auth-shell">
   <div class="auth-toolbar">
-    <button type="button" class="btn btn-sm btn-ghost" onclick={() => appState.toggleLocale()}>
+    <div class="theme-seg" role="group" aria-label={appState.t.topbar.themeLabel}>
+      {#each themeOptions as opt (opt.mode)}
+        <button
+          type="button"
+          aria-pressed={appState.themeMode === opt.mode}
+          aria-label={themeLabel(opt.mode)}
+          title={themeLabel(opt.mode)}
+          onclick={() => appState.setThemeMode(opt.mode)}
+        >
+          <Icon name={opt.icon} size={13} />
+          <span>{themeLabel(opt.mode)}</span>
+        </button>
+      {/each}
+    </div>
+    <button type="button" class="pg-btn ghost sm" onclick={() => appState.toggleLocale()}>
       {appState.t.topbar.langSwitch}
-    </button>
-    <button
-      type="button"
-      class="btn btn-sm btn-ghost"
-      aria-label={appState.theme === 'dark' ? appState.t.topbar.themeDark : appState.t.topbar.themeLight}
-      onclick={() => appState.toggleTheme()}
-    >
-      <Icon name={appState.theme === 'dark' ? 'sun' : 'moon'} size={14} />
     </button>
   </div>
 
-  <div class="auth-card panel">
+  <div class="auth-card">
     <div class="brand-row">
-      <div class="brand-mark">
-        <Icon name="shield" size={20} />
-      </div>
-      <div>
+      <Logo size={42} />
+      <div class="brand-copy">
         <h1 class="auth-title">{appState.t.setup.title}</h1>
         <p class="auth-sub">{appState.t.setup.subtitle}</p>
       </div>
@@ -109,46 +126,46 @@
       <code class="cmd mono">{appState.t.setup.tokenCmdHint}</code>
       <div class="row" style="gap:8px">
         {#if countdown && !status.expired}
-          <span class="badge badge-warn tabular mono">{appState.t.setup.expiresIn}: {countdown}</span>
+          <span class="pg-badge warn tabular mono">{appState.t.setup.expiresIn}: {countdown}</span>
         {/if}
         {#if status.failed_attempts > 0}
-          <span class="badge badge-neutral tabular">{appState.t.setup.attempts}: {status.failed_attempts}</span>
+          <span class="pg-badge neutral tabular">{appState.t.setup.attempts}: {status.failed_attempts}</span>
         {/if}
       </div>
     </div>
 
     {#if hasQueryToken}
-      <div class="alert alert-warn" role="alert">
-        <Icon name="alert" size={15} />
+      <div class="pg-alert warn" role="alert">
+        <Icon name="warn" size={15} />
         <span>{appState.t.setup.urlQueryWarn}</span>
       </div>
     {/if}
 
     {#if status.locked}
-      <div class="alert alert-err" role="alert">
+      <div class="pg-alert err" role="alert">
         <Icon name="lock" size={15} />
         <span>{appState.t.setup.lockedBanner}</span>
       </div>
     {:else if status.expired}
-      <div class="alert alert-warn" role="alert">
-        <Icon name="alert" size={15} />
+      <div class="pg-alert warn" role="alert">
+        <Icon name="warn" size={15} />
         <span>{appState.t.setup.expiredBanner}</span>
       </div>
     {/if}
 
     {#if errorMsg}
-      <div class="alert alert-err" role="alert">
-        <Icon name="alert" size={15} />
+      <div class="pg-alert err" role="alert">
+        <Icon name="error" size={15} />
         <span>{errorMsg}</span>
       </div>
     {/if}
 
     <form class="stack" onsubmit={handleSubmit}>
-      <div class="field">
-        <label for="setup-token">{appState.t.setup.tokenLabel}</label>
+      <div class="pg-field">
+        <label class="pg-field-label" for="setup-token">{appState.t.setup.tokenLabel}</label>
         <input
           id="setup-token"
-          class="input mono"
+          class="pg-input mono"
           type="password"
           autocomplete="off"
           spellcheck="false"
@@ -159,40 +176,40 @@
         />
       </div>
 
-      <div class="field">
-        <label for="setup-user">{appState.t.setup.usernameLabel}</label>
+      <div class="pg-field">
+        <label class="pg-field-label" for="setup-user">{appState.t.setup.usernameLabel}</label>
         <input
           id="setup-user"
-          class="input"
+          class="pg-input"
           type="text"
           autocomplete="username"
           bind:value={username}
           disabled={disabledGate || busy}
           required
         />
-        <span class="field-hint">{appState.t.setup.usernameHint}</span>
+        <span class="pg-field-hint">{appState.t.setup.usernameHint}</span>
       </div>
 
       <div class="grid-2">
-        <div class="field">
-          <label for="setup-pass">{appState.t.setup.passwordLabel}</label>
+        <div class="pg-field">
+          <label class="pg-field-label" for="setup-pass">{appState.t.setup.passwordLabel}</label>
           <input
             id="setup-pass"
-            class="input"
+            class="pg-input"
             type="password"
             autocomplete="new-password"
             bind:value={password}
             disabled={disabledGate || busy}
             required
           />
-          <span class="field-hint">{appState.t.setup.passwordHint}</span>
+          <span class="pg-field-hint">{appState.t.setup.passwordHint}</span>
         </div>
 
-        <div class="field">
-          <label for="setup-confirm">{appState.t.setup.confirmLabel}</label>
+        <div class="pg-field">
+          <label class="pg-field-label" for="setup-confirm">{appState.t.setup.confirmLabel}</label>
           <input
             id="setup-confirm"
-            class="input"
+            class="pg-input"
             type="password"
             autocomplete="new-password"
             bind:value={confirm}
@@ -202,7 +219,7 @@
         </div>
       </div>
 
-      <button type="submit" class="btn btn-primary" style="height:38px" disabled={disabledGate || busy}>
+      <button type="submit" class="pg-btn primary auth-submit" disabled={disabledGate || busy}>
         {busy ? appState.t.setup.submitting : appState.t.setup.submit}
       </button>
     </form>
@@ -215,59 +232,99 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 24px 16px;
-    background: var(--bg-canvas);
+    padding: 72px 16px 32px;
     position: relative;
   }
 
   .auth-toolbar {
-    position: absolute;
+    position: fixed;
     top: 16px;
-    right: 16px;
+    right: 20px;
     display: flex;
-    gap: 6px;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    z-index: 10;
+  }
+
+  .theme-seg {
+    display: inline-flex;
+    align-items: center;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    padding: 3px;
+    gap: 2px;
+  }
+
+  .theme-seg button {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 26px;
+    padding: 3px 9px;
+    border: none;
+    background: transparent;
+    color: var(--ink-2);
+    border-radius: 4px;
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .theme-seg button:hover {
+    color: var(--ink);
+  }
+
+  .theme-seg button[aria-pressed='true'] {
+    background: var(--bg);
+    color: var(--ink);
+    font-weight: 600;
+    box-shadow: var(--shadow-seg);
+  }
+
+  :root[data-theme='dark'] .theme-seg button[aria-pressed='true'] {
+    background: var(--surface-strong);
   }
 
   .auth-card {
     width: 100%;
     max-width: 520px;
-    padding: 24px;
+    padding: 28px;
     display: flex;
     flex-direction: column;
-    gap: 16px;
-    box-shadow: var(--shadow-lg);
+    gap: 18px;
+    background: var(--bg);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-float);
   }
 
   .brand-row {
     display: flex;
     align-items: flex-start;
-    gap: 12px;
+    gap: 14px;
   }
 
-  .brand-mark {
-    width: 38px;
-    height: 38px;
-    border-radius: var(--radius-md);
-    background: var(--accent-soft);
-    color: var(--accent);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    border: 1px solid rgba(56, 189, 248, 0.25);
-    flex-shrink: 0;
+  .brand-copy {
+    flex: 1;
+    min-width: 0;
   }
 
   .auth-title {
     margin: 0;
-    font-size: 18px;
-    font-weight: 650;
-    letter-spacing: -0.01em;
+    font-size: 20px;
+    font-weight: 660;
+    letter-spacing: -0.02em;
+    line-height: 1.25;
   }
 
   .auth-sub {
-    margin: 3px 0 0;
-    color: var(--text-secondary);
-    font-size: 12.5px;
+    margin: 4px 0 0;
+    color: var(--ink-2);
+    font-size: 13px;
+    line-height: 1.45;
   }
 
   .meta-bar {
@@ -276,14 +333,34 @@
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 8px;
-    padding: 9px 11px;
-    background: var(--bg-code);
-    border: 1px solid var(--border);
+    padding: 10px 12px;
+    background: var(--code-bg);
+    border: 1px solid var(--line);
     border-radius: var(--radius-sm);
   }
 
   .cmd {
-    font-size: 12px;
+    font-size: 12.5px;
+    color: var(--accent-ink);
+  }
+
+  :root[data-theme='dark'] .cmd {
     color: var(--accent);
+  }
+
+  .auth-submit {
+    min-height: 40px;
+    width: 100%;
+    font-size: 14px;
+  }
+
+  @media (max-width: 440px) {
+    .auth-card {
+      padding: 22px 18px;
+    }
+
+    .theme-seg button span {
+      display: none;
+    }
   }
 </style>

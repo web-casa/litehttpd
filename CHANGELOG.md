@@ -2,6 +2,38 @@
 
 All notable changes to litehttpd will be documented in this file.
 
+## [3.1.0] - 2026-12-20
+
+Major control-plane and global-configuration release introducing native **`lsi_confparser_t` global module configuration** in `litehttpd_htaccess.so`, the completely redesigned **Paper Grid** `litehttpd-admin` workbench with full **OpenLiteSpeed `1.9.6` WebAdmin parity (zero PHP)**, **AI-era Quick Reverse Proxy & streaming diagnostics**, dual-layer **5D Edge Defense**, and **agent-friendly JSON CLI** commands.
+
+### C11 Native `lsi_confparser_t` Global Module Configuration
+- **Server-Level Module Defaults**: Wired OpenLiteSpeed `1.9.6`'s native `lsi_confparser_t` (`LSI_CFG_SERVER`, 25 prefix-safe registered `config_keys` sorted strictly by ascending key length, `pthread_rwlock_t` atomic snapshot swap, monotonic `mod_cfg_gen` cache invalidation, and fail-closed validation preserving the last known-good snapshot).
+- **Direct Worker Application**: Global defaults in `module litehttpd_htaccess { param <<<END_param ... END_param }` — including `HTAccessStatCacheTTL`, `PolicySignMode`, `BotChallenge*`, `ALTCHA*`, `RateLimit`, `BruteForce*`, `AIPolicy*`, and `VerifiedBot*` — now take effect directly in OLS workers, even on virtual hosts with no `.htaccess` or `AllowOverride None`.
+- **Deterministic Precedence**: Site `.htaccess` explicit directive > `module litehttpd_htaccess` global `param` > built-in defaults (explicit process environment variables still override `HTACCESS_STAT_CACHE_TTL_MS` and `LITEHTTPD_POLICY_SIGNING` for container/systemd backward compatibility).
+- **`RateLimit` Window Units**: Added consistent `s`/`m`/`h` window unit support across both C11 (`litehttpd_htaccess.so`) and Go (`litehttpd-admin`).
+
+### `litehttpd-admin` v3.1.0 — Paper Grid Workbench & Full OLS `1.9.6` WebAdmin Parity (Zero PHP)
+- **Paper Grid UI Redesign (Svelte `5` + Vite `8`)**:
+  - Redesigned around the **Paper Grid** aesthetic with the official LiteHTTPD logo, zero-flash default follow-system **`System | Light | Dark`** theming (`theme-init.js`, strict CSP `script-src 'self'`), borderless 3-group 8-view navigation (`Overview`, `Reverse Proxies`, `Sites & VHosts`, `Listeners & Backends`, `5D Edge Defense`, `.htaccess & Diag`, `Server Config`, `Logs & Panel`), and **68 bilingual inline field explanations (`FieldHint`)**.
+- **AI-Era Quick Reverse Proxy & Diagnostics**:
+  - Added "two inputs to reverse proxy" (`domain` + `127.0.0.1:port` / `uds://`) backed by **11 behavioral Application Profiles** (`webapp`, `api`, `nextjs`, `ai-chat`, `ai-inference`, `websocket`, `mcp`, `wordpress`, `php-app`, `static`, `spa`), including SSE zero-buffer streaming (`respBuffer 0`, `initTimeout 300`, `addDefaultCharset off`).
+  - Added multi-backend load balancing (`type loadbalancer`), per-route upstream target & real `strip_prefix` `RewriteRule`, WebSocket proxy path persistence, `/proc/net/tcp(6)` local port discovery with AI service auth warnings (e.g. Ollama `:11434`), and live Upstream / SSE Streaming / RFC 6455 WebSocket / Route Preview diagnostics with SSRF & cloud-metadata guardrails.
+- **Full OpenLiteSpeed `1.9.6` WebAdmin Parity**:
+  - Powered by a lossless heredoc CST and multi-file atomic transactions (`ApplyMulti` with trusted root confinement, lock-inside `ExpectedSHA256`, and snapshot rollback):
+  - **8-Tab VHost Detail Editor** (`General`, `Listeners`, `HTTPS & SSL` with versioned custom PEM import, `Contexts`, `Rewrite`, `WebSocket`, `Expires`, `Logs/ACL/Raw`) plus zero-drift discovery of native and imported OLS virtual hosts.
+  - **Full `Listeners & Backends` CRUD** (`sslProtocol=24` TLS 1.2+1.3 / BoringSSL `X25519MLKEM768` PQC, `enableSpdy=15` HTTP/2 + HTTP/3 QUIC, External Processors with `backlog <= 100`, Script Handlers).
+  - **Full `Server Config` Parity**: General, **Compression & MIME** (Gzip, Brotli, Zstd `1.6.0` `.lzs` with `zstdAutoUpdateStatic` warning, `compressibleTypes` chip selector), Tuning & QUIC, Security & Per-Client Limits, Modules, Raw & Snapshots.
+- **Dual-Layer 5D Edge Defense**:
+  - Manage global `module litehttpd_htaccess` defaults, per-site `# BEGIN LiteHTTPD 5D Defense` managed `.htaccess` blocks (with 5 presets and lossless preservation of custom options), and live `litehttpd-firewalld` ban/unban/flush operations.
+- **Agent-Friendly CLI**:
+  - Added `litehttpd-admin proxy add [--profile ...] [--streaming] [--https auto|off] [--dry-run] [--json] <domain> <target>`, `proxy list --json`, `proxy test [--sse|--ws] [--json] <target>`, `sites list --json`, and `doctor --json` (read-only store open, live capability & PQC detection).
+
+### Fixed
+- **Reverse-Proxy Empty `docRoot` 403**: Removed `Options -Indexes` from reverse-proxy `.htaccess` templates to fix HTTP `403` responses on empty `docRoot` `/` when `mod_htaccess` runs before `context / { type proxy }`.
+- **Canonical `firewalld` Socket Path**: Unified `firewalld_sock` to `/run/litehttpd-firewalld/firewall.sock` across Go config, capability checks, and the systemd unit (`ReadWritePaths`).
+- **PQC Capability Detection**: Added `has_pqc` detection in `litehttpd-admin` for OpenLiteSpeed `>= 1.9.6`.
+- **SPA Redirect Hardening**: Hardened SPA trailing-slash redirects (`308`) under `secret_path_prefix`.
+
 ## [3.0.0] - 2026-12-20
 
 Major architectural release introducing the **zero-copy `dir_plan_t` hot-path engine** (up to **+92.0%** throughput and **-69.2%** P50 latency on 200-line WordPress `.htaccess`), the **scoped OLS & WordPress static auditor** (`litehttpd-audit --ols-config`), and the optional standalone zero-PHP **`litehttpd-admin`** HTTPS/UDS control panel (pure-stdlib Go `1.27.5` + Svelte `5` / Vite `8`).

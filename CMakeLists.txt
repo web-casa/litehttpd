@@ -178,6 +178,7 @@ set(CORE_MODULE_SOURCES
     src/htaccess_expires.c
     src/htaccess_expr.c
     src/htaccess_metrics.c
+    src/htaccess_mod_config.c
     src/htaccess_parser.c
     src/htaccess_policy_integrity.c
     src/htaccess_printer.c

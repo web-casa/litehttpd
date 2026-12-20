@@ -83,11 +83,12 @@ litehttpd-firewalld metrics --json
 
 See [Firewall Integration](/ols/firewall/) and [Metrics](/ols/metrics/).
 
-## 5. `litehttpd-admin` — Zero-PHP Control Panel CLI (Optional Package)
+## 5. `litehttpd-admin` — Zero-PHP Control Panel & Agent CLI (Optional Package)
 
-When the independent optional `litehttpd-admin` package (`v3.0.0+`) is installed, it provides the following management CLI subcommands:
+When the independent optional `litehttpd-admin` package (`v3.1.0+`) is installed, it provides both daemon management and **agent-friendly JSON CLI** subcommands:
 
 ```bash
+# Panel lifecycle & auth
 sudo litehttpd-admin takeover-7080            # Switch port 7080 from legacy WebAdmin
 sudo litehttpd-admin takeover-7080 --revert   # Restore backed-up admin_config.conf
 sudo litehttpd-admin setup-token              # Print one-time initial setup token
@@ -95,6 +96,15 @@ sudo litehttpd-admin reset-setup              # Re-enable setup / clear lockout
 sudo litehttpd-admin reset-password           # Reset admin password locally
 sudo litehttpd-admin status                   # Show daemon & embedded UI status
 sudo litehttpd-admin version                  # Show version & release_webui flag
+
+# Agent-friendly JSON CLI (v3.1.0+)
+sudo litehttpd-admin proxy add chat.example.com 127.0.0.1:8080 \
+  --profile ai-chat --streaming --https auto --dry-run --json
+sudo litehttpd-admin proxy list --json
+sudo litehttpd-admin proxy test chat.example.com --sse --json
+sudo litehttpd-admin proxy test ws.example.com --ws --json
+sudo litehttpd-admin sites list --json
+sudo litehttpd-admin doctor --json            # Read-only store open + live PQC & capability check
 ```
 
-See the full [`litehttpd-admin` guide](/ols/admin-panel/) for installation and security details.
+See the full [`litehttpd-admin` guide](/ols/admin-panel/) for installation, Paper Grid UI views, and security details.

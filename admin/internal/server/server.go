@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	posixpath "path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	"github.com/web-casa/litehttpd/admin/internal/auth"
 	"github.com/web-casa/litehttpd/admin/internal/cli"
 	"github.com/web-casa/litehttpd/admin/internal/config"
+	"github.com/web-casa/litehttpd/admin/internal/defense"
 	"github.com/web-casa/litehttpd/admin/internal/firewalld"
 	"github.com/web-casa/litehttpd/admin/internal/olsconf"
 	"github.com/web-casa/litehttpd/admin/internal/shm"
@@ -142,8 +144,12 @@ func New(cfg config.Config, version string) (*Server, error) {
 	tx := &olsconf.Transaction{
 		Store:      st,
 		CLI:        runner,
+		OLSRoot:    cfg.OLSRoot,
 		ErrorLog:   cfg.OLSErrorLogPath(),
 		MetricsSHM: cfg.MetricsSHMPath,
+	}
+	if cfg.OLSRoot != "" {
+		tx.AllowedRoots = []string{filepath.Join(cfg.OLSRoot, "conf")}
 	}
 	siteMgr := &site.Manager{
 		Store: st,
@@ -228,7 +234,7 @@ func (s *Server) Handler() http.Handler {
 			s.mux.ServeHTTP(w, r)
 			return
 		}
-		s.serveSPA(w, r)
+		s.serveSPA(w, r, prefix)
 	})
 }
 
@@ -245,30 +251,69 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/dashboard/metrics", s.requireAuth(false, s.handleMetrics))
 	s.mux.HandleFunc("GET /api/v1/dashboard/stream", s.requireAuth(false, s.handleStream))
 
+	s.mux.HandleFunc("GET /api/v1/capabilities", s.requireAuth(false, s.handleCapabilities))
+	s.mux.HandleFunc("GET /api/v1/meta/fields", s.requireAuth(false, s.handleMetaFields))
+	s.mux.HandleFunc("GET /api/v1/discover/ports", s.requireAuth(false, s.handleDiscoverPorts))
+
+	s.mux.HandleFunc("GET /api/v1/proxies", s.requireAuth(false, s.handleProxiesList))
+	s.mux.HandleFunc("POST /api/v1/proxies", s.requireAuth(true, s.handleProxiesCreate))
+	s.mux.HandleFunc("PUT /api/v1/proxies/{name}", s.requireAuth(true, s.handleProxiesUpdate))
+	s.mux.HandleFunc("DELETE /api/v1/proxies/{name}", s.requireAuth(true, s.handleProxiesDelete))
+
 	s.mux.HandleFunc("GET /api/v1/defense", s.requireAuth(false, s.handleGetDefense))
 	s.mux.HandleFunc("PUT /api/v1/defense", s.requireAuth(true, s.handlePutDefense))
+	s.mux.HandleFunc("POST /api/v1/defense/preview", s.requireAuth(true, s.handleDefensePreview))
 
 	s.mux.HandleFunc("GET /api/v1/firewalld/status", s.requireAuth(false, s.handleFWDStatus))
 	s.mux.HandleFunc("GET /api/v1/firewalld/bans", s.requireAuth(false, s.handleFWDBans))
 	s.mux.HandleFunc("POST /api/v1/firewalld/ban", s.requireAuth(true, s.handleFWDBan))
 	s.mux.HandleFunc("POST /api/v1/firewalld/unban", s.requireAuth(true, s.handleFWDUnban))
+	s.mux.HandleFunc("POST /api/v1/firewalld/flush", s.requireAuth(true, s.handleFWDFlush))
 
 	s.mux.HandleFunc("GET /api/v1/htaccess/list", s.requireAuth(false, s.handleHtaccessList))
 	s.mux.HandleFunc("GET /api/v1/htaccess/file", s.requireAuth(false, s.handleHtaccessGet))
 	s.mux.HandleFunc("PUT /api/v1/htaccess/file", s.requireAuth(true, s.handleHtaccessPut))
 	s.mux.HandleFunc("POST /api/v1/htaccess/audit", s.requireAuth(true, s.handleHtaccessAudit))
 	s.mux.HandleFunc("POST /api/v1/htaccess/explain", s.requireAuth(true, s.handleHtaccessExplain))
+	s.mux.HandleFunc("GET /api/v1/htaccess/snippets", s.requireAuth(false, s.handleHtaccessSnippets))
 
 	s.mux.HandleFunc("GET /api/v1/ols/config", s.requireAuth(false, s.handleOLSGet))
 	s.mux.HandleFunc("PUT /api/v1/ols/config", s.requireAuth(true, s.handleOLSPut))
 	s.mux.HandleFunc("POST /api/v1/ols/audit", s.requireAuth(true, s.handleOLSAudit))
 	s.mux.HandleFunc("GET /api/v1/ols/snapshots", s.requireAuth(false, s.handleOLSSnapshots))
 	s.mux.HandleFunc("POST /api/v1/ols/snapshots/{id}/rollback", s.requireAuth(true, s.handleOLSRollback))
+	s.mux.HandleFunc("GET /api/v1/ols/server", s.requireAuth(false, s.handleOLSServerGet))
+	s.mux.HandleFunc("PUT /api/v1/ols/server", s.requireAuth(true, s.handleOLSServerPut))
+	s.mux.HandleFunc("GET /api/v1/ols/listeners", s.requireAuth(false, s.handleOLSListenersList))
+	s.mux.HandleFunc("POST /api/v1/ols/listeners", s.requireAuth(true, s.handleOLSListenerUpsert))
+	s.mux.HandleFunc("PUT /api/v1/ols/listeners/{name}", s.requireAuth(true, s.handleOLSListenerUpsert))
+	s.mux.HandleFunc("DELETE /api/v1/ols/listeners/{name}", s.requireAuth(true, s.handleOLSListenerDelete))
+	s.mux.HandleFunc("GET /api/v1/ols/extprocessors", s.requireAuth(false, s.handleOLSExtProcessorsList))
+	s.mux.HandleFunc("POST /api/v1/ols/extprocessors", s.requireAuth(true, s.handleOLSExtProcessorUpsert))
+	s.mux.HandleFunc("PUT /api/v1/ols/extprocessors/{name}", s.requireAuth(true, s.handleOLSExtProcessorUpsert))
+	s.mux.HandleFunc("DELETE /api/v1/ols/extprocessors/{name}", s.requireAuth(true, s.handleOLSExtProcessorDelete))
+	s.mux.HandleFunc("GET /api/v1/ols/scripthandlers", s.requireAuth(false, s.handleOLSScriptHandlersList))
+	s.mux.HandleFunc("POST /api/v1/ols/scripthandlers", s.requireAuth(true, s.handleOLSScriptHandlerUpsert))
+	s.mux.HandleFunc("PUT /api/v1/ols/scripthandlers/{suffix}", s.requireAuth(true, s.handleOLSScriptHandlerUpsert))
+	s.mux.HandleFunc("DELETE /api/v1/ols/scripthandlers/{suffix}", s.requireAuth(true, s.handleOLSScriptHandlerDelete))
+	s.mux.HandleFunc("POST /api/v1/ols/test", s.requireAuth(true, s.handleOLSTest))
+	s.mux.HandleFunc("POST /api/v1/ols/reload", s.requireAuth(true, s.handleOLSReload))
 
 	s.mux.HandleFunc("GET /api/v1/sites", s.requireAuth(false, s.handleSitesList))
 	s.mux.HandleFunc("POST /api/v1/sites", s.requireAuth(true, s.handleSitesCreate))
+	s.mux.HandleFunc("GET /api/v1/sites/{name}/detail", s.requireAuth(false, s.handleSitesDetailGet))
+	s.mux.HandleFunc("PUT /api/v1/sites/{name}/detail", s.requireAuth(true, s.handleSitesDetailPut))
+	s.mux.HandleFunc("POST /api/v1/sites/{name}/ssl/custom", s.requireAuth(true, s.handleSitesCustomSSL))
 	s.mux.HandleFunc("DELETE /api/v1/sites/{name}", s.requireAuth(true, s.handleSitesDelete))
 	s.mux.HandleFunc("POST /api/v1/sites/{name}/ssl", s.requireAuth(true, s.handleSitesSSL))
+
+	s.mux.HandleFunc("POST /api/v1/diag/probe", s.requireAuth(true, s.handleDiagProbe))
+	s.mux.HandleFunc("POST /api/v1/diag/sse", s.requireAuth(true, s.handleDiagSSE))
+	s.mux.HandleFunc("POST /api/v1/diag/ws", s.requireAuth(true, s.handleDiagWS))
+	s.mux.HandleFunc("POST /api/v1/diag/route-preview", s.requireAuth(true, s.handleDiagRoutePreview))
+	s.mux.HandleFunc("POST /api/v1/diag/inspect", s.requireAuth(true, s.handleDiagInspect))
+	s.mux.HandleFunc("GET /api/v1/logs", s.requireAuth(false, s.handleLogs))
+	s.mux.HandleFunc("GET /api/v1/certs", s.requireAuth(false, s.handleCertsList))
 
 	s.mux.HandleFunc("GET /api/v1/settings", s.requireAuth(false, s.handleSettingsGet))
 	s.mux.HandleFunc("PUT /api/v1/settings", s.requireAuth(true, s.handleSettingsPut))
@@ -434,12 +479,27 @@ func (s *Server) requireAuth(checkCSRF bool, next authedHandler) http.HandlerFun
 	}
 }
 
-func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request) {
-	reqPath := strings.TrimPrefix(filepath.Clean("/"+r.URL.Path), "/")
+func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request, prefix string) {
+	if r.URL.Path != "/" && strings.HasSuffix(r.URL.Path, "/") {
+		cleanRel := strings.TrimRight(posixpath.Clean("/"+r.URL.Path), "/")
+		canonical := prefix + "/"
+		if cleanRel != "" {
+			canonical = prefix + cleanRel
+		}
+		if r.URL.RawQuery != "" {
+			canonical += "?" + r.URL.RawQuery
+		}
+		if !strings.HasPrefix(canonical, "/") || strings.HasPrefix(canonical, "//") {
+			canonical = "/"
+		}
+		http.Redirect(w, r, canonical, http.StatusPermanentRedirect) //nolint:gosec // G710: canonical is strictly same-origin single-leading-slash path
+		return
+	}
+	reqPath := strings.TrimPrefix(posixpath.Clean("/"+r.URL.Path), "/")
 	if reqPath != "" && reqPath != "index.html" {
 		if f, err := s.uiFS.Open(reqPath); err == nil {
 			st, serr := f.Stat()
-			_ = f.Close() //nolint:errcheck // best-effort file close //nolint:errcheck // best-effort file close
+			_ = f.Close() //nolint:errcheck // best-effort file close
 			if serr == nil && !st.IsDir() {
 				http.FileServer(http.FS(s.uiFS)).ServeHTTP(w, r)
 				return
@@ -794,10 +854,16 @@ func tailNewLines(path string, offset int64) (lines []string, newOffset int64) {
 }
 
 func (s *Server) handleGetDefense(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+	scope := normalizeDefenseScope(r.URL.Query().Get("scope"))
+	if scope != "global" {
+		s.handleGetSiteDefense(w, r, scope)
+		return
+	}
 	confPath := s.Cfg.OLSConfigPath()
 	data, etag, _, err := olsconf.ReadConfigWithETag(confPath)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
+			"scope":         "global",
 			"defense":       olsconf.DefenseConfig{Enabled: "0", ExtraParams: map[string]string{}},
 			"policy_status": s.CLI.PolicyStatus(r.Context(), s.Cfg.MetricsSHMPath),
 			"warning":       err.Error(),
@@ -810,6 +876,7 @@ func (s *Server) handleGetDefense(w http.ResponseWriter, r *http.Request, _ auth
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"scope":         "global",
 		"etag":          etag,
 		"defense":       doc.GetDefenseConfig(),
 		"policy_status": s.CLI.PolicyStatus(r.Context(), s.Cfg.MetricsSHMPath),
@@ -817,6 +884,11 @@ func (s *Server) handleGetDefense(w http.ResponseWriter, r *http.Request, _ auth
 }
 
 func (s *Server) handlePutDefense(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+	scope := normalizeDefenseScope(r.URL.Query().Get("scope"))
+	if scope != "global" {
+		s.handlePutSiteDefense(w, r, sess, scope)
+		return
+	}
 	var req struct {
 		ExpectedETag string                `json:"expected_etag"`
 		Defense      olsconf.DefenseConfig `json:"defense"`
@@ -1351,7 +1423,7 @@ func (s *Server) handleOLSRollback(w http.ResponseWriter, r *http.Request, sess 
 }
 
 func (s *Server) handleSitesList(w http.ResponseWriter, _ *http.Request, _ auth.Session) {
-	sites, err := s.Sites.List()
+	sites, err := s.Sites.ListSites()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -1366,10 +1438,7 @@ func (s *Server) handleSitesCreate(w http.ResponseWriter, r *http.Request, sess 
 	}
 	st, err := s.Sites.Create(r.Context(), req)
 	if err != nil {
-		status := http.StatusBadRequest
-		if errors.Is(err, site.ErrSiteExists) {
-			status = http.StatusConflict
-		}
+		status := classifySiteError(err)
 		s.audit(sess.Username, "site_create", req.Name, "failed", auth.RemoteIP(r), err.Error())
 		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
@@ -1381,10 +1450,7 @@ func (s *Server) handleSitesCreate(w http.ResponseWriter, r *http.Request, sess 
 func (s *Server) handleSitesDelete(w http.ResponseWriter, r *http.Request, sess auth.Session) {
 	name := r.PathValue("name")
 	if err := s.Sites.Delete(r.Context(), name); err != nil {
-		status := http.StatusBadRequest
-		if errors.Is(err, site.ErrSiteNotFound) {
-			status = http.StatusNotFound
-		}
+		status := classifySiteError(err)
 		s.audit(sess.Username, "site_delete", name, "failed", auth.RemoteIP(r), err.Error())
 		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
@@ -1403,7 +1469,7 @@ func (s *Server) handleSitesSSL(w http.ResponseWriter, r *http.Request, sess aut
 	}
 	st, err := s.Sites.Get(name)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		writeJSON(w, classifySiteError(err), map[string]string{"error": err.Error()})
 		return
 	}
 	issued, err := s.ACME.EnsureCertificate(r.Context(), st.Domain, req.Force)
@@ -1415,7 +1481,7 @@ func (s *Server) handleSitesSSL(w http.ResponseWriter, r *http.Request, sess aut
 	updated, err := s.Sites.AttachSSL(r.Context(), name, issued.CertPath, issued.KeyPath)
 	if err != nil {
 		s.audit(sess.Username, "site_ssl", name, "failed", auth.RemoteIP(r), err.Error())
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeJSON(w, classifySiteError(err), map[string]string{"error": err.Error()})
 		return
 	}
 	s.audit(sess.Username, "site_ssl", name, "ok", auth.RemoteIP(r), st.Domain)
@@ -1512,9 +1578,20 @@ func (s *Server) handleAuditLog(w http.ResponseWriter, r *http.Request, _ auth.S
 	writeJSON(w, http.StatusOK, map[string]any{"events": events})
 }
 
-func conflictOrBad(err error) int {
-	if errors.Is(err, olsconf.ErrETagConflict) {
+func classifySiteError(err error) int {
+	switch {
+	case errors.Is(err, site.ErrSiteNotFound), errors.Is(err, store.ErrNotFound), errors.Is(err, os.ErrNotExist):
+		return http.StatusNotFound
+	case errors.Is(err, site.ErrSiteExists), errors.Is(err, site.ErrConflict), errors.Is(err, olsconf.ErrETagConflict), errors.Is(err, defense.ErrMalformedManagedBlock):
 		return http.StatusConflict
+	case errors.Is(err, site.ErrValidation), errors.Is(err, site.ErrBadSiteName), errors.Is(err, site.ErrBadTemplate),
+		errors.Is(err, olsconf.ErrUnbalancedBraces), errors.Is(err, olsconf.ErrRoundTripFailed), errors.Is(err, olsconf.ErrAuditBlocked):
+		return http.StatusBadRequest
+	default:
+		return http.StatusInternalServerError
 	}
-	return http.StatusBadRequest
+}
+
+func conflictOrBad(err error) int {
+	return classifySiteError(err)
 }

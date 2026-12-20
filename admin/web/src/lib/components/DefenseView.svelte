@@ -1,76 +1,769 @@
 <script lang="ts">
   import { api, ApiError } from '../api';
-  import { fmtDuration, fmtEpochSec, fmtNum } from '../format';
+  import { fmtDuration, fmtEpochSec, fmtNum, shortHash } from '../format';
   import { appState } from '../state.svelte';
-  import type { ApplyResult, DefenseConfig, FirewalldStatus, PolicyStatusInfo } from '../types';
+  import type {
+    ApplyResult,
+    DefenseConfig,
+    DefenseSiteSaveResponse,
+    FirewalldStatus,
+    PolicyStatusInfo,
+    Site,
+    SitePolicy,
+  } from '../types';
+  import FieldHint from './FieldHint.svelte';
   import Icon from './Icon.svelte';
 
+  type BanSource = 'manual' | 'bot-challenge' | 'brute-force' | 'rate-limit';
+  type AIAction = 'allow' | 'deny' | 'challenge' | 'payment';
+  type PresetId = 'monitor' | 'wp-login' | 'ai-strict' | 'api-protect' | 'high-defense';
+
+  interface GlobalDefenseExt extends DefenseConfig {
+    bot_challenge_mode?: string;
+    bot_challenge_provider?: string;
+    bot_challenge_difficulty?: string;
+    bot_challenge_ttl?: string;
+    bot_challenge_action?: string;
+    bot_challenge_escalate?: string;
+    bot_challenge_preset?: string;
+    altcha_max_number?: string;
+    altcha_invisible?: string;
+    brute_force_protection?: string;
+    brute_force_allowed_attempts?: string;
+    brute_force_window?: string;
+    brute_force_action?: string;
+    ai_policy_signal?: string;
+    ai_policy_verify?: string;
+    verified_bot_sig_policy?: string;
+    clear_keys?: string[];
+  }
+
+  const PRESETS: Record<
+    PresetId,
+    {
+      labelZh: string;
+      labelEn: string;
+      descZh: string;
+      descEn: string;
+      policy: SitePolicy;
+    }
+  > = {
+    monitor: {
+      labelZh: '宽松监测',
+      labelEn: 'Monitor',
+      descZh: '仅记录异常与启用Bot验证',
+      descEn: 'Observe anomalies & log only',
+      policy: {
+        bot_enabled: false,
+        bot_mode: 'on-demand',
+        bot_provider: 'builtin',
+        bot_difficulty: 14,
+        bot_ttl: 3600,
+        bot_action: 'challenge',
+        bot_escalate: 'none',
+        bot_preset: '',
+        altcha_max_number: 50000,
+        altcha_invisible: true,
+        rate_limit_enabled: false,
+        rate_limit_count: 120,
+        rate_limit_window: 60,
+        brute_force_enabled: true,
+        brute_force_attempts: 10,
+        brute_force_window: 300,
+        brute_force_action: 'log',
+        brute_force_protect_path: '',
+        ai_policy_enabled: true,
+        ai_search: 'allow',
+        ai_train: 'allow',
+        ai_input: 'allow',
+        ai_signal: true,
+        ai_license: '',
+        ai_verify: 'Off',
+        verified_bot_enabled: true,
+        verified_bot_sig_policy: 'compat',
+        sec_rule_engine: 'DetectionOnly',
+      },
+    },
+    'wp-login': {
+      labelZh: 'WordPress 防爆破',
+      labelEn: 'WP Login',
+      descZh: '保护 wp-login 并拦截训练爬虫',
+      descEn: 'Protect wp-login & block training',
+      policy: {
+        bot_enabled: true,
+        bot_mode: 'on-demand',
+        bot_provider: 'builtin',
+        bot_difficulty: 16,
+        bot_ttl: 3600,
+        bot_action: 'challenge',
+        bot_escalate: 'none',
+        bot_preset: 'wp-login',
+        altcha_max_number: 50000,
+        altcha_invisible: true,
+        rate_limit_enabled: true,
+        rate_limit_count: 120,
+        rate_limit_window: 60,
+        brute_force_enabled: true,
+        brute_force_attempts: 5,
+        brute_force_window: 300,
+        brute_force_action: 'challenge',
+        brute_force_protect_path: '/wp-login.php',
+        ai_policy_enabled: true,
+        ai_search: 'allow',
+        ai_train: 'deny',
+        ai_input: 'deny',
+        ai_signal: true,
+        ai_license: '',
+        ai_verify: 'spoof-challenge',
+        verified_bot_enabled: true,
+        verified_bot_sig_policy: 'compat',
+        sec_rule_engine: 'On',
+      },
+    },
+    'ai-strict': {
+      labelZh: 'AI 爬虫严格管控',
+      labelEn: 'AI Strict',
+      descZh: 'ALTCHA 无感验证 + 伪造直接拒绝',
+      descEn: 'ALTCHA PoW + spoof-deny',
+      policy: {
+        bot_enabled: true,
+        bot_mode: 'on-demand',
+        bot_provider: 'altcha',
+        bot_difficulty: 16,
+        bot_ttl: 3600,
+        bot_action: 'challenge',
+        bot_escalate: 'none',
+        bot_preset: 'ai-bots',
+        altcha_max_number: 50000,
+        altcha_invisible: true,
+        rate_limit_enabled: false,
+        rate_limit_count: 120,
+        rate_limit_window: 60,
+        brute_force_enabled: false,
+        brute_force_attempts: 5,
+        brute_force_window: 300,
+        brute_force_action: 'challenge',
+        brute_force_protect_path: '',
+        ai_policy_enabled: true,
+        ai_search: 'allow',
+        ai_train: 'deny',
+        ai_input: 'deny',
+        ai_signal: true,
+        ai_license: '',
+        ai_verify: 'spoof-deny',
+        verified_bot_enabled: true,
+        verified_bot_sig_policy: 'strict',
+        sec_rule_engine: 'On',
+      },
+    },
+    'api-protect': {
+      labelZh: 'API 保护',
+      labelEn: 'API Protect',
+      descZh: '限速节流 + 拒绝未验证爬虫',
+      descEn: 'Rate limit & require-verified',
+      policy: {
+        bot_enabled: false,
+        bot_mode: 'on-demand',
+        bot_provider: 'builtin',
+        bot_difficulty: 16,
+        bot_ttl: 3600,
+        bot_action: 'deny',
+        bot_escalate: 'none',
+        bot_preset: '',
+        altcha_max_number: 50000,
+        altcha_invisible: true,
+        rate_limit_enabled: true,
+        rate_limit_count: 120,
+        rate_limit_window: 60,
+        brute_force_enabled: true,
+        brute_force_attempts: 10,
+        brute_force_window: 120,
+        brute_force_action: 'throttle',
+        brute_force_protect_path: '',
+        ai_policy_enabled: true,
+        ai_search: 'deny',
+        ai_train: 'deny',
+        ai_input: 'deny',
+        ai_signal: true,
+        ai_license: '',
+        ai_verify: 'require-verified',
+        verified_bot_enabled: true,
+        verified_bot_sig_policy: 'strict',
+        sec_rule_engine: 'On',
+      },
+    },
+    'high-defense': {
+      labelZh: '全站高防',
+      labelEn: 'High Defense',
+      descZh: '全量挑战 + 升级至 Firewalld 封禁',
+      descEn: 'Always challenge + firewall escalation',
+      policy: {
+        bot_enabled: true,
+        bot_mode: 'always',
+        bot_provider: 'builtin',
+        bot_difficulty: 20,
+        bot_ttl: 1800,
+        bot_action: 'challenge',
+        bot_escalate: 'firewall',
+        bot_preset: '',
+        altcha_max_number: 50000,
+        altcha_invisible: false,
+        rate_limit_enabled: true,
+        rate_limit_count: 60,
+        rate_limit_window: 60,
+        brute_force_enabled: true,
+        brute_force_attempts: 5,
+        brute_force_window: 300,
+        brute_force_action: 'challenge-drop',
+        brute_force_protect_path: '',
+        ai_policy_enabled: true,
+        ai_search: 'allow',
+        ai_train: 'deny',
+        ai_input: 'deny',
+        ai_signal: true,
+        ai_license: '',
+        ai_verify: 'spoof-deny',
+        verified_bot_enabled: true,
+        verified_bot_sig_policy: 'strict',
+        sec_rule_engine: 'On',
+      },
+    },
+  };
+
+  const PRESET_ORDER: PresetId[] = ['monitor', 'wp-login', 'ai-strict', 'api-protect', 'high-defense'];
+  const TTL_PRESETS = [
+    { labelZh: '15 分钟', labelEn: '15m', value: '900' },
+    { labelZh: '1 小时', labelEn: '1h', value: '3600' },
+    { labelZh: '24 小时', labelEn: '24h', value: '86400' },
+    { labelZh: '永久', labelEn: 'Permanent', value: '0' },
+  ];
+  const STAT_CACHE_PRESETS = [
+    { labelZh: '0ms 实时', labelEn: '0ms Live', value: '0' },
+    { labelZh: '500ms', labelEn: '500ms', value: '500' },
+    { labelZh: '1000ms 推荐', labelEn: '1000ms Rec', value: '1000' },
+    { labelZh: '3000ms', labelEn: '3000ms', value: '3000' },
+  ];
+  const AI_ACTIONS: Array<{ val: AIAction; zh: string; en: string }> = [
+    { val: 'allow', zh: '允许', en: 'Allow' },
+    { val: 'deny', zh: '拒绝', en: 'Deny' },
+    { val: 'challenge', zh: '质询', en: 'Challenge' },
+    { val: 'payment', zh: '402 付费', en: 'Payment' },
+  ];
+  const BF_ACTIONS = [
+    { val: 'block', zh: 'block（直接封锁 IP）', en: 'block (Hard block IP)' },
+    { val: 'throttle', zh: 'throttle（延迟限速响应）', en: 'throttle (Slow down)' },
+    { val: 'log', zh: 'log（仅记录不拦截）', en: 'log (Observe only)' },
+    { val: 'challenge', zh: 'challenge（触发人机挑战）', en: 'challenge (PoW gate)' },
+    { val: 'challenge-drop', zh: 'challenge-drop（挑战失败即丢弃）', en: 'challenge-drop (Drop on fail)' },
+  ];
+
+  function defaultSitePolicy(): SitePolicy {
+    return {
+      bot_enabled: false,
+      bot_mode: 'on-demand',
+      bot_provider: 'builtin',
+      bot_difficulty: 16,
+      bot_ttl: 3600,
+      bot_action: 'challenge',
+      bot_escalate: 'none',
+      bot_preset: '',
+      altcha_max_number: 50000,
+      altcha_invisible: true,
+      rate_limit_enabled: false,
+      rate_limit_count: 120,
+      rate_limit_window: 60,
+      brute_force_enabled: false,
+      brute_force_attempts: 5,
+      brute_force_window: 300,
+      brute_force_action: 'challenge',
+      brute_force_protect_path: '/wp-login.php',
+      ai_policy_enabled: false,
+      ai_search: 'allow',
+      ai_train: 'deny',
+      ai_input: 'deny',
+      ai_signal: true,
+      ai_license: '',
+      ai_verify: 'Off',
+      verified_bot_enabled: false,
+      verified_bot_sig_policy: 'compat',
+      sec_rule_engine: '',
+    };
+  }
+
+  let isZh = $derived(appState.locale === 'zh');
+
+  let sites = $state.raw<Site[]>([]);
+  let scope = $state<string>('global');
+  let activePreset = $state<PresetId | ''>('');
   let loading = $state(true);
+  let scopeLoaded = $state(false);
   let saving = $state(false);
   let etag = $state('');
   let warning = $state('');
+  let defenseError = $state('');
+  let htaccessPath = $state('');
+  let hasSiteBlock = $state(false);
   let policyStatus = $state.raw<PolicyStatusInfo | null>(null);
   let applyResult = $state.raw<ApplyResult | null>(null);
-  let defenseError = $state('');
+  let siteSaveResult = $state.raw<DefenseSiteSaveResponse | null>(null);
 
-  let defense = $state<DefenseConfig>({
-    enabled: '1',
-    stat_cache_ttl_ms: '',
-    bot_challenge: '',
-    altcha: '',
-    rate_limit: '',
-    ai_policy: '',
-    verified_bot: '',
-    policy_sign_mode: '',
-    extra_params: {},
-  });
+  // Global-only fields
+  let moduleEnabled = $state('1');
+  let policySignMode = $state('off');
+  let statCacheTTL = $state('1000');
+  let extraParams = $state<Record<string, string>>({});
+  let initialGlobalSnapshot = $state<Record<string, string>>({});
 
-  // firewalld state
+  // Shared 5D editor model (works seamlessly for both global and site scopes!)
+  let policy = $state<SitePolicy>(defaultSitePolicy());
+
+  // Live preview state
+  let previewText = $state('');
+  let previewLoading = $state(false);
+  let previewError = $state('');
+  let previewSeq = 0;
+  let previewTimer: ReturnType<typeof setTimeout> | null = null;
+
+  // Firewalld state
   let fwdStatus = $state.raw<FirewalldStatus | null>(null);
   let fwdError = $state('');
   let fwdLoading = $state(false);
   let banIp = $state('');
   let banTtl = $state('3600');
-  let banSource = $state<'manual' | 'bot-challenge' | 'brute-force' | 'rate-limit'>('manual');
+  let banSource = $state<BanSource>('manual');
   let banning = $state(false);
   let unbanningIp = $state('');
+  let banSourceFilter = $state<'all' | BanSource>('all');
+  let banQuery = $state('');
+  let flushModalScope = $state<string | null>(null);
+  let flushing = $state(false);
 
-  let extraEntries = $derived(Object.entries(defense.extra_params ?? {}));
+  let loadSeq = 0;
+  let sitesLoaded = false;
 
-  async function loadDefense() {
-    loading = true;
-    defenseError = '';
-    try {
-      const res = await api.defenseGet();
-      etag = res.etag ?? '';
-      warning = res.warning ?? '';
-      policyStatus = res.policy_status;
-      defense = {
-        enabled: res.defense.enabled ?? '0',
-        stat_cache_ttl_ms: res.defense.stat_cache_ttl_ms ?? '',
-        bot_challenge: res.defense.bot_challenge ?? '',
-        altcha: res.defense.altcha ?? '',
-        rate_limit: res.defense.rate_limit ?? '',
-        ai_policy: res.defense.ai_policy ?? '',
-        verified_bot: res.defense.verified_bot ?? '',
-        policy_sign_mode: res.defense.policy_sign_mode ?? '',
-        extra_params: res.defense.extra_params ?? {},
-      };
-      if (res.policy_status.shm_available) {
-        appState.updateEpoch(res.policy_status.policy_epoch, true);
+  function normalizeAIAction(v: string | undefined): AIAction {
+    const low = (v ?? '').trim().toLowerCase();
+    if (low === 'yes' || low === 'allow') return 'allow';
+    if (low === 'no' || low === 'deny') return 'deny';
+    if (low === 'challenge') return 'challenge';
+    if (low === 'payment') return 'payment';
+    return 'allow';
+  }
+
+  function parseRateLimit(raw: string | undefined): { enabled: boolean; count: number; window: number } {
+    const s = (raw ?? '').trim();
+    if (!s || s.toLowerCase() === 'off' || s.toLowerCase() === '0') {
+      return { enabled: false, count: 120, window: 60 };
+    }
+    const m = /^(\d+)\s*\/\s*(\d+)\s*([smh]?)$/i.exec(s);
+    if (!m) return { enabled: true, count: 120, window: 60 };
+    const count = Math.max(1, Number.parseInt(m[1], 10) || 120);
+    let win = Math.max(1, Number.parseInt(m[2], 10) || 60);
+    const unit = (m[3] || 's').toLowerCase();
+    if (unit === 'm') win *= 60;
+    if (unit === 'h') win *= 3600;
+    return { enabled: true, count, window: win };
+  }
+
+  function parseAIPolicyString(raw: string | undefined): {
+    enabled: boolean;
+    search: AIAction;
+    train: AIAction;
+    input: AIAction;
+  } {
+    const s = (raw ?? '').trim();
+    if (!s || s.toLowerCase() === 'off') {
+      return { enabled: false, search: 'allow', train: 'deny', input: 'deny' };
+    }
+    let search: AIAction = 'allow';
+    let train: AIAction = 'deny';
+    let input: AIAction = 'deny';
+    for (const tok of s.split(/\s+/)) {
+      const idx = tok.indexOf('=');
+      if (idx <= 0) continue;
+      const k = tok.slice(0, idx).toLowerCase();
+      const v = normalizeAIAction(tok.slice(idx + 1));
+      if (k === 'search') search = v;
+      if (k === 'ai-train') train = v;
+      if (k === 'ai-input') input = v;
+    }
+    return { enabled: true, search, train, input };
+  }
+
+  function buildLocalPreview(): string {
+    if (scope === 'global') {
+      const lines = ['module litehttpd_htaccess {', `  ls_enabled ${moduleEnabled || '0'}`];
+      const gd = buildGlobalPayload(false);
+      if (gd.stat_cache_ttl_ms) lines.push(`  param HTAccessStatCacheTTL ${gd.stat_cache_ttl_ms}`);
+      if (gd.bot_challenge) lines.push(`  param BotChallenge ${gd.bot_challenge}`);
+      if (gd.bot_challenge_mode) lines.push(`  param BotChallengeMode ${gd.bot_challenge_mode}`);
+      if (gd.bot_challenge_provider) lines.push(`  param BotChallengeProvider ${gd.bot_challenge_provider}`);
+      if (gd.bot_challenge_difficulty) lines.push(`  param BotChallengeDifficulty ${gd.bot_challenge_difficulty}`);
+      if (gd.bot_challenge_ttl) lines.push(`  param BotChallengeTTL ${gd.bot_challenge_ttl}`);
+      if (gd.bot_challenge_action) lines.push(`  param BotChallengeAction ${gd.bot_challenge_action}`);
+      if (gd.bot_challenge_escalate) lines.push(`  param BotChallengeEscalate ${gd.bot_challenge_escalate}`);
+      if (gd.bot_challenge_preset) lines.push(`  param BotChallengePreset ${gd.bot_challenge_preset}`);
+      if (gd.altcha_max_number) lines.push(`  param ALTCHAMaxNumber ${gd.altcha_max_number}`);
+      if (gd.altcha_invisible) lines.push(`  param ALTCHAInvisible ${gd.altcha_invisible}`);
+      if (gd.rate_limit) lines.push(`  param RateLimit ${gd.rate_limit}`);
+      if (gd.brute_force_protection) lines.push(`  param BruteForceProtection ${gd.brute_force_protection}`);
+      if (gd.brute_force_allowed_attempts) {
+        lines.push(`  param BruteForceAllowedAttempts ${gd.brute_force_allowed_attempts}`);
       }
+      if (gd.brute_force_window) lines.push(`  param BruteForceWindow ${gd.brute_force_window}`);
+      if (gd.brute_force_action) lines.push(`  param BruteForceAction ${gd.brute_force_action}`);
+      if (gd.ai_policy) lines.push(`  param AIPolicy ${gd.ai_policy}`);
+      if (gd.ai_policy_signal) lines.push(`  param AIPolicySignal ${gd.ai_policy_signal}`);
+      if (gd.ai_policy_verify) lines.push(`  param AIPolicyVerify ${gd.ai_policy_verify}`);
+      if (gd.verified_bot) lines.push(`  param VerifiedBot ${gd.verified_bot}`);
+      if (gd.verified_bot_sig_policy) lines.push(`  param VerifiedBotSigPolicy ${gd.verified_bot_sig_policy}`);
+      if (gd.policy_sign_mode) lines.push(`  param PolicySignMode ${gd.policy_sign_mode}`);
+      for (const [k, v] of Object.entries(extraParams)) {
+        if (v !== '') lines.push(`  param ${k} ${v}`);
+      }
+      lines.push('}');
+      return lines.join('\n') + '\n';
+    }
+
+    const lines: string[] = [];
+    if (policy.bot_enabled) {
+      lines.push('BotChallenge On');
+      if (policy.bot_mode) lines.push(`BotChallengeMode ${policy.bot_mode}`);
+      if (policy.bot_provider) lines.push(`BotChallengeProvider ${policy.bot_provider}`);
+      lines.push(`BotChallengeDifficulty ${policy.bot_difficulty}`);
+      lines.push(`BotChallengeTTL ${policy.bot_ttl}`);
+      if (policy.bot_action) lines.push(`BotChallengeAction ${policy.bot_action}`);
+      if (policy.bot_escalate) lines.push(`BotChallengeEscalate ${policy.bot_escalate}`);
+      if (policy.bot_preset) lines.push(`BotChallengePreset ${policy.bot_preset}`);
+      if (policy.bot_provider === 'altcha') {
+        lines.push(`AltchaMaxNumber ${policy.altcha_max_number}`);
+        lines.push(`AltchaInvisible ${policy.altcha_invisible ? 'On' : 'Off'}`);
+      }
+    }
+    if (policy.rate_limit_enabled && policy.rate_limit_count > 0 && policy.rate_limit_window > 0) {
+      lines.push(`RateLimit ${policy.rate_limit_count}/${policy.rate_limit_window}s`);
+    }
+    if (policy.brute_force_enabled) {
+      lines.push('BruteForceProtection On');
+      lines.push(`BruteForceAllowedAttempts ${policy.brute_force_attempts}`);
+      lines.push(`BruteForceWindow ${policy.brute_force_window}`);
+      if (policy.brute_force_action) lines.push(`BruteForceAction ${policy.brute_force_action}`);
+      if (policy.brute_force_protect_path.trim()) {
+        lines.push(`BruteForceProtectPath ${policy.brute_force_protect_path.trim()}`);
+      }
+    }
+    if (policy.ai_policy_enabled) {
+      lines.push(
+        `AIPolicy search=${normalizeAIAction(policy.ai_search)} ai-train=${normalizeAIAction(policy.ai_train)} ai-input=${normalizeAIAction(policy.ai_input)}`,
+      );
+      lines.push(`AIPolicySignal ${policy.ai_signal ? 'On' : 'Off'}`);
+      if (policy.ai_license.trim()) lines.push(`AIPolicyLicense ${policy.ai_license.trim()}`);
+      if (policy.ai_verify) lines.push(`AIPolicyVerify ${policy.ai_verify}`);
+    }
+    if (policy.verified_bot_enabled) {
+      lines.push('VerifiedBot On');
+      if (policy.verified_bot_sig_policy) {
+        lines.push(`VerifiedBotSigPolicy ${policy.verified_bot_sig_policy}`);
+      }
+    }
+    if (policy.sec_rule_engine) {
+      lines.push(`SecRuleEngine ${policy.sec_rule_engine}`);
+    }
+    if (lines.length === 0) {
+      return isZh
+        ? '# 当前站点未启用任何 5D 受控指令（保存将移除受控区块并继承全局默认）'
+        : '# No site-level 5D directives enabled (saving removes managed block and inherits global defaults)';
+    }
+    return ['# BEGIN LiteHTTPD 5D Defense', ...lines, '# END LiteHTTPD 5D Defense'].join('\n') + '\n';
+  }
+
+  function buildGlobalPayload(includeClearKeys = true): GlobalDefenseExt {
+    const isAltcha = policy.bot_provider === 'altcha';
+    const next: GlobalDefenseExt = {
+      enabled: moduleEnabled || '0',
+      stat_cache_ttl_ms: String(statCacheTTL ?? '').trim(),
+      bot_challenge: policy.bot_enabled ? 'On' : 'Off',
+      altcha: policy.bot_enabled && isAltcha ? 'On' : 'Off',
+      rate_limit: policy.rate_limit_enabled
+        ? `${Math.max(1, policy.rate_limit_count)}/${Math.max(1, policy.rate_limit_window)}s`
+        : 'Off',
+      ai_policy: policy.ai_policy_enabled
+        ? `search=${normalizeAIAction(policy.ai_search)} ai-train=${normalizeAIAction(policy.ai_train)} ai-input=${normalizeAIAction(policy.ai_input)}`
+        : 'Off',
+      verified_bot: policy.verified_bot_enabled ? 'On' : 'Off',
+      policy_sign_mode: policySignMode.trim() || 'off',
+      extra_params: { ...extraParams },
+    };
+
+    if (policy.bot_enabled) {
+      next.bot_challenge_mode = policy.bot_mode || 'on-demand';
+      next.bot_challenge_provider = policy.bot_provider || 'builtin';
+      next.bot_challenge_difficulty = String(Math.min(24, Math.max(8, policy.bot_difficulty || 16)));
+      next.bot_challenge_ttl = String(Math.max(0, policy.bot_ttl || 3600));
+      next.bot_challenge_action = policy.bot_action || 'challenge';
+      next.bot_challenge_escalate = policy.bot_escalate || 'none';
+      next.bot_challenge_preset = policy.bot_preset || '';
+      if (isAltcha) {
+        next.altcha_max_number = String(Math.max(1000, policy.altcha_max_number || 50000));
+        next.altcha_invisible = policy.altcha_invisible ? 'On' : 'Off';
+      }
+    }
+
+    next.brute_force_protection = policy.brute_force_enabled ? 'On' : 'Off';
+    if (policy.brute_force_enabled) {
+      next.brute_force_allowed_attempts = String(Math.max(1, policy.brute_force_attempts || 5));
+      next.brute_force_window = String(Math.max(1, policy.brute_force_window || 300));
+      next.brute_force_action = policy.brute_force_action || 'challenge';
+    }
+
+    if (policy.ai_policy_enabled) {
+      next.ai_policy_signal = policy.ai_signal ? 'On' : 'Off';
+      next.ai_policy_verify = policy.ai_verify || 'Off';
+    }
+
+    if (policy.verified_bot_enabled) {
+      next.verified_bot_sig_policy = policy.verified_bot_sig_policy || 'compat';
+    }
+
+    if (includeClearKeys) {
+      const clears: string[] = [];
+      if (initialGlobalSnapshot.BotChallengePreset && !next.bot_challenge_preset) {
+        clears.push('BotChallengePreset');
+      }
+      if (initialGlobalSnapshot.HTAccessStatCacheTTL && !next.stat_cache_ttl_ms) {
+        clears.push('HTAccessStatCacheTTL', 'HTACCESS_STAT_CACHE_TTL_MS');
+      }
+      if (clears.length > 0) {
+        next.clear_keys = clears;
+      }
+    }
+
+    return next;
+  }
+
+  function hydrateFromGlobal(d: GlobalDefenseExt) {
+    moduleEnabled = d.enabled ?? '0';
+    policySignMode = (d.policy_sign_mode || 'off').toLowerCase();
+    statCacheTTL = d.stat_cache_ttl_ms ?? '1000';
+    extraParams = { ...(d.extra_params ?? {}) };
+
+    initialGlobalSnapshot = {
+      BotChallengePreset: d.bot_challenge_preset ?? '',
+      HTAccessStatCacheTTL: d.stat_cache_ttl_ms ?? '',
+    };
+
+    const rl = parseRateLimit(d.rate_limit);
+    const ai = parseAIPolicyString(d.ai_policy);
+    const bcRaw = (d.bot_challenge ?? '').toLowerCase();
+    const botOn = bcRaw === 'on' || bcRaw === '1' || bcRaw === 'auto' || bcRaw === 'strict';
+    const altchaRaw = (d.altcha ?? '').toLowerCase();
+    const provRaw = (d.bot_challenge_provider ?? '').toLowerCase();
+    const provider = provRaw === 'altcha' || altchaRaw === 'on' || altchaRaw === 'auto' ? 'altcha' : 'builtin';
+
+    policy = {
+      bot_enabled: botOn,
+      bot_mode: (d.bot_challenge_mode || (bcRaw === 'strict' ? 'always' : 'on-demand')).toLowerCase(),
+      bot_provider: provider,
+      bot_difficulty: Math.min(24, Math.max(8, Number.parseInt(d.bot_challenge_difficulty || '16', 10) || 16)),
+      bot_ttl: Math.max(0, Number.parseInt(d.bot_challenge_ttl || '3600', 10) || 3600),
+      bot_action: (d.bot_challenge_action || 'challenge').toLowerCase(),
+      bot_escalate: (d.bot_challenge_escalate || 'none').toLowerCase(),
+      bot_preset: (d.bot_challenge_preset || '').toLowerCase(),
+      altcha_max_number: Math.max(1000, Number.parseInt(d.altcha_max_number || '50000', 10) || 50000),
+      altcha_invisible: (d.altcha_invisible || 'on').toLowerCase() !== 'off',
+      rate_limit_enabled: rl.enabled,
+      rate_limit_count: rl.count,
+      rate_limit_window: rl.window,
+      brute_force_enabled: (d.brute_force_protection || '').toLowerCase() === 'on',
+      brute_force_attempts: Math.max(1, Number.parseInt(d.brute_force_allowed_attempts || '5', 10) || 5),
+      brute_force_window: Math.max(1, Number.parseInt(d.brute_force_window || '300', 10) || 300),
+      brute_force_action: (d.brute_force_action || 'challenge').toLowerCase(),
+      brute_force_protect_path: '',
+      ai_policy_enabled: ai.enabled,
+      ai_search: ai.search,
+      ai_train: ai.train,
+      ai_input: ai.input,
+      ai_signal: (d.ai_policy_signal || 'on').toLowerCase() !== 'off',
+      ai_license: '',
+      ai_verify: d.ai_policy_verify || 'Off',
+      verified_bot_enabled: (d.verified_bot || '').toLowerCase() === 'on' || (d.verified_bot || '').toLowerCase() === 'strict',
+      verified_bot_sig_policy: (d.verified_bot_sig_policy || ((d.verified_bot || '').toLowerCase() === 'strict' ? 'strict' : 'compat')).toLowerCase(),
+      sec_rule_engine: '',
+    };
+  }
+
+  function hydrateFromSite(p: SitePolicy) {
+    policy = {
+      bot_enabled: Boolean(p.bot_enabled),
+      bot_mode: p.bot_mode || 'on-demand',
+      bot_provider: p.bot_provider || 'builtin',
+      bot_difficulty: Math.min(24, Math.max(8, p.bot_difficulty || 16)),
+      bot_ttl: p.bot_ttl > 0 ? p.bot_ttl : 3600,
+      bot_action: p.bot_action || 'challenge',
+      bot_escalate: p.bot_escalate || 'none',
+      bot_preset: p.bot_preset || '',
+      altcha_max_number: p.altcha_max_number >= 1000 ? p.altcha_max_number : 50000,
+      altcha_invisible: Boolean(p.altcha_invisible),
+      rate_limit_enabled: Boolean(p.rate_limit_enabled),
+      rate_limit_count: p.rate_limit_count > 0 ? p.rate_limit_count : 120,
+      rate_limit_window: p.rate_limit_window > 0 ? p.rate_limit_window : 60,
+      brute_force_enabled: Boolean(p.brute_force_enabled),
+      brute_force_attempts: p.brute_force_attempts > 0 ? p.brute_force_attempts : 5,
+      brute_force_window: p.brute_force_window > 0 ? p.brute_force_window : 300,
+      brute_force_action: p.brute_force_action || 'challenge',
+      brute_force_protect_path: p.brute_force_protect_path || '',
+      ai_policy_enabled: Boolean(p.ai_policy_enabled),
+      ai_search: normalizeAIAction(p.ai_search),
+      ai_train: normalizeAIAction(p.ai_train),
+      ai_input: normalizeAIAction(p.ai_input),
+      ai_signal: p.ai_signal !== false,
+      ai_license: p.ai_license || '',
+      ai_verify: p.ai_verify || 'Off',
+      verified_bot_enabled: Boolean(p.verified_bot_enabled),
+      verified_bot_sig_policy: p.verified_bot_sig_policy || 'compat',
+      sec_rule_engine: p.sec_rule_engine || '',
+    };
+  }
+
+  async function loadSites() {
+    try {
+      const res = await api.sitesList();
+      sites = res.sites ?? [];
+      appState.siteCount = sites.length;
+    } catch {
+      sites = [];
+    } finally {
+      sitesLoaded = true;
+    }
+  }
+
+  async function loadScope(targetScope: string, preserveReceipt = false) {
+    const seq = ++loadSeq;
+    loading = true;
+    scopeLoaded = false;
+    etag = '';
+    previewText = '';
+    previewError = '';
+    defenseError = '';
+    warning = '';
+    htaccessPath = '';
+    hasSiteBlock = false;
+    if (!preserveReceipt) {
+      applyResult = null;
+      siteSaveResult = null;
+    }
+    activePreset = '';
+    policy = defaultSitePolicy();
+    if (targetScope === 'global') {
+      moduleEnabled = '0';
+      policySignMode = 'off';
+      statCacheTTL = '1000';
+      extraParams = {};
+      initialGlobalSnapshot = {};
+    }
+    try {
+      if (targetScope === 'global') {
+        const res = await api.defenseGet();
+        if (seq !== loadSeq) return;
+        etag = res.etag ?? '';
+        warning = res.warning ?? '';
+        policyStatus = res.policy_status;
+        htaccessPath = '';
+        hasSiteBlock = false;
+        hydrateFromGlobal(res.defense as GlobalDefenseExt);
+        if (res.policy_status.shm_available) {
+          appState.updateEpoch(res.policy_status.policy_epoch, true);
+        }
+        scopeLoaded = true;
+        previewText = buildLocalPreview();
+      } else {
+        const res = await api.defenseSiteGet(targetScope);
+        if (seq !== loadSeq) return;
+        etag = res.etag ?? '';
+        policyStatus = res.policy_status;
+        htaccessPath = res.htaccess_path;
+        hasSiteBlock = res.has_block;
+        hydrateFromSite(res.policy);
+        if (res.policy_status.shm_available) {
+          appState.updateEpoch(res.policy_status.policy_epoch, true);
+        }
+        scopeLoaded = true;
+        previewText = res.preview || buildLocalPreview();
+      }
+      schedulePreview(60);
     } catch (err) {
+      if (seq !== loadSeq) return;
+      scopeLoaded = false;
       defenseError = err instanceof ApiError ? err.message : String(err);
     } finally {
-      loading = false;
+      if (seq === loadSeq) {
+        loading = false;
+      }
     }
+  }
+
+  function schedulePreview(delayMs = 220) {
+    if (previewTimer) clearTimeout(previewTimer);
+    previewTimer = setTimeout(() => {
+      void fetchPreview();
+    }, delayMs);
+  }
+
+  async function fetchPreview() {
+    if (loading || !scopeLoaded) return;
+    const seq = ++previewSeq;
+    previewLoading = true;
+    previewError = '';
+    const localFallback = buildLocalPreview();
+    try {
+      const res =
+        scope === 'global'
+          ? await api.defensePreview({
+              scope: 'global',
+              defense: buildGlobalPayload(true),
+            })
+          : await api.defensePreview({
+              scope,
+              policy: normalizeSitePolicyPayload(),
+            });
+      if (seq !== previewSeq) return;
+      previewText = res.preview || localFallback;
+    } catch (err) {
+      if (seq !== previewSeq) return;
+      previewText = localFallback;
+      previewError = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      if (seq === previewSeq) {
+        previewLoading = false;
+      }
+    }
+  }
+
+  function normalizeSitePolicyPayload(): SitePolicy {
+    return {
+      ...policy,
+      bot_difficulty: Math.min(24, Math.max(8, Number(policy.bot_difficulty) || 16)),
+      bot_ttl: Math.min(2592000, Math.max(0, Number(policy.bot_ttl) || 3600)),
+      altcha_max_number: Math.min(10000000, Math.max(1000, Number(policy.altcha_max_number) || 50000)),
+      rate_limit_count: Math.max(1, Number(policy.rate_limit_count) || 120),
+      rate_limit_window: Math.max(1, Number(policy.rate_limit_window) || 60),
+      brute_force_attempts: Math.max(1, Number(policy.brute_force_attempts) || 5),
+      brute_force_window: Math.max(1, Number(policy.brute_force_window) || 300),
+      brute_force_protect_path: policy.brute_force_protect_path.trim(),
+      ai_search: normalizeAIAction(policy.ai_search),
+      ai_train: normalizeAIAction(policy.ai_train),
+      ai_input: normalizeAIAction(policy.ai_input),
+      ai_license: policy.ai_license.trim(),
+    };
   }
 
   async function loadFirewalld() {
     fwdLoading = true;
     fwdError = '';
     try {
-      fwdStatus = await api.firewalldBans();
+      const res = await api.firewalldBans();
+      fwdStatus = res;
+      appState.banCount = (res.active_count ?? 0) + (res.active_cidr_count ?? 0);
     } catch (err) {
       fwdStatus = null;
       fwdError = err instanceof ApiError ? err.message : String(err);
@@ -79,33 +772,84 @@
     }
   }
 
+  // Initial load & deep-link consumption
   $effect(() => {
-    void loadDefense();
-    void loadFirewalld();
+    void (async () => {
+      if (!sitesLoaded) {
+        await loadSites();
+      }
+      let initial = 'global';
+      if (appState.selectedSiteForDefense) {
+        initial = appState.selectedSiteForDefense;
+        appState.selectedSiteForDefense = null;
+      }
+      scope = initial;
+      await Promise.all([loadScope(initial), loadFirewalld()]);
+    })();
+    return () => {
+      if (previewTimer) clearTimeout(previewTimer);
+    };
   });
 
-  async function saveDefense(e: SubmitEvent) {
-    e.preventDefault();
+  function switchScope(next: string) {
+    if (next === scope) return;
+    scope = next;
+    void loadScope(next);
+  }
+
+  function applyPreset(id: PresetId) {
+    activePreset = id;
+    const p = PRESETS[id].policy;
+    policy = {
+      ...p,
+      // Keep site-specific optional values if user already customized license/protect_path outside wp-login
+      ai_license: policy.ai_license,
+      brute_force_protect_path: p.brute_force_protect_path || (id === 'wp-login' ? '/wp-login.php' : ''),
+    };
+    previewText = buildLocalPreview();
+    schedulePreview(20);
+  }
+
+  function onPolicyEdited() {
+    activePreset = '';
+    previewText = buildLocalPreview();
+    schedulePreview(240);
+  }
+
+  async function saveDefense() {
+    if (saving || loading || !scopeLoaded || (scope === 'global' && !etag)) return;
     saving = true;
     defenseError = '';
     applyResult = null;
+    siteSaveResult = null;
     try {
-      const res = await api.defensePut(etag, {
-        enabled: defense.enabled,
-        stat_cache_ttl_ms: defense.stat_cache_ttl_ms.trim(),
-        bot_challenge: defense.bot_challenge.trim(),
-        altcha: defense.altcha.trim(),
-        rate_limit: defense.rate_limit.trim(),
-        ai_policy: defense.ai_policy.trim(),
-        verified_bot: defense.verified_bot.trim(),
-        policy_sign_mode: defense.policy_sign_mode.trim(),
-      });
-      etag = res.etag || etag;
-      applyResult = res;
-      if (res.epoch_bumped) {
-        appState.updateEpoch(res.policy_epoch, true);
+      if (scope === 'global') {
+        const res = await api.defensePut(etag, buildGlobalPayload(true));
+        etag = res.etag || etag;
+        applyResult = res;
+        if (res.epoch_bumped) appState.updateEpoch(res.policy_epoch, true);
+        appState.toast('ok', isZh ? '全局 5D 防御配置已原子应用。' : 'Global 5D defense applied.');
+        await loadScope('global', true);
+      } else {
+        const res = await api.defenseSitePut(scope, {
+          expected_etag: etag || undefined,
+          policy: normalizeSitePolicyPayload(),
+        });
+        etag = res.etag || etag;
+        siteSaveResult = res;
+        hasSiteBlock = Boolean(res.preview);
+        previewText = res.preview || buildLocalPreview();
+        if (res.epoch_bumped) {
+          appState.updateEpoch(res.policy_epoch, true);
+          appState.toast(
+            'ok',
+            `${isZh ? '站点防御块已写入并刷新 Epoch #' : 'Site defense applied, Epoch #'}${res.policy_epoch}`,
+          );
+        } else {
+          appState.toast('ok', isZh ? '站点 5D 防御配置已保存。' : 'Site defense policy saved.');
+        }
+        await loadScope(scope, true);
       }
-      appState.toast('ok', appState.t.defense.savedDefense);
     } catch (err) {
       if (err instanceof ApiError) {
         defenseError = err.status === 409 ? appState.t.common.conflictHint : err.message;
@@ -117,6 +861,16 @@
       appState.toast('err', defenseError);
     } finally {
       saving = false;
+    }
+  }
+
+  async function copyPreview() {
+    if (!previewText) return;
+    try {
+      await navigator.clipboard.writeText(previewText);
+      appState.toast('ok', appState.t.common.copied);
+    } catch {
+      appState.toast('err', isZh ? '复制失败，请手动选中复制。' : 'Clipboard copy failed.');
     }
   }
 
@@ -150,391 +904,1552 @@
       unbanningIp = '';
     }
   }
+
+  async function confirmFlush() {
+    if (!flushModalScope) return;
+    const targetScope = flushModalScope;
+    flushing = true;
+    try {
+      await api.firewalldFlush(targetScope);
+      flushModalScope = null;
+      appState.toast(
+        'ok',
+        targetScope === 'all'
+          ? isZh
+            ? '已清空全部封禁记录。'
+            : 'All firewalld bans flushed.'
+          : isZh
+            ? `已清空来源 ${targetScope.replace('source:', '')} 的封禁。`
+            : `Flushed bans for ${targetScope.replace('source:', '')}.`,
+      );
+      await loadFirewalld();
+    } catch (err) {
+      appState.toast('err', err instanceof ApiError ? err.message : String(err));
+    } finally {
+      flushing = false;
+    }
+  }
+
+  function estimatePowHint(bits: number): string {
+    const iters = Math.pow(2, bits);
+    if (bits <= 12) return isZh ? `≈ ${(iters / 1000).toFixed(1)}k 次哈希（<10ms，极轻）` : `~${(iters / 1000).toFixed(1)}k hashes (<10ms)`;
+    if (bits <= 15) return isZh ? `≈ ${(iters / 1000).toFixed(0)}k 次哈希（~15–40ms，流畅）` : `~${(iters / 1000).toFixed(0)}k hashes (~15–40ms)`;
+    if (bits <= 17) return isZh ? `≈ ${(iters / 1000).toFixed(0)}k 次哈希（~50–150ms，推荐）` : `~${(iters / 1000).toFixed(0)}k hashes (~50–150ms, rec)`;
+    if (bits <= 19) return isZh ? `≈ ${(iters / 1000).toFixed(0)}k 次哈希（~200–600ms，偏强）` : `~${(iters / 1000).toFixed(0)}k hashes (~200–600ms)`;
+    if (bits <= 21) return isZh ? `≈ ${(iters / 1000000).toFixed(2)}M 次哈希（~1–3s，手机偏慢）` : `~${(iters / 1000000).toFixed(2)}M hashes (~1–3s, heavy)`;
+    return isZh ? `≈ ${(iters / 1000000).toFixed(1)}M 次哈希（>4s，仅建议应急）` : `~${(iters / 1000000).toFixed(1)}M hashes (>4s, emergency)`;
+  }
+
+  type ApplyReceipt = ApplyResult & { error?: string; applied?: boolean };
+  let applyReceipt = $derived.by(() => {
+    const r = applyResult as ApplyReceipt | null;
+    if (!r) return null;
+    if (!(r.snapshot_id || r.epoch_bumped || r.rolled_back || r.error || r.applied)) {
+      return null;
+    }
+    return r;
+  });
+
+  let hasSiteSaveReceipt = $derived(
+    Boolean(
+      siteSaveResult &&
+        (siteSaveResult.ok || siteSaveResult.epoch_bumped || siteSaveResult.epoch_warning),
+    ),
+  );
+
+  let extraEntries = $derived(Object.entries(extraParams));
+  let filteredBans = $derived.by(() => {
+    const q = banQuery.trim().toLowerCase();
+    return (fwdStatus?.entries ?? []).filter((entry) => {
+      if (banSourceFilter !== 'all' && entry.source !== banSourceFilter) return false;
+      if (!q) return true;
+      return entry.ip.toLowerCase().includes(q) || entry.source.toLowerCase().includes(q);
+    });
+  });
+
+  let keyringState = $derived.by(() => {
+    const keys = Object.keys(extraParams).filter((k) => /key|ring|pubkey|sign/i.test(k));
+    if (policySignMode === 'off') {
+      return { tone: 'neutral', zh: '签名校验已关闭', en: 'Signing disabled' };
+    }
+    if (keys.length > 0) {
+      return { tone: 'ok', zh: `检测到 ${keys.length} 项公钥/签名参数`, en: `${keys.length} keyring param(s) configured` };
+    }
+    return {
+      tone: 'warn',
+      zh: '未在模块参数中检测到显式公钥环配置（请确认默认密钥目录）',
+      en: 'No explicit keyring param found (using default path)',
+    };
+  });
 </script>
 
-<div class="stack">
-  <div class="row-between">
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === 'Escape' && flushModalScope && !flushing) flushModalScope = null;
+  }}
+/>
+
+<div class="pg-page">
+  <header class="pg-header">
     <div>
-      <h2 class="view-heading">{appState.t.defense.title}</h2>
-      <p class="panel-sub">{appState.t.defense.subtitle}</p>
+      <h1 class="pg-title">{appState.t.defense.title}</h1>
+      <p class="pg-subtitle">{appState.t.defense.subtitle}</p>
     </div>
-    <div class="row">
+    <div class="pg-actions">
       {#if policyStatus}
-        <span class={['badge', policyStatus.binary_installed ? 'badge-ok' : 'badge-neutral']}>
-          {appState.t.defense.policyBinary}: {policyStatus.binary_installed ? appState.t.defense.installed : appState.t.defense.notInstalled}
+        <span class={['pg-badge', policyStatus.binary_installed ? 'ok' : 'neutral']}>
+          {appState.t.defense.policyBinary}:
+          {policyStatus.binary_installed ? appState.t.defense.installed : appState.t.defense.notInstalled}
         </span>
       {/if}
       <button
         type="button"
-        class="btn btn-sm"
+        class="pg-btn subtle sm"
         onclick={() => {
-          void loadDefense();
+          void loadSites();
+          void loadScope(scope);
           void loadFirewalld();
         }}
       >
-        <Icon name="refresh" size={13} />
+        <Icon name="refresh" size={14} />
         {appState.t.common.refresh}
       </button>
     </div>
-  </div>
+  </header>
 
-  <!-- Module Defense Params -->
-  <section class="panel">
-    <div class="panel-head">
-      <div>
-        <h3 class="panel-title">
-          <Icon name="shield" size={15} />
-          {appState.t.defense.moduleCard}
-        </h3>
-        <p class="panel-sub">{appState.t.defense.rawHint}</p>
+  <!-- Scope Switcher Bar -->
+  <section class="pg-surface scope-bar">
+    <div class="scope-row">
+      <div class="scope-picker">
+        <label class="pg-field-label" for="def-scope-select">
+          {isZh ? '策略作用域' : 'Policy Scope'}
+        </label>
+        <select
+          id="def-scope-select"
+          class="pg-select scope-select mono"
+          value={scope}
+          onchange={(e) => switchScope((e.currentTarget as HTMLSelectElement).value)}
+        >
+          <option value="global">
+            {isZh ? '全局默认 (module litehttpd_htaccess param)' : 'Global Defaults (module litehttpd_htaccess)'}
+          </option>
+          {#each sites as s (s.name)}
+            <option value={s.name}>
+              {s.name} ({s.domain}) — {isZh ? '.htaccess 受控区块覆写' : '.htaccess managed override'}
+            </option>
+          {/each}
+        </select>
       </div>
-      {#if etag}
-        <span class="badge badge-neutral mono" style="font-size:11px">ETag: {etag.slice(0, 10)}</span>
-      {/if}
-    </div>
 
-    <div class="panel-body">
-      {#if warning}
-        <div class="alert alert-warn" style="margin-bottom:12px">
-          <Icon name="alert" size={15} />
-          <span>{warning}</span>
-        </div>
-      {/if}
-      {#if defenseError}
-        <div class="alert alert-err" style="margin-bottom:12px">
-          <Icon name="alert" size={15} />
-          <span>{defenseError}</span>
-        </div>
-      {/if}
-
-      {#if loading}
-        <div class="dim">{appState.t.common.loading}</div>
-      {:else}
-        <form class="stack" onsubmit={saveDefense}>
-          <div class="grid-4">
-            <div class="field">
-              <label for="def-enabled">{appState.t.defense.moduleEnabled}</label>
-              <select id="def-enabled" class="select" bind:value={defense.enabled}>
-                <option value="1">1 ({appState.t.common.enabled})</option>
-                <option value="0">0 ({appState.t.common.disabled})</option>
-              </select>
-            </div>
-
-            <div class="field">
-              <label for="def-bc">{appState.t.defense.botChallenge}</label>
-              <select id="def-bc" class="select" bind:value={defense.bot_challenge}>
-                <option value="">(unset)</option>
-                <option value="off">off</option>
-                <option value="auto">auto</option>
-                <option value="on">on</option>
-                <option value="strict">strict</option>
-              </select>
-            </div>
-
-            <div class="field">
-              <label for="def-altcha">{appState.t.defense.altcha}</label>
-              <select id="def-altcha" class="select" bind:value={defense.altcha}>
-                <option value="">(unset)</option>
-                <option value="off">off</option>
-                <option value="on">on</option>
-                <option value="auto">auto</option>
-              </select>
-            </div>
-
-            <div class="field">
-              <label for="def-rl">{appState.t.defense.rateLimit}</label>
-              <select id="def-rl" class="select" bind:value={defense.rate_limit}>
-                <option value="">(unset)</option>
-                <option value="off">off</option>
-                <option value="on">on</option>
-                <option value="auto">auto</option>
-              </select>
-            </div>
-
-            <div class="field">
-              <label for="def-ai">{appState.t.defense.aiPolicy}</label>
-              <select id="def-ai" class="select" bind:value={defense.ai_policy}>
-                <option value="">(unset)</option>
-                <option value="off">off</option>
-                <option value="on">on</option>
-                <option value="warn">warn</option>
-                <option value="enforce">enforce</option>
-              </select>
-            </div>
-
-            <div class="field">
-              <label for="def-vb">{appState.t.defense.verifiedBot}</label>
-              <select id="def-vb" class="select" bind:value={defense.verified_bot}>
-                <option value="">(unset)</option>
-                <option value="off">off</option>
-                <option value="on">on</option>
-                <option value="strict">strict</option>
-              </select>
-            </div>
-
-            <div class="field">
-              <label for="def-sign">{appState.t.defense.policySignMode}</label>
-              <select id="def-sign" class="select" bind:value={defense.policy_sign_mode}>
-                <option value="">(unset)</option>
-                <option value="off">off</option>
-                <option value="warn">warn</option>
-                <option value="shadow">shadow</option>
-                <option value="enforce">enforce</option>
-              </select>
-            </div>
-
-            <div class="field">
-              <label for="def-ttl">{appState.t.defense.statCacheTTL}</label>
-              <input
-                id="def-ttl"
-                class="input mono tabular"
-                type="text"
-                inputmode="numeric"
-                placeholder="e.g. 2000"
-                bind:value={defense.stat_cache_ttl_ms}
-              />
-            </div>
-          </div>
-
-          {#if extraEntries.length > 0}
-            <div class="extra-box">
-              <div class="field-label" style="margin-bottom:6px">{appState.t.defense.extraParams}</div>
-              <div class="row" style="gap:6px">
-                {#each extraEntries as [k, v] (k)}
-                  <span class="badge badge-neutral mono">{k}={v}</span>
-                {/each}
-              </div>
-            </div>
-          {/if}
-
-          {#if applyResult}
-            <div class={['alert', applyResult.rolled_back ? 'alert-err' : 'alert-ok']}>
-              <Icon name={applyResult.rolled_back ? 'alert' : 'check'} size={15} />
-              <div class="mono" style="font-size:12px">
-                <strong>{applyResult.rolled_back ? appState.t.defense.rolledBack : appState.t.defense.appliedOk}</strong>
-                {#if applyResult.snapshot_id} · {appState.t.defense.snapshotId}: {applyResult.snapshot_id}{/if}
-                {#if applyResult.epoch_bumped} · Epoch: {applyResult.policy_epoch}{/if}
-              </div>
-            </div>
-          {/if}
-
-          <div class="row" style="justify-content:flex-end">
-            <button type="submit" class="btn btn-primary" disabled={saving || !etag}>
-              <Icon name="check" size={14} />
-              {saving ? appState.t.common.saving : appState.t.defense.saveModule}
-            </button>
-          </div>
-        </form>
-      {/if}
-    </div>
-  </section>
-
-  <!-- Firewalld Panel -->
-  <section class="panel">
-    <div class="panel-head">
-      <h3 class="panel-title">
-        <Icon name="zap" size={15} />
-        {appState.t.defense.fwdTitle}
-      </h3>
-      <div class="row">
-        {#if fwdStatus}
-          <span class="badge badge-ok"><span class="dot"></span>{appState.t.defense.fwdOnline}</span>
-          <span class="badge badge-neutral mono">{appState.t.defense.fwdBackend}: {fwdStatus.backend}</span>
-          <span class="badge badge-neutral mono tabular">{appState.t.defense.fwdUptime}: {fmtDuration(fwdStatus.uptime_secs)}</span>
-        {:else if !fwdLoading}
-          <span class="badge badge-warn"><span class="dot"></span>{appState.t.defense.fwdOffline}</span>
+      <div class="scope-meta">
+        {#if etag}
+          <span class="pg-badge neutral mono">ETag {shortHash(etag, 10)}</span>
+        {/if}
+        {#if scope !== 'global'}
+          <span class={['pg-badge', hasSiteBlock ? 'accent' : 'neutral']}>
+            {hasSiteBlock
+              ? isZh
+                ? '已有受控覆写区块'
+                : 'Managed block active'
+              : isZh
+                ? '当前继承全局默认'
+                : 'Inherits global defaults'}
+          </span>
         {/if}
       </div>
     </div>
 
-    <div class="panel-body stack">
-      {#if fwdError}
-        <div class="alert alert-warn">
-          <Icon name="alert" size={15} />
-          <span class="mono" style="font-size:12px">{fwdError}</span>
-        </div>
-      {/if}
-
-      {#if fwdStatus}
-        <div class="grid-4">
-          <div class="mini-stat">
-            <span class="dim">{appState.t.defense.fwdActiveIps}</span>
-            <strong class="mono tabular">{fmtNum(fwdStatus.active_count)}</strong>
-          </div>
-          <div class="mini-stat">
-            <span class="dim">{appState.t.defense.fwdActiveCidrs}</span>
-            <strong class="mono tabular">{fmtNum(fwdStatus.active_cidr_count)}</strong>
-          </div>
-          <div class="mini-stat">
-            <span class="dim">bot-challenge / rate-limit</span>
-            <strong class="mono tabular">
-              {fmtNum(fwdStatus.totals['bot-challenge'])} / {fmtNum(fwdStatus.totals['rate-limit'])}
-            </strong>
-          </div>
-          <div class="mini-stat">
-            <span class="dim">brute-force / manual</span>
-            <strong class="mono tabular">
-              {fmtNum(fwdStatus.totals['brute-force'])} / {fmtNum(fwdStatus.totals.manual)}
-            </strong>
-          </div>
-        </div>
-      {/if}
-
-      <!-- Manual Ban Form (firewalld protocol: ip, ttl, source) -->
-      <form class="ban-form" onsubmit={handleBan}>
-        <div class="field" style="flex:2;min-width:190px">
-          <label for="ban-ip">{appState.t.defense.banIp}</label>
-          <input
-            id="ban-ip"
-            class="input mono"
-            type="text"
-            bind:value={banIp}
-            placeholder={appState.t.defense.banIpPlaceholder}
-            required
-          />
-        </div>
-
-        <div class="field" style="flex:1;min-width:130px">
-          <label for="ban-ttl">{appState.t.defense.banTtl}</label>
-          <input id="ban-ttl" class="input mono tabular" type="number" min="0" bind:value={banTtl} />
-        </div>
-
-        <div class="field" style="flex:1;min-width:140px">
-          <label for="ban-source">{appState.t.defense.banSource}</label>
-          <select id="ban-source" class="select mono" bind:value={banSource}>
-            <option value="manual">manual</option>
-            <option value="bot-challenge">bot-challenge</option>
-            <option value="brute-force">brute-force</option>
-            <option value="rate-limit">rate-limit</option>
-          </select>
-        </div>
-
-        <button type="submit" class="btn btn-danger" style="height:34px;align-self:flex-end" disabled={banning || !banIp.trim()}>
-          <Icon name="lock" size={14} />
-          {appState.t.defense.banSubmit}
-        </button>
-      </form>
-
-      <div class="row" style="gap:6px;margin-top:-8px">
-        <button type="button" class={['ttl-pill', { active: String(banTtl) === '3600' }]} onclick={() => (banTtl = '3600')}>{appState.t.defense.banPreset1h}</button>
-        <button type="button" class={['ttl-pill', { active: String(banTtl) === '86400' }]} onclick={() => (banTtl = '86400')}>{appState.t.defense.banPreset24h}</button>
-        <button type="button" class={['ttl-pill', { active: String(banTtl) === '604800' }]} onclick={() => (banTtl = '604800')}>{appState.t.defense.banPreset7d}</button>
-        <button type="button" class={['ttl-pill', { active: String(banTtl) === '0' }]} onclick={() => (banTtl = '0')}>{appState.t.defense.banPresetPerm}</button>
-      </div>
-
-      <!-- Ban Table -->
-      <div class="table-wrap panel">
-        <table class="table">
-          <thead>
-            <tr>
-              <th>{appState.t.defense.colIp}</th>
-              <th>{appState.t.defense.colSource}</th>
-              <th>{appState.t.defense.colBlockedAt}</th>
-              <th>{appState.t.defense.colRemaining}</th>
-              <th>{appState.t.common.actions}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#if !fwdStatus?.entries || fwdStatus.entries.length === 0}
-              <tr>
-                <td colspan="5" class="dim" style="text-align:center;padding:18px">{appState.t.defense.emptyBans}</td>
-              </tr>
-            {:else}
-              {#each fwdStatus.entries as entry (entry.ip)}
-                <tr>
-                  <td class="mono">{entry.ip}</td>
-                  <td><span class="badge badge-neutral mono">{entry.source}</span></td>
-                  <td class="mono tabular dim">{fmtEpochSec(entry.blocked_at)}</td>
-                  <td class="mono tabular">
-                    {#if entry.ttl === null || entry.remaining_secs === null}
-                      <span class="badge badge-err">{appState.t.defense.permanent}</span>
-                    {:else}
-                      {fmtDuration(entry.remaining_secs)}
-                    {/if}
-                  </td>
-                  <td>
-                    <button
-                      type="button"
-                      class="btn btn-sm"
-                      disabled={unbanningIp === entry.ip}
-                      onclick={() => void handleUnban(entry.ip)}
-                    >
-                      {appState.t.defense.unban}
-                    </button>
-                  </td>
-                </tr>
-              {/each}
-            {/if}
-          </tbody>
-        </table>
-      </div>
+    <div class="precedence-banner">
+      <Icon name="info" size={14} />
+      <span>
+        {#if isZh}
+          生效优先级：<strong>单站点 .htaccess 显式指令</strong> &gt; <strong>module litehttpd_htaccess 全局 param</strong> &gt; <strong>内置默认</strong>
+          {#if htaccessPath}
+            · 目标文件 <code class="mono">{htaccessPath}</code>
+          {/if}
+        {:else}
+          Precedence: <strong>Site .htaccess explicit directives</strong> &gt; <strong>module litehttpd_htaccess global param</strong> &gt; <strong>Built-in defaults</strong>
+          {#if htaccessPath}
+            · Target <code class="mono">{htaccessPath}</code>
+          {/if}
+        {/if}
+      </span>
     </div>
   </section>
+
+  <!-- One-Click Scenario Preset Strip -->
+  <section class="preset-strip" aria-label={appState.t.defense.presetLabel}>
+    <span class="preset-label">{appState.t.defense.presetLabel}</span>
+    <div class="preset-chips">
+      {#each PRESET_ORDER as pid (pid)}
+        <button
+          type="button"
+          class={['pg-chip', 'preset-chip', { active: activePreset === pid }]}
+          aria-pressed={activePreset === pid}
+          title={isZh ? PRESETS[pid].descZh : PRESETS[pid].descEn}
+          onclick={() => applyPreset(pid)}
+        >
+          <span>{isZh ? PRESETS[pid].labelZh : PRESETS[pid].labelEn}</span>
+          <span class="preset-desc">{isZh ? PRESETS[pid].descZh : PRESETS[pid].descEn}</span>
+        </button>
+      {/each}
+    </div>
+  </section>
+
+  {#if warning}
+    <div class="pg-alert warn" style="margin-bottom:16px">
+      <Icon name="warn" size={15} />
+      <span>{warning}</span>
+    </div>
+  {/if}
+  {#if defenseError}
+    <div class="pg-alert err" style="margin-bottom:16px">
+      <Icon name="error" size={15} />
+      <span>{defenseError}</span>
+      <button type="button" class="pg-btn sm subtle" onclick={() => void loadScope(scope)}>
+        {appState.t.common.reloadLatest}
+      </button>
+    </div>
+  {/if}
+
+  <div class="pg-split">
+    <!-- Left Column: 5 Visual Defense Panels -->
+    <div class="defense-left">
+      {#if loading}
+        <div class="pg-empty">{appState.t.common.loading}</div>
+      {:else}
+        <!-- Panel 1: Bot Challenge & ALTCHA PoW -->
+        <section class="pg-surface defense-panel">
+          <div class="panel-top">
+            <div>
+              <h2 class="pg-section-title">
+                <Icon name="shield" size={16} />
+                {isZh ? '1. Bot Challenge 与 ALTCHA PoW' : '1. Bot Challenge & ALTCHA PoW'}
+              </h2>
+              <p class="panel-lead">
+                {isZh
+                  ? '在边缘通过工作量证明（内置 JS 或自托管 ALTCHA v1）拦截自动化脚本，无需第三方验证码。'
+                  : 'Block automated scrapers at the edge with built-in JS PoW or self-hosted ALTCHA v1—no external captchas.'}
+              </p>
+            </div>
+            <label class="pg-switch">
+              <input
+                type="checkbox"
+                bind:checked={policy.bot_enabled}
+                onchange={onPolicyEdited}
+              />
+              <span class="pg-switch-track"></span>
+              <span class="switch-text">{policy.bot_enabled ? appState.t.common.enabled : appState.t.common.disabled}</span>
+            </label>
+          </div>
+
+          <div class={['panel-fields', { dimmed: !policy.bot_enabled }]}>
+            <div class="grid-3">
+              <div class="pg-field">
+                <div class="pg-field-label">
+                  <label for="bc-mode">{isZh ? '触发模式' : 'Mode'}</label>
+                  <FieldHint fieldKey="BotChallengeMode" />
+                </div>
+                <select id="bc-mode" class="pg-select" bind:value={policy.bot_mode} onchange={onPolicyEdited}>
+                  <option value="on-demand">on-demand ({isZh ? '按需触发' : 'Suspicious only'})</option>
+                  <option value="always">always ({isZh ? '全量触发' : 'Challenge all'})</option>
+                </select>
+              </div>
+
+              <div class="pg-field">
+                <div class="pg-field-label">
+                  <label for="bc-provider">{isZh ? '挑战引擎' : 'Provider'}</label>
+                  <FieldHint fieldKey="BotChallengeProvider" />
+                </div>
+                <select id="bc-provider" class="pg-select" bind:value={policy.bot_provider} onchange={onPolicyEdited}>
+                  <option value="builtin">builtin (JS PoW)</option>
+                  <option value="altcha">altcha (ALTCHA v1)</option>
+                </select>
+              </div>
+
+              <div class="pg-field">
+                <label class="pg-field-label" for="bc-preset">{isZh ? '场景预设' : 'Preset'}</label>
+                <select id="bc-preset" class="pg-select" bind:value={policy.bot_preset} onchange={onPolicyEdited}>
+                  <option value="">{isZh ? '无' : 'None'}</option>
+                  <option value="wp-login">wp-login</option>
+                  <option value="ai-bots">ai-bots</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="pg-field">
+              <div class="pg-field-label">
+                <label for="bc-diff">
+                  {isZh ? 'PoW 难度位数' : 'Difficulty Bits'}: <strong class="mono">{policy.bot_difficulty}</strong>
+                </label>
+                <span class="diff-est mono">{estimatePowHint(policy.bot_difficulty)}</span>
+              </div>
+              <input
+                id="bc-diff"
+                class="pg-range"
+                type="range"
+                min="8"
+                max="24"
+                step="1"
+                bind:value={policy.bot_difficulty}
+                oninput={onPolicyEdited}
+              />
+              <div class="range-ticks mono dim">
+                <span>8</span><span>12</span><span>16</span><span>20</span><span>24</span>
+              </div>
+            </div>
+
+            <div class="grid-3">
+              <div class="pg-field">
+                <div class="pg-field-label">
+                  <label for="bc-ttl">{isZh ? '放行 TTL (秒)' : 'Clearance TTL (s)'}</label>
+                  <FieldHint fieldKey="BotChallengeTTL" />
+                </div>
+                <input
+                  id="bc-ttl"
+                  class="pg-input mono tabular"
+                  type="number"
+                  min="0"
+                  max="2592000"
+                  bind:value={policy.bot_ttl}
+                  oninput={onPolicyEdited}
+                />
+              </div>
+
+              <div class="pg-field">
+                <div class="pg-field-label">
+                  <label for="bc-action">{isZh ? '失败处置' : 'Failure Action'}</label>
+                  <FieldHint fieldKey="BotChallengeAction" />
+                </div>
+                <select id="bc-action" class="pg-select" bind:value={policy.bot_action} onchange={onPolicyEdited}>
+                  <option value="challenge">challenge ({isZh ? '继续质询' : 'Show gate'})</option>
+                  <option value="deny">deny ({isZh ? '直接 403 拒绝' : 'Return 403'})</option>
+                </select>
+              </div>
+
+              <div class="pg-field">
+                <div class="pg-field-label">
+                  <label for="bc-esc">{isZh ? '升级至 Firewalld' : 'Escalate'}</label>
+                  <FieldHint fieldKey="BotChallengeEscalate" />
+                </div>
+                <select id="bc-esc" class="pg-select" bind:value={policy.bot_escalate} onchange={onPolicyEdited}>
+                  <option value="none">none ({isZh ? '仅内存限流' : 'SHM only'})</option>
+                  <option value="firewall">firewall ({isZh ? '自动上报封禁' : 'Firewalld ban'})</option>
+                </select>
+              </div>
+            </div>
+
+            {#if policy.bot_provider === 'altcha'}
+              <div class="sub-divider">
+                <div class="grid-2">
+                  <div class="pg-field">
+                    <div class="pg-field-label">
+                      <label for="altcha-max">ALTCHA MaxNumber</label>
+                      <FieldHint fieldKey="AltchaMaxNumber" />
+                    </div>
+                    <input
+                      id="altcha-max"
+                      class="pg-input mono tabular"
+                      type="number"
+                      min="1000"
+                      max="10000000"
+                      step="1000"
+                      bind:value={policy.altcha_max_number}
+                      oninput={onPolicyEdited}
+                    />
+                  </div>
+                  <div class="pg-field" style="justify-content:center">
+                    <span class="pg-field-label">{isZh ? '无感自动解算 (AltchaInvisible)' : 'Invisible Auto-Solve'}</span>
+                    <label class="pg-switch">
+                      <input
+                        type="checkbox"
+                        bind:checked={policy.altcha_invisible}
+                        onchange={onPolicyEdited}
+                      />
+                      <span class="pg-switch-track"></span>
+                      <span class="switch-text">
+                        {policy.altcha_invisible
+                          ? isZh
+                            ? '开启：用户无感知自动通过'
+                            : 'On: auto-solve silently'
+                          : isZh
+                            ? '关闭：展示复选交互页'
+                            : 'Off: show interactive widget'}
+                      </span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            {/if}
+          </div>
+        </section>
+
+        <!-- Panel 2: RateLimit & BruteForce -->
+        <section class="pg-surface defense-panel">
+          <div class="panel-top">
+            <div>
+              <h2 class="pg-section-title">
+                <Icon name="zap" size={16} />
+                {isZh ? '2. RateLimit 限速与暴力破解防护' : '2. RateLimit & Brute-Force Protection'}
+              </h2>
+              <p class="panel-lead">
+                {isZh
+                  ? '在无锁共享内存层按源 IP 计数限速，并针对登录路径防撞库爆破。'
+                  : 'Lock-free SHM per-IP request throttling and targeted brute-force mitigation on login endpoints.'}
+              </p>
+            </div>
+          </div>
+
+          <div class="sub-block">
+            <div class="sub-head">
+              <div class="sub-title-row">
+                <strong>RateLimit</strong>
+                <FieldHint fieldKey="RateLimit" />
+              </div>
+              <label class="pg-switch">
+                <input type="checkbox" bind:checked={policy.rate_limit_enabled} onchange={onPolicyEdited} />
+                <span class="pg-switch-track"></span>
+                <span class="switch-text">{policy.rate_limit_enabled ? appState.t.common.enabled : appState.t.common.disabled}</span>
+              </label>
+            </div>
+            <div class={['grid-2', { dimmed: !policy.rate_limit_enabled }]}>
+              <div class="pg-field">
+                <label class="pg-field-label" for="rl-count">{isZh ? '允许请求数 (N)' : 'Max Requests (N)'}</label>
+                <input
+                  id="rl-count"
+                  class="pg-input mono tabular"
+                  type="number"
+                  min="1"
+                  bind:value={policy.rate_limit_count}
+                  oninput={onPolicyEdited}
+                />
+              </div>
+              <div class="pg-field">
+                <label class="pg-field-label" for="rl-win">{isZh ? '统计窗口秒数 (W)' : 'Window Seconds (W)'}</label>
+                <input
+                  id="rl-win"
+                  class="pg-input mono tabular"
+                  type="number"
+                  min="1"
+                  bind:value={policy.rate_limit_window}
+                  oninput={onPolicyEdited}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div class="sub-divider">
+            <div class="sub-head">
+              <div class="sub-title-row">
+                <strong>BruteForceProtection</strong>
+                <FieldHint fieldKey="BruteForceProtection" />
+              </div>
+              <label class="pg-switch">
+                <input type="checkbox" bind:checked={policy.brute_force_enabled} onchange={onPolicyEdited} />
+                <span class="pg-switch-track"></span>
+                <span class="switch-text">{policy.brute_force_enabled ? appState.t.common.enabled : appState.t.common.disabled}</span>
+              </label>
+            </div>
+            <div class={['panel-fields', { dimmed: !policy.brute_force_enabled }]}>
+              <div class="grid-3">
+                <div class="pg-field">
+                  <label class="pg-field-label" for="bf-att">{isZh ? '最大失败次数' : 'Max Attempts'}</label>
+                  <input
+                    id="bf-att"
+                    class="pg-input mono tabular"
+                    type="number"
+                    min="1"
+                    bind:value={policy.brute_force_attempts}
+                    oninput={onPolicyEdited}
+                  />
+                </div>
+                <div class="pg-field">
+                  <label class="pg-field-label" for="bf-win">{isZh ? '窗口秒数' : 'Window (s)'}</label>
+                  <input
+                    id="bf-win"
+                    class="pg-input mono tabular"
+                    type="number"
+                    min="1"
+                    bind:value={policy.brute_force_window}
+                    oninput={onPolicyEdited}
+                  />
+                </div>
+                <div class="pg-field">
+                  <label class="pg-field-label" for="bf-act">{isZh ? '处置动作' : 'Action'}</label>
+                  <select id="bf-act" class="pg-select" bind:value={policy.brute_force_action} onchange={onPolicyEdited}>
+                    {#each BF_ACTIONS as a (a.val)}
+                      <option value={a.val}>{isZh ? a.zh : a.en}</option>
+                    {/each}
+                  </select>
+                </div>
+              </div>
+              {#if scope !== 'global'}
+                <div class="pg-field">
+                  <label class="pg-field-label" for="bf-path">
+                    {isZh ? '保护路径（如 /wp-login.php）' : 'Protect Path (e.g. /wp-login.php)'}
+                  </label>
+                  <input
+                    id="bf-path"
+                    class="pg-input mono"
+                    type="text"
+                    placeholder="/wp-login.php"
+                    bind:value={policy.brute_force_protect_path}
+                    oninput={onPolicyEdited}
+                  />
+                </div>
+              {/if}
+            </div>
+          </div>
+        </section>
+
+        <!-- Panel 3: AI Policy & Verified Bot (RFC 9421) -->
+        <section class="pg-surface defense-panel">
+          <div class="panel-top">
+            <div>
+              <h2 class="pg-section-title">
+                <Icon name="globe" size={16} />
+                {isZh ? '3. AI Policy 与 Verified Bot (RFC 9421)' : '3. AI Policy & Verified Bot (RFC 9421)'}
+              </h2>
+              <p class="panel-lead">
+                {isZh
+                  ? '区分搜索索引、模型训练与 RAG 检索三类爬虫权限，结合 RFC 9421 签名识别伪造 UA。'
+                  : 'Set distinct rules for search indexing, training, and RAG retrieval; verify crawler identity via RFC 9421 & CIDR.'}
+              </p>
+            </div>
+            <label class="pg-switch">
+              <input type="checkbox" bind:checked={policy.ai_policy_enabled} onchange={onPolicyEdited} />
+              <span class="pg-switch-track"></span>
+              <span class="switch-text">{policy.ai_policy_enabled ? appState.t.common.enabled : appState.t.common.disabled}</span>
+            </label>
+          </div>
+
+          <div class={['panel-fields', { dimmed: !policy.ai_policy_enabled }]}>
+            <div class="matrix">
+              <div class="matrix-row">
+                <div class="matrix-name">
+                  <strong class="mono">search</strong>
+                  <span>{isZh ? '搜索引擎索引' : 'Search indexing'}</span>
+                </div>
+                <div class="matrix-actions">
+                  {#each AI_ACTIONS as act (act.val)}
+                    <button
+                      type="button"
+                      class={['pg-chip', { active: normalizeAIAction(policy.ai_search) === act.val }]}
+                      aria-pressed={normalizeAIAction(policy.ai_search) === act.val}
+                      onclick={() => {
+                        policy.ai_search = act.val;
+                        onPolicyEdited();
+                      }}
+                    >
+                      {isZh ? act.zh : act.en}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+
+              <div class="matrix-row">
+                <div class="matrix-name">
+                  <strong class="mono">ai-train</strong>
+                  <span>{isZh ? '大模型训练抓取' : 'Model training'}</span>
+                </div>
+                <div class="matrix-actions">
+                  {#each AI_ACTIONS as act (act.val)}
+                    <button
+                      type="button"
+                      class={['pg-chip', { active: normalizeAIAction(policy.ai_train) === act.val }]}
+                      aria-pressed={normalizeAIAction(policy.ai_train) === act.val}
+                      onclick={() => {
+                        policy.ai_train = act.val;
+                        onPolicyEdited();
+                      }}
+                    >
+                      {isZh ? act.zh : act.en}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+
+              <div class="matrix-row">
+                <div class="matrix-name">
+                  <strong class="mono">ai-input</strong>
+                  <span>{isZh ? 'RAG 实时检索引用' : 'RAG live retrieval'}</span>
+                </div>
+                <div class="matrix-actions">
+                  {#each AI_ACTIONS as act (act.val)}
+                    <button
+                      type="button"
+                      class={['pg-chip', { active: normalizeAIAction(policy.ai_input) === act.val }]}
+                      aria-pressed={normalizeAIAction(policy.ai_input) === act.val}
+                      onclick={() => {
+                        policy.ai_input = act.val;
+                        onPolicyEdited();
+                      }}
+                    >
+                      {isZh ? act.zh : act.en}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="pg-field">
+                <span class="pg-field-label">Content-Signal {isZh ? '响应头' : 'Header'}</span>
+                <label class="pg-switch">
+                  <input type="checkbox" bind:checked={policy.ai_signal} onchange={onPolicyEdited} />
+                  <span class="pg-switch-track"></span>
+                  <span class="switch-text">
+                    {policy.ai_signal ? 'AIPolicySignal On' : 'AIPolicySignal Off'}
+                  </span>
+                </label>
+              </div>
+              <div class="pg-field">
+                <div class="pg-field-label">
+                  <label for="ai-verify">{isZh ? '防伪造策略' : 'Spoof Verification'}</label>
+                  <FieldHint fieldKey="AIPolicyVerify" />
+                </div>
+                <select id="ai-verify" class="pg-select" bind:value={policy.ai_verify} onchange={onPolicyEdited}>
+                  <option value="Off">Off ({isZh ? '不校验' : 'Disabled'})</option>
+                  <option value="spoof-deny">spoof-deny ({isZh ? '伪造直接 403' : 'Deny spoofed'})</option>
+                  <option value="spoof-challenge">spoof-challenge ({isZh ? '伪造触发挑战' : 'Challenge spoofed'})</option>
+                  <option value="require-verified">require-verified ({isZh ? '必须通过签名/CIDR' : 'Require verified'})</option>
+                </select>
+              </div>
+            </div>
+
+            {#if scope !== 'global'}
+              <div class="pg-field">
+                <label class="pg-field-label" for="ai-license">
+                  {isZh ? 'RSL 许可证 URL（可选）' : 'RSL License URL (optional)'}
+                </label>
+                <input
+                  id="ai-license"
+                  class="pg-input mono"
+                  type="url"
+                  placeholder="https://example.com/rsl.xml"
+                  bind:value={policy.ai_license}
+                  oninput={onPolicyEdited}
+                />
+              </div>
+            {/if}
+          </div>
+
+          <div class="sub-divider">
+            <div class="sub-head">
+              <div class="sub-title-row">
+                <strong>VerifiedBot (RFC 9421 / CIDR)</strong>
+                <FieldHint fieldKey="VerifiedBot" />
+              </div>
+              <label class="pg-switch">
+                <input type="checkbox" bind:checked={policy.verified_bot_enabled} onchange={onPolicyEdited} />
+                <span class="pg-switch-track"></span>
+                <span class="switch-text">{policy.verified_bot_enabled ? appState.t.common.enabled : appState.t.common.disabled}</span>
+              </label>
+            </div>
+            <div class={['pg-field', { dimmed: !policy.verified_bot_enabled }]}>
+              <div class="pg-field-label">
+                <label for="vb-policy">{isZh ? '签名严格度' : 'Signature Policy'}</label>
+                <FieldHint fieldKey="VerifiedBotSigPolicy" />
+              </div>
+              <select
+                id="vb-policy"
+                class="pg-select"
+                style="max-width:340px"
+                bind:value={policy.verified_bot_sig_policy}
+                onchange={onPolicyEdited}
+              >
+                <option value="compat">compat ({isZh ? '兼容官方 CIDR 验证' : 'Allow CIDR-verified'})</option>
+                <option value="strict">strict ({isZh ? '严格要求 RFC 9421 签名' : 'Require RFC 9421'})</option>
+              </select>
+            </div>
+          </div>
+        </section>
+
+        <!-- Panel 4: Global PolicySign & Stat Cache OR Site WAF Bridge -->
+        <section class="pg-surface defense-panel">
+          {#if scope === 'global'}
+            <div class="panel-top">
+              <div>
+                <h2 class="pg-section-title">
+                  <Icon name="lock" size={16} />
+                  {isZh ? '4. Ed25519 策略签名与热路径缓存' : '4. Ed25519 Policy Signing & Stat Cache'}
+                </h2>
+                <p class="panel-lead">
+                  {isZh
+                    ? '控制模块总开关、.htaccess Ed25519 签名验证策略以及 stat 元数据热路径缓存 TTL。'
+                    : 'Module master switch, Ed25519 .htaccess signature enforcement, and stat metadata hot-path cache TTL.'}
+                </p>
+              </div>
+              <label class="pg-switch">
+                <input
+                  type="checkbox"
+                  checked={moduleEnabled === '1'}
+                  onchange={(e) => {
+                    moduleEnabled = (e.currentTarget as HTMLInputElement).checked ? '1' : '0';
+                    onPolicyEdited();
+                  }}
+                />
+                <span class="pg-switch-track"></span>
+                <span class="switch-text">ls_enabled = {moduleEnabled}</span>
+              </label>
+            </div>
+
+            <div class="grid-2">
+              <div class="pg-field">
+                <label class="pg-field-label" for="sign-mode">
+                  {isZh ? 'PolicySignMode 签名模式' : 'PolicySignMode'}
+                </label>
+                <select id="sign-mode" class="pg-select" bind:value={policySignMode} onchange={onPolicyEdited}>
+                  <option value="off">off ({isZh ? '关闭验签' : 'Disabled'})</option>
+                  <option value="warn">warn ({isZh ? '验签失败仅告警' : 'Warn on mismatch'})</option>
+                  <option value="enforce">enforce ({isZh ? '强制验签并回退 LKG' : 'Enforce & LKG fallback'})</option>
+                  <option value="shadow">shadow ({isZh ? '影子采样记录' : 'Shadow audit'})</option>
+                </select>
+                <div class="keyring-row">
+                  <span class={['pg-badge', keyringState.tone]}>
+                    {isZh ? keyringState.zh : keyringState.en}
+                  </span>
+                </div>
+              </div>
+
+              <div class="pg-field">
+                <div class="pg-field-label">
+                  <label for="stat-ttl">
+                    HTACCESS_STAT_CACHE_TTL_MS: <strong class="mono">{statCacheTTL || '0'}ms</strong>
+                  </label>
+                  <FieldHint fieldKey="HTAccessStatCacheTTL" currentVal={statCacheTTL} />
+                </div>
+                <input
+                  id="stat-ttl"
+                  class="pg-range"
+                  type="range"
+                  min="0"
+                  max="5000"
+                  step="100"
+                  value={Number.parseInt(statCacheTTL || '0', 10) || 0}
+                  oninput={(e) => {
+                    statCacheTTL = (e.currentTarget as HTMLInputElement).value;
+                    onPolicyEdited();
+                  }}
+                />
+                <div class="preset-chips">
+                  {#each STAT_CACHE_PRESETS as sp (sp.value)}
+                    <button
+                      type="button"
+                      class={['pg-chip', { active: String(statCacheTTL) === sp.value }]}
+                      onclick={() => {
+                        statCacheTTL = sp.value;
+                        onPolicyEdited();
+                      }}
+                    >
+                      {isZh ? sp.labelZh : sp.labelEn}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            </div>
+
+            {#if extraEntries.length > 0}
+              <div class="sub-divider">
+                <div class="pg-field-label" style="margin-bottom:6px">
+                  {appState.t.defense.extraParams}
+                </div>
+                <div class="preset-chips">
+                  {#each extraEntries as [k, v] (k)}
+                    <span class="pg-badge neutral mono">{k}={v}</span>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+          {:else}
+            <div class="panel-top">
+              <div>
+                <h2 class="pg-section-title">
+                  <Icon name="lock" size={16} />
+                  {isZh ? '4. WAF 桥接（ModSecurity SecRuleEngine）' : '4. WAF Bridge (ModSecurity SecRuleEngine)'}
+                </h2>
+                <p class="panel-lead">
+                  {isZh
+                    ? '为当前站点单独设置 ModSecurity 引擎模式，首次启用建议先选 DetectionOnly 观察误报。'
+                    : 'Override ModSecurity mode for this site; start with DetectionOnly to review false positives.'}
+                </p>
+              </div>
+              <FieldHint fieldKey="SecRuleEngine" />
+            </div>
+
+            <div class="pg-field" style="max-width:380px">
+              <label class="pg-field-label" for="waf-mode">SecRuleEngine</label>
+              <select id="waf-mode" class="pg-select" bind:value={policy.sec_rule_engine} onchange={onPolicyEdited}>
+                <option value="">{isZh ? '默认继承（不写入此指令）' : 'Inherit default (omit)'}</option>
+                <option value="On">On ({isZh ? '启用拦截' : 'Blocking mode'})</option>
+                <option value="DetectionOnly">DetectionOnly ({isZh ? '仅记录告警' : 'Log only'})</option>
+                <option value="Off">Off ({isZh ? '关闭 WAF' : 'Disabled'})</option>
+              </select>
+            </div>
+          {/if}
+        </section>
+      {/if}
+
+      <!-- Panel 5: Firewalld Live Bans -->
+      <section class="pg-surface defense-panel">
+        <div class="panel-top">
+          <div>
+            <h2 class="pg-section-title">
+              <Icon name="activity" size={16} />
+              {isZh ? '5. Firewalld 实时封禁管理' : '5. Firewalld Live Bans'}
+            </h2>
+            <p class="panel-lead">
+              {isZh
+                ? '连接 litehttpd-firewalld 守护进程，按来源筛选、快速封禁/解封 IP 或 CIDR，以及按来源一键清理。'
+                : 'Live UDS control for litehttpd-firewalld: filter by source, ban/unban IP or CIDR, and flush safely.'}
+            </p>
+          </div>
+          <div class="status-pills">
+            {#if fwdStatus}
+              <span class="pg-badge ok">{appState.t.defense.fwdOnline}</span>
+              <span class="pg-badge neutral mono">{fwdStatus.backend}</span>
+              <span class="pg-badge neutral mono tabular">{fmtDuration(fwdStatus.uptime_secs)}</span>
+            {:else if !fwdLoading}
+              <span class="pg-badge warn">{appState.t.defense.fwdOffline}</span>
+            {/if}
+          </div>
+        </div>
+
+        {#if fwdError}
+          <div class="pg-alert warn">
+            <Icon name="warn" size={15} />
+            <span class="mono">{fwdError}</span>
+          </div>
+        {/if}
+
+        {#if fwdStatus}
+          <div class="ban-stats">
+            <div class="ban-stat">
+              <span class="dim">{appState.t.defense.fwdActiveIps}</span>
+              <strong class="mono tabular">{fmtNum(fwdStatus.active_count)}</strong>
+            </div>
+            <div class="ban-stat">
+              <span class="dim">{appState.t.defense.fwdActiveCidrs}</span>
+              <strong class="mono tabular">{fmtNum(fwdStatus.active_cidr_count)}</strong>
+            </div>
+            <div class="ban-stat">
+              <span class="dim">bot / rate</span>
+              <strong class="mono tabular">
+                {fmtNum(fwdStatus.totals['bot-challenge'])} / {fmtNum(fwdStatus.totals['rate-limit'])}
+              </strong>
+            </div>
+            <div class="ban-stat">
+              <span class="dim">brute / manual</span>
+              <strong class="mono tabular">
+                {fmtNum(fwdStatus.totals['brute-force'])} / {fmtNum(fwdStatus.totals.manual)}
+              </strong>
+            </div>
+          </div>
+        {/if}
+
+        <!-- Quick Ban Form -->
+        <form class="ban-form" onsubmit={handleBan}>
+          <div class="ban-row">
+            <div class="pg-field ban-ip-field">
+              <label class="pg-field-label" for="ban-ip">{appState.t.defense.banIp}</label>
+              <input
+                id="ban-ip"
+                class="pg-input mono"
+                type="text"
+                bind:value={banIp}
+                placeholder={appState.t.defense.banIpPlaceholder}
+                required
+              />
+            </div>
+
+            <div class="pg-field ban-src-field">
+              <label class="pg-field-label" for="ban-source">{appState.t.defense.banSource}</label>
+              <select id="ban-source" class="pg-select mono" bind:value={banSource}>
+                <option value="manual">manual</option>
+                <option value="bot-challenge">bot-challenge</option>
+                <option value="brute-force">brute-force</option>
+                <option value="rate-limit">rate-limit</option>
+              </select>
+            </div>
+
+            <div class="pg-field ban-ttl-field">
+              <label class="pg-field-label" for="ban-ttl">{isZh ? '时长(秒)' : 'TTL (s)'}</label>
+              <input id="ban-ttl" class="pg-input mono tabular" type="number" min="0" bind:value={banTtl} />
+            </div>
+
+            <button
+              type="submit"
+              class="pg-btn danger ban-submit-btn"
+              disabled={banning || !banIp.trim()}
+            >
+              <Icon name="lock" size={14} />
+              {appState.t.defense.banSubmit}
+            </button>
+          </div>
+
+          <div class="preset-chips">
+            {#each TTL_PRESETS as tp (tp.value)}
+              <button
+                type="button"
+                class={['pg-chip', { active: String(banTtl) === tp.value }]}
+                onclick={() => (banTtl = tp.value)}
+              >
+                {isZh ? `${tp.labelZh} (${tp.value === '0' ? '0' : `${tp.value}s`})` : `${tp.labelEn} (${tp.value === '0' ? '0' : `${tp.value}s`})`}
+              </button>
+            {/each}
+          </div>
+        </form>
+
+        <!-- Filter & Flush Bar -->
+        <div class="ban-toolbar">
+          <div class="preset-chips">
+            {#each ['all', 'manual', 'bot-challenge', 'brute-force', 'rate-limit'] as src (src)}
+              <button
+                type="button"
+                class={['pg-chip', { active: banSourceFilter === src }]}
+                aria-pressed={banSourceFilter === src}
+                onclick={() => (banSourceFilter = src as 'all' | BanSource)}
+              >
+                {src === 'all' ? (isZh ? '全部' : 'All') : src}
+              </button>
+            {/each}
+          </div>
+          <div class="ban-toolbar-right">
+            <input
+              type="text"
+              class="pg-input ban-search mono"
+              aria-label={isZh ? '搜索 IP 或 CIDR' : 'Search IP or CIDR'}
+              placeholder={isZh ? '搜索 IP / CIDR…' : 'Search IP / CIDR…'}
+              bind:value={banQuery}
+            />
+            <button
+              type="button"
+              class="pg-btn amber sm"
+              disabled={!fwdStatus || flushing}
+              onclick={() =>
+                (flushModalScope = banSourceFilter === 'all' ? 'all' : `source:${banSourceFilter}`)}
+            >
+              <Icon name="trash" size={13} />
+              {banSourceFilter === 'all'
+                ? isZh
+                  ? '一键清空全部'
+                  : 'Flush All'
+                : isZh
+                  ? `清空 ${banSourceFilter}`
+                  : `Flush ${banSourceFilter}`}
+            </button>
+          </div>
+        </div>
+
+        <!-- Bans Table -->
+        <div class="pg-table-wrap">
+          <table class="pg-table">
+            <thead>
+              <tr>
+                <th>{appState.t.defense.colIp}</th>
+                <th>{appState.t.defense.colSource}</th>
+                <th>{appState.t.defense.colBlockedAt}</th>
+                <th>{appState.t.defense.colRemaining}</th>
+                <th class="col-right">{appState.t.common.actions}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#if filteredBans.length === 0}
+                <tr>
+                  <td colspan="5" class="dim" style="text-align:center;padding:22px">
+                    {fwdStatus?.entries?.length
+                      ? appState.t.common.filterEmpty
+                      : appState.t.defense.emptyBans}
+                  </td>
+                </tr>
+              {:else}
+                {#each filteredBans as entry (entry.ip)}
+                  <tr>
+                    <td class="mono">{entry.ip}</td>
+                    <td><span class="pg-badge neutral mono">{entry.source}</span></td>
+                    <td class="mono tabular dim">{fmtEpochSec(entry.blocked_at)}</td>
+                    <td class="mono tabular">
+                      {#if entry.ttl === null || entry.remaining_secs === null}
+                        <span class="pg-badge err">{appState.t.defense.permanent}</span>
+                      {:else}
+                        {fmtDuration(entry.remaining_secs)}
+                      {/if}
+                    </td>
+                    <td class="col-right">
+                      <button
+                        type="button"
+                        class="pg-btn subtle sm"
+                        disabled={unbanningIp === entry.ip}
+                        onclick={() => void handleUnban(entry.ip)}
+                      >
+                        {unbanningIp === entry.ip
+                          ? isZh
+                            ? '解封中…'
+                            : 'Unbanning…'
+                          : appState.t.defense.unban}
+                      </button>
+                    </td>
+                  </tr>
+                {/each}
+              {/if}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <!-- Right Sticky Column: Live Generated Preview & Apply -->
+    <aside class="pg-sticky preview-aside">
+      <div class="pg-surface preview-card">
+        <div class="preview-head">
+          <div>
+            <h2 class="pg-section-title">{appState.t.defense.previewTitle}</h2>
+            <div class="dim preview-sub mono">
+              {scope === 'global' ? 'httpd_config.conf · module litehttpd_htaccess' : `${scope} · .htaccess`}
+            </div>
+          </div>
+          <div class="preview-head-actions">
+            {#if previewLoading}
+              <span class="pg-badge neutral">{isZh ? '同步中' : 'Sync'}</span>
+            {/if}
+            <button type="button" class="pg-btn subtle sm" onclick={() => void copyPreview()}>
+              <Icon name="copy" size={13} />
+              {appState.t.common.copy}
+            </button>
+          </div>
+        </div>
+
+        <pre class="pg-code preview-code">{previewText || (scopeLoaded ? buildLocalPreview() : isZh ? '# 策略未成功加载，请点击上方「重新加载最新」后再操作' : '# Policy not loaded. Reload before applying.')}</pre>
+
+        {#if previewError}
+          <div class="pg-alert warn" style="font-size:12px">
+            <Icon name="warn" size={14} />
+            <span>
+              {isZh ? '服务端预览暂不可用，当前显示本地预览：' : 'Showing local preview: '}
+              <span class="mono">{previewError}</span>
+            </span>
+          </div>
+        {/if}
+
+        {#if applyReceipt}
+          <div
+            class={[
+              'pg-alert',
+              applyReceipt.rolled_back || applyReceipt.error || applyReceipt.config_test?.ok === false
+                ? 'err'
+                : 'ok',
+            ]}
+          >
+            <Icon
+              name={applyReceipt.rolled_back || applyReceipt.error || applyReceipt.config_test?.ok === false
+                ? 'error'
+                : 'check'}
+              size={15}
+            />
+            <div class="mono" style="font-size:12px">
+              <strong>
+                {applyReceipt.rolled_back
+                  ? appState.t.defense.rolledBack
+                  : applyReceipt.error
+                    ? applyReceipt.error
+                    : appState.t.defense.appliedOk}
+              </strong>
+              {#if applyReceipt.snapshot_id} · {shortHash(applyReceipt.snapshot_id, 12)}{/if}
+              {#if applyReceipt.epoch_bumped} · Epoch #{applyReceipt.policy_epoch}{/if}
+            </div>
+          </div>
+        {/if}
+
+        {#if hasSiteSaveReceipt && siteSaveResult}
+          <div class={['pg-alert', siteSaveResult.ok ? 'ok' : 'warn']}>
+            <Icon name={siteSaveResult.ok ? 'check' : 'warn'} size={15} />
+            <div class="mono" style="font-size:12px">
+              <strong>
+                {siteSaveResult.ok
+                  ? isZh
+                    ? '受控区块已写入'
+                    : 'Managed block saved'
+                  : isZh
+                    ? '受控区块保存异常'
+                    : 'Managed block warning'}
+              </strong>
+              {#if siteSaveResult.epoch_bumped} · Epoch #{siteSaveResult.policy_epoch}{/if}
+              {#if siteSaveResult.epoch_warning} · {siteSaveResult.epoch_warning}{/if}
+            </div>
+          </div>
+        {/if}
+
+        <button
+          type="button"
+          class="pg-btn primary apply-btn"
+          disabled={saving || loading || !scopeLoaded || (scope === 'global' && !etag)}
+          onclick={() => void saveDefense()}
+        >
+          <Icon name="check" size={15} />
+          {saving
+            ? appState.t.common.saving
+            : isZh
+              ? '应用并刷新 policy_epoch'
+              : 'Apply & Bump policy_epoch'}
+        </button>
+
+        <p class="preview-note">
+          {scope === 'global'
+            ? isZh
+              ? '全局参数通过 6 步原子事务写入 httpd_config.conf 并自动执行语法检查与平滑重载。'
+              : 'Global params update httpd_config.conf via atomic 6-step test, reload, and auto-rollback.'
+            : isZh
+              ? '仅更新 # BEGIN LiteHTTPD 5D Defense 区块，完整保留您手写的其他 .htaccess 规则。'
+              : 'Updates only the managed 5D block; all other user .htaccess directives remain untouched.'}
+        </p>
+      </div>
+    </aside>
+  </div>
 </div>
 
+<!-- Flush Confirmation Modal -->
+{#if flushModalScope}
+  <div class="pg-modal-backdrop" role="presentation">
+    <div class="pg-modal" role="dialog" aria-modal="true" aria-labelledby="flush-title">
+      <div class="pg-modal-head">
+        <h3 id="flush-title" class="pg-modal-title">
+          {isZh ? '确认清空 Firewalld 封禁' : 'Confirm Firewalld Flush'}
+        </h3>
+        <button
+          type="button"
+          class="pg-btn ghost sm"
+          aria-label={appState.t.common.close}
+          disabled={flushing}
+          onclick={() => (flushModalScope = null)}
+        >
+          <Icon name="x" size={15} />
+        </button>
+      </div>
+      <div class="pg-modal-body">
+        <p style="margin:0;line-height:1.6">
+          {#if flushModalScope === 'all'}
+            {isZh
+              ? '将清空 firewalld 中全部来源的活跃 IP/CIDR 封禁记录，操作无法撤销。确认继续？'
+              : 'This removes ALL active IP/CIDR bans from firewalld immediately and cannot be undone. Continue?'}
+          {:else}
+            {isZh
+              ? `将清空来源为 ${flushModalScope.replace('source:', '')} 的全部活跃封禁记录，操作无法撤销。确认继续？`
+              : `This removes all active bans with source "${flushModalScope.replace('source:', '')}". Continue?`}
+          {/if}
+        </p>
+      </div>
+      <div class="pg-modal-foot">
+        <button
+          type="button"
+          class="pg-btn subtle"
+          disabled={flushing}
+          onclick={() => (flushModalScope = null)}
+        >
+          {appState.t.common.cancel}
+        </button>
+        <button
+          type="button"
+          class="pg-btn danger"
+          disabled={flushing}
+          onclick={() => void confirmFlush()}
+        >
+          {flushing ? (isZh ? '清空中…' : 'Flushing…') : isZh ? '确认清空' : 'Confirm Flush'}
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
 <style>
-  .view-heading {
-    margin: 0;
-    font-size: 17px;
-    font-weight: 650;
-  }
-
-  .extra-box {
-    padding: 10px 12px;
-    background: var(--bg-code);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-  }
-
-  .mini-stat {
-    padding: 10px 12px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
+  .scope-bar {
     display: flex;
     flex-direction: column;
-    gap: 3px;
-    font-size: 12px;
+    gap: 12px;
+    margin-bottom: 14px;
   }
 
-  .mini-stat strong {
+  .scope-row {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .scope-picker {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex: 1;
+    min-width: 240px;
+    max-width: 560px;
+  }
+
+  .scope-select {
+    font-size: 13px;
+  }
+
+  .scope-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .precedence-banner {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    color: var(--ink-2);
+    font-size: 12.5px;
+    line-height: 1.45;
+    flex-wrap: wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .precedence-banner strong {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .preset-strip {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 20px;
+    flex-wrap: wrap;
+  }
+
+  .preset-label {
+    font-size: 12.5px;
+    font-weight: 560;
+    color: var(--ink-3);
+    white-space: nowrap;
+  }
+
+  .preset-chips {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .preset-chip {
+    white-space: normal;
+    text-align: left;
+  }
+
+  .preset-desc {
+    font-size: 11.5px;
+    opacity: 0.72;
+    font-weight: 400;
+  }
+
+  .defense-left {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    min-width: 0;
+  }
+
+  .defense-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .panel-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+
+  .panel-lead {
+    margin: 4px 0 0;
+    font-size: 13px;
+    color: var(--ink-2);
+    line-height: 1.45;
+  }
+
+  .panel-fields {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    transition: opacity 150ms ease;
+  }
+
+  .dimmed {
+    opacity: 0.56;
+  }
+
+  .switch-text {
+    font-size: 12.5px;
+    color: var(--ink-2);
+    white-space: nowrap;
+  }
+
+  .sub-block {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .sub-divider {
+    padding-top: 14px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .sub-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .sub-title-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .pg-range {
+    width: 100%;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
+  .range-ticks {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11.5px;
+  }
+
+  .diff-est {
+    font-size: 12px;
+    color: var(--accent-ink);
+    font-weight: 500;
+  }
+
+  :root[data-theme='dark'] .diff-est {
+    color: var(--accent);
+  }
+
+  .matrix {
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+  }
+
+  .matrix-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    flex-wrap: wrap;
+  }
+
+  .matrix-row + .matrix-row {
+    border-top: 1px solid var(--line);
+  }
+
+  .matrix-name {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 140px;
+  }
+
+  .matrix-name strong {
+    font-size: 13px;
+    color: var(--ink);
+  }
+
+  .matrix-name span {
+    font-size: 12px;
+    color: var(--ink-3);
+  }
+
+  .matrix-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .keyring-row {
+    margin-top: 2px;
+  }
+
+  .status-pills {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .ban-stats {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0;
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+    padding: 10px 0;
+  }
+
+  .ban-stat {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 0 12px;
+    font-size: 12px;
+    min-width: 0;
+  }
+
+  .ban-stat:first-child {
+    padding-left: 0;
+  }
+
+  .ban-stat + .ban-stat {
+    border-left: 1px solid var(--line);
+  }
+
+  .ban-stat strong {
     font-size: 17px;
+    color: var(--ink);
   }
 
   .ban-form {
     display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: var(--bg);
+  }
+
+  .ban-row {
+    display: flex;
+    align-items: flex-end;
     gap: 10px;
     flex-wrap: wrap;
-    padding: 12px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
   }
 
-  .ttl-pill {
-    display: inline-flex;
+  .ban-ip-field {
+    flex: 2;
+    min-width: 190px;
+  }
+
+  .ban-src-field {
+    flex: 1;
+    min-width: 140px;
+  }
+
+  .ban-ttl-field {
+    width: 120px;
+  }
+
+  .ban-submit-btn {
+    min-height: 36px;
+  }
+
+  .ban-toolbar {
+    display: flex;
     align-items: center;
-    padding: 2px 8px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--bg-elevated);
-    color: var(--text-secondary);
-    font-size: 11.5px;
-    font-weight: 500;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .ban-toolbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    flex: 1;
+    justify-content: flex-end;
+    min-width: 220px;
+  }
+
+  .ban-search {
+    min-height: 32px;
+    max-width: 220px;
+    font-size: 12.5px;
+  }
+
+  .preview-aside {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .preview-card {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .preview-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .preview-sub {
+    font-size: 12px;
+    margin-top: 2px;
+    overflow-wrap: anywhere;
+  }
+
+  .preview-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .preview-code {
+    max-height: 460px;
+    overflow: auto;
+    font-size: 12px;
+    line-height: 1.55;
+  }
+
+  .apply-btn {
+    width: 100%;
+    min-height: 38px;
+  }
+
+  .preview-note {
+    margin: 0;
+    font-size: 12px;
     line-height: 1.5;
-    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    color: var(--ink-3);
   }
 
-  .ttl-pill:hover {
-    background: var(--bg-hover);
-    border-color: var(--border-strong);
-    color: var(--text-primary);
-  }
+  @media (max-width: 720px) {
+    .ban-stats {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      row-gap: 10px;
+    }
 
-  .ttl-pill.active {
-    background: var(--accent-soft);
-    border-color: var(--accent);
-    color: var(--accent);
-    font-weight: 600;
+    .ban-stat:nth-child(odd) {
+      padding-left: 0;
+      border-left: none;
+    }
   }
 </style>

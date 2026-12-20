@@ -29,6 +29,7 @@ func TestCreateAllTemplatesAndConfineSymlinks(t *testing.T) {
 	}
 	tx := &olsconf.Transaction{
 		Store:      st,
+		OLSRoot:    cfg.OLSRoot,
 		SkipTest:   true,
 		SkipReload: true,
 	}
@@ -187,7 +188,7 @@ func TestCreateSiteUsesDedicatedHTTPListenerInsteadOfDefault8088(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tx := &olsconf.Transaction{Store: st, SkipTest: true, SkipReload: true}
+	tx := &olsconf.Transaction{Store: st, OLSRoot: cfg.OLSRoot, SkipTest: true, SkipReload: true}
 	mgr := &Manager{Store: st, Cfg: cfg, Tx: tx}
 
 	if _, cerr := mgr.Create(context.Background(), CreateRequest{
@@ -239,7 +240,7 @@ func TestWordPressVHConfDetectsLSPHPPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mgr := &Manager{Store: st, Cfg: cfg, Tx: &olsconf.Transaction{Store: st, SkipTest: true, SkipReload: true}}
+	mgr := &Manager{Store: st, Cfg: cfg, Tx: &olsconf.Transaction{Store: st, OLSRoot: cfg.OLSRoot, SkipTest: true, SkipReload: true}}
 
 	wp, err := mgr.Create(context.Background(), CreateRequest{
 		Name: "wpfcgi", Domain: "wpfcgi.example.test", Template: TemplateWordPress,
@@ -318,6 +319,7 @@ func TestCreateFailedRollbackPreservesLiveDirsAndWriteJSONCompensates(t *testing
 	//     Create must NOT delete vhRoot or vhConfDir.
 	txFail := &olsconf.Transaction{
 		Store:   st,
+		OLSRoot: cfg.OLSRoot,
 		CLI:     cli.NewRunnerWithBins(cli.Binaries{OLSRoot: cfg.OLSRoot, OLSBin: olsBin, LSWSCtrlBin: ctrlFail}),
 		ProbeFn: func(context.Context) error { return nil },
 	}
@@ -357,6 +359,7 @@ func TestCreateFailedRollbackPreservesLiveDirsAndWriteJSONCompensates(t *testing
 	}
 	txComp := &olsconf.Transaction{
 		Store:   st,
+		OLSRoot: cfg.OLSRoot,
 		CLI:     cli.NewRunnerWithBins(cli.Binaries{OLSRoot: cfg.OLSRoot, OLSBin: olsBin, LSWSCtrlBin: ctrlPoisonOnce}),
 		ProbeFn: func(context.Context) error { return nil },
 	}
@@ -398,7 +401,7 @@ func TestAttachSSLCompensatesOnRollbackAndWriteJSONFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	mgrInit := &Manager{Store: st, Cfg: cfg, Tx: &olsconf.Transaction{Store: st, SkipTest: true, SkipReload: true}}
+	mgrInit := &Manager{Store: st, Cfg: cfg, Tx: &olsconf.Transaction{Store: st, OLSRoot: cfg.OLSRoot, SkipTest: true, SkipReload: true}}
 	created, err := mgrInit.Create(context.Background(), CreateRequest{
 		Name: "sslcomp", Domain: "sslcomp.example.test", Template: TemplateStatic,
 	})
@@ -436,6 +439,7 @@ func TestAttachSSLCompensatesOnRollbackAndWriteJSONFailure(t *testing.T) {
 		Cfg:   cfg,
 		Tx: &olsconf.Transaction{
 			Store:   st,
+			OLSRoot: cfg.OLSRoot,
 			CLI:     cli.NewRunnerWithBins(cli.Binaries{OLSRoot: cfg.OLSRoot, OLSBin: olsBin, LSWSCtrlBin: ctrlBin}),
 			ProbeFn: func(context.Context) error { return nil },
 		},

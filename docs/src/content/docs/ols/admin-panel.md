@@ -1,19 +1,27 @@
 ---
 title: "litehttpd-admin (Zero-PHP Control Panel)"
-description: "Optional standalone zero-PHP HTTPS/UDS control panel for LiteHTTPD v3.0.0 — built with pure-stdlib Go 1.27.5 and an embedded Svelte 5 / Vite 8 bilingual UI."
+description: "LiteHTTPD v3.1.0 Paper Grid zero-PHP HTTPS/UDS control panel with full OpenLiteSpeed 1.9.6 WebAdmin parity, AI-era quick reverse proxy, dual-layer 5D defense, and agent-friendly CLI."
 ---
 
-**`litehttpd-admin`** is an optional, standalone, zero-PHP HTTPS and Unix Domain Socket (UDS) control panel introduced in **LiteHTTPD `v3.0.0`**. Built with pure-stdlib **Go `1.27.5`** (zero external Go dependencies, `CGO_ENABLED=0` static ELF) and an embedded **`< 67 KB` gzip Svelte `5` / Vite `8`** bilingual Dark/Light UI, it replaces legacy PHP-based OLS WebAdmin (`:7080`) with a minimal, memory-safe, SELinux-friendly console.
+**`litehttpd-admin`** is an optional, standalone, zero-PHP HTTPS and Unix Domain Socket (UDS) control panel for **LiteHTTPD `v3.1.0`**. Built with pure-stdlib **Go `1.27.5`** (zero external Go dependencies, `CGO_ENABLED=0` static ELF) and a redesigned **Svelte `5` / Vite `8` Paper Grid** UI, it delivers **full OpenLiteSpeed `1.9.6` WebAdmin parity (zero PHP)**, **AI-era Quick Reverse Proxy & SSE streaming diagnostics**, **dual-layer 5D Edge Defense**, and an **agent-friendly JSON CLI**.
 
 :::tip
 `litehttpd-admin` is distributed as an **independent optional package** (`x86_64` & `aarch64`). You can install it alongside `openlitespeed-litehttpd` or `litehttpd`, leave port `7080` untouched, or explicitly switch over with `sudo litehttpd-admin takeover-7080` (reversible anytime with `--revert`).
 :::
 
+## What's New in `v3.1.0` — Paper Grid Workbench
+
+- **Paper Grid UI & Zero-Flash System Theme**: Borderless 3-group, 8-view navigation (`Overview`, `Reverse Proxies`, `Sites & VHosts`, `Listeners & Backends`, `5D Edge Defense`, `.htaccess & Diag`, `Server Config`, `Logs & Panel`) with the official LiteHTTPD logo, default follow-system **`System | Light | Dark`** theming (`theme-init.js`, strict CSP `script-src 'self'`), and **68 bilingual inline field explanations (`FieldHint`)**.
+- **AI-Era Quick Reverse Proxy & Diagnostics**: "Two inputs to reverse proxy" (`domain` + `127.0.0.1:port` / `uds://`), **11 behavioral Application Profiles** including SSE zero-buffer streaming (`respBuffer 0`, `initTimeout 300`, `addDefaultCharset off`), multi-backend load balancing (`type loadbalancer`), per-route upstream target & `strip_prefix` `RewriteRule`, WebSocket proxy path persistence, `/proc/net/tcp(6)` local port discovery with AI service auth warnings (e.g. Ollama `:11434`), and live Upstream / SSE Streaming / RFC 6455 WebSocket / Route Preview diagnostics with SSRF & cloud-metadata guardrails.
+- **Full OpenLiteSpeed `1.9.6` WebAdmin Parity**: Lossless heredoc CST and multi-file atomic transactions (`ApplyMulti` with trusted root confinement, lock-inside `ExpectedSHA256`, and snapshot rollback) covering an 8-tab VHost detail editor, full `Listeners & Backends` CRUD (TLS 1.3 PQC `X25519MLKEM768` & HTTP/3 QUIC), and full `Server Config` (including Gzip, Brotli, and Zstd `1.6.0` `.lzs` compression).
+- **Dual-Layer 5D Edge Defense**: Directly manages global `module litehttpd_htaccess` defaults (powered by `v3.1.0`'s native C11 `lsi_confparser_t`), per-site `# BEGIN LiteHTTPD 5D Defense` managed `.htaccess` blocks (5 presets with lossless preservation of custom options), and live `litehttpd-firewalld` bans over the unified canonical socket `/run/litehttpd-firewalld/firewall.sock`.
+- **Agent-Friendly CLI**: Scriptable JSON workflows for `proxy add`/`list`/`test`, `sites list`, and `doctor --json`.
+
 ## Why Zero-PHP?
 
 - **Smaller attack surface**: Legacy OLS WebAdmin embeds a dedicated `admin_php` runtime and PHP codebase to serve `:7080`. `litehttpd-admin` compiles into a single static Go binary with zero third-party Go modules (`go.mod` has zero `require` lines) and zero runtime PHP dependency.
 - **Native LiteHTTPD observability**: Reads lock-free atomic `/run/litehttpd/metrics.shm` Cachelines 0–9 directly and streams real-time Server-Sent Events (SSE) telemetry with negligible overhead.
-- **Instant cache invalidation**: Saving rules inside the `.htaccess` workbench bumps the atomic `policy_epoch` in SHM Cacheline 9 (`LHT_METRICS_FEAT_CL9`), immediately invalidating worker `dir_plan_t` caches without restarting OLS.
+- **Instant cache invalidation**: Saving rules inside the `.htaccess` workbench or dual-layer 5D Defense view bumps the atomic `policy_epoch` in SHM Cacheline 9 (`LHT_METRICS_FEAT_CL9`), immediately invalidating worker `dir_plan_t` caches without restarting OLS.
 - **Safe coexistence & reversible takeover**: Never forces port takeover during package install; operators explicitly run `takeover-7080` or keep `litehttpd-admin` on its own listener, and can roll back with `--revert`.
 
 ## Installation
@@ -55,41 +63,66 @@ sudo apt install -y litehttpd-admin
 
 4. **Complete onboarding** at `https://<your-server>:7080`, paste the one-time setup token, and create your administrator password (hashed with PBKDF2-SHA256, 600,000 iterations).
 
-## Feature Tour
+## Workbench Tour (8 Views)
 
-### Real-Time SHM Dashboard & Theme Toggle
+### 1. Overview (Real-Time SHM Dashboard & System/Light/Dark Theme)
 
-Live **Cacheline 0–9** SSE telemetry (request throughput, `dir_plan_t` / short-TTL stat cache hit counters, `policy_epoch`, 5D Defense decisions, memory & worker status) paired with a live OLS error log stream, instant English/Chinese switching, and Dark/Light themes.
+Live **Cacheline 0–9** SSE telemetry (request throughput, `dir_plan_t` / short-TTL stat cache hit counters, `policy_epoch`, 5D Defense decisions, memory & worker status) with instant English/Chinese switching and zero-flash follow-system **System / Light / Dark** themes.
 
-![litehttpd-admin Dashboard (Dark Theme, English)](../../../assets/admin/dashboard-dark-en.png)
+![litehttpd-admin Overview Dashboard (Light Theme, English)](../../../assets/admin/dashboard-light-en.png)
 
-![litehttpd-admin Dashboard (Light Theme, English)](../../../assets/admin/dashboard-light-en.png)
+![litehttpd-admin Overview Dashboard (Dark Theme, English)](../../../assets/admin/dashboard-dark-en.png)
 
-### Confined `.htaccess` Workbench
+### 2. Reverse Proxies (AI-Era Quick Proxy & Port Discovery)
 
-Edit per-site `.htaccess` files inside an `os.OpenRoot`-confined workspace with built-in **`litehttpd-audit`** static checks, **`litehttpd-explain`** request simulation, and instant cross-process **`policy_epoch`** cache invalidation upon save.
+Create production reverse proxies with just **two inputs** (`domain` + `127.0.0.1:port` or `uds://`). Choose from **11 behavioral Application Profiles** (`webapp`, `api`, `nextjs`, `ai-chat`, `ai-inference`, `websocket`, `mcp`, `wordpress`, `php-app`, `static`, `spa`), configure multi-backend load balancing (`type loadbalancer`), per-route upstream targets with real `strip_prefix` `RewriteRule`, and WebSocket proxy path persistence. Built-in **`/proc/net/tcp(6)` local port discovery** surfaces listening apps with AI service auth warnings (such as unauthenticated Ollama on `:11434`).
 
-![litehttpd-admin .htaccess Workbench (English)](../../../assets/admin/htaccess-workbench-en.png)
+![litehttpd-admin Quick Reverse Proxies & Port Discovery (English)](../../../assets/admin/proxy-hosts-en.png)
 
-### 5D Edge Defense & `litehttpd-firewalld` Manager
+### 3. Sites & VHosts (Zero-Drift Discovery & 8-Tab Detail Editor)
 
-Inspect real-time BotChallenge, ALTCHA v1, RateLimit, AIPolicy, and RFC 9421 VerifiedBot activity, and manage active IPv4/IPv6 bans/unbans directly over the `litehttpd-firewalld` Unix Domain Socket.
+Create Static, WordPress, PHP, SPA, or Reverse-Proxy virtual hosts cleanly with built-in **ACME v2 HTTP-01** TLS automation and zero-drift discovery of native/imported OLS vhosts.
 
-![litehttpd-admin Defense and firewalld Manager (English)](../../../assets/admin/defense-firewalld-en.png)
+![litehttpd-admin Sites & VHosts Overview (English)](../../../assets/admin/sites-en.png)
 
-### Atomic 6-Step OLS Config Editor
+Open any virtual host in the **8-tab VHost Detail Editor**: `General`, `Listeners`, `HTTPS & SSL` (with versioned custom PEM import), `Contexts`, `Rewrite`, `WebSocket`, `Expires`, and `Logs/ACL/Raw`.
 
-Modify `httpd_config.conf` and `vhconf.conf` through an atomic 6-step pipeline (validate → syntax check → snapshot → atomic swap → reload → verify) with full snapshot history and one-click rollback.
+![litehttpd-admin 8-Tab VHost Detail Editor (English)](../../../assets/admin/vhost-detail-en.png)
 
-![litehttpd-admin Atomic OLS Config Editor (English)](../../../assets/admin/ols-config-en.png)
+### 4. Listeners & Backends (TLS 1.3 PQC, HTTP/3 QUIC & ExtApps)
 
-### Lightweight Site Wizard & ACME v2 TLS
+Full CRUD over OLS **Listeners** (`sslProtocol=24` TLS 1.2+1.3 with BoringSSL **`X25519MLKEM768`** PQC capability detection, `enableSpdy=15` HTTP/2 + HTTP/3 QUIC), **External Processors** (with `backlog <= 100` clamp guardrails), and **Script Handlers**.
 
-Create Static, WordPress, or Reverse-Proxy virtual hosts cleanly and automate Let's Encrypt **ACME v2 HTTP-01** TLS certificate issuance and renewal without external scripts.
+![litehttpd-admin Listeners & Backends (English)](../../../assets/admin/traffic-listeners-en.png)
 
-![litehttpd-admin Sites Wizard (English)](../../../assets/admin/sites-en.png)
+### 5. 5D Edge Defense (Dual-Layer Policy & `litehttpd-firewalld`)
 
-## CLI Subcommands
+Manage all three defense layers from one screen:
+1. **Server-Global Defaults**: Native `module litehttpd_htaccess { param ... }` settings (`HTAccessStatCacheTTL`, `PolicySignMode`, `BotChallenge*`, `ALTCHA*`, `RateLimit`, `BruteForce*`, `AIPolicy*`, `VerifiedBot*`) applied directly inside OLS workers — even on vhosts without `.htaccess` or with `AllowOverride None`.
+2. **Per-Site Managed Blocks**: `# BEGIN LiteHTTPD 5D Defense` `.htaccess` blocks with 5 presets and lossless preservation of custom options.
+3. **Live Kernel Bans**: Real-time IPv4/IPv6 `ban` / `unban` / `flush` over the unified canonical socket `/run/litehttpd-firewalld/firewall.sock`.
+
+![litehttpd-admin Dual-Layer 5D Edge Defense (English)](../../../assets/admin/defense-dual-layer-en.png)
+
+### 6. `.htaccess` & Diagnostics Workbench
+
+Edit per-site `.htaccess` files inside an `os.OpenRoot`-confined workspace with built-in **`litehttpd-audit`** static checks, **`litehttpd-explain`** request simulation, instant cross-process **`policy_epoch`** cache invalidation, and live **Upstream / SSE Streaming / RFC 6455 WebSocket / Route Preview** diagnostics protected by SSRF & cloud-metadata guardrails.
+
+![litehttpd-admin .htaccess & Diagnostics Workbench (English)](../../../assets/admin/htaccess-workbench-en.png)
+
+### 7. Server Config (Full OLS `1.9.6` Parity & Zstd `1.6.0`)
+
+Manage every server-level section with lossless heredoc CST editing and multi-file atomic `ApplyMulti` transactions (`ExpectedSHA256` verification + snapshot rollback): **General**, **Compression & MIME** (Gzip, Brotli, Zstd `1.6.0` `.lzs` with `zstdAutoUpdateStatic` warning and `compressibleTypes` chip selector), **Tuning & QUIC**, **Security & Per-Client Limits**, **Modules**, and **Raw & Snapshots**.
+
+![litehttpd-admin Server Config Compression & MIME (English)](../../../assets/admin/server-compression-en.png)
+
+### 8. Logs & Panel
+
+Inspect live OLS error/access logs, panel status, capability diagnostics (including OpenSSL/BoringSSL `has_pqc` detection on OLS `>= 1.9.6`), and theme/language preferences.
+
+![litehttpd-admin Logs & Panel System View (English)](../../../assets/admin/system-logs-en.png)
+
+## CLI Subcommands (Including Agent-Friendly JSON CLI)
 
 | Command | Description |
 | :--- | :--- |
@@ -99,7 +132,26 @@ Create Static, WordPress, or Reverse-Proxy virtual hosts cleanly and automate Le
 | `litehttpd-admin reset-password [--config <path>] [--user admin]` | Rotate an administrator password locally from a root shell |
 | `litehttpd-admin takeover-7080 [--config <path>] [--revert]` | Explicitly switch port `7080` from legacy `admin_php` WebAdmin, or restore the backup with `--revert` |
 | `litehttpd-admin status [--config <path>]` | Print daemon version, embedded UI status, and service state |
+| `litehttpd-admin proxy add <domain> <target> [--profile ...] [--streaming] [--https auto\|off] [--dry-run] [--json]` | Validate/preview or atomically create a reverse proxy site with the selected application profile |
+| `litehttpd-admin proxy list [--config <path>] [--json]` | List managed reverse-proxy hosts and upstream profiles |
+| `litehttpd-admin proxy test <domain-or-target> [--sse\|--ws] [--json]` | Run live upstream reachability, SSE zero-buffer streaming, or RFC 6455 WebSocket upgrade diagnostics |
+| `litehttpd-admin sites list [--config <path>] [--json]` | List discovered virtual hosts and site metadata |
+| `litehttpd-admin doctor [--config <path>] [--json]` | Read-only health check (read-only store open, live OLS/module capability & PQC detection) |
 | `litehttpd-admin version` | Print build version, Go toolchain version, and `release_webui` flag |
+
+Example automation workflow:
+
+```bash
+# Preview an AI chat SSE streaming reverse proxy without writing configs
+sudo litehttpd-admin proxy add chat.example.com 127.0.0.1:8080 \
+  --profile ai-chat --streaming --dry-run --json
+
+# Test live SSE zero-buffer streaming against the upstream
+sudo litehttpd-admin proxy test chat.example.com --sse --json
+
+# Inspect full environment & PQC capabilities safely (read-only)
+sudo litehttpd-admin doctor --json
+```
 
 See also [CLI Toolchain](/ols/cli-tools/) for `litehttpd-audit --ols-config`, `litehttpd-explain`, `litehttpd-policy`, and `litehttpd-firewalld`.
 
@@ -108,24 +160,25 @@ See also [CLI Toolchain](/ols/cli-tools/) for `litehttpd-audit --ols-config`, `l
 | Layer | Control |
 | :--- | :--- |
 | **Runtime & Dependencies** | Pure-stdlib Go `1.27.5` (`require`-free `go.mod`), `CGO_ENABLED=0` static ELF, zero shell interpolation (`exec.CommandContext` fixed allowlists) |
-| **Local IPC Auth** | `SO_PEERCRED` peer-credential verification on Unix Domain Sockets (`litehttpd-firewalld` / admin socket) |
-| **Filesystem Isolation** | `os.OpenRoot` path confinement preventing symlink escape and directory traversal across vhost/config edits |
-| **Authentication & Sessions** | PBKDF2-SHA256 (`600,000` iterations), terminal-only one-time setup token (never URL-transmitted), lockout & reset flow |
-| **Browser Defense** | Double-submit CSRF tokens, strict origin/content-type checks, embedded `< 67 KB` gzip SPA with zero CDN dependencies |
-| **OS Hardening** | systemd `ProtectSystem=strict` unit hardening; verified under **`SELinux Enforcing`** with **0 AVC denials** |
+| **Local IPC Auth** | `SO_PEERCRED` peer-credential verification on Unix Domain Sockets (`/run/litehttpd-firewalld/firewall.sock` / admin socket) |
+| **Filesystem Isolation** | `os.OpenRoot` path confinement & trusted-root `ApplyMulti` transactions with lock-inside `ExpectedSHA256` verification |
+| **Authentication & Sessions** | PBKDF2-SHA256 (`600,000` iterations), terminal-only one-time setup token (never URL-transmitted), hardened `308` SPA redirects under `secret_path_prefix` |
+| **Browser & SSRF Defense** | Strict CSP (`script-src 'self'`), zero-flash `theme-init.js`, double-submit CSRF tokens, SSRF & cloud-metadata guardrails on proxy diagnostics |
+| **OS Hardening** | systemd `ProtectSystem=strict` with scoped `ReadWritePaths` (including `/run/litehttpd-firewalld/firewall.sock`); verified under **`SELinux Enforcing`** with **0 AVC denials** |
 
 ## Comparison: `litehttpd-admin` vs Legacy OLS WebAdmin vs LLStack v2.0
 
-| Feature | `litehttpd-admin` (`v3.0.0`) | Legacy OLS WebAdmin | [LLStack v2.0](https://www.llstack.com/) |
+| Feature | `litehttpd-admin` (`v3.1.0`) | Legacy OLS WebAdmin | [LLStack v2.0](https://www.llstack.com/) |
 | :--- | :--- | :--- | :--- |
 | **Runtime** | Pure-stdlib Go `1.27.5` (zero PHP) | Embedded `admin_php` (PHP) | Pure Go dual-process |
-| **Footprint** | Single static ELF + `< 67 KB` gzip UI | PHP runtime + multi-file webroot | Full server panel stack |
+| **OLS `1.9.6` WebAdmin Parity** | Full (VHost 8-tab, Listeners, Compression/Zstd, Tuning, Security) | Yes | Full |
+| **AI Quick Proxy & SSE/WS Diagnostics** | Yes (11 profiles + port discovery) | No | Yes |
 | **Real-time SHM CL0–CL9 SSE** | Yes | No | Yes |
-| **`.htaccess` Workbench + Audit/Explain** | Yes (with instant `policy_epoch`) | No | Yes |
-| **`litehttpd-firewalld` Live Bans** | Yes (UDS) | No | Yes |
-| **Atomic 6-Step Config Rollback** | Yes | Manual | Yes |
+| **Dual-Layer 5D Defense & `firewalld`** | Yes (`module litehttpd_htaccess` + `.htaccess` + UDS) | No | Yes |
+| **Atomic Multi-File Rollback (`ApplyMulti`)** | Yes (`ExpectedSHA256` + snapshots) | Manual | Yes |
+| **Agent-Friendly JSON CLI** | Yes (`proxy add/list/test`, `sites list`, `doctor`) | No | Yes (26 MCP tools) |
 | **ACME v2 HTTP-01 TLS** | Built-in | Manual | Built-in |
-| **Databases / PHP Fleet / DR / MCP** | Out of scope (minimal web panel) | No | Yes (PostgreSQL, MariaDB, WordPress toolkit, DR, 26 MCP tools) |
-| **Best For** | Lightweight single-node LiteHTTPD/OLS ops | Legacy compatibility | Full-stack Enterprise Linux hosting |
+| **Databases / PHP Fleet / DR / MCP** | Out of scope (focused web panel) | No | Yes (PostgreSQL, MariaDB, WordPress toolkit, DR, 26 MCP tools) |
+| **Best For** | Lightweight single-node LiteHTTPD/OLS ops & AI proxy hosting | Legacy compatibility | Full-stack Enterprise Linux hosting |
 
 For multi-service server management (databases, PHP fleets, encrypted disaster recovery, and MCP tooling), see [Control Panels](/ols/control-panels/).

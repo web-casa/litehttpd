@@ -241,6 +241,32 @@ struct lsi_reqhdlr_s {
 
 #define MODULE_LOG_LEVEL(x) (*(int32_t *)(x->reserved))
 
+enum LSI_CFG_LEVEL {
+    LSI_CFG_SERVER = 1,
+    LSI_CFG_LISTENER = 2,
+    LSI_CFG_VHOST = 4,
+    LSI_CFG_CONTEXT = 8
+};
+
+typedef struct lsi_config_key_s {
+    const char *config_key;
+    uint16_t id;
+    uint16_t level;
+} lsi_config_key_t;
+
+typedef struct module_param_info_st {
+    uint16_t key_index;
+    uint16_t val_len;
+    char *val;
+} module_param_info_t;
+
+struct lsi_confparser_s {
+    void *(*parse_config)(module_param_info_t *params, int param_count, void *initial_config,
+                          int level, const char *name);
+    void (*free_config)(void *config);
+    lsi_config_key_t *config_keys;
+};
+
 struct lsi_module_s {
     int64_t signature;
     int (*init_pf)(lsi_module_t *module);

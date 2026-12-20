@@ -12,6 +12,7 @@
 #include "htaccess_dir_plan.h"
 #include "htaccess_expr.h"
 #include "htaccess_metrics.h"
+#include "htaccess_mod_config.h"
 #include "htaccess_parser.h"
 #include "htaccess_policy_integrity.h"
 
@@ -343,6 +344,13 @@ static htaccess_directive_t *copy_directive_list(const htaccess_directive_t *src
     return head;
 }
 
+LHT_INTERNAL htaccess_directive_t *htaccess_directives_clone(const htaccess_directive_t *src)
+{
+    if (!src)
+        return NULL;
+    return copy_directive_list(src);
+}
+
 /* ------------------------------------------------------------------ */
 /* Internal: check if two directives match for override purposes       */
 /*                                                                     */
@@ -420,8 +428,17 @@ static int directives_match_for_override(const htaccess_directive_t *a,
     case DIR_BOT_CHALLENGE_TRUSTED_PROXY:
     case DIR_BOT_CHALLENGE_PAGE:
     case DIR_BOT_CHALLENGE_IF:
+    case DIR_BOT_CHALLENGE_MODE:
+    case DIR_BOT_CHALLENGE_PROVIDER:
+    case DIR_BOT_CHALLENGE_ACTION:
+    case DIR_BOT_CHALLENGE_ESCALATE:
+    case DIR_ALTCHA_MAX_NUMBER:
+    case DIR_ALTCHA_INVISIBLE:
     case DIR_AI_POLICY_SIGNAL:
     case DIR_AI_POLICY_LICENSE:
+    case DIR_AI_POLICY_VERIFY:
+    case DIR_VERIFIED_BOT:
+    case DIR_VERIFIED_BOT_SIG_POLICY:
         return 1;
 
     /* Allow/Deny: match by value (CIDR or "all") */
@@ -819,32 +836,47 @@ static htaccess_directive_t *merge_directives(htaccess_directive_t *parent,
         merge_tail = merge_tail->next;
 
     for (const htaccess_directive_t *c = child; c; c = c->next) {
-        /* Check if this child directive overrides an existing parent */
+        /* Override ALL matching inherited parent directives (first replaced
+         * in-place, any remaining duplicates removed). */
         int replaced = 0;
         htaccess_directive_t *prev = NULL;
-        for (htaccess_directive_t *p = parent; p; p = p->next) {
+        htaccess_directive_t *p = parent;
+        while (p) {
+            htaccess_directive_t *next = p->next;
             if (directives_match_for_override(p, c)) {
-                /* Replace parent directive in-place with child copy */
-                htaccess_directive_t *replacement = copy_directive(c);
-                if (!replacement)
-                    break;
-                trace_record_event(trace, 0, child_file, p->line_number, p,
-                                   "overridden by child .htaccess");
-                replacement->next = p->next;
-                if (prev)
-                    prev->next = replacement;
-                else
-                    parent = replacement;
-                /* Update tail if we replaced the tail node */
-                if (p == merge_tail)
-                    merge_tail = replacement;
-                /* Free the old parent node */
-                p->next = NULL;
-                htaccess_directives_free(p);
-                replaced = 1;
-                break;
+                if (!replaced) {
+                    htaccess_directive_t *replacement = copy_directive(c);
+                    if (!replacement)
+                        break;
+                    trace_record_event(trace, 0, child_file, p->line_number, p,
+                                       "overridden by child .htaccess");
+                    replacement->next = next;
+                    if (prev)
+                        prev->next = replacement;
+                    else
+                        parent = replacement;
+                    if (p == merge_tail)
+                        merge_tail = replacement;
+                    p->next = NULL;
+                    htaccess_directives_free(p);
+                    prev = replacement;
+                    replaced = 1;
+                } else {
+                    trace_record_event(trace, 0, child_file, p->line_number, p,
+                                       "overridden by child .htaccess");
+                    if (prev)
+                        prev->next = next;
+                    else
+                        parent = next;
+                    if (p == merge_tail)
+                        merge_tail = prev;
+                    p->next = NULL;
+                    htaccess_directives_free(p);
+                }
+            } else {
+                prev = p;
             }
-            prev = p;
+            p = next;
         }
 
         if (!replaced) {
@@ -2026,6 +2058,8 @@ LHT_INTERNAL int htaccess_dirwalk_resolve_ctx_ex(lsi_session_t *session, const c
             *err_out = 1;
         return -1;
     }
+    memset(&out->pcfg, 0, sizeof(out->pcfg));
+    out->mod_cfg_gen = 0;
     out->allow_override = ALLOW_OVERRIDE_ALL;
     out->aol_active = 0;
     out->aol_raw[0] = '\0';
@@ -2095,7 +2129,8 @@ LHT_INTERNAL int htaccess_dirwalk_resolve_ctx_ex(lsi_session_t *session, const c
 
     if (out->allow_override == ALLOW_OVERRIDE_NONE && !out->aol_active) {
         out->skip_all = 1;
-        return 0;
+        if (!lht_mod_config_has_default_directives())
+            return 0;
     }
 
     /* Configurable AccessFileName & HTACCESS_VHROOT (process-cached in production). */
@@ -2165,6 +2200,7 @@ LHT_INTERNAL int htaccess_dirwalk_resolve_ctx_ex(lsi_session_t *session, const c
 
     out->trust_ctx_hash =
         policy_integrity_trust_ctx_hash(out->pcfg.domain, out->walk_root, out->access_filename);
+    out->mod_cfg_gen = lht_mod_config_generation();
 
     /* Trusted vhost identity: explicit HTACCESS_VHOST_ID -> policy domain -> walk_root. */
     const char *vid = NULL;
@@ -2197,6 +2233,7 @@ LHT_INTERNAL int htaccess_dirwalk_resolve_ctx_ex(lsi_session_t *session, const c
     ch = dw_fnv1a_update(ch, &em, sizeof(em));
     ch = dw_fnv1a_update(ch, &su, sizeof(su));
     ch = dw_fnv1a_update(ch, &out->trust_ctx_hash, sizeof(out->trust_ctx_hash));
+    ch = dw_fnv1a_update(ch, &out->mod_cfg_gen, sizeof(out->mod_cfg_gen));
     out->ctx_hash = ch;
 
     uint64_t kh = ch;
@@ -2245,9 +2282,25 @@ htaccess_dirwalk_build_levels(lsi_session_t *session, const htaccess_dirwalk_ctx
     if (out_can_cache)
         *out_can_cache = 1;
 
-    if (!ctx || ctx->skip_all || ctx->invalid_dir || !ctx->doc_root || !ctx->target_dir ||
-        !ctx->walk_root) {
+    if (!ctx || ctx->invalid_dir || !ctx->doc_root || !ctx->target_dir || !ctx->walk_root) {
         return NULL;
+    }
+
+    int had_defaults = 0;
+    htaccess_directive_t *merged = lht_mod_config_clone_default_directives_ex(&had_defaults);
+    if (had_defaults && !merged) {
+        if (err_out)
+            *err_out = 1;
+        if (out_can_cache)
+            *out_can_cache = 0;
+        return NULL;
+    }
+    if (ctx->skip_all) {
+        if (out_is_negative)
+            *out_is_negative = 0;
+        if (out_can_cache)
+            *out_can_cache = 1;
+        return merged;
     }
 
     const char *doc_root = ctx->doc_root;
@@ -2273,42 +2326,29 @@ htaccess_dirwalk_build_levels(lsi_session_t *session, const htaccess_dirwalk_ctx
         char sig_filename[280];
         char scope[LHT_POLICY_SCOPE_MAX + 8];
     };
-    struct dirwalk_scratch *sc = (struct dirwalk_scratch *)malloc(sizeof(*sc));
-    if (!sc) {
-        if (err_out)
-            *err_out = 1;
-        return NULL;
-    }
+    struct dirwalk_scratch *sc = NULL;
+    char(*paths)[MAX_PATH_LEN] = NULL;
+    htaccess_dir_plan_level_t *levels = NULL;
+    uint32_t level_count = 0;
+
+    sc = (struct dirwalk_scratch *)malloc(sizeof(*sc));
+    if (!sc)
+        goto fail_closed;
 
     int sig_fn_n = snprintf(sc->sig_filename, sizeof(sc->sig_filename), "%s.sig", access_filename);
-    if (sig_fn_n <= 0 || (size_t)sig_fn_n >= sizeof(sc->sig_filename)) {
-        free(sc);
-        if (err_out)
-            *err_out = 1;
-        return NULL;
-    }
+    if (sig_fn_n <= 0 || (size_t)sig_fn_n >= sizeof(sc->sig_filename))
+        goto fail_closed;
 
     int64_t now_unix = (pcfg->sign_mode != POLICY_SIGN_OFF) ? (int64_t)time(NULL) : 0;
 
-    char(*paths)[MAX_PATH_LEN] = malloc((size_t)INITIAL_DIR_DEPTH * MAX_PATH_LEN);
-    if (!paths) {
-        free(sc);
-        if (err_out)
-            *err_out = 1;
-        return NULL;
-    }
+    paths = malloc((size_t)INITIAL_DIR_DEPTH * MAX_PATH_LEN);
+    if (!paths)
+        goto fail_closed;
     int paths_cap = INITIAL_DIR_DEPTH;
     int num_paths = 0;
 
-    if (root_len >= MAX_PATH_LEN) {
-        free(paths);
-        free(sc);
-        if (err_out)
-            *err_out = 1;
-        if (out_can_cache)
-            *out_can_cache = 0;
-        return NULL;
-    }
+    if (root_len >= MAX_PATH_LEN)
+        goto fail_closed;
 
     memcpy(sc->current_path, walk_root, root_len);
     sc->current_path[root_len] = '\0';
@@ -2324,26 +2364,12 @@ htaccess_dirwalk_build_levels(lsi_session_t *session, const htaccess_dirwalk_ctx
         const char *slash = strchr(rest, '/');
         size_t comp_len = slash ? (size_t)(slash - rest) : strlen(rest);
 
-        if (comp_len == 2 && rest[0] == '.' && rest[1] == '.') {
-            free(paths);
-            free(sc);
-            if (err_out)
-                *err_out = 1;
-            if (out_can_cache)
-                *out_can_cache = 0;
-            return NULL;
-        }
+        if (comp_len == 2 && rest[0] == '.' && rest[1] == '.')
+            goto fail_closed;
 
         size_t cur_len = strlen(sc->current_path);
-        if (cur_len + 1 + comp_len >= MAX_PATH_LEN) {
-            free(paths);
-            free(sc);
-            if (err_out)
-                *err_out = 1;
-            if (out_can_cache)
-                *out_can_cache = 0;
-            return NULL;
-        }
+        if (cur_len + 1 + comp_len >= MAX_PATH_LEN)
+            goto fail_closed;
 
         sc->current_path[cur_len] = '/';
         memcpy(sc->current_path + cur_len + 1, rest, comp_len);
@@ -2351,15 +2377,8 @@ htaccess_dirwalk_build_levels(lsi_session_t *session, const htaccess_dirwalk_ctx
 
         if (num_paths >= paths_cap) {
             char(*grown)[MAX_PATH_LEN] = malloc((size_t)MAX_DIR_DEPTH * MAX_PATH_LEN);
-            if (!grown) {
-                free(paths);
-                free(sc);
-                if (err_out)
-                    *err_out = 1;
-                if (out_can_cache)
-                    *out_can_cache = 0;
-                return NULL;
-            }
+            if (!grown)
+                goto fail_closed;
             memcpy(grown, paths, (size_t)num_paths * MAX_PATH_LEN);
             free(paths);
             paths = grown;
@@ -2374,32 +2393,17 @@ htaccess_dirwalk_build_levels(lsi_session_t *session, const htaccess_dirwalk_ctx
 
     while (*rest == '/')
         rest++;
-    if (*rest != '\0') {
-        free(paths);
-        free(sc);
-        if (err_out)
-            *err_out = 1;
-        if (out_can_cache)
-            *out_can_cache = 0;
-        return NULL;
-    }
+    if (*rest != '\0')
+        goto fail_closed;
 
-    htaccess_dir_plan_level_t *levels = NULL;
-    uint32_t level_count = 0;
     if (out_levels && num_paths > 0) {
         levels = (htaccess_dir_plan_level_t *)calloc((size_t)num_paths, sizeof(*levels));
-        if (!levels) {
-            free(paths);
-            free(sc);
-            if (err_out)
-                *err_out = 1;
-            return NULL;
-        }
+        if (!levels)
+            goto fail_closed;
     }
 
     uint8_t all_enoent = 1;
     uint8_t can_cache = 1;
-    htaccess_directive_t *merged = NULL;
 
     for (int i = 0; i < num_paths; i++) {
         int written = snprintf(sc->htaccess_path, MAX_PATH_LEN, "%s/%s", paths[i], access_filename);
@@ -2700,7 +2704,7 @@ htaccess_dirwalk_build_levels(lsi_session_t *session, const htaccess_dirwalk_ctx
     if (out_level_count)
         *out_level_count = level_count;
     if (out_is_negative)
-        *out_is_negative = (all_enoent && can_cache) ? 1 : 0;
+        *out_is_negative = (all_enoent && can_cache && !merged) ? 1 : 0;
     if (out_can_cache)
         *out_can_cache = can_cache;
     return merged;
@@ -2708,6 +2712,8 @@ htaccess_dirwalk_build_levels(lsi_session_t *session, const htaccess_dirwalk_ctx
 fail_closed:
     if (err_out)
         *err_out = 1;
+    if (out_can_cache)
+        *out_can_cache = 0;
     htaccess_directives_free(merged);
     dw_free_levels_partial(levels, level_count);
     free(paths);
@@ -2742,7 +2748,7 @@ htaccess_directive_t *htaccess_dirwalk_traced(lsi_session_t *session, const char
         trace->effective_allow_override = ctx->allow_override;
         trace->allow_override_list_active = ctx->aol_active;
     }
-    if (ctx->skip_all) {
+    if (ctx->skip_all && !lht_mod_config_has_default_directives()) {
         free(ctx);
         return NULL;
     }
