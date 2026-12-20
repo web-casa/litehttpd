@@ -1751,6 +1751,221 @@ fn audit_extprocessor_rules(
     }
 }
 
+fn tuning_or_root_directive<'a>(root: &'a Block, key_lower: &str) -> Option<&'a Directive> {
+    let mut found: Option<&'a Directive> = None;
+    for tuning in root.blocks_of("tuning") {
+        if let Some(d) = tuning.last_directive(key_lower) {
+            found = Some(d);
+        }
+    }
+    found.or_else(|| root.last_directive(key_lower))
+}
+
+/// LHT-OLS-006: OLS 1.9.6 compression tiering audit using real `httpserver.cpp` defaults.
+///
+/// Defaults pinned to OLS 1.9.6:
+///   enableGzipCompress=1, enableDynGzipCompress=0, gzipCompressLevel=4,
+///   gzipAutoUpdateStatic=0, enableBrCompress=4 (non-zero = enabled),
+///   brStaticCompressLevel=6, enableZstdCompress=4 (non-zero = enabled),
+///   zstdCompressLevel=3, zstdStaticCompressLevel=3, compressibleTypes="default".
+fn audit_compression_tiering(root: &Block, entry_file: &str, findings: &mut Vec<OlsFinding>) {
+    let d_gzip = tuning_or_root_directive(root, "enablegzipcompress");
+    let d_dyn_gzip = tuning_or_root_directive(root, "enabledyngzipcompress");
+    let d_gzip_lvl = tuning_or_root_directive(root, "gzipcompresslevel");
+    let d_gzip_static = tuning_or_root_directive(root, "gzipautoupdatestatic");
+    let d_br = tuning_or_root_directive(root, "enablebrcompress");
+    let d_br_static = tuning_or_root_directive(root, "brstaticcompresslevel");
+    let d_zstd = tuning_or_root_directive(root, "enablezstdcompress");
+    let d_zstd_lvl = tuning_or_root_directive(root, "zstdcompresslevel");
+    let d_zstd_static = tuning_or_root_directive(root, "zstdstaticcompresslevel");
+    let d_types = tuning_or_root_directive(root, "compressibletypes");
+
+    let enable_gzip = d_gzip
+        .and_then(|d| parse_positive_u64(&d.value))
+        .unwrap_or(1);
+    let enable_dyn_gzip = d_dyn_gzip
+        .and_then(|d| parse_positive_u64(&d.value))
+        .unwrap_or(0);
+    let gzip_level = d_gzip_lvl
+        .and_then(|d| parse_positive_u64(&d.value))
+        .unwrap_or(4);
+    let gzip_auto_static = d_gzip_static
+        .and_then(|d| parse_positive_u64(&d.value))
+        .unwrap_or(0);
+    let enable_br = d_br.and_then(|d| parse_positive_u64(&d.value)).unwrap_or(4);
+    let br_static_level = d_br_static
+        .and_then(|d| parse_positive_u64(&d.value))
+        .unwrap_or(6);
+    let enable_zstd = d_zstd
+        .and_then(|d| parse_positive_u64(&d.value))
+        .unwrap_or(4);
+    let zstd_level = d_zstd_lvl
+        .and_then(|d| parse_positive_u64(&d.value))
+        .unwrap_or(3);
+    let zstd_static_level = d_zstd_static
+        .and_then(|d| parse_positive_u64(&d.value))
+        .unwrap_or(3);
+
+    // 1. High dynamic gzip compression level (> 4).
+    if enable_dyn_gzip != 0 && gzip_level > 4 {
+        let loc = d_gzip_lvl.or(d_dyn_gzip);
+        let (file, line) = loc
+            .map(|d| (d.file.clone(), d.line))
+            .unwrap_or_else(|| (entry_file.to_string(), 1));
+        findings.push(OlsFinding {
+            rule_id: "LHT-OLS-006",
+            severity: OlsSeverity::Warning,
+            file,
+            line,
+            message: format!(
+                "high dynamic gzip compression level ({}) increases worker CPU cost on dynamic PHP/API traffic; consider 1..4 for dynamic and higher static pre-compression",
+                gzip_level
+            ),
+            evidence: format!(
+                "enableDynGzipCompress={}, gzipCompressLevel={}",
+                enable_dyn_gzip, gzip_level
+            ),
+            remediation: "Lower gzipCompressLevel to 1..4 for dynamic responses and rely on brStaticCompressLevel / zstdStaticCompressLevel for static assets.".to_string(),
+        });
+    }
+
+    // 2. High dynamic zstd compression level (> 6). Note: enableZstdCompress is non-zero level (0..22).
+    if enable_zstd != 0 && zstd_level > 6 {
+        let loc = d_zstd_lvl.or(d_zstd);
+        let (file, line) = loc
+            .map(|d| (d.file.clone(), d.line))
+            .unwrap_or_else(|| (entry_file.to_string(), 1));
+        findings.push(OlsFinding {
+            rule_id: "LHT-OLS-006",
+            severity: OlsSeverity::Warning,
+            file,
+            line,
+            message: format!(
+                "high dynamic zstd compression level ({}) increases worker CPU cost; consider 1..6 for dynamic and 6..9 for zstdStaticCompressLevel",
+                zstd_level
+            ),
+            evidence: format!(
+                "enableZstdCompress={}, zstdCompressLevel={}",
+                enable_zstd, zstd_level
+            ),
+            remediation: "Lower zstdCompressLevel to 1..6 for dynamic traffic and keep 6..9 in zstdStaticCompressLevel for cached static files.".to_string(),
+        });
+    }
+
+    // 3. Server gzip enabled, but all static pre-compression disabled.
+    if enable_gzip != 0 && br_static_level == 0 && zstd_static_level == 0 && gzip_auto_static == 0 {
+        let loc = d_br_static.or(d_zstd_static).or(d_gzip_static).or(d_gzip);
+        let (file, line) = loc
+            .map(|d| (d.file.clone(), d.line))
+            .unwrap_or_else(|| (entry_file.to_string(), 1));
+        findings.push(OlsFinding {
+            rule_id: "LHT-OLS-006",
+            severity: OlsSeverity::Info,
+            file,
+            line,
+            message: "server gzip compression is enabled while static pre-compression is disabled (brStaticCompressLevel=0, zstdStaticCompressLevel=0, gzipAutoUpdateStatic=0)".to_string(),
+            evidence: format!(
+                "enableGzipCompress={}, brStaticCompressLevel=0, zstdStaticCompressLevel=0, gzipAutoUpdateStatic=0",
+                enable_gzip
+            ),
+            remediation: "Enable static pre-compression (e.g. brStaticCompressLevel 6, zstdStaticCompressLevel 6, or gzipAutoUpdateStatic 1) to offload CPU from live requests.".to_string(),
+        });
+    }
+
+    // 4. Explicit custom compressibleTypes omitting application/json or text/css.
+    if let Some(d) = d_types {
+        let raw = unquote_trimmed(&d.value).trim();
+        let lower = raw.to_ascii_lowercase();
+        if !lower.is_empty() && lower != "default" {
+            let tokens: Vec<&str> = lower
+                .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .filter(|t| !t.is_empty())
+                .collect();
+            let has_broad_app = tokens
+                .iter()
+                .any(|&t| t == "default" || t == "application/*" || t == "*/*");
+            if !has_broad_app {
+                let has_json = tokens.contains(&"application/json");
+                let has_css = tokens
+                    .iter()
+                    .any(|&t| t == "text/css" || t == "text/*" || t == "*/*");
+                let mut missing = Vec::new();
+                if !has_json {
+                    missing.push("application/json");
+                }
+                if !has_css {
+                    missing.push("text/css");
+                }
+                if !missing.is_empty() {
+                    findings.push(OlsFinding {
+                        rule_id: "LHT-OLS-006",
+                        severity: OlsSeverity::Info,
+                        file: d.file.clone(),
+                        line: d.line,
+                        message: format!(
+                            "custom compressibleTypes omits {}; consider restoring 'default' or adding missing MIME types",
+                            missing.join(", ")
+                        ),
+                        evidence: format!("compressibleTypes={}", raw),
+                        remediation: "Use 'compressibleTypes default' (already covers text/*, application/javascript, application/json, image/svg+xml) or append the omitted MIME types.".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 5. Server compression enabled, but a non-_AdminVHost virtualhost opts out completely.
+    let server_compress_on = enable_gzip != 0 || enable_br != 0 || enable_zstd != 0;
+    if server_compress_on {
+        for vh in root.blocks_of("virtualhost") {
+            if vh.name.eq_ignore_ascii_case("_AdminVHost") {
+                continue;
+            }
+            let vh_gzip = match vh.last_directive("enablegzip") {
+                Some(d) => (parse_positive_u64(&d.value), Some(d)),
+                None => (None, None),
+            };
+            if vh_gzip.0 != Some(0) {
+                continue;
+            }
+            let vh_br = vh
+                .last_directive("enablebr")
+                .and_then(|d| parse_positive_u64(&d.value))
+                .unwrap_or(0);
+            let vh_zstd = vh
+                .last_directive("enablezstd")
+                .and_then(|d| parse_positive_u64(&d.value))
+                .unwrap_or(0);
+            if vh_br == 0 && vh_zstd == 0 {
+                let d = vh_gzip.1.unwrap();
+                let vhost_name = if vh.name.is_empty() {
+                    "<unnamed>"
+                } else {
+                    vh.name.as_str()
+                };
+                findings.push(OlsFinding {
+                    rule_id: "LHT-OLS-006",
+                    severity: OlsSeverity::Info,
+                    file: d.file.clone(),
+                    line: d.line,
+                    message: format!(
+                        "virtualhost '{}' disables gzip/brotli/zstd compression even though server-level compression is enabled",
+                        vhost_name
+                    ),
+                    evidence: format!(
+                        "virtualhost={}, enableGzip=0, enableBr={}, enableZstd={}",
+                        vhost_name, vh_br, vh_zstd
+                    ),
+                    remediation: format!(
+                        "Remove 'enableGzip 0' or enable Brotli/Zstd for virtualhost '{}' unless uncompressed responses are intentionally required.",
+                        vhost_name
+                    ),
+                });
+            }
+        }
+    }
+}
+
 fn find_litehttpd_module(root: &Block) -> (bool, Option<(String, usize)>) {
     let mut found_enabled = false;
     let mut disabled_loc: Option<(String, usize)> = None;
@@ -2821,6 +3036,9 @@ pub fn audit_ols_config_with_server_root(
 
     // Rule LHT-OLS-004.
     audit_legacy_admin_config(&mut loader, &mut findings)?;
+
+    // Rule LHT-OLS-006: OLS 1.9.6 compression tiering audit.
+    audit_compression_tiering(&root, config_path, &mut findings);
 
     // Rules LHT-WP-001 & LHT-WP-002.
     let wp_sites = collect_wordpress_sites(&root, &vhost_docroots, wp_roots);
@@ -4153,5 +4371,250 @@ virtualhost Example {
         );
 
         let _ = fs::remove_dir_all(&sr);
+    }
+
+    #[test]
+    fn rule_ols_006_compression_tiering_uses_ols_196_defaults() {
+        let dir = make_temp_dir("ols006");
+
+        // 1. Clean OLS 1.9.6 defaults (empty tuning + default vhost) -> ZERO LHT-OLS-006 findings.
+        let clean = dir.join("conf").join("clean.conf");
+        write_file(
+            &clean,
+            r#"
+module litehttpd_htaccess {
+    ls_enabled 1
+}
+tuning {
+    compressibleTypes default
+}
+virtualhost app {
+    allowOverride 255
+}
+"#,
+        );
+        let rep_clean = audit_ols_config(&clean.to_string_lossy(), &[]).unwrap();
+        assert!(
+            !rep_clean
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "LHT-OLS-006"),
+            "unexpected LHT-OLS-006 on clean defaults: {:?}",
+            rep_clean.findings
+        );
+
+        // 2. Dynamic gzip level > 4 + dynamic zstd non-zero level > 6 -> two Warnings.
+        //    Also test that enableZstdCompress 0 suppresses the zstd Warning.
+        let high_cpu = dir.join("conf").join("high_cpu.conf");
+        write_file(
+            &high_cpu,
+            r#"
+module litehttpd_htaccess { ls_enabled 1 }
+tuning {
+    enableDynGzipCompress 1
+    gzipCompressLevel 9
+    enableZstdCompress 4
+    zstdCompressLevel 9
+}
+virtualhost app { allowOverride 255 }
+"#,
+        );
+        let rep_cpu = audit_ols_config(&high_cpu.to_string_lossy(), &[]).unwrap();
+        let cpu006: Vec<&OlsFinding> = rep_cpu
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "LHT-OLS-006")
+            .collect();
+        assert_eq!(cpu006.len(), 2, "findings: {:?}", cpu006);
+        assert!(cpu006.iter().all(|f| f.severity == OlsSeverity::Warning));
+        assert!(cpu006
+            .iter()
+            .any(|f| f.evidence.contains("gzipCompressLevel=9")));
+        assert!(cpu006
+            .iter()
+            .any(|f| f.evidence.contains("zstdCompressLevel=9")));
+
+        // Verify SARIF 2.1.0 includes LHT-OLS-006 with its explicit shortDescription.
+        let sarif = format_ols_sarif(&rep_cpu);
+        assert!(sarif.contains("\"ruleId\":\"LHT-OLS-006\""));
+        assert!(
+            sarif.contains("OpenLiteSpeed compression tiering or CPU-cost optimization finding")
+        );
+
+        // enableZstdCompress 0 + zstdCompressLevel 9 must NOT warn.
+        let zstd_off = dir.join("conf").join("zstd_off.conf");
+        write_file(
+            &zstd_off,
+            r#"
+module litehttpd_htaccess { ls_enabled 1 }
+tuning {
+    enableZstdCompress 0
+    zstdCompressLevel 9
+}
+"#,
+        );
+        let rep_zoff = audit_ols_config(&zstd_off.to_string_lossy(), &[]).unwrap();
+        assert!(
+            !rep_zoff.findings.iter().any(|f| f.rule_id == "LHT-OLS-006"),
+            "enableZstdCompress 0 should not warn: {:?}",
+            rep_zoff.findings
+        );
+
+        // 3. Static pre-compression disabled -> Info.
+        let no_static = dir.join("conf").join("no_static.conf");
+        write_file(
+            &no_static,
+            r#"
+module litehttpd_htaccess { ls_enabled 1 }
+enableGzipCompress 1
+tuning {
+    brStaticCompressLevel 0
+    zstdStaticCompressLevel 0
+    gzipAutoUpdateStatic 0
+}
+"#,
+        );
+        let rep_ns = audit_ols_config(&no_static.to_string_lossy(), &[]).unwrap();
+        assert!(rep_ns.findings.iter().any(|f| {
+            f.rule_id == "LHT-OLS-006"
+                && f.severity == OlsSeverity::Info
+                && f.message.contains("static pre-compression")
+        }));
+
+        // 4. Custom compressibleTypes omitting application/json & text/css -> Info;
+        //    broad application/* or text/* + application/json -> clean.
+        let bad_types = dir.join("conf").join("bad_types.conf");
+        write_file(
+            &bad_types,
+            r#"
+module litehttpd_htaccess { ls_enabled 1 }
+tuning {
+    compressibleTypes text/html, text/plain
+}
+"#,
+        );
+        let rep_bt = audit_ols_config(&bad_types.to_string_lossy(), &[]).unwrap();
+        assert!(rep_bt.findings.iter().any(|f| {
+            f.rule_id == "LHT-OLS-006"
+                && f.severity == OlsSeverity::Info
+                && f.message.contains("application/json")
+                && f.message.contains("text/css")
+        }));
+
+        let ok_types = dir.join("conf").join("ok_types.conf");
+        write_file(
+            &ok_types,
+            r#"
+module litehttpd_htaccess { ls_enabled 1 }
+tuning {
+    compressibleTypes text/*, application/json
+}
+"#,
+        );
+        assert!(!audit_ols_config(&ok_types.to_string_lossy(), &[])
+            .unwrap()
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "LHT-OLS-006"));
+
+        let broad_app = dir.join("conf").join("broad_app.conf");
+        write_file(
+            &broad_app,
+            r#"
+module litehttpd_htaccess { ls_enabled 1 }
+tuning {
+    compressibleTypes application/*, text/html
+}
+"#,
+        );
+        assert!(!audit_ols_config(&broad_app.to_string_lossy(), &[])
+            .unwrap()
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "LHT-OLS-006"));
+
+        let default_plus_json = dir.join("conf").join("default_plus_json.conf");
+        write_file(
+            &default_plus_json,
+            r#"
+module litehttpd_htaccess { ls_enabled 1 }
+tuning {
+    compressibleTypes default, application/json
+}
+"#,
+        );
+        assert!(!audit_ols_config(&default_plus_json.to_string_lossy(), &[])
+            .unwrap()
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "LHT-OLS-006"));
+
+        let default_ws_json = dir.join("conf").join("default_ws_json.conf");
+        write_file(
+            &default_ws_json,
+            r#"
+module litehttpd_htaccess { ls_enabled 1 }
+tuning {
+    compressibleTypes default application/json
+}
+"#,
+        );
+        assert!(!audit_ols_config(&default_ws_json.to_string_lossy(), &[])
+            .unwrap()
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "LHT-OLS-006"));
+
+        // 5. Non-_AdminVHost opting out with enableGzip 0 (and enableBr/enableZstd unset or 0) -> Info.
+        let vh_off = dir.join("conf").join("vh_off.conf");
+        write_file(
+            &vh_off,
+            r#"
+module litehttpd_htaccess { ls_enabled 1 }
+virtualhost _AdminVHost {
+    enableGzip 0
+}
+virtualhost optout_site {
+    allowOverride 255
+    enableGzip 0
+    enableBr 0
+}
+virtualhost zstd_kept {
+    allowOverride 255
+    enableGzip 0
+    enableZstd 4
+}
+"#,
+        );
+        let rep_vh = audit_ols_config(&vh_off.to_string_lossy(), &[]).unwrap();
+        let vh006: Vec<&OlsFinding> = rep_vh
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "LHT-OLS-006")
+            .collect();
+        assert_eq!(vh006.len(), 1, "findings: {:?}", vh006);
+        assert_eq!(vh006[0].severity, OlsSeverity::Info);
+        assert!(vh006[0].evidence.contains("virtualhost=optout_site"));
+
+        // 6. Tuning block overrides root-level gzipCompressLevel.
+        let ovr = dir.join("conf").join("ovr.conf");
+        write_file(
+            &ovr,
+            r#"
+module litehttpd_htaccess { ls_enabled 1 }
+enableDynGzipCompress 1
+gzipCompressLevel 9
+tuning {
+    gzipCompressLevel 3
+}
+"#,
+        );
+        assert!(!audit_ols_config(&ovr.to_string_lossy(), &[])
+            .unwrap()
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "LHT-OLS-006"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

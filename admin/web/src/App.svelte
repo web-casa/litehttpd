@@ -48,6 +48,8 @@
   $effect(() => {
     const v = appState.view;
     if (gate !== 'ready' || v === 'dashboard' || loadedViews[v]) return;
+    if ((v === 'server' || v === 'traffic') && !appState.isAdmin) return;
+    if (v === 'htaccess' && !appState.hasScope('diag:read')) return;
     const loader = viewLoaders[v];
     void loader()
       .then((mod) => {
@@ -109,6 +111,29 @@
     },
   ];
 
+  let visibleNavGroups = $derived.by(() =>
+    navGroups
+      .map((group) => ({
+        ...group,
+        items: group.items.filter((item) => {
+          if (item.id === 'server' || item.id === 'traffic') {
+            return appState.isAdmin;
+          }
+          if (item.id === 'htaccess') {
+            return appState.hasScope('diag:read');
+          }
+          return true;
+        }),
+      }))
+      .filter((group) => group.items.length > 0),
+  );
+
+  let roleTone = $derived.by(() => {
+    if (appState.role === 'admin') return 'accent';
+    if (appState.role === 'operator') return 'warn';
+    return 'neutral';
+  });
+
   const themeOptions: Array<{ mode: ThemeMode; icon: IconName }> = [
     { mode: 'system', icon: 'monitor' },
     { mode: 'light', icon: 'sun' },
@@ -153,6 +178,15 @@
     return `${ver} · ${appState.t.topbar.olsUnknown}`;
   });
 
+  function ensureAllowedView() {
+    if (
+      ((appState.view === 'server' || appState.view === 'traffic') && !appState.isAdmin) ||
+      (appState.view === 'htaccess' && !appState.hasScope('diag:read'))
+    ) {
+      appState.navigate('dashboard');
+    }
+  }
+
   async function boot() {
     gate = 'loading';
     bootError = '';
@@ -173,7 +207,8 @@
       }
       try {
         const me = await api.me();
-        appState.setSession(me.username, me.csrf_token, me.expires_at ?? '');
+        appState.setSession(me);
+        ensureAllowedView();
         gate = 'ready';
         void appState.loadBootstrapMeta();
       } catch (err) {
@@ -192,12 +227,21 @@
 
   onMount(() => {
     appState.bindSystemThemeListener();
-    setUnauthorizedHandler(() => {
+    const goLogin = () => {
       appState.clearSession();
+      showTestBanner = false;
+      gate = 'login';
+    };
+    setUnauthorizedHandler(goLogin);
+    appState.setReloginHandler(() => {
+      showTestBanner = false;
       gate = 'login';
     });
     void boot();
-    return () => setUnauthorizedHandler(null);
+    return () => {
+      setUnauthorizedHandler(null);
+      appState.setReloginHandler(null);
+    };
   });
 
   $effect(() => {
@@ -209,11 +253,14 @@
     const resolved = resolveViewFromHash(window.location.hash);
     if (resolved) {
       appState.view = resolved;
+      if (gate === 'ready') {
+        ensureAllowedView();
+      }
     }
   }
 
   function handleAuthSuccess(auth: AuthResponse, fromSetup = false) {
-    appState.setSession(auth.username, auth.csrf_token, auth.expires_at ?? '');
+    appState.setSession(auth);
     if (fromSetup) {
       appState.toast('ok', appState.t.setup.success);
       const cleaned = window.location.pathname.replace(/\/setup\/?$/, '/');
@@ -221,6 +268,8 @@
         window.history.replaceState(null, '', `${cleaned}#dashboard`);
       }
       appState.view = 'dashboard';
+    } else {
+      ensureAllowedView();
     }
     gate = 'ready';
     void appState.loadBootstrapMeta();
@@ -233,8 +282,6 @@
       // Clear local session regardless.
     }
     appState.clearSession();
-    appState.capabilities = null;
-    appState.fieldMeta = {};
     showTestBanner = false;
     gate = 'login';
   }
@@ -373,34 +420,38 @@
     </div>
 
     <div class="topbar-right">
-      <button
-        type="button"
-        class="pg-btn subtle sm hide-md"
-        disabled={appState.olsTesting}
-        onclick={() => void handleSyntaxCheck()}
-      >
-        <Icon name="check" size={14} />
-        <span>{appState.olsTesting ? appState.t.topbar.syntaxChecking : appState.t.topbar.syntaxCheck}</span>
-      </button>
+      {#if appState.isAdmin}
+        <button
+          type="button"
+          class="pg-btn subtle sm hide-md"
+          disabled={appState.olsTesting}
+          onclick={() => void handleSyntaxCheck()}
+        >
+          <Icon name="check" size={14} />
+          <span>{appState.olsTesting ? appState.t.topbar.syntaxChecking : appState.t.topbar.syntaxCheck}</span>
+        </button>
 
-      <button
-        type="button"
-        class="pg-btn subtle sm hide-sm"
-        disabled={appState.olsReloading}
-        onclick={() => void handleGracefulReload()}
-      >
-        <Icon name="refresh" size={14} />
-        <span>{appState.olsReloading ? appState.t.topbar.reloading : appState.t.topbar.gracefulReload}</span>
-      </button>
+        <button
+          type="button"
+          class="pg-btn subtle sm hide-sm"
+          disabled={appState.olsReloading}
+          onclick={() => void handleGracefulReload()}
+        >
+          <Icon name="refresh" size={14} />
+          <span>{appState.olsReloading ? appState.t.topbar.reloading : appState.t.topbar.gracefulReload}</span>
+        </button>
+      {/if}
 
-      <button
-        type="button"
-        class="pg-btn primary sm"
-        onclick={() => appState.openQuickAction('proxy')}
-      >
-        <Icon name="plus" size={14} />
-        <span class="hide-xs">{appState.t.topbar.quickProxy}</span>
-      </button>
+      {#if appState.hasScope('proxy:write') && (appState.isAdmin || appState.siteScopeMode === 'all')}
+        <button
+          type="button"
+          class="pg-btn primary sm"
+          onclick={() => appState.openQuickAction('proxy')}
+        >
+          <Icon name="plus" size={14} />
+          <span class="hide-xs">{appState.t.topbar.quickProxy}</span>
+        </button>
+      {/if}
 
       <div class="theme-seg" role="group" aria-label={appState.t.topbar.themeLabel}>
         {#each themeOptions as opt (opt.mode)}
@@ -427,7 +478,12 @@
       </button>
 
       {#if appState.username}
-        <span class="user-chip mono hide-xl" title={appState.username}>{appState.username}</span>
+        <span class="user-chip hide-xl" title={appState.username}>
+          <span class="mono">{appState.username}</span>
+          {#if appState.role}
+            <span class={['pg-badge mono role-badge', roleTone]}>{appState.role}</span>
+          {/if}
+        </span>
       {/if}
 
       <button
@@ -504,7 +560,7 @@
         </button>
       </div>
 
-      {#each navGroups as group (group.labelKey)}
+      {#each visibleNavGroups as group (group.labelKey)}
         <div class="nav-group">
           <div class="nav-group-label">{appState.t.navGroups[group.labelKey]}</div>
           <ul class="nav-list">
@@ -536,7 +592,7 @@
           {#if appState.policyEpoch !== null}
             <span>policy_epoch #{appState.policyEpoch}</span>
           {/if}
-          <span>v{appState.version || '3.3.0'}</span>
+          <span>v{appState.version || '3.4.0'}</span>
         </div>
       </div>
     </nav>
@@ -545,6 +601,16 @@
       <main class="view-host">
         {#if appState.view === 'dashboard'}
           <DashboardView />
+        {:else if ((appState.view === 'server' || appState.view === 'traffic') && !appState.isAdmin) || (appState.view === 'htaccess' && !appState.hasScope('diag:read'))}
+          <div class="pg-page">
+            <div class="pg-surface stack" style="gap:8px;max-width:520px">
+              <h2 class="pg-section-title">
+                <Icon name="lock" size={16} />
+                {appState.t.roles.accessDeniedTitle}
+              </h2>
+              <p class="dim" style="margin:0">{appState.t.roles.accessDeniedDesc}</p>
+            </div>
+          </div>
         {:else if ActiveCmp}
           <ActiveCmp />
         {:else if viewLoadErr[appState.view]}
@@ -717,10 +783,20 @@
   }
 
   .user-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     font-size: 12px;
-    color: var(--ink-3);
+    color: var(--ink-2);
     padding: 0 4px;
     white-space: nowrap;
+  }
+
+  .role-badge {
+    min-height: 18px;
+    padding: 0 6px;
+    font-size: 10.5px;
+    line-height: 1.4;
   }
 
   .test-banner-wrap {

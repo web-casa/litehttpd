@@ -122,7 +122,7 @@ func classifyAccessListError(err error) int {
 	}
 }
 
-func (s *Server) handleAccessListsList(w http.ResponseWriter, _ *http.Request, _ auth.Principal) {
+func (s *Server) handleAccessListsList(w http.ResponseWriter, _ *http.Request, principal auth.Principal) {
 	items, err := s.AccessLists.List()
 	if err != nil {
 		writeJSON(w, classifyAccessListError(err), map[string]string{"error": err.Error()})
@@ -130,6 +130,30 @@ func (s *Server) handleAccessListsList(w http.ResponseWriter, _ *http.Request, _
 	}
 	if items == nil {
 		items = []accesslist.AccessList{}
+	}
+	if principal.IsSiteRestricted() {
+		type restrictedAccessListRef struct {
+			ID           string `json:"id"`
+			Name         string `json:"name"`
+			IPMode       string `json:"ip_mode"`
+			EdgeAuthMode string `json:"edge_auth_mode,omitempty"`
+			UpdatedAt    string `json:"updated_at"`
+		}
+		refs := make([]restrictedAccessListRef, 0, len(items))
+		for _, al := range items {
+			refs = append(refs, restrictedAccessListRef{
+				ID:           al.ID,
+				Name:         al.Name,
+				IPMode:       al.IPMode,
+				EdgeAuthMode: al.EdgeAuthMode,
+				UpdatedAt:    al.UpdatedAt,
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"items":   refs,
+			"presets": []string{},
+		})
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"items":   items,
@@ -314,6 +338,9 @@ func (s *Server) handleAccessListKeyDelete(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) handleSiteAccessListPut(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	name := r.PathValue("name")
+	if !s.authorizeSite(w, r, principal, name) {
+		return
+	}
 	var req struct {
 		AccessListID string `json:"access_list_id"`
 	}
@@ -362,7 +389,7 @@ func (s *Server) handleSiteAccessListPut(w http.ResponseWriter, r *http.Request,
 
 // --- 2. Health Monitor ---
 
-func (s *Server) handleHealthMonStatus(w http.ResponseWriter, _ *http.Request, _ auth.Principal) {
+func (s *Server) handleHealthMonStatus(w http.ResponseWriter, _ *http.Request, principal auth.Principal) {
 	items, err := s.HealthMon.Status()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -371,13 +398,25 @@ func (s *Server) handleHealthMonStatus(w http.ResponseWriter, _ *http.Request, _
 	if items == nil {
 		items = []healthmon.SiteStatus{}
 	}
+	if principal.IsSiteRestricted() {
+		filtered := make([]healthmon.SiteStatus, 0, len(items))
+		for _, item := range items {
+			if principal.CanAccessSite(item.SiteName) {
+				filtered = append(filtered, item)
+			}
+		}
+		items = filtered
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
-func (s *Server) handleHealthMonHistory(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+func (s *Server) handleHealthMonHistory(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	siteName := strings.TrimSpace(r.URL.Query().Get("site"))
 	if siteName == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "site query parameter is required"})
+		return
+	}
+	if !s.authorizeSite(w, r, principal, siteName) {
 		return
 	}
 	backends, err := s.HealthMon.History(siteName)
@@ -394,8 +433,11 @@ func (s *Server) handleHealthMonHistory(w http.ResponseWriter, r *http.Request, 
 	})
 }
 
-func (s *Server) handleHealthMonConfigGet(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+func (s *Server) handleHealthMonConfigGet(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	siteName := strings.TrimSpace(r.PathValue("site"))
+	if !s.authorizeSite(w, r, principal, siteName) {
+		return
+	}
 	if _, err := s.Sites.Get(siteName); err != nil {
 		writeJSON(w, classifySiteError(err), map[string]string{"error": err.Error()})
 		return
@@ -405,6 +447,9 @@ func (s *Server) handleHealthMonConfigGet(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleHealthMonConfigPut(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	siteName := strings.TrimSpace(r.PathValue("site"))
+	if !s.authorizeSite(w, r, principal, siteName) {
+		return
+	}
 	if _, err := s.Sites.Get(siteName); err != nil {
 		writeJSON(w, classifySiteError(err), map[string]string{"error": err.Error()})
 		return
@@ -429,6 +474,9 @@ func (s *Server) handleHealthMonConfigPut(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleHealthMonProbe(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	siteName := strings.TrimSpace(r.PathValue("site"))
+	if !s.authorizeSite(w, r, principal, siteName) {
+		return
+	}
 	st, err := s.HealthMon.ProbeSite(r.Context(), siteName)
 	if err != nil {
 		s.audit(principal.AuditActor(), "healthmon_probe", siteName, "failed", clientIP(r), err.Error())
@@ -1396,6 +1444,23 @@ func exportAccessListRecord(al accesslist.AccessList) bundle.ExportedAccessList 
 	for _, k := range al.APIKeys {
 		keys = append(keys, bundle.ExportedAPIKey{KeyID: k.ID, Label: k.Label})
 	}
+	var edgeJWT *bundle.ExportedEdgeJWT
+	if al.EdgeJWT != nil {
+		ej := &bundle.ExportedEdgeJWT{
+			Enabled:     al.EdgeJWT.Enabled,
+			Mode:        al.EdgeJWT.Mode,
+			EdDSAPubKey: al.EdgeJWT.EdDSAPubKey,
+			Issuer:      al.EdgeJWT.Issuer,
+			Audience:    al.EdgeJWT.Audience,
+			LeewaySec:   al.EdgeJWT.LeewaySec,
+			Header:      al.EdgeJWT.Header,
+		}
+		if strings.EqualFold(strings.TrimSpace(al.EdgeJWT.Mode), accesslist.EdgeJWTModeHS256File) &&
+			(strings.TrimSpace(al.EdgeJWT.HS256SecretFile) != "" || al.EdgeJWT.HasHS256Secret) {
+			ej.HasHS256SecretFile = true
+		}
+		edgeJWT = ej
+	}
 	return bundle.ExportedAccessList{
 		ID:                  al.ID,
 		Name:                al.Name,
@@ -1407,6 +1472,9 @@ func exportAccessListRecord(al accesslist.AccessList) bundle.ExportedAccessList 
 		AuthRealmTitle:      al.AuthRealmTitle,
 		BasicUsers:          users,
 		APIKeys:             keys,
+		EdgeAuthMode:        al.EdgeAuthMode,
+		EdgeAPIKeyHeader:    al.EdgeAPIKeyHeader,
+		EdgeJWT:             edgeJWT,
 		RedactedCredentials: true,
 		UpdatedAt:           al.UpdatedAt,
 	}
@@ -1756,16 +1824,22 @@ func (a *lockedBundleApplier) ApplyBundle(ctx context.Context, b bundle.BundleV1
 	}
 	a.summary.AccessListsApplied = len(b.AccessLists)
 
-	appliedSiteRecords, multiSnaps, newDirs, serr := a.applySitesLocked(ctx, b.Sites, appliedALs)
-	appliedMultiSnaps = multiSnaps
-	createdDirs = newDirs
+	siteApplyRes, serr := a.applySitesLocked(ctx, b.Sites, appliedALs)
+	appliedSiteRecords := siteApplyRes.records
+	appliedMultiSnaps = siteApplyRes.snapIDs
+	createdDirs = siteApplyRes.createdDirs
+	htBackups = make([]bundleHtaccessBackup, 0, len(siteApplyRes.htBackups))
+	htBackups = append(htBackups, siteApplyRes.htBackups...)
 	if serr != nil {
 		return rollback(serr)
 	}
+	if siteApplyRes.edgeHTChanged && a.cfg.MetricsSHMPath != "" {
+		_, _ = shm.BumpPolicyEpoch(a.cfg.MetricsSHMPath) //nolint:errcheck // best-effort CL9 epoch bump after edge auth sync
+	}
 	a.summary.SitesApplied = len(b.Sites)
 
-	var derr error
-	htBackups, derr = a.applyDefensePoliciesLocked(b.DefensePolicies, appliedSiteRecords)
+	defHTBackups, derr := a.applyDefensePoliciesLocked(b.DefensePolicies, appliedSiteRecords)
+	htBackups = append(htBackups, defHTBackups...)
 	if derr != nil {
 		return rollback(derr)
 	}
@@ -1842,19 +1916,9 @@ func (a *lockedBundleApplier) prevalidateBundle(b bundle.BundleV1, credPolicy st
 	}
 	for _, in := range b.AccessLists {
 		cur, existed := alMap[in.ID]
-		next := accesslist.AccessList{
-			ID:             in.ID,
-			Name:           in.Name,
-			Description:    in.Description,
-			IPMode:         in.IPMode,
-			IPCIDRs:        append([]string(nil), in.IPCIDRs...),
-			Presets:        append([]string(nil), in.Presets...),
-			PathPrefixes:   append([]string(nil), in.PathPrefixes...),
-			AuthRealmTitle: in.AuthRealmTitle,
-		}
-		if existed && credPolicy == bundle.CredentialKeepExisting {
-			next.BasicUsers = cur.BasicUsers
-			next.APIKeys = cur.APIKeys
+		next, merr := buildImportedAccessList(in, cur, existed, credPolicy, "")
+		if merr != nil {
+			return merr
 		}
 		alMap[in.ID] = next
 	}
@@ -1901,6 +1965,9 @@ func (a *lockedBundleApplier) prevalidateBundle(b bundle.BundleV1, credPolicy st
 		}
 		if _, berr := buildBundleVHConf(nextRec, prevVHDoc, alPtr, a.cfg.EffectiveACMEWebroot()); berr != nil {
 			return fmt.Errorf("site %q: %w", in.Name, berr)
+		}
+		if verr := a.prevalidateBundleSiteEdgeAuth(nextRec, exists, alPtr); verr != nil {
+			return fmt.Errorf("site %q: %w", in.Name, verr)
 		}
 		if hDoc.FindBlock("virtualhost", nextRec.Name) == nil {
 			if aerr := hDoc.AddVHostBlockChecked(nextRec.Name, nextRec.VHRoot, nextRec.VHConfPath); aerr != nil {
@@ -2031,20 +2098,9 @@ func (a *lockedBundleApplier) applyAccessListsLocked(incoming []bundle.ExportedA
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	for _, in := range incoming {
 		cur, existed := byID[in.ID]
-		next := accesslist.AccessList{
-			ID:             in.ID,
-			Name:           in.Name,
-			Description:    in.Description,
-			IPMode:         in.IPMode,
-			IPCIDRs:        append([]string(nil), in.IPCIDRs...),
-			Presets:        append([]string(nil), in.Presets...),
-			PathPrefixes:   append([]string(nil), in.PathPrefixes...),
-			AuthRealmTitle: in.AuthRealmTitle,
-			UpdatedAt:      nowStr,
-		}
-		if existed && credPolicy == bundle.CredentialKeepExisting {
-			next.BasicUsers = cur.BasicUsers
-			next.APIKeys = cur.APIKeys
+		next, merr := buildImportedAccessList(in, cur, existed, credPolicy, nowStr)
+		if merr != nil {
+			return nil, merr
 		}
 		byID[in.ID] = next
 	}
@@ -2060,24 +2116,34 @@ func (a *lockedBundleApplier) applyAccessListsLocked(incoming []bundle.ExportedA
 	return byID, nil
 }
 
-func (a *lockedBundleApplier) applySitesLocked(ctx context.Context, incoming []bundle.ExportedSite, alMap map[string]accesslist.AccessList) (records map[string]bundleSiteDiskRecord, snapIDs, createdDirs []string, err error) {
+type bundleSitesApplyResult struct {
+	records       map[string]bundleSiteDiskRecord
+	snapIDs       []string
+	createdDirs   []string
+	htBackups     []bundleHtaccessBackup
+	edgeHTChanged bool
+}
+
+func (a *lockedBundleApplier) applySitesLocked(ctx context.Context, incoming []bundle.ExportedSite, alMap map[string]accesslist.AccessList) (bundleSitesApplyResult, error) {
 	var sds bundleSitesDiskStore
 	if rerr := a.st.ReadJSON(bundleSitesFileName, &sds); rerr != nil && !errors.Is(rerr, store.ErrNotFound) {
-		return nil, nil, nil, rerr
+		return bundleSitesApplyResult{}, rerr
 	}
 	idxByName := make(map[string]int, len(sds.Sites))
-	records = make(map[string]bundleSiteDiskRecord, len(sds.Sites))
+	out := bundleSitesApplyResult{
+		records: make(map[string]bundleSiteDiskRecord, len(sds.Sites)),
+	}
 	for i, rec := range sds.Sites {
 		idxByName[rec.Name] = i
-		records[rec.Name] = rec
+		out.records[rec.Name] = rec
 	}
 
 	if len(incoming) == 0 {
-		return records, nil, nil, nil
+		return out, nil
 	}
 
 	for _, in := range incoming {
-		rec, exists := records[in.Name]
+		rec, exists := out.records[in.Name]
 		vhRoot := rec.VHRoot
 		docRoot := rec.DocRoot
 		vhConfPath := rec.VHConfPath
@@ -2087,27 +2153,33 @@ func (a *lockedBundleApplier) applySitesLocked(ctx context.Context, incoming []b
 			vhConfPath = filepath.Join(a.cfg.OLSVHostsDir(), in.Name, "vhconf.conf")
 			newDocDirs, merr := mkdirAllTrackingCreated(docRoot, 0o755)
 			if merr != nil {
-				return nil, snapIDs, createdDirs, merr
+				return out, merr
 			}
-			createdDirs = append(createdDirs, newDocDirs...)
+			out.createdDirs = append(out.createdDirs, newDocDirs...)
 			vhDir := filepath.Dir(vhConfPath)
 			newVHDirs, merr := mkdirAllTrackingCreated(vhDir, 0o755)
 			if merr != nil {
-				return nil, snapIDs, createdDirs, merr
+				return out, merr
 			}
-			createdDirs = append(createdDirs, newVHDirs...)
+			out.createdDirs = append(out.createdDirs, newVHDirs...)
 		}
 
 		nextRec := buildBundleSiteRecord(rec, exists, in, docRoot, vhRoot, vhConfPath)
-		snapID, aerr := a.applyBundleSiteOLS(ctx, nextRec, !exists, alMap)
+		snapID, siteHTBackup, htMod, aerr := a.applyBundleSiteOLS(ctx, nextRec, !exists, alMap)
 		if snapID != "" {
-			snapIDs = append(snapIDs, snapID)
+			out.snapIDs = append(out.snapIDs, snapID)
+		}
+		if siteHTBackup != nil {
+			out.htBackups = append(out.htBackups, *siteHTBackup)
+		}
+		if htMod {
+			out.edgeHTChanged = true
 		}
 		if aerr != nil {
-			return nil, snapIDs, createdDirs, aerr
+			return out, aerr
 		}
 
-		records[nextRec.Name] = nextRec
+		out.records[nextRec.Name] = nextRec
 		if idx, ok := idxByName[nextRec.Name]; ok {
 			sds.Sites[idx] = nextRec
 		} else {
@@ -2117,9 +2189,9 @@ func (a *lockedBundleApplier) applySitesLocked(ctx context.Context, incoming []b
 	}
 
 	if werr := a.st.WriteJSON(bundleSitesFileName, sds); werr != nil {
-		return nil, snapIDs, createdDirs, werr
+		return out, werr
 	}
-	return records, snapIDs, createdDirs, nil
+	return out, nil
 }
 
 func buildBundleSiteRecord(prev bundleSiteDiskRecord, exists bool, in bundle.ExportedSite, docRoot, vhRoot, vhConfPath string) bundleSiteDiskRecord {
@@ -2197,10 +2269,10 @@ func buildBundleSiteRecord(prev bundleSiteDiskRecord, exists bool, in bundle.Exp
 	return rec
 }
 
-func (a *lockedBundleApplier) applyBundleSiteOLS(ctx context.Context, rec bundleSiteDiskRecord, isNew bool, alMap map[string]accesslist.AccessList) (string, error) {
+func (a *lockedBundleApplier) applyBundleSiteOLS(ctx context.Context, rec bundleSiteDiskRecord, isNew bool, alMap map[string]accesslist.AccessList) (snapID string, htBackup *bundleHtaccessBackup, edgeHTChanged bool, err error) {
 	var prevVHDoc *olsconf.Document
 	if !isNew && rec.VHConfPath != "" {
-		if existing, _, _, err := olsconf.ReadConfigWithETag(rec.VHConfPath); err == nil {
+		if existing, _, _, rerr := olsconf.ReadConfigWithETag(rec.VHConfPath); rerr == nil {
 			if parsed, perr := olsconf.Parse(string(existing)); perr == nil {
 				prevVHDoc = parsed
 			}
@@ -2215,7 +2287,7 @@ func (a *lockedBundleApplier) applyBundleSiteOLS(ctx context.Context, rec bundle
 	}
 	vhDoc, berr := buildBundleVHConf(rec, prevVHDoc, alPtr, a.cfg.EffectiveACMEWebroot())
 	if berr != nil {
-		return "", berr
+		return "", nil, false, berr
 	}
 	vhRendered := olsconf.Render(vhDoc)
 	changes := []olsconf.FileChange{{
@@ -2228,7 +2300,7 @@ func (a *lockedBundleApplier) applyBundleSiteOLS(ctx context.Context, rec bundle
 		workerGID := site.ResolveOLSWorkerGID(a.cfg.OLSRoot)
 		if a.cfg.OLSRoot != "" {
 			if herr := site.HardenVHostAuthDir(a.cfg.OLSRoot, htPath, workerGID); herr != nil {
-				return "", herr
+				return "", nil, false, herr
 			}
 		}
 		changes = append(changes, olsconf.FileChange{
@@ -2247,22 +2319,27 @@ func (a *lockedBundleApplier) applyBundleSiteOLS(ctx context.Context, rec bundle
 		})
 	}
 
+	edgePlan, eerr := a.prepareBundleEdgeAuthHtaccess(rec, alPtr)
+	if eerr != nil {
+		return "", nil, false, eerr
+	}
+
 	httpdPath := a.cfg.OLSConfigPath()
 	hBytes, hETag, _, herr := olsconf.ReadConfigWithETag(httpdPath)
 	if herr != nil && !errors.Is(herr, os.ErrNotExist) {
-		return "", herr
+		return "", nil, false, herr
 	}
 	hDoc, perr := olsconf.Parse(string(hBytes))
 	if perr != nil {
-		return "", perr
+		return "", nil, false, perr
 	}
 	if hDoc.FindBlock("virtualhost", rec.Name) == nil {
 		if aerr := hDoc.AddVHostBlockChecked(rec.Name, rec.VHRoot, rec.VHConfPath); aerr != nil {
-			return "", aerr
+			return "", nil, false, aerr
 		}
 	}
 	if lerr := bindBundleSiteListeners(hDoc, rec); lerr != nil {
-		return "", lerr
+		return "", nil, false, lerr
 	}
 	hRendered := olsconf.Render(hDoc)
 	if isNew || hRendered != string(hBytes) {
@@ -2275,30 +2352,83 @@ func (a *lockedBundleApplier) applyBundleSiteOLS(ctx context.Context, rec bundle
 	}
 
 	if a.tx == nil {
-		for _, ch := range changes {
-			if ch.Delete {
-				if rerr := os.Remove(ch.Path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-					return "", rerr
-				}
-				continue
-			}
-			if werr := store.AtomicWrite(ch.Path, ch.Content, ch.Perm); werr != nil {
-				return "", werr
-			}
-			if ch.HasOwnership && os.Geteuid() == 0 {
-				if cerr := os.Chown(ch.Path, ch.UID, ch.GID); cerr != nil {
-					return "", cerr
-				}
+		bk, werr := a.applyBundleSiteNonTx(changes, edgePlan)
+		return "", bk, edgePlan.changed && werr == nil, werr
+	}
+	if edgePlan.changed {
+		if len(a.tx.AllowedRoots) == 0 && strings.TrimSpace(a.tx.OLSRoot) != "" {
+			if aerr := a.tx.EnsureAllowedRoot(filepath.Join(filepath.Clean(a.tx.OLSRoot), "conf")); aerr != nil {
+				return "", nil, false, aerr
 			}
 		}
-		return "", nil
+		if aerr := a.tx.EnsureAllowedRoot(edgePlan.docRoot); aerr != nil {
+			return "", nil, false, aerr
+		}
+		fc := olsconf.FileChange{
+			Path:    filepath.Join(edgePlan.docRoot, ".htaccess"),
+			Content: edgePlan.merged,
+			Perm:    0o644,
+		}
+		if edgePlan.existed {
+			fc.ExpectedSHA256 = edgePlan.origETag
+		} else {
+			fc.MustNotExist = true
+		}
+		changes = append(changes, fc)
 	}
 	res, err := a.tx.ApplyMulti(ctx, olsconf.MultiApplyRequest{
 		Changes:    changes,
 		Note:       "config bundle import site " + rec.Name,
 		SkipReload: a.tx.SkipReload,
 	})
-	return res.SnapshotID, err
+	return res.SnapshotID, nil, edgePlan.changed && err == nil, err
+}
+
+func (a *lockedBundleApplier) applyBundleSiteNonTx(changes []olsconf.FileChange, edgePlan bundleEdgeHTPlan) (*bundleHtaccessBackup, error) {
+	var bk *bundleHtaccessBackup
+	for _, ch := range changes {
+		if ch.Delete {
+			if rerr := os.Remove(ch.Path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				return nil, rerr
+			}
+			continue
+		}
+		if werr := store.AtomicWrite(ch.Path, ch.Content, ch.Perm); werr != nil {
+			return nil, werr
+		}
+		if ch.HasOwnership && os.Geteuid() == 0 {
+			if cerr := os.Chown(ch.Path, ch.UID, ch.GID); cerr != nil {
+				return nil, cerr
+			}
+		}
+	}
+	if edgePlan.changed {
+		err := a.st.LockFile(bundleHtaccessLockName, func() error {
+			cur, rerr := site.ReadConfinedFile(edgePlan.docRoot, ".htaccess", site.MaxHtaccessBytes)
+			switch {
+			case rerr == nil:
+				if !edgePlan.existed || store.SHA256Hex(cur) != edgePlan.origETag {
+					return olsconf.ErrETagConflict
+				}
+			case errors.Is(rerr, os.ErrNotExist):
+				if edgePlan.existed {
+					return olsconf.ErrETagConflict
+				}
+			default:
+				return rerr
+			}
+			bk = &bundleHtaccessBackup{
+				docRoot: edgePlan.docRoot,
+				data:    edgePlan.prev,
+				existed: edgePlan.existed,
+			}
+			return site.WriteConfinedHtaccess(edgePlan.docRoot, ".htaccess", edgePlan.merged)
+		})
+		if err != nil {
+			return bk, err
+		}
+	}
+	return bk, nil
 }
 
 func buildBundleVHConf(rec bundleSiteDiskRecord, prevVHDoc *olsconf.Document, al *accesslist.AccessList, acmeChallengeDir string) (*olsconf.Document, error) {
@@ -2396,6 +2526,9 @@ func buildBundleVHConf(rec bundleSiteDiskRecord, prevVHDoc *olsconf.Document, al
 				return nil, uerr
 			}
 		}
+		if realm == nil && ac == nil && !accesslist.HasEdgeAuth(*al) {
+			ac = &olsconf.AccessControl{Deny: "ALL"}
+		}
 		if realm != nil || ac != nil {
 			prefixes := al.PathPrefixes
 			if len(prefixes) == 0 {
@@ -2415,7 +2548,298 @@ func buildBundleVHConf(rec bundleSiteDiskRecord, prevVHDoc *olsconf.Document, al
 			}
 		}
 	}
+	if _, verr := olsconf.VerifyRoundTrip(olsconf.Render(vhDoc)); verr != nil {
+		return nil, fmt.Errorf("rendered vhconf failed round-trip: %w", verr)
+	}
 	return vhDoc, nil
+}
+
+type bundleEdgeHTPlan struct {
+	docRoot  string
+	merged   []byte
+	prev     []byte
+	existed  bool
+	origETag string
+	changed  bool
+}
+
+func buildImportedAccessList(in bundle.ExportedAccessList, cur accesslist.AccessList, existed bool, credPolicy, nowStr string) (accesslist.AccessList, error) {
+	edgeMode := strings.ToLower(strings.TrimSpace(in.EdgeAuthMode))
+	if edgeMode == "" {
+		edgeMode = accesslist.EdgeAuthModeOff
+	}
+	if edgeMode != accesslist.EdgeAuthModeOff && edgeMode != accesslist.EdgeAuthModeNative {
+		return accesslist.AccessList{}, fmt.Errorf("%w: access list %q invalid edge_auth_mode %q", bundle.ErrInvalidBundle, in.ID, in.EdgeAuthMode)
+	}
+	next := accesslist.AccessList{
+		ID:               in.ID,
+		Name:             in.Name,
+		Description:      in.Description,
+		IPMode:           in.IPMode,
+		IPCIDRs:          append([]string(nil), in.IPCIDRs...),
+		Presets:          append([]string(nil), in.Presets...),
+		PathPrefixes:     append([]string(nil), in.PathPrefixes...),
+		AuthRealmTitle:   in.AuthRealmTitle,
+		EdgeAuthMode:     edgeMode,
+		EdgeAPIKeyHeader: in.EdgeAPIKeyHeader,
+		UpdatedAt:        nowStr,
+	}
+	if existed && credPolicy == bundle.CredentialKeepExisting {
+		next.BasicUsers = cur.BasicUsers
+		next.APIKeys = cur.APIKeys
+		next.EdgeAPIKeys = append([]accesslist.EdgeAPIKeyEntry(nil), cur.EdgeAPIKeys...)
+	}
+	if in.EdgeJWT != nil {
+		ej := &accesslist.EdgeJWTConfig{
+			Enabled:         in.EdgeJWT.Enabled,
+			Mode:            strings.ToLower(strings.TrimSpace(in.EdgeJWT.Mode)),
+			EdDSAPubKey:     in.EdgeJWT.EdDSAPubKey,
+			HS256SecretFile: strings.TrimSpace(in.EdgeJWT.HS256SecretFile),
+			HasHS256Secret:  in.EdgeJWT.HasHS256SecretFile,
+			Issuer:          in.EdgeJWT.Issuer,
+			Audience:        in.EdgeJWT.Audience,
+			LeewaySec:       in.EdgeJWT.LeewaySec,
+			Header:          in.EdgeJWT.Header,
+		}
+		if ej.Mode == accesslist.EdgeJWTModeHS256File && ej.HS256SecretFile == "" &&
+			existed && credPolicy == bundle.CredentialKeepExisting &&
+			cur.EdgeJWT != nil && strings.EqualFold(strings.TrimSpace(cur.EdgeJWT.Mode), accesslist.EdgeJWTModeHS256File) &&
+			strings.TrimSpace(cur.EdgeJWT.HS256SecretFile) != "" {
+			ej.HS256SecretFile = strings.TrimSpace(cur.EdgeJWT.HS256SecretFile)
+			ej.HasHS256Secret = true
+		}
+		if ej.Enabled && ej.Mode == accesslist.EdgeJWTModeHS256File && ej.HS256SecretFile == "" {
+			return accesslist.AccessList{}, fmt.Errorf("%w: access list %q requires hs256_secret_file rebinding or credential_policy=keep_existing on an existing list", bundle.ErrInvalidBundle, in.ID)
+		}
+		if ej.Enabled {
+			if verr := accesslist.ValidateEdgeJWTConfig(ej); verr != nil {
+				return accesslist.AccessList{}, fmt.Errorf("%w: access list %q %w", bundle.ErrInvalidBundle, in.ID, verr)
+			}
+		}
+		next.EdgeJWT = ej
+	}
+	if existed && credPolicy != bundle.CredentialKeepExisting && credPolicy != bundle.CredentialClear &&
+		edgeMode == accesslist.EdgeAuthModeNative && len(cur.EdgeAPIKeys) > 0 &&
+		!accesslist.HasEdgeAuth(next) && !accesslist.HasAuth(next) &&
+		(next.IPMode == "" || next.IPMode == accesslist.IPModeOff) {
+		return accesslist.AccessList{}, fmt.Errorf("%w: access list %q would lose all native edge auth methods under credential_policy=%q", bundle.ErrInvalidBundle, in.ID, credPolicy)
+	}
+	return next, nil
+}
+
+func requireRealBundleDocRoot(docRoot string) error {
+	if strings.TrimSpace(docRoot) == "" {
+		return fmt.Errorf("%w: native edge auth requires a site with a document root", bundle.ErrInvalidBundle)
+	}
+	clean := filepath.Clean(docRoot)
+	info, err := os.Lstat(clean)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: native edge auth requires an existing non-symlink document root %q", bundle.ErrInvalidBundle, docRoot)
+	}
+	return nil
+}
+
+func validateBundleEdgeJWTSecretFile(olsRoot, docRoot string, list accesslist.AccessList) error {
+	if err := site.ValidateEdgeJWTSecretFileForSite(olsRoot, docRoot, list); err != nil {
+		return fmt.Errorf("%w: %w", bundle.ErrInvalidBundle, err)
+	}
+	return nil
+}
+
+func (a *lockedBundleApplier) prevalidateBundleSiteEdgeAuth(rec bundleSiteDiskRecord, exists bool, alPtr *accesslist.AccessList) error {
+	hasEdge := alPtr != nil && accesslist.HasEdgeAuth(*alPtr)
+	edgeBlock := ""
+	if alPtr != nil {
+		if verr := validateBundleEdgeJWTSecretFile(a.cfg.OLSRoot, rec.DocRoot, *alPtr); verr != nil {
+			return verr
+		}
+		var rerr error
+		edgeBlock, rerr = accesslist.RenderEdgeAuthHtaccessBlock(*alPtr)
+		if rerr != nil {
+			return fmt.Errorf("%w: %w", bundle.ErrInvalidBundle, rerr)
+		}
+	}
+	if hasEdge {
+		if strings.TrimSpace(rec.DocRoot) == "" {
+			return fmt.Errorf("%w: native edge auth requires a site with a document root", bundle.ErrInvalidBundle)
+		}
+		if exists {
+			if err := requireRealBundleDocRoot(rec.DocRoot); err != nil {
+				return err
+			}
+		}
+	}
+	if !exists || strings.TrimSpace(rec.DocRoot) == "" {
+		return nil
+	}
+	existing := ""
+	if data, rerr := site.ReadConfinedFile(rec.DocRoot, ".htaccess", site.MaxHtaccessBytes); rerr == nil {
+		existing = string(data)
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		if edgeBlock == "" {
+			if _, stErr := os.Lstat(filepath.Clean(rec.DocRoot)); errors.Is(stErr, os.ErrNotExist) {
+				return nil
+			}
+		}
+		return rerr
+	}
+	merged, merr := mergeBundleEdgeAuthHtaccess(existing, edgeBlock)
+	if merr != nil {
+		return fmt.Errorf("%w: %w", bundle.ErrInvalidBundle, merr)
+	}
+	if int64(len(merged)) > site.MaxHtaccessBytes {
+		return fmt.Errorf("%w: updated .htaccess exceeds max size %d", bundle.ErrInvalidBundle, site.MaxHtaccessBytes)
+	}
+	return nil
+}
+
+func (a *lockedBundleApplier) prepareBundleEdgeAuthHtaccess(rec bundleSiteDiskRecord, alPtr *accesslist.AccessList) (bundleEdgeHTPlan, error) {
+	hasEdge := alPtr != nil && accesslist.HasEdgeAuth(*alPtr)
+	edgeBlock := ""
+	if alPtr != nil {
+		if verr := validateBundleEdgeJWTSecretFile(a.cfg.OLSRoot, rec.DocRoot, *alPtr); verr != nil {
+			return bundleEdgeHTPlan{}, verr
+		}
+		var rerr error
+		edgeBlock, rerr = accesslist.RenderEdgeAuthHtaccessBlock(*alPtr)
+		if rerr != nil {
+			return bundleEdgeHTPlan{}, fmt.Errorf("%w: %w", bundle.ErrInvalidBundle, rerr)
+		}
+	}
+	if hasEdge {
+		if err := requireRealBundleDocRoot(rec.DocRoot); err != nil {
+			return bundleEdgeHTPlan{}, err
+		}
+	}
+	if strings.TrimSpace(rec.DocRoot) == "" {
+		return bundleEdgeHTPlan{}, nil
+	}
+	docRootClean := filepath.Clean(rec.DocRoot)
+	var prev []byte
+	var existed bool
+	var origETag string
+	err := a.st.LockFile(bundleHtaccessLockName, func() error {
+		data, rerr := site.ReadConfinedFile(docRootClean, ".htaccess", site.MaxHtaccessBytes)
+		switch {
+		case rerr == nil:
+			prev = data
+			existed = true
+			origETag = store.SHA256Hex(data)
+		case errors.Is(rerr, os.ErrNotExist):
+		default:
+			if edgeBlock == "" {
+				if _, stErr := os.Lstat(docRootClean); errors.Is(stErr, os.ErrNotExist) {
+					return nil
+				}
+			}
+			return rerr
+		}
+		return nil
+	})
+	if err != nil {
+		return bundleEdgeHTPlan{}, err
+	}
+	merged, merr := mergeBundleEdgeAuthHtaccess(string(prev), edgeBlock)
+	if merr != nil {
+		return bundleEdgeHTPlan{}, fmt.Errorf("%w: %w", bundle.ErrInvalidBundle, merr)
+	}
+	changed := (existed && merged != string(prev)) || (!existed && edgeBlock != "")
+	if !changed {
+		return bundleEdgeHTPlan{}, nil
+	}
+	if int64(len(merged)) > site.MaxHtaccessBytes {
+		return bundleEdgeHTPlan{}, fmt.Errorf("%w: updated .htaccess exceeds max size %d", bundle.ErrInvalidBundle, site.MaxHtaccessBytes)
+	}
+	if derr := requireRealBundleDocRoot(docRootClean); derr != nil {
+		return bundleEdgeHTPlan{}, derr
+	}
+	return bundleEdgeHTPlan{
+		docRoot:  docRootClean,
+		merged:   []byte(merged),
+		prev:     prev,
+		existed:  existed,
+		origETag: origETag,
+		changed:  true,
+	}, nil
+}
+
+func mergeBundleEdgeAuthHtaccess(existing, block string) (string, error) {
+	before, after, found, err := scanBundleEdgeAuthMarkers(existing)
+	if err != nil {
+		return "", err
+	}
+	if !found {
+		if block == "" {
+			return existing, nil
+		}
+		if existing == "" {
+			return block, nil
+		}
+		if strings.HasPrefix(existing, "\n") || strings.HasPrefix(existing, "\r\n") {
+			return block + existing, nil
+		}
+		return block + "\n" + existing, nil
+	}
+	if block == "" {
+		switch {
+		case before == "" && after == "":
+			return "", nil
+		case before == "":
+			return strings.TrimPrefix(strings.TrimPrefix(after, "\r\n"), "\n"), nil
+		case after == "":
+			if strings.HasSuffix(before, "\r\n\r\n") {
+				return strings.TrimSuffix(before, "\r\n"), nil
+			}
+			if strings.HasSuffix(before, "\n\n") {
+				return strings.TrimSuffix(before, "\n"), nil
+			}
+			return before, nil
+		default:
+			return before + strings.TrimPrefix(strings.TrimPrefix(after, "\r\n"), "\n"), nil
+		}
+	}
+	return before + block + after, nil
+}
+
+func scanBundleEdgeAuthMarkers(src string) (before, after string, found bool, err error) {
+	inBlock := false
+	blockStart := -1
+	offset := 0
+	for offset < len(src) {
+		nlRel := strings.IndexByte(src[offset:], '\n')
+		lineEnd := len(src)
+		nextOffset := len(src)
+		if nlRel >= 0 {
+			lineEnd = offset + nlRel
+			nextOffset = lineEnd + 1
+		}
+		line := strings.TrimSuffix(src[offset:lineEnd], "\r")
+		switch {
+		case matchBundleEdgeMarker(line, accesslist.EdgeAuthBlockBegin):
+			if inBlock || found || nlRel < 0 {
+				return "", "", false, errors.New("malformed edge auth block: invalid begin marker")
+			}
+			inBlock = true
+			blockStart = offset
+		case matchBundleEdgeMarker(line, accesslist.EdgeAuthBlockEnd):
+			if !inBlock {
+				return "", "", false, errors.New("malformed edge auth block: stray end marker")
+			}
+			inBlock = false
+			found = true
+			before = src[:blockStart]
+			after = src[nextOffset:]
+		}
+		offset = nextOffset
+	}
+	if inBlock {
+		return "", "", false, errors.New("malformed edge auth block: unclosed begin marker")
+	}
+	return before, after, found, nil
+}
+
+func matchBundleEdgeMarker(line, marker string) bool {
+	return strings.HasPrefix(line, marker) && strings.TrimRight(line[len(marker):], " \t") == ""
 }
 
 func appendBundleVHSSL(doc *olsconf.Document, keyPath, certPath string) {

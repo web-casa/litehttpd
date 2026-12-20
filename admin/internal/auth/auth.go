@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/web-casa/litehttpd/admin/internal/secrets"
 	"github.com/web-casa/litehttpd/admin/internal/store"
 )
 
@@ -45,6 +46,7 @@ const (
 	setupFile    = "setup.json"
 	sessionsFile = "sessions.json"
 	setupLock    = "setup.lock"
+	sessionsLock = "sessions.lock"
 )
 
 var (
@@ -81,55 +83,98 @@ type SetupStatus struct {
 	FailedAttempts int    `json:"failed_attempts"`
 }
 
-// UserRecord represents a stored admin account.
+// UserRecord represents a stored panel account (Schema v2).
 type UserRecord struct {
-	Username    string `json:"username"`
-	SaltHex     string `json:"salt_hex"`
-	HashHex     string `json:"hash_hex"`
-	Iterations  int    `json:"iterations"`
-	CredVersion uint64 `json:"cred_version"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	Username           string             `json:"username"`
+	UserGen            uint64             `json:"user_gen"`
+	SaltHex            string             `json:"salt_hex"`
+	HashHex            string             `json:"hash_hex"`
+	Iterations         int                `json:"iterations"`
+	CredVersion        uint64             `json:"cred_version"`
+	Role               string             `json:"role"`
+	Enabled            bool               `json:"enabled"`
+	SiteScopeMode      string             `json:"site_scope_mode"`
+	AllowedSites       []string           `json:"allowed_sites,omitempty"`
+	TOTPEnabled        bool               `json:"totp_enabled"`
+	TOTPLastStep       int64              `json:"totp_last_step,omitempty"`
+	RecoveryCodeHashes []RecoveryCodeHash `json:"recovery_code_hashes,omitempty"`
+	LastLoginAt        string             `json:"last_login_at,omitempty"`
+	CreatedAt          string             `json:"created_at"`
+	UpdatedAt          string             `json:"updated_at"`
 }
 
 type usersStore struct {
-	Users map[string]UserRecord `json:"users"`
+	SchemaVersion int                   `json:"schema_version"`
+	NextUserGen   uint64                `json:"next_user_gen"`
+	Users         map[string]UserRecord `json:"users"`
 }
 
 // Session represents an authenticated panel session.
+// RBAC and MFA fields are hydrated live from authoritative usersCache on read.
 type Session struct {
+	ID          string    `json:"id,omitempty"`
 	Username    string    `json:"username"`
 	CSRFToken   string    `json:"csrf_token"`
 	CredVersion uint64    `json:"cred_version"`
+	UserGen     uint64    `json:"user_gen,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
 	LastSeen    time.Time `json:"last_seen"`
 	ExpiresAt   time.Time `json:"expires_at"`
 	RemoteIP    string    `json:"remote_ip,omitempty"`
+	UserAgent   string    `json:"user_agent,omitempty"`
+	AuthMethod  string    `json:"auth_method,omitempty"`
+
+	Role          string   `json:"-"`
+	SiteScopeMode string   `json:"-"`
+	AllowedSites  []string `json:"-"`
+	TOTPEnabled   bool     `json:"-"`
 }
 
 type sessionsStore struct {
 	Sessions map[string]Session `json:"sessions"` // keyed by hex(SHA256(rawSessionID))
 }
 
-// Manager coordinates setup tokens, PBKDF2 accounts, sessions, and defense checks.
+// Manager coordinates setup tokens, PBKDF2 accounts, TOTP MFA, sessions, and defense checks.
+//
+// Global lock order (never invert):
+//
+//	setup.lock -> auth_totp.lock -> auth_totp_key.lock -> sessMu -> sessions.lock
+//
+// mfaMu is strictly a leaf lock.
 type Manager struct {
-	store       *store.Store
-	pbkdf2Sem   chan struct{}
-	pbkdf2Calls atomic.Int64
-	dummySalt   []byte
-	dummyHash   []byte
-	nowFn       func() time.Time
+	store           *store.Store
+	totpBox         *secrets.SealedStore
+	pbkdf2Sem       chan struct{}
+	pbkdf2Calls     atomic.Int64
+	dummySalt       []byte
+	dummyHash       []byte
+	nowFn           func() time.Time
+	writeUsersFn    func(usersStore) error
+	writeSessionsFn func(sessionsStore) error
 
-	sessMu       sync.Mutex
-	sessions     map[string]Session
-	lastFlush    time.Time
-	usersLoaded  bool
-	usersExists  bool
-	usersCache   map[string]UserRecord
-	usersModTime time.Time
-	usersSize    int64
-	usersIno     uint64
-	usersDev     uint64
+	sessMu          sync.Mutex
+	sessions        map[string]Session
+	lastFlush       time.Time
+	sessionsLoaded  bool
+	sessionsExists  bool
+	sessionsErr     error
+	sessionsModTime time.Time
+	sessionsSize    int64
+	sessionsIno     uint64
+	sessionsDev     uint64
+	usersLoaded     bool
+	usersExists     bool
+	usersSeen       bool
+	usersErr        error
+	usersCache      map[string]UserRecord
+	usersModTime    time.Time
+	usersSize       int64
+	usersIno        uint64
+	usersDev        uint64
+
+	mfaMu         sync.Mutex
+	pendingTOTP   map[string]pendingTOTPEntry
+	mfaChallenges map[string]mfaChallengeEntry
 
 	tokenMu        sync.Mutex
 	tokenLastUsed  map[string]time.Time
@@ -147,29 +192,46 @@ type Manager struct {
 	allowlist []netip.Prefix
 	prefix    string
 
-	authLimiter *RateLimiter
-	apiLimiter  *RateLimiter
+	authLimiter       *RateLimiter
+	apiLimiter        *RateLimiter
+	mfaAccountLimiter *RateLimiter
 }
 
 // NewManager initializes auth state and loads persisted sessions.
 func NewManager(st *store.Store, allowlist []netip.Prefix, secretPrefix string) (*Manager, error) {
+	totpBox, err := secrets.New(secrets.Config{
+		Store:       st,
+		KeyFile:     totpKeyFile,
+		NextKeyFile: totpNextKeyFile,
+		KeyLockFile: totpKeyLockFile,
+		EncFile:     totpEncFile,
+		EncLockFile: totpEncLockFile,
+		AADPrefix:   totpAADPrefix,
+	})
+	if err != nil {
+		return nil, err
+	}
 	dummySalt := make([]byte, PBKDF2SaltLen)
 	dummyHash, err := pbkdf2.Key(sha256.New, "dummy-timing-guard", dummySalt, PBKDF2Iterations, PBKDF2KeyLen)
 	if err != nil {
 		return nil, err
 	}
 	m := &Manager{
-		store:         st,
-		pbkdf2Sem:     make(chan struct{}, MaxPBKDF2InFlight),
-		dummySalt:     dummySalt,
-		dummyHash:     dummyHash,
-		nowFn:         func() time.Time { return time.Now().UTC() },
-		sessions:      make(map[string]Session),
-		tokenLastUsed: make(map[string]time.Time),
-		allowlist:     append([]netip.Prefix(nil), allowlist...),
-		prefix:        secretPrefix,
-		authLimiter:   NewRateLimiter(10, time.Minute, MaxRateLimitKeys),
-		apiLimiter:    NewRateLimiter(120, time.Minute, MaxRateLimitKeys),
+		store:             st,
+		totpBox:           totpBox,
+		pbkdf2Sem:         make(chan struct{}, MaxPBKDF2InFlight),
+		dummySalt:         dummySalt,
+		dummyHash:         dummyHash,
+		nowFn:             func() time.Time { return time.Now().UTC() },
+		sessions:          make(map[string]Session),
+		pendingTOTP:       make(map[string]pendingTOTPEntry),
+		mfaChallenges:     make(map[string]mfaChallengeEntry),
+		tokenLastUsed:     make(map[string]time.Time),
+		allowlist:         append([]netip.Prefix(nil), allowlist...),
+		prefix:            secretPrefix,
+		authLimiter:       NewRateLimiter(10, time.Minute, MaxRateLimitKeys),
+		apiLimiter:        NewRateLimiter(120, time.Minute, MaxRateLimitKeys),
+		mfaAccountLimiter: NewRateLimiter(MFAAccountMaxFailures, MFAAccountWindow, MaxRateLimitKeys),
 	}
 	_ = m.loadSessionsLocked() //nolint:errcheck // missing/corrupt session cache starts empty
 	return m, nil
@@ -276,8 +338,11 @@ func (m *Manager) SetupStatus() (SetupStatus, error) {
 			expired = true
 		}
 	}
+	if st.Consumed {
+		return SetupStatus{NeedsSetup: false}, nil
+	}
 	return SetupStatus{
-		NeedsSetup:     !st.Consumed,
+		NeedsSetup:     true,
 		Locked:         st.Locked,
 		Expired:        expired,
 		ExpiresAt:      st.ExpiresAt,
@@ -342,19 +407,17 @@ func (m *Manager) ConsumeSetup(token, username, password string) error {
 			return err
 		}
 		userRec.CredVersion = 1
+		userRec.Role = RoleAdmin
+		userRec.Enabled = true
+		userRec.SiteScopeMode = SiteScopeAll
 
-		var us usersStore
-		if err := m.store.ReadJSON(usersFile, &us); err != nil {
-			if !errors.Is(err, store.ErrNotFound) {
-				return err
-			}
-			us.Users = make(map[string]UserRecord)
+		us, lerr := m.loadUsersStoreLocked()
+		if lerr != nil && !errors.Is(lerr, store.ErrNotFound) {
+			return lerr
 		}
-		if us.Users == nil {
-			us.Users = make(map[string]UserRecord)
-		}
+		userRec.UserGen = allocNextUserGen(&us)
 		us.Users[username] = userRec
-		if err := m.store.WriteJSON(usersFile, us); err != nil {
+		if err := m.writeUsersStoreLocked(us); err != nil {
 			return err
 		}
 
@@ -366,40 +429,17 @@ func (m *Manager) ConsumeSetup(token, username, password string) error {
 
 // Authenticate verifies username & password using constant-time PBKDF2-SHA256
 // guarded by a concurrency semaphore of size MaxPBKDF2InFlight.
+// Disabled accounts still run full PBKDF2 and return generic ErrInvalidCreds.
 func (m *Manager) Authenticate(username, password string) error {
 	username = strings.TrimSpace(username)
-	if err := m.acquirePBKDF2(); err != nil {
-		return err
-	}
-	defer m.releasePBKDF2()
-
-	var us usersStore
-	if err := m.store.ReadJSON(usersFile, &us); err != nil {
-		_, _ = pbkdf2.Key(sha256.New, password, m.dummySalt, PBKDF2Iterations, PBKDF2KeyLen) //nolint:errcheck // dummy KDF for timing equalization
-		return ErrInvalidCreds
-	}
-	rec, ok := us.Users[username]
-	if !ok {
-		_, _ = pbkdf2.Key(sha256.New, password, m.dummySalt, PBKDF2Iterations, PBKDF2KeyLen) //nolint:errcheck // dummy KDF for timing equalization
-		return ErrInvalidCreds
-	}
-	salt, err1 := hex.DecodeString(rec.SaltHex)
-	want, err2 := hex.DecodeString(rec.HashHex)
-	iters := rec.Iterations
-	if err1 != nil || err2 != nil || iters < 100000 || len(want) != PBKDF2KeyLen {
-		return ErrInvalidCreds
-	}
-	got, err := pbkdf2.Key(sha256.New, password, salt, iters, PBKDF2KeyLen)
-	if err != nil {
-		return ErrInvalidCreds
-	}
-	if subtle.ConstantTimeCompare(got, want) != 1 {
-		return ErrInvalidCreds
-	}
-	return nil
+	_, err := m.verifyPasswordSnapshot(username, password)
+	return err
 }
 
-// SetPassword creates or resets a user's password (used by CLI reset-password and API).
+// SetPassword resets an EXISTING user's password under setup.lock, mutating ONLY
+// SaltHex, HashHex, Iterations, CredVersion++, and UpdatedAt.
+// All RBAC, Enabled, SiteScopeMode, AllowedSites, UserGen, TOTP, and recovery code
+// fields are strictly preserved. Nonexistent users return ErrUserNotFound.
 func (m *Manager) SetPassword(username, newPassword string) error {
 	username = strings.TrimSpace(username)
 	if err := validateUsername(username); err != nil {
@@ -408,47 +448,46 @@ func (m *Manager) SetPassword(username, newPassword string) error {
 	if err := validatePassword(newPassword); err != nil {
 		return err
 	}
-	rec, err := m.hashPassword(username, newPassword)
+	hashed, err := m.hashPassword(username, newPassword)
 	if err != nil {
 		return err
 	}
 	err = m.store.LockFile(setupLock, func() error {
-		var us usersStore
-		if rerr := m.store.ReadJSON(usersFile, &us); rerr != nil {
-			if !errors.Is(rerr, store.ErrNotFound) {
-				return rerr
+		us, lerr := m.loadUsersStoreLocked()
+		if lerr != nil {
+			if errors.Is(lerr, store.ErrNotFound) {
+				return ErrUserNotFound
 			}
-			us.Users = make(map[string]UserRecord)
+			return lerr
 		}
-		if us.Users == nil {
-			us.Users = make(map[string]UserRecord)
+		prev, ok := us.Users[username]
+		if !ok {
+			return ErrUserNotFound
 		}
-		if prev, ok := us.Users[username]; ok {
-			if prev.CreatedAt != "" {
-				rec.CreatedAt = prev.CreatedAt
-			}
-			nextVer := prev.CredVersion
-			if nextVer == 0 {
-				nextVer = 1
-			}
-			rec.CredVersion = nextVer + 1
-		} else {
-			rec.CredVersion = 1
+		prev.SaltHex = hashed.SaltHex
+		prev.HashHex = hashed.HashHex
+		prev.Iterations = hashed.Iterations
+		nextVer := prev.CredVersion
+		if nextVer == 0 {
+			nextVer = 1
 		}
-		us.Users[username] = rec
-		return m.store.WriteJSON(usersFile, us)
+		prev.CredVersion = nextVer + 1
+		prev.UpdatedAt = hashed.UpdatedAt
+		us.Users[username] = prev
+		return m.writeUsersStoreLocked(us)
 	})
 	if err != nil {
 		return err
 	}
+	m.clearUserMFATransient(username)
 	m.RevokeUserSessions(username)
 	return nil
 }
 
-// ListUsernames returns configured admin usernames (no secrets).
+// ListUsernames returns configured usernames (no secrets).
 func (m *Manager) ListUsernames() ([]string, error) {
-	var us usersStore
-	if err := m.store.ReadJSON(usersFile, &us); err != nil {
+	us, err := m.loadUsersStoreLocked()
+	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return []string{}, nil
 		}
@@ -461,47 +500,34 @@ func (m *Manager) ListUsernames() ([]string, error) {
 	return out, nil
 }
 
-// CreateSession creates a 32-byte random session ID and CSRF token and returns raw sessionID + Session.
+// CreateSession creates a 32-byte random session ID and CSRF token with default
+// auth_method="password" and returns raw cookie value + Session.
 func (m *Manager) CreateSession(username, remoteIP string) (string, Session, error) {
-	var sidBytes [32]byte
-	if _, err := rand.Read(sidBytes[:]); err != nil {
+	return m.CreateSessionWithMeta(username, remoteIP, "", AuthMethodPassword)
+}
+
+// CreateSessionWithMeta creates a 32-byte random session cookie, public sess_<12hex>
+// ID, and CSRF token bound to the user's current CredVersion and UserGen.
+func (m *Manager) CreateSessionWithMeta(username, remoteIP, userAgent, authMethod string) (string, Session, error) {
+	rawID, key, sess, err := m.newSessionDraft(username, remoteIP, userAgent, authMethod)
+	if err != nil {
 		return "", Session{}, err
 	}
-	var csrfBytes [32]byte
-	if _, err := rand.Read(csrfBytes[:]); err != nil {
-		return "", Session{}, err
-	}
-	rawID := base64.RawURLEncoding.EncodeToString(sidBytes[:])
-	now := m.nowFn()
-	sess := Session{
-		Username:  username,
-		CSRFToken: hex.EncodeToString(csrfBytes[:]),
-		CreatedAt: now,
-		LastSeen:  now,
-		ExpiresAt: now.Add(SessionAbsoluteTTL),
-		RemoteIP:  remoteIP,
-	}
-	key := hashSessionID(rawID)
+	now := sess.CreatedAt
 
 	m.sessMu.Lock()
 	m.refreshUsersCacheLocked()
-	if u, ok := m.usersCache[username]; ok {
-		sess.CredVersion = u.CredVersion
-	}
-	m.pruneSessionsLocked(now)
-	if len(m.sessions) >= MaxSessions {
-		var oldestKey string
-		var oldestTime time.Time
-		for k, v := range m.sessions {
-			if oldestKey == "" || v.LastSeen.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = v.LastSeen
-			}
+	if m.usersErr == nil && m.usersExists {
+		if u, ok := m.usersCache[username]; ok {
+			sess.CredVersion = u.CredVersion
+			sess.UserGen = u.UserGen
+			sess.Role = u.Role
+			sess.SiteScopeMode = u.SiteScopeMode
+			sess.AllowedSites = copyStringSlice(u.AllowedSites)
+			sess.TOTPEnabled = u.TOTPEnabled
 		}
-		delete(m.sessions, oldestKey)
 	}
-	m.sessions[key] = sess
-	err := m.persistSessionsLocked(now)
+	err = m.insertSessionLocked(key, &sess, now)
 	m.sessMu.Unlock()
 	if err != nil {
 		return "", Session{}, err
@@ -509,8 +535,86 @@ func (m *Manager) CreateSession(username, remoteIP string) (string, Session, err
 	return rawID, sess, nil
 }
 
+func (m *Manager) createSessionForUser(u UserRecord, remoteIP, userAgent, authMethod string) (string, Session, error) {
+	rawID, key, sess, err := m.newSessionDraft(u.Username, remoteIP, userAgent, authMethod)
+	if err != nil {
+		return "", Session{}, err
+	}
+	sess.CredVersion = u.CredVersion
+	sess.UserGen = u.UserGen
+	sess.Role = u.Role
+	sess.SiteScopeMode = u.SiteScopeMode
+	sess.AllowedSites = copyStringSlice(u.AllowedSites)
+	sess.TOTPEnabled = u.TOTPEnabled
+	now := sess.CreatedAt
+
+	m.sessMu.Lock()
+	err = m.insertSessionLocked(key, &sess, now)
+	m.sessMu.Unlock()
+	if err != nil {
+		return "", Session{}, err
+	}
+	return rawID, sess, nil
+}
+
+func (m *Manager) newSessionDraft(username, remoteIP, userAgent, authMethod string) (rawID, key string, sess Session, err error) {
+	var sidBytes [32]byte
+	if _, err = rand.Read(sidBytes[:]); err != nil {
+		return "", "", Session{}, err
+	}
+	var csrfBytes [32]byte
+	if _, err = rand.Read(csrfBytes[:]); err != nil {
+		return "", "", Session{}, err
+	}
+	if authMethod == "" {
+		authMethod = AuthMethodPassword
+	}
+	rawID = base64.RawURLEncoding.EncodeToString(sidBytes[:])
+	now := m.nowFn()
+	sess = Session{
+		Username:   username,
+		CSRFToken:  hex.EncodeToString(csrfBytes[:]),
+		CreatedAt:  now,
+		LastSeen:   now,
+		ExpiresAt:  now.Add(SessionAbsoluteTTL),
+		RemoteIP:   remoteIP,
+		UserAgent:  SanitizeUserAgent(userAgent),
+		AuthMethod: authMethod,
+	}
+	return rawID, hashSessionID(rawID), sess, nil
+}
+
+func (m *Manager) insertSessionLocked(key string, sess *Session, now time.Time) error {
+	return m.mutateSessionsLocked(now, func(disk map[string]Session) (bool, error) {
+		pubID, gerr := generateSessionPublicID(disk)
+		if gerr != nil {
+			return false, gerr
+		}
+		sess.ID = pubID
+		pruneSessionsMap(disk, now)
+		evictIfFullMap(disk)
+		disk[key] = *sess
+		return true, nil
+	})
+}
+
+func evictIfFullMap(sessions map[string]Session) {
+	if len(sessions) < MaxSessions {
+		return
+	}
+	var oldestKey string
+	var oldestTime time.Time
+	for k, v := range sessions {
+		if oldestKey == "" || v.LastSeen.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = v.LastSeen
+		}
+	}
+	delete(sessions, oldestKey)
+}
+
 // GetSession validates the session cookie, idle/absolute TTLs, and cross-process
-// credential version (revoking immediately if CLI reset-password updated users.json).
+// credential version / user generation / enabled state, hydrating live RBAC fields.
 func (m *Manager) GetSession(r *http.Request) (string, Session, error) {
 	c, err := r.Cookie(SessionCookieName)
 	if err != nil || strings.TrimSpace(c.Value) == "" {
@@ -521,23 +625,30 @@ func (m *Manager) GetSession(r *http.Request) (string, Session, error) {
 
 	m.sessMu.Lock()
 	defer m.sessMu.Unlock()
+	m.refreshSessionsCacheLocked()
+	if m.sessionsErr != nil {
+		return "", Session{}, ErrNoSession
+	}
 	sess, ok := m.sessions[key]
 	if !ok {
 		return "", Session{}, ErrNoSession
 	}
-	if !m.sessionValidLocked(key, sess, now) {
+	if !m.sessionValidAndHydrateLocked(key, &sess, now) {
 		return "", Session{}, ErrNoSession
 	}
 	sess.LastSeen = now
 	m.sessions[key] = sess
 	if now.Sub(m.lastFlush) > 5*time.Minute {
-		_ = m.persistSessionsLocked(now) //nolint:errcheck // best-effort session cache flush
+		_ = m.touchSessionLastSeenLocked(key, now) //nolint:errcheck // best-effort session cache flush
+		if _, still := m.sessions[key]; !still {
+			return "", Session{}, ErrNoSession
+		}
 	}
 	return key, sess, nil
 }
 
 // ValidateSession verifies the session cookie, TTLs, and cross-process credential
-// version without extending idle LastSeen (ideal for SSE keepalive ticks).
+// version / user generation / enabled state without extending idle LastSeen.
 func (m *Manager) ValidateSession(r *http.Request) (Session, error) {
 	c, err := r.Cookie(SessionCookieName)
 	if err != nil || strings.TrimSpace(c.Value) == "" {
@@ -548,32 +659,76 @@ func (m *Manager) ValidateSession(r *http.Request) (Session, error) {
 
 	m.sessMu.Lock()
 	defer m.sessMu.Unlock()
+	m.refreshSessionsCacheLocked()
+	if m.sessionsErr != nil {
+		return Session{}, ErrNoSession
+	}
 	sess, ok := m.sessions[key]
 	if !ok {
 		return Session{}, ErrNoSession
 	}
-	if !m.sessionValidLocked(key, sess, now) {
+	if !m.sessionValidAndHydrateLocked(key, &sess, now) {
 		return Session{}, ErrNoSession
 	}
 	return sess, nil
 }
 
-func (m *Manager) sessionValidLocked(key string, sess Session, now time.Time) bool {
+func (m *Manager) sessionValidAndHydrateLocked(key string, sess *Session, now time.Time) bool {
 	if now.After(sess.ExpiresAt) || now.Sub(sess.LastSeen) > SessionIdleTTL {
 		delete(m.sessions, key)
-		_ = m.persistSessionsLocked(now) //nolint:errcheck // best-effort session cache flush
+		_ = m.deleteSessionKeyLocked(key, now) //nolint:errcheck // best-effort session cache flush
 		return false
 	}
 	m.refreshUsersCacheLocked()
-	if m.usersExists {
-		u, ok := m.usersCache[sess.Username]
-		if !ok || sess.CredVersion != u.CredVersion {
-			delete(m.sessions, key)
-			_ = m.persistSessionsLocked(now) //nolint:errcheck // best-effort session cache flush
+	if m.usersErr != nil {
+		return false
+	}
+	if !m.usersExists {
+		// Fail closed once setup.json exists or users.json was ever seen!
+		if m.setupFileExists() || m.usersSeen {
 			return false
 		}
+		return true
+	}
+	u, ok := m.usersCache[sess.Username]
+	if !ok || !u.Enabled || sess.CredVersion != u.CredVersion || !sessionMatchesUserGen(*sess, u) {
+		delete(m.sessions, key)
+		_ = m.deleteSessionKeyLocked(key, now) //nolint:errcheck // best-effort session cache flush
+		return false
+	}
+	sess.Role = u.Role
+	sess.SiteScopeMode = u.SiteScopeMode
+	sess.AllowedSites = copyStringSlice(u.AllowedSites)
+	sess.TOTPEnabled = u.TOTPEnabled
+	sess.UserGen = u.UserGen
+	return true
+}
+
+func (m *Manager) sessionUserValidNoDeleteLocked(sess Session) bool {
+	if m.usersErr != nil {
+		return false
+	}
+	if !m.usersExists {
+		return !m.setupFileExists() && !m.usersSeen
+	}
+	u, ok := m.usersCache[sess.Username]
+	if !ok || !u.Enabled || sess.CredVersion != u.CredVersion || !sessionMatchesUserGen(sess, u) {
+		return false
 	}
 	return true
+}
+
+func (m *Manager) setupFileExists() bool {
+	_, err := os.Stat(m.store.Path(setupFile))
+	return err == nil || !errors.Is(err, os.ErrNotExist)
+}
+
+func fileStatFingerprint(info os.FileInfo) (modTime time.Time, size int64, ino, dev uint64) {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		ino = uint64(st.Ino) //nolint:unconvert // cross-platform: Stat_t.Ino/Dev width differs on darwin/arm64
+		dev = uint64(st.Dev) //nolint:unconvert // cross-platform: Stat_t.Dev is int32 on darwin/arm64
+	}
+	return info.ModTime(), info.Size(), ino, dev
 }
 
 func (m *Manager) refreshUsersCacheLocked() {
@@ -581,36 +736,42 @@ func (m *Manager) refreshUsersCacheLocked() {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			m.usersExists = false
+			m.usersErr = nil
 			m.usersCache = nil
 			m.usersLoaded = true
 			m.usersModTime = time.Time{}
 			m.usersSize = 0
 			m.usersIno = 0
 			m.usersDev = 0
+			return
 		}
+		m.usersErr = err
+		m.usersCache = nil
+		m.usersLoaded = false
 		return
 	}
-	var ino, dev uint64
-	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		ino = uint64(st.Ino) //nolint:unconvert // cross-platform: Stat_t.Ino/Dev width differs on darwin/arm64
-		dev = uint64(st.Dev) //nolint:unconvert // cross-platform: Stat_t.Dev is int32 on darwin/arm64
-	}
-	if m.usersLoaded && m.usersExists &&
-		info.ModTime().Equal(m.usersModTime) &&
-		info.Size() == m.usersSize &&
+	modTime, size, ino, dev := fileStatFingerprint(info)
+	if m.usersLoaded && m.usersExists && m.usersErr == nil &&
+		modTime.Equal(m.usersModTime) &&
+		size == m.usersSize &&
 		ino == m.usersIno &&
 		dev == m.usersDev {
 		return
 	}
-	var us usersStore
-	if rerr := m.store.ReadJSON(usersFile, &us); rerr != nil {
+	us, rerr := m.loadUsersStoreLocked()
+	if rerr != nil {
+		m.usersErr = rerr
+		m.usersCache = nil
+		m.usersLoaded = false
 		return
 	}
 	m.usersCache = us.Users
 	m.usersExists = true
+	m.usersSeen = true
+	m.usersErr = nil
 	m.usersLoaded = true
-	m.usersModTime = info.ModTime()
-	m.usersSize = info.Size()
+	m.usersModTime = modTime
+	m.usersSize = size
 	m.usersIno = ino
 	m.usersDev = dev
 }
@@ -624,7 +785,7 @@ func VerifyCSRF(r *http.Request, sess Session) error {
 	return nil
 }
 
-// RevokeSession removes a single session by cookie.
+// RevokeSession removes a single session by cookie using locked read-modify-write.
 func (m *Manager) RevokeSession(r *http.Request) {
 	c, err := r.Cookie(SessionCookieName)
 	if err != nil || c.Value == "" {
@@ -633,11 +794,13 @@ func (m *Manager) RevokeSession(r *http.Request) {
 	key := hashSessionID(c.Value)
 	m.sessMu.Lock()
 	delete(m.sessions, key)
-	_ = m.persistSessionsLocked(m.nowFn()) //nolint:errcheck // best-effort session cache flush
+	_ = m.deleteSessionKeyLocked(key, m.nowFn()) //nolint:errcheck // best-effort session cache flush
 	m.sessMu.Unlock()
 }
 
-// RevokeUserSessions invalidates all active sessions belonging to username.
+// RevokeUserSessions invalidates all active sessions belonging to username using
+// locked read-modify-write on sessions.json so concurrent processes never lose or
+// resurrect unrelated sessions.
 func (m *Manager) RevokeUserSessions(username string) {
 	m.sessMu.Lock()
 	for k, v := range m.sessions {
@@ -645,7 +808,17 @@ func (m *Manager) RevokeUserSessions(username string) {
 			delete(m.sessions, k)
 		}
 	}
-	_ = m.persistSessionsLocked(m.nowFn()) //nolint:errcheck // best-effort session cache flush
+	//nolint:errcheck // best-effort session cache flush; CredVersion bump already enforces revocation cross-process
+	_ = m.mutateSessionsLocked(m.nowFn(), func(disk map[string]Session) (bool, error) {
+		changed := false
+		for k, v := range disk {
+			if v.Username == username {
+				delete(disk, k)
+				changed = true
+			}
+		}
+		return changed, nil
+	})
 	m.sessMu.Unlock()
 }
 
@@ -785,40 +958,230 @@ func (m *Manager) generateSetupState() (SetupState, error) {
 	}, nil
 }
 
-func (m *Manager) hasUsers() (bool, error) {
-	var us usersStore
-	if err := m.store.ReadJSON(usersFile, &us); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
+func (m *Manager) isSetupConsumed() (bool, error) {
+	data, _, err := store.ReadRegularBounded(m.store.Path(setupFile), 4*1024*1024)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
 		return false, err
 	}
-	return len(us.Users) > 0, nil
+	return decodeSetupConsumed(data)
+}
+
+func (m *Manager) hasUsers() (bool, error) {
+	us, err := m.loadUsersStoreLocked()
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			consumed, cerr := m.isSetupConsumed()
+			if cerr != nil {
+				return false, fmt.Errorf("%w: cannot verify setup state: %w", ErrUsersStoreInvalid, cerr)
+			}
+			if consumed || m.totpEncFileExists() {
+				return false, ErrUsersStoreMissing
+			}
+			return false, nil
+		}
+		return false, err
+	}
+	if len(us.Users) == 0 {
+		consumed, cerr := m.isSetupConsumed()
+		if cerr != nil {
+			return false, fmt.Errorf("%w: cannot verify setup state: %w", ErrUsersStoreInvalid, cerr)
+		}
+		if consumed || m.totpEncFileExists() {
+			return false, fmt.Errorf("%w: users map is empty on an initialized instance", ErrUsersStoreInvalid)
+		}
+		return false, nil
+	}
+	return true, nil
+}
+
+func (m *Manager) setSessionsCacheMetaLocked(info os.FileInfo, exists bool, err error) {
+	m.sessionsExists = exists
+	m.sessionsErr = err
+	if info == nil || !exists || err != nil {
+		m.sessionsLoaded = err == nil
+		m.sessionsModTime = time.Time{}
+		m.sessionsSize = 0
+		m.sessionsIno = 0
+		m.sessionsDev = 0
+		return
+	}
+	modTime, size, ino, dev := fileStatFingerprint(info)
+	m.sessionsLoaded = true
+	m.sessionsModTime = modTime
+	m.sessionsSize = size
+	m.sessionsIno = ino
+	m.sessionsDev = dev
+}
+
+func (m *Manager) refreshSessionsCacheLocked() {
+	info, err := os.Stat(m.store.Path(sessionsFile))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			m.sessions = make(map[string]Session)
+			m.setSessionsCacheMetaLocked(nil, false, nil)
+			return
+		}
+		m.sessions = make(map[string]Session)
+		m.setSessionsCacheMetaLocked(nil, false, err)
+		return
+	}
+	modTime, size, ino, dev := fileStatFingerprint(info)
+	if m.sessionsLoaded && m.sessionsExists && m.sessionsErr == nil &&
+		modTime.Equal(m.sessionsModTime) &&
+		size == m.sessionsSize &&
+		ino == m.sessionsIno &&
+		dev == m.sessionsDev {
+		return
+	}
+	var ss sessionsStore
+	if rerr := m.store.ReadJSON(sessionsFile, &ss); rerr != nil {
+		if errors.Is(rerr, store.ErrNotFound) {
+			m.sessions = make(map[string]Session)
+			m.setSessionsCacheMetaLocked(nil, false, nil)
+			return
+		}
+		m.sessions = make(map[string]Session)
+		m.setSessionsCacheMetaLocked(nil, false, rerr)
+		return
+	}
+	if ss.Sessions == nil {
+		ss.Sessions = make(map[string]Session)
+	}
+	m.sessions = ss.Sessions
+	m.setSessionsCacheMetaLocked(info, true, nil)
+}
+
+func (m *Manager) readSessionsDiskLocked() (sessions map[string]Session, exists bool, err error) {
+	var ss sessionsStore
+	if err = m.store.ReadJSON(sessionsFile, &ss); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return make(map[string]Session), false, nil
+		}
+		return nil, false, err
+	}
+	if ss.Sessions == nil {
+		return make(map[string]Session), true, nil
+	}
+	return ss.Sessions, true, nil
+}
+
+func (m *Manager) mutateSessionsLocked(now time.Time, fn func(disk map[string]Session) (bool, error)) error {
+	return m.store.LockFile(sessionsLock, func() error {
+		disk, exists, err := m.readSessionsDiskLocked()
+		if err != nil {
+			return err
+		}
+		changed, fnErr := fn(disk)
+		if fnErr != nil {
+			return fnErr
+		}
+		if !changed {
+			m.sessions = disk
+			if exists {
+				if info, serr := os.Stat(m.store.Path(sessionsFile)); serr == nil {
+					m.setSessionsCacheMetaLocked(info, true, nil)
+				} else {
+					m.setSessionsCacheMetaLocked(nil, false, nil)
+				}
+			} else {
+				m.setSessionsCacheMetaLocked(nil, false, nil)
+			}
+			return nil
+		}
+		payload := sessionsStore{Sessions: disk}
+		var werr error
+		if m.writeSessionsFn != nil {
+			werr = m.writeSessionsFn(payload)
+		} else {
+			werr = m.store.WriteJSON(sessionsFile, payload)
+		}
+		if werr != nil {
+			return werr
+		}
+		m.sessions = disk
+		m.lastFlush = now
+		if info, serr := os.Stat(m.store.Path(sessionsFile)); serr == nil {
+			m.setSessionsCacheMetaLocked(info, true, nil)
+		} else {
+			m.setSessionsCacheMetaLocked(nil, true, nil)
+		}
+		return nil
+	})
+}
+
+func (m *Manager) deleteSessionKeyLocked(key string, now time.Time) error {
+	return m.mutateSessionsLocked(now, func(disk map[string]Session) (bool, error) {
+		if _, ok := disk[key]; !ok {
+			return false, nil
+		}
+		delete(disk, key)
+		return true, nil
+	})
+}
+
+func (m *Manager) touchSessionLastSeenLocked(key string, now time.Time) error {
+	return m.mutateSessionsLocked(now, func(disk map[string]Session) (bool, error) {
+		cur, ok := disk[key]
+		if !ok {
+			return false, nil
+		}
+		if now.After(cur.LastSeen) {
+			cur.LastSeen = now
+			disk[key] = cur
+			return true, nil
+		}
+		return false, nil
+	})
 }
 
 func (m *Manager) loadSessionsLocked() error {
-	var ss sessionsStore
-	if err := m.store.ReadJSON(sessionsFile, &ss); err != nil {
-		return err
-	}
-	if ss.Sessions != nil {
-		m.sessions = ss.Sessions
-		m.pruneSessionsLocked(m.nowFn())
-	}
-	return nil
+	now := m.nowFn()
+	m.sessMu.Lock()
+	defer m.sessMu.Unlock()
+	return m.mutateSessionsLocked(now, func(disk map[string]Session) (bool, error) {
+		before := len(disk)
+		pruneSessionsMap(disk, now)
+		migrated := len(disk) != before
+		used := make(map[string]bool, len(disk))
+		for _, s := range disk {
+			if s.ID != "" {
+				used[s.ID] = true
+			}
+		}
+		for k, s := range disk {
+			changed := false
+			if s.ID == "" {
+				if id, gerr := generateUniqueSessionID(used); gerr == nil {
+					s.ID = id
+					changed = true
+				}
+			}
+			if s.AuthMethod == "" {
+				s.AuthMethod = AuthMethodPassword
+				changed = true
+			}
+			if cleanUA := SanitizeUserAgent(s.UserAgent); cleanUA != s.UserAgent {
+				s.UserAgent = cleanUA
+				changed = true
+			}
+			if changed {
+				disk[k] = s
+				migrated = true
+			}
+		}
+		return migrated, nil
+	})
 }
 
-func (m *Manager) pruneSessionsLocked(now time.Time) {
-	for k, v := range m.sessions {
+func pruneSessionsMap(sessions map[string]Session, now time.Time) {
+	for k, v := range sessions {
 		if now.After(v.ExpiresAt) || now.Sub(v.LastSeen) > SessionIdleTTL {
-			delete(m.sessions, k)
+			delete(sessions, k)
 		}
 	}
-}
-
-func (m *Manager) persistSessionsLocked(now time.Time) error {
-	m.lastFlush = now
-	return m.store.WriteJSON(sessionsFile, sessionsStore{Sessions: m.sessions})
 }
 
 func hashSessionID(raw string) string {
@@ -929,6 +1292,20 @@ func (rl *RateLimiter) IsLimited(key string, now time.Time) bool {
 		}
 	}
 	return active >= rl.limit
+}
+
+// Reset clears recorded timestamps for key.
+func (rl *RateLimiter) Reset(key string) {
+	rl.mu.Lock()
+	delete(rl.entries, key)
+	for i, k := range rl.order {
+		if k == key {
+			copy(rl.order[i:], rl.order[i+1:])
+			rl.order = rl.order[:len(rl.order)-1]
+			break
+		}
+	}
+	rl.mu.Unlock()
 }
 
 // FormatFingerprint returns a readable uppercase SHA-256 fingerprint string.

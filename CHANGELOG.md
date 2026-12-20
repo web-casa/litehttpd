@@ -2,6 +2,32 @@
 
 All notable changes to litehttpd will be documented in this file.
 
+## [3.4.0] - 2026-12-21
+
+Major security, multi-admin governance, native edge-authentication, and ecosystem release advancing LiteHTTPD to **135 `DIR_*` `.htaccess` directives** (0 consistency gaps), **Rust FFI ABI v7**, **8 built-in ACME DNS-01 providers**, and **135 OpenAPI 3.1.0 routes**.
+
+### Admin Security & Multi-Admin Governance (`litehttpd-admin`)
+- **Pure-Go-Stdlib RFC 6238/4226 TOTP 2FA**: Added zero-dependency ISO/IEC 18004 SVG QR code generation, 8×80-bit single-use recovery codes, isolated `auth_totp.key` AES-256-GCM secret box, two-stage MFA login, anti-replay step tracking, and CLI `litehttpd-admin reset-totp --user <name>` with immediate cross-process session revocation.
+- **Schema v2 Multi-Admin RBAC**: Added `admin` / `operator` / `viewer` roles with explicit `site_scope_mode: all|restricted` and `allowed_sites` scoping, fail-closed last-admin deletion/demotion protection, mandatory 135-route `AccessPolicy` enforcement, and non-admin listener-binding guards.
+- **Active Sessions Visibility & Immediate Revocation**: Added active session listing, per-session revocation, `POST /api/v1/auth/sessions/revoke-others`, and cross-process `sessions.lock` serialization.
+
+### Native Edge Auth (`litehttpd_htaccess.so` + `litehttpd-core`)
+- **3 New Append-Only `.htaccess` Directives (`132 -> 135` `DIR_*` types, 0 consistency gaps)**: Added `EdgeApiKey`, `EdgeApiKeyHeader`, and `EdgeJwtVerify`.
+- **Pure-`std` Rust FFI ABI v7 (`litehttpd-core`)**: Implemented RFC 8032 Ed25519 verification (`eddsa:pub:<b64url>`), outside-webroot `hs256:file:<abs>` with `0004`/`0002` permission and symlink rejection, constant-time SHA-256 API key verification, and `iss`/`aud`/`exp`/`nbf` + leeway claim validation.
+- **Dual-Hook Execution, LSCache Isolation & Metrics**: Executed across `on_uri_map_early` + `on_uri_map` with mandatory LSCache isolation (`Cache-Control: private, no-store`, `X-LiteSpeed-Cache-Control: no-cache`, `Vary: Authorization, <KeyHeader>`), SHM v4 `LHTak4` per-key sliding-window rate limiting (`429 Retry-After`), Metrics SHM `CL10` (`LHT_METRICS_FEAT_CL10`, `litehttpd_edge_auth_pass_total` / `deny_total` / `ratelimit_total`), managed `# BEGIN LITEHTTPD-EDGE-AUTH` `.htaccess` synchronization, and redacted Config Bundle round-trip support.
+
+### WordPress / OLS 1.9.6 Benchmark P3 Hardening
+- **`BotChallengePreset wp-dynamic`**: Protects dynamic WordPress/WooCommerce endpoints (`/wp-login.php`, `/xmlrpc.php`, `/wp-comments-post.php`, `/wp-json/wp/v2/*`, `/?s=`, `/?wc-ajax=`, `/?add-to-cart=`) while exempting webhooks (`/wp-json/wc-webhook/`, `/wp-json/wc/v3/`, `/wp-cron.php`) and refusing forgeable `wordpress_logged_in_*` cookie bypasses.
+- **`litehttpd-audit --ols-config` Rule `LHT-OLS-006`**: Audits OpenLiteSpeed 1.9.6 Gzip / Brotli / Zstd compression tiering and CPU-cost optimization across Text, JSON, and SARIF 2.1.0 outputs.
+
+### Community & Ecosystem
+- **`litehttpd-explain` Apache 2.4 Parity Annotations**: Added inline intentional parity divergence annotations (`AUTH-08`, `AUTH-13`, `HDR-05`, `REDIRECT-FRAG`, etc.) across CLI text/JSON and Admin Explain UI, offline Edge Auth simulation, and full credential redaction across headers and fields.
+- **8 Built-In ACME DNS-01 Providers**: Added 3 non-destructive providers — **Hetzner Cloud DNS** (`api.hetzner.cloud/v1` RRSet API), **Porkbun v3**, and **DigitalOcean v2** — alongside Cloudflare, Aliyun DNS, Tencent Cloud DNSPod, AWS Route53, and Generic Signed Webhook.
+
+### Real-Machine Bugfixes Verified on OLS 1.9.6
+- **OLS 1.9.6 `StaticUrlFileCache` `Options -Indexes` Fix**: Fixed false-positive `403` responses on warm `StaticUrlFileCache` (`m_pUrlStaticFileData`) hits for static index directories while keeping OLS 1.9.6 native `AutoIndex`, `<Files>` ACLs, PHP-only directories, and symlinks strictly fail-closed (`403`).
+- **Outside-Webroot `hs256:file:` & Operator View Hardening**: Aligned allowed roots (`<olsRoot>/conf` and `/etc/litehttpd`) between Go Admin and the C11 module for `EdgeJwtVerify hs256:file:`, and guarded non-admin operator views from issuing admin-only `/api/v1/ols/listeners` requests.
+
 ## [3.3.0] - 2026-12-21
 
 Major control-plane, observability, DNS-01, and firewall operations release for **`litehttpd-admin`** and **`litehttpd-firewalld`**, with **zero C11 hot-path or OLS patch changes** (all 132 Apache directives, `dir_plan_t` L1/L2 cache, and 5D edge defense remain untouched for zero performance regression).

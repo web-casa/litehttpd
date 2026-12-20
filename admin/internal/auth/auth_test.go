@@ -174,8 +174,13 @@ func TestCrossProcessSessionRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if serr := m1.SetPassword("admin", "InitialStrongPass!1"); serr != nil {
-		t.Fatal(serr)
+	if _, cerr := m1.CreateUser(CreateUserRequest{
+		Username:      "admin",
+		Password:      "InitialStrongPass!1",
+		Role:          RoleAdmin,
+		SiteScopeMode: SiteScopeAll,
+	}); cerr != nil {
+		t.Fatal(cerr)
 	}
 	sid, _, err := m1.CreateSession("admin", "127.0.0.1")
 	if err != nil {
@@ -229,8 +234,13 @@ func TestSetupCrashResidueAndNoPBKDF2OnInvalidToken(t *testing.T) {
 	}
 
 	// Simulate crash between writing users.json and marking setup.json consumed.
-	if serr := m.SetPassword("admin", "ExistingStrongPass!1"); serr != nil {
-		t.Fatal(serr)
+	if _, cerr := m.CreateUser(CreateUserRequest{
+		Username:      "admin",
+		Password:      "ExistingStrongPass!1",
+		Role:          RoleAdmin,
+		SiteScopeMode: SiteScopeAll,
+	}); cerr != nil {
+		t.Fatal(cerr)
 	}
 	if werr := st.WriteJSON(setupFile, SetupState{
 		Token:     setup.Token,
@@ -280,8 +290,13 @@ func TestManagerHelpersCookiesAndRateLimiters(t *testing.T) {
 	if ss, rerr := m.ReadSetupState(); rerr != nil || ss.Token == "" {
 		t.Fatalf("ReadSetupState failed: %+v %v", ss, rerr)
 	}
-	if err = m.SetPassword("ops", "StrongOpsPassw0rd!9"); err != nil {
-		t.Fatal(err)
+	if _, cerr := m.CreateUser(CreateUserRequest{
+		Username:      "ops",
+		Password:      "StrongOpsPassw0rd!9",
+		Role:          RoleOperator,
+		SiteScopeMode: SiteScopeAll,
+	}); cerr != nil {
+		t.Fatal(cerr)
 	}
 	users, err := m.ListUsernames()
 	if err != nil || len(users) != 1 || users[0] != "ops" {
@@ -312,5 +327,150 @@ func TestManagerHelpersCookiesAndRateLimiters(t *testing.T) {
 	}
 	if fp := FormatFingerprint([]byte{0xab, 0xcd, 0xef}); fp == "" || len(fp) != 95 {
 		t.Fatalf("unexpected fingerprint: %q", fp)
+	}
+}
+
+func TestCrossProcessSessionLockPreservesUnrelatedSessions(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().UTC().Truncate(time.Second)
+	var clockMu sync.Mutex
+	now := base
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	setNow := func(ts time.Time) {
+		clockMu.Lock()
+		now = ts
+		clockMu.Unlock()
+	}
+
+	m1, err := NewManager(st, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1.nowFn = getNow
+
+	for _, u := range []CreateUserRequest{
+		{Username: "alice", Password: "AliceStrongPass!12", Role: RoleAdmin, SiteScopeMode: SiteScopeAll},
+		{Username: "bob", Password: "BobStrongPassw0rd!1", Role: RoleOperator, SiteScopeMode: SiteScopeAll},
+		{Username: "carol", Password: "CarolStrongPass!12", Role: RoleViewer, SiteScopeMode: SiteScopeAll},
+	} {
+		if _, cerr := m1.CreateUser(u); cerr != nil {
+			t.Fatal(cerr)
+		}
+	}
+
+	// Daemon m1 creates active sessions for alice (sA1, sA2) and bob (sB).
+	sA1Raw, sA1, err := m1.CreateSession("alice", "10.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sA2Raw, sA2, err := m1.CreateSession("alice", "10.0.0.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sBRaw, _, err := m1.CreateSession("bob", "10.0.0.3")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Independent CLI manager m2 starts with stale snapshot {sA1, sA2, sB}.
+	m2, err := NewManager(st, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2.nowFn = getNow
+
+	// Daemon m1 revokes sA1 and creates sA3 AFTER m2 already loaded its snapshot.
+	adminP := m1.PrincipalForSession(sA2)
+	if rerr := m1.RevokeSessionByID(adminP, sA1.ID); rerr != nil {
+		t.Fatal(rerr)
+	}
+	sA3Raw, sA3, err := m1.CreateSession("alice", "10.0.0.4")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// CLI m2 runs AdminResetTOTP on bob. It must revoke bob's session WITHOUT
+	// wiping alice's sA2/sA3 or resurrecting revoked sA1.
+	if rerr := m2.AdminResetTOTP("bob"); rerr != nil {
+		t.Fatalf("AdminResetTOTP bob failed: %v", rerr)
+	}
+
+	makeReq := func(raw string) *http.Request {
+		req := httptest.NewRequest("GET", "/api/v1/auth/me", http.NoBody)
+		req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: raw})
+		return req
+	}
+
+	// Fresh m3 simulates daemon restart reading sessions.json from disk.
+	m3, err := NewManager(st, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m3.nowFn = getNow
+
+	for name, mgr := range map[string]*Manager{"m1": m1, "m2": m2, "m3": m3} {
+		if _, verr := mgr.ValidateSession(makeReq(sBRaw)); !errors.Is(verr, ErrNoSession) {
+			t.Fatalf("%s: expected bob session revoked, got %v", name, verr)
+		}
+		if _, verr := mgr.ValidateSession(makeReq(sA1Raw)); !errors.Is(verr, ErrNoSession) {
+			t.Fatalf("%s: revoked sA1 was resurrected! got %v", name, verr)
+		}
+		if _, verr := mgr.ValidateSession(makeReq(sA2Raw)); verr != nil {
+			t.Fatalf("%s: expected alice sA2 preserved, got %v", name, verr)
+		}
+		if _, verr := mgr.ValidateSession(makeReq(sA3Raw)); verr != nil {
+			t.Fatalf("%s: expected alice sA3 preserved, got %v", name, verr)
+		}
+	}
+
+	// Interleaved create (m1) and individual revocation (m2) preserve both operations.
+	sCRaw, _, err := m1.CreateSession("carol", "10.0.0.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rerr := m2.RevokeSessionByID(adminP, sA2.ID); rerr != nil {
+		t.Fatalf("m2 RevokeSessionByID sA2 failed: %v", rerr)
+	}
+	if _, verr := m1.ValidateSession(makeReq(sA2Raw)); !errors.Is(verr, ErrNoSession) {
+		t.Fatalf("m1 did not observe m2 revocation of sA2: %v", verr)
+	}
+	if _, verr := m2.ValidateSession(makeReq(sCRaw)); verr != nil {
+		t.Fatalf("m2 revocation lost m1's newly created carol session: %v", verr)
+	}
+
+	// Periodic LastSeen flush in m1 (>5m) must NOT resurrect a session revoked by m2.
+	sA4Raw, sA4, err := m1.CreateSession("alice", "10.0.0.6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = m1.GetSession(makeReq(sA4Raw)); err != nil {
+		t.Fatalf("warm m1 cache for sA4: %v", err)
+	}
+	if rerr := m2.RevokeSessionByID(adminP, sA4.ID); rerr != nil {
+		t.Fatalf("m2 revoke sA4 failed: %v", rerr)
+	}
+	setNow(base.Add(10 * time.Minute))
+	if _, _, err = m1.GetSession(makeReq(sA4Raw)); !errors.Is(err, ErrNoSession) {
+		t.Fatalf("expected revoked sA4 rejected during flush window, got %v", err)
+	}
+	if _, verr := m3.ValidateSession(makeReq(sA4Raw)); !errors.Is(verr, ErrNoSession) {
+		t.Fatalf("expected sA4 absent on disk after m1 flush window, got %v", verr)
+	}
+	// RevokeOtherSessions on m2 keeps sA3 and drops nothing else (carol stays valid).
+	if revoked, rerr := m2.RevokeOtherSessions("alice", sA3.ID); rerr != nil || revoked != 0 {
+		t.Fatalf("expected 0 other alice sessions revoked, got %d err=%v", revoked, rerr)
+	}
+	if _, verr := m1.ValidateSession(makeReq(sA3Raw)); verr != nil {
+		t.Fatalf("expected sA3 kept after RevokeOtherSessions, got %v", verr)
+	}
+	if _, verr := m1.ValidateSession(makeReq(sCRaw)); verr != nil {
+		t.Fatalf("expected carol session still valid, got %v", verr)
 	}
 }

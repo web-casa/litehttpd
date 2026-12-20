@@ -20,7 +20,7 @@
 
 ---
 
-## 一、模块支持的 .htaccess 指令（共 132 种 `DIR_*` 指令类型）
+## 一、模块支持的 .htaccess 指令（共 135 种 `DIR_*` 指令类型）
 
 ### 响应头控制
 | 指令 | 兼容状态 | 说明 |
@@ -64,7 +64,7 @@
 ### 5 维人机防御、速率限制、暴力破解与 WAF 桥接
 | 指令 | 兼容状态 | 说明 |
 |------|---------|------|
-| `BotChallenge*`（17 条指令）+ `Altcha*`（4 条指令） | ✅ 完全兼容 | 原生 5 维触发（`RateLimit`、`BruteForce`、`ConnLimit`、可选 `FailLimit`、`Preset`、`[E=verifycaptcha]`、`BotChallengeIf`/`AltchaIf`），支持内置 JS PoW 与零 CDN 纯 `std` Rust ALTCHA v1（SHA-256 + 4-way 防重放表），可升级至 `litehttpd-firewalld` |
+| `BotChallenge*`（17 条指令）+ `Altcha*`（4 条指令） | ✅ 完全兼容 | 原生 5 维触发（`RateLimit`、`BruteForce`、`ConnLimit`、可选 `FailLimit`、`Preset` 含 `wp-login`/`ai-bots`/`wp-dynamic`、`[E=verifycaptcha]`、`BotChallengeIf`/`AltchaIf`），支持内置 JS PoW 与零 CDN 纯 `std` Rust ALTCHA v1（SHA-256 + 4-way 防重放表），可升级至 `litehttpd-firewalld` |
 | `RateLimit` | ✅ 完全兼容 | 基于 docroot/声明文件 64 位作用域 SHM 计数，支持 `action=deny|throttle|log|challenge|ban` 与 `burst=` |
 | `BruteForce*`（9 条指令） | ✅ 完全兼容 | 暴力破解防护（`block`/`throttle`/`challenge`/`challenge-drop`），支持受信任代理 `X-Forwarded-For`、白名单、路径保护与 `litehttpd-firewalld` 内核封禁升级 |
 | `SecRuleEngine On/Off/DetectionOnly` | ⚠️ 桥接支持 | 桥接 OLS `modsecurity-ls`（注意 OLS 1.9.5+ `modsecurity always` 下不允许 `.htaccess` 关闭；`DetectionOnly` 桥接为 `On`） |
@@ -79,6 +79,12 @@
 | `AIPolicyLicense <url>\|Off\|None` | ✅ 原生支持 | 校验安全 URL 并无损追加去重 RFC 8288 + RSL `<url>; rel="license"; type="application/rsl+xml"`（保留已有 `rel="preload"`），同时写入 402/403 JSON 响应 |
 | `AIPolicyExempt <regex>`、`AIPolicyBot <none\|search\|ai-train\|ai-input> <ua-token>` | ✅ 原生支持 | 目录级 PCRE2 正则豁免与自定义爬虫分类覆写（子目录/后声明优先） |
 
+### 原生边缘认证（v3.4.0 新增）
+| 指令 | 兼容状态 | 说明 |
+|------|---------|------|
+| `EdgeApiKey`、`EdgeApiKeyHeader` | ✅ 原生支持 | 纯 `std` Rust SHA-256 全量常量时间比对（严禁明文 Key，仅支持 `Off` 或 `sha256:<64hex> [label=<id>] [rate=<N>/<W>s]`），`EdgeApiKeyHeader <Header-Name|default>` 自定义请求头；命中 `rate=` 由 SHM `SHM_TBL_AK` 跨 Worker 限流（不可用 fail-closed `503`），响应强制 `Cache-Control: private, no-store` 与 `Vary` 隔离共享缓存 |
+| `EdgeJwtVerify` | ✅ 原生支持 | 纯 `std` Rust 严格 RFC 7519 JWT 验签（严禁 `.htaccess` 内联对称密钥，仅支持 `Off`、`eddsa:pub:<43-b64url>` Ed25519 公钥或 `hs256:file:<abs-path>` 受限外部密钥文件），支持 `iss=`/`aud=`/`leeway=<0..300>`/`header=<HeaderName>`，防算法混淆与重复关键声明 |
+
 ### PHP 配置、Handler、类型与环境变量
 | 指令 | 兼容状态 | 说明 |
 |------|---------|------|
@@ -92,9 +98,9 @@
 | 工具 | 说明 |
 |------|------|
 | `litehttpd-policy` | 纯 `std` Rust Ed25519 `.htaccess` 策略签名工具（`keygen` 原子 `0600` 私钥生成、`sign`、`verify`、`manifest-gen`、`inspect`），零外部依赖，配合进程级 `LITEHTTPD_POLICY_SIGNING` 与 `LITEHTTPD_ON_POLICY_ERROR=last-known-good` 实现防篡改、防跨目录复制、防回滚与原子热更新 |
-| `litehttpd-explain` | 独立 C11 离线 `.htaccess` 策略模拟器与 CI 断言门禁工具（与 `litehttpd_htaccess.so` 共享 `litehttpd_core_objs` 对象库，零 OLS 进程/SHM/网络），输出 10 阶段追踪（`--format text|json`，含 `--ua`、`AIPolicy` 与 `--policy-signing` 签名状态）、`AllowOverride`/`AllowOverrideList`、凭据脱敏、`--expect-status`/`--expect-header`/`--expect-location`/`--expect-uri` |
+| `litehttpd-explain` | 独立 C11 离线 `.htaccess` 策略模拟器与 CI 断言门禁工具（与 `litehttpd_htaccess.so` 共享 `litehttpd_core_objs` 对象库，零 OLS 进程/SHM/网络），输出 10 阶段追踪（`--format text|json`，含 `--ua`、`AIPolicy`、`EdgeApiKey`/`EdgeJwtVerify`、`--policy-signing` 签名状态、Apache 有意差异内联标注 `stages[].parity` / `parity_divergences[]`）、`AllowOverride`/`AllowOverrideList`、完整凭据脱敏（`Authorization`/`X-API-Key`/自定义 EdgeAuth 头）、`--expect-status`/`--expect-header`/`--expect-location`/`--expect-uri` |
 | `litehttpd-firewalld` | 内核级封禁守护进程（`nftables` 独立单 IP + CIDR 三态 interval 集合，老内核 `EOPNOTSUPP` 回退 `iptables`/`ip6tables`），支持 `SO_PEERCRED` 管理员分级 `ban`/`unban`/`flush`（含 IPv4/IPv6 CIDR 规范/非重叠/保护护栏）、`status [--source] [--json]`、`metrics [--prometheus|--json]`（含 Cacheline 6 & 7 指标）与可选回环 HTTP `/metrics` Exporter |
-| `litehttpd-audit` | 只读 `.htaccess` 迁移与 CI 审计工具（`--format text|json|sarif`、`--strict`、`explain` 透传子命令），内建 125 指令完整表、真实 `litehttpd-core` `ap_expr` 校验（含 `Require expr`）、`AIPolicy` 静态规则（`LHT-AI-001`）、C 解析器对齐容器嵌套栈（`LHT-STRUCT-001`）、执行器对齐参数边界（`LHT-CFG-001`）与安全加固提示（`LHT-SEC-001`） |
+| `litehttpd-audit` | 只读 `.htaccess` 迁移与 CI 审计工具（`--format text|json|sarif`、`--strict`、`explain` 透传子命令），内建 135 指令完整表、真实 `litehttpd-core` `ap_expr` 校验（含 `Require expr`）、`EdgeApiKey`/`EdgeJwtVerify`（`LHT-EDGE-001`/`LHT-EDGE-002`）、OLS 1.9.6 压缩分层体检（`LHT-OLS-006`）、`AIPolicy` 静态规则（`LHT-AI-001`）、C 解析器对齐容器嵌套栈（`LHT-STRUCT-001`）、执行器对齐参数边界（`LHT-CFG-001`）与安全加固提示（`LHT-SEC-001`） |
 | `litehttpd-confconv` / `readApacheConf` | Apache `httpd.conf` → OLS 配置转换器（65+ 指令、面板检测、Macro、SSL 扩展、`AllowOverrideList`、`RedirectPermanent`/`RedirectTemp`） |
 
 ---
@@ -953,7 +959,7 @@ LiteHTTPD v2.14.0 实行 C/C++ + Pure-`std` Rust（MSRV `1.75.0`）+ 跨语言 C
 | 真 Apache 2.4 差分一致性套件 | 76 用例（70 `shared` + 6 `litehttpd_only`） | `tests/e2e/compare/conformance.py` 实测 Apache 2.4 vs OLS（67/70 精确一致 + 3 项有意差异 + 6/6 原生扩展，0 失败） | ✅ 100% 通过 |
 | C/C++ 单元 / 属性 / 兼容 / Confconv / Explain 测试 | 1,390 | Debug + ASan/LSan/UBSan (`ctest`) + 399 符号 `.so` 导出冻结 | ✅ 100% 通过 |
 | Rust `litehttpd-core`（含 6 模块变异模糊） | 65 | `cargo test --offline --locked`（含 `ubuntu:22.04` `rustc 1.75.0` MSRV） | ✅ 100% 通过 |
-| Rust `litehttpd-audit` | 16 | 132 指令完整映射 + `ap_expr` 对齐 + `LHT-AI-001`/`LHT-BOT-001`/`LHT-STRUCT`/`CFG`/`SEC-001` + SARIF 2.1.0 + `explain` 透传 | ✅ 100% 通过 |
+| Rust `litehttpd-audit` | 18 | 135 指令完整映射 + `ap_expr` 对齐 + `LHT-EDGE-001/002`/`LHT-OLS-006`/`LHT-AI-001`/`LHT-BOT-001`/`LHT-STRUCT`/`CFG`/`SEC-001` + SARIF 2.1.0 + `explain` 透传 | ✅ 100% 通过 |
 | Rust `litehttpd-policy` | 4 | PureEd25519 `.htaccess` 签名/Manifest + RFC 9421 爬虫信任包签名 | ✅ 100% 通过 |
 | Rust `litehttpd-firewalld` | 52 | 6 模块拆分 + CIDR 规范/非重叠/保护护栏 + `op_lock` 串行持久化 + 容量上限 + UDS `SO_PEERCRED` + Metrics | ✅ 100% 通过 |
 | 跨语言 Clang libFuzzer | 9 目标 | `-DBUILD_FUZZING=ON`（`fuzz_parser`, `fuzz_cidr`, `fuzz_redirect`, `fuzz_rewrite_native`, `fuzz_header`, `fuzz_rust_ffi`, `fuzz_policysig`, `fuzz_aipolicy`, `fuzz_webbotauth`） | ✅ 100% 通过 |

@@ -180,6 +180,9 @@ int directive_category(directive_type_t type)
     case DIR_REQUIRE_NONE_OPEN:
     case DIR_REQUIRE_ENV:
     case DIR_SATISFY:
+    case DIR_EDGE_API_KEY:
+    case DIR_EDGE_API_KEY_HEADER:
+    case DIR_EDGE_JWT_VERIFY:
         return ALLOW_OVERRIDE_AUTH;
 
     /* FileInfo category (headers, env, MIME, redirects, rewrites, cache, ESI, WAF) */
@@ -510,6 +513,12 @@ const char *directive_default_name(directive_type_t type)
         return "CacheLookup";
     case DIR_LITEMAGE:
         return "LiteMage";
+    case DIR_EDGE_API_KEY:
+        return "EdgeApiKey";
+    case DIR_EDGE_API_KEY_HEADER:
+        return "EdgeApiKeyHeader";
+    case DIR_EDGE_JWT_VERIFY:
+        return "EdgeJwtVerify";
     default:
         return NULL;
     }

@@ -94,5 +94,5 @@ Stock OLS 仅通过 `RewriteFile` 处理 `.htaccess` 文件中的 RewriteRule。
 | Docker/容器环境中无法替换 OLS 二进制文件 | **LiteHTTPD-Thin** |
 
 :::note
-上表中的 LiteHTTPD 数据代表 Full 版本（`openlitespeed-litehttpd` RPM/DEB）。**LiteHTTPD-Thin**（`litehttpd`）运行在未打补丁的原版 OLS 上，依然支持全部 132 种指令——包含 ACL、`Header`、`Options -Indexes`、5D 防御以及**模块内置 PCRE2 `RewriteRule` 执行**；而 OLS 原生 `RewriteEngine` 快速路径、逐请求 `php_value`/`php_flag`、静态 Zstd `1.6.0` 与 `readApacheConf` 需要 Full 版本。
+上表中的 LiteHTTPD 数据代表 Full 版本（`openlitespeed-litehttpd` RPM/DEB）。**LiteHTTPD-Thin**（`litehttpd`）运行在未打补丁的原版 OLS 上，依然支持全部 135 种指令——包含 ACL、`Header`、`Options -Indexes`、原生边缘鉴权、5D 防御以及**模块内置 PCRE2 `RewriteRule` 执行**；而 OLS 原生 `RewriteEngine` 快速路径、逐请求 `php_value`/`php_flag`、静态 Zstd `1.6.0` 与 `readApacheConf` 需要 Full 版本。
 :::

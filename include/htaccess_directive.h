@@ -182,7 +182,7 @@ typedef enum {
     DIR_BOT_CHALLENGE_VERIFY_CAPTCHA, /* 106 — On|Off for [E=verifycaptcha] */
     DIR_BOT_CHALLENGE_ACTION,         /* 107 — challenge|deny */
     DIR_BOT_CHALLENGE_ESCALATE,       /* 108 — none|firewall */
-    DIR_BOT_CHALLENGE_PRESET,         /* 109 — wp-login|ai-bots */
+    DIR_BOT_CHALLENGE_PRESET,         /* 109 — wp-login|ai-bots|wp-dynamic */
     DIR_BOT_CHALLENGE_DEBUG_HEADER,   /* 110 — On|Off for X-LiteHTTPD-Challenge */
     DIR_BOT_CHALLENGE_PROVIDER,       /* 111 — builtin|altcha */
     DIR_ALTCHA_MAX_NUMBER,            /* 112 — ALTCHA PoW search bound */
@@ -213,9 +213,14 @@ typedef enum {
     /* === LSCache & LiteMage .htaccess compatibility === */
     DIR_CACHE_LOOKUP, /* 130 — CacheLookup [public|private] on|off (and CacheEngine on|off) */
     DIR_LITEMAGE,     /* 131 — LiteMage on|off */
+
+    /* === v3.4.0: Native Edge Auth (API Key + JWT EdDSA/HS256) === */
+    DIR_EDGE_API_KEY,        /* 132 — EdgeApiKey Off | sha256:<64hex> [label=...] [rate=N/Ws] */
+    DIR_EDGE_API_KEY_HEADER, /* 133 — EdgeApiKeyHeader <Header-Name|default> */
+    DIR_EDGE_JWT_VERIFY,     /* 134 — EdgeJwtVerify Off | eddsa:pub:<b64url> | hs256:file:<abs> */
 } directive_type_t;
 
-#define LHT_DIR_COUNT ((int)DIR_LITEMAGE + 1)
+#define LHT_DIR_COUNT ((int)DIR_EDGE_JWT_VERIFY + 1)
 
 /**
  * Access control order — determines default policy and evaluation order.

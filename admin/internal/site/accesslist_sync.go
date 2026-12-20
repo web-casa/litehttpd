@@ -2,6 +2,8 @@ package site
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -96,6 +98,10 @@ type bindUndo struct {
 	htpasswdPath string
 	hadHT        bool
 	prevHT       []byte
+	docRoot      string
+	htChanged    bool
+	hadHTAccess  bool
+	prevHTAccess []byte
 	workerGID    int
 }
 
@@ -148,21 +154,8 @@ func (m *Manager) rollbackSyncedSites(ctx context.Context, sites []Site, applied
 	var errs []string
 	for j := len(applied) - 1; j >= 0; j-- {
 		rec := applied[j]
-		if m.Tx != nil && rec.snapshotID != "" {
-			if _, rbErr := m.Tx.RollbackMulti(rbCtx, rec.snapshotID); rbErr != nil {
-				errs = append(errs, fmt.Sprintf("rollback site %s: %v", rec.prevSite.Name, rbErr))
-			}
-		} else if m.Tx == nil {
-			if werr := store.AtomicWrite(rec.vhConfPath, rec.prevVH, 0o644); werr != nil {
-				errs = append(errs, fmt.Sprintf("restore vhconf %s: %v", rec.prevSite.Name, werr))
-			}
-			if rec.hadHT {
-				if werr := store.AtomicWriteOwner(rec.htpasswdPath, rec.prevHT, 0o640, 0, rec.workerGID); werr != nil {
-					errs = append(errs, fmt.Sprintf("restore htpasswd %s: %v", rec.prevSite.Name, werr))
-				}
-			} else if rErr := removeConfinedFile(filepath.Dir(rec.htpasswdPath), accesslist.HtpasswdFilename); rErr != nil {
-				errs = append(errs, fmt.Sprintf("remove htpasswd %s: %v", rec.prevSite.Name, rErr))
-			}
+		if rbErr := m.restoreUndoRecord(rbCtx, rec); rbErr != nil {
+			errs = append(errs, fmt.Sprintf("rollback site %s: %v", rec.prevSite.Name, rbErr))
 		}
 		sites[rec.idx] = rec.prevSite
 	}
@@ -173,6 +166,25 @@ func (m *Manager) rollbackSyncedSites(ctx context.Context, sites []Site, applied
 		return errors.New(strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+func (m *Manager) restoreUndoRecord(rbCtx context.Context, rec bindUndo) error {
+	if m.Tx != nil && rec.snapshotID != "" {
+		_, rbErr := m.Tx.RollbackMulti(rbCtx, rec.snapshotID)
+		return rbErr
+	}
+	return m.restoreBackupFilesWithLock(
+		rec.vhConfPath,
+		rec.prevVH,
+		rec.htpasswdPath,
+		rec.hadHT,
+		rec.prevHT,
+		rec.workerGID,
+		rec.docRoot,
+		rec.htChanged,
+		rec.hadHTAccess,
+		rec.prevHTAccess,
+	)
 }
 
 // UnbindAccessListFromSites removes accessListID from every managed site referencing it.
@@ -208,150 +220,414 @@ func (m *Manager) bindAccessListLocked(ctx context.Context, sites []Site, idx in
 	return undo.site, nil
 }
 
+type accessListSyncPlan struct {
+	prevSite         Site
+	site             Site
+	vhBytes          []byte
+	origVHETag       string
+	vhConf           string
+	htpasswdPath     string
+	needHtpasswd     bool
+	htpasswdContent  []byte
+	workerGID        int
+	docRootClean     string
+	htaccessPath     string
+	hadHTAccess      bool
+	prevHTAccess     []byte
+	origHTAccessETag string
+	nextHTAccess     []byte
+	htChanged        bool
+	changes          []olsconf.FileChange
+	note             string
+}
+
 func (m *Manager) bindAccessListLockedWithUndo(ctx context.Context, sites []Site, idx int, list *accesslist.AccessList) (bindUndo, error) {
-	prevSite := sites[idx]
+	plan, err := m.prepareAccessListSync(sites[idx], list)
+	if err != nil {
+		return bindUndo{}, err
+	}
+	applyRes, hadHT, prevHT, err := m.applyAccessListChanges(ctx, plan)
+	if err != nil {
+		return bindUndo{}, err
+	}
+
+	nextSite := plan.site
+	if list != nil {
+		nextSite.AccessListID = list.ID
+	} else {
+		nextSite.AccessListID = ""
+	}
+	nextSite.Generation++
+	sites[idx] = nextSite
+	if werr := m.saveManaged(sites); werr != nil {
+		sites[idx] = plan.prevSite
+		if rbErr := m.rollbackAccessListChanges(ctx, plan, applyRes.SnapshotID, hadHT, prevHT); rbErr != nil {
+			return bindUndo{}, fmt.Errorf("persist %s: %w (rollback failed: %w)", sitesFile, werr, rbErr)
+		}
+		return bindUndo{}, fmt.Errorf("persist %s: %w", sitesFile, werr)
+	}
+	if plan.htChanged {
+		m.bumpPolicyEpochQuietly()
+	}
+	enrichCertDaysLeft(&nextSite)
+	return bindUndo{
+		idx:          idx,
+		site:         nextSite,
+		prevSite:     plan.prevSite,
+		snapshotID:   applyRes.SnapshotID,
+		vhConfPath:   plan.site.VHConfPath,
+		prevVH:       plan.vhBytes,
+		htpasswdPath: plan.htpasswdPath,
+		hadHT:        hadHT,
+		prevHT:       prevHT,
+		docRoot:      plan.docRootClean,
+		htChanged:    plan.htChanged,
+		hadHTAccess:  plan.hadHTAccess,
+		prevHTAccess: plan.prevHTAccess,
+		workerGID:    plan.workerGID,
+	}, nil
+}
+
+func (m *Manager) prepareAccessListSync(prevSite Site, list *accesslist.AccessList) (accessListSyncPlan, error) {
 	s := prevSite
 	vhConfPath, cerr := confineVHConfPath(m.Cfg.OLSRoot, s.VHConfPath)
 	if cerr != nil {
-		return bindUndo{}, cerr
+		return accessListSyncPlan{}, cerr
 	}
 	s.VHConfPath = vhConfPath
 
 	vhBytes, origVHETag, _, rerr := olsconf.ReadConfigWithETag(s.VHConfPath)
 	if rerr != nil {
-		return bindUndo{}, fmt.Errorf("read vhconf %s: %w", s.VHConfPath, rerr)
+		return accessListSyncPlan{}, fmt.Errorf("read vhconf %s: %w", s.VHConfPath, rerr)
 	}
 	vhDoc, perr := olsconf.Parse(string(vhBytes))
 	if perr != nil {
-		return bindUndo{}, fmt.Errorf("parse vhconf %s: %w", s.VHConfPath, perr)
+		return accessListSyncPlan{}, fmt.Errorf("parse vhconf %s: %w", s.VHConfPath, perr)
 	}
-
 	if err := applyAccessListToVHostDoc(vhDoc, s, list); err != nil {
-		return bindUndo{}, err
+		return accessListSyncPlan{}, err
 	}
 	vhConf := olsconf.Render(vhDoc)
 	if _, verr := olsconf.VerifyRoundTrip(vhConf); verr != nil {
-		return bindUndo{}, fmt.Errorf("updated vhconf failed round-trip: %w", verr)
+		return accessListSyncPlan{}, fmt.Errorf("updated vhconf failed round-trip: %w", verr)
 	}
 
-	htpasswdPath := filepath.Join(m.Cfg.OLSVHostsDir(), s.Name, accesslist.HtpasswdFilename)
-	workerGID := ResolveOLSWorkerGID(m.Cfg.OLSRoot)
-	changes := []olsconf.FileChange{{
-		Path:           s.VHConfPath,
-		Content:        []byte(vhConf),
-		Perm:           0o644,
-		ExpectedSHA256: origVHETag,
-	}}
+	plan := accessListSyncPlan{
+		prevSite:   prevSite,
+		site:       s,
+		vhBytes:    vhBytes,
+		origVHETag: origVHETag,
+		vhConf:     vhConf,
+		changes: []olsconf.FileChange{{
+			Path:           s.VHConfPath,
+			Content:        []byte(vhConf),
+			Perm:           0o644,
+			ExpectedSHA256: origVHETag,
+		}},
+		note: "unbind access list from " + s.Name,
+	}
+	if list != nil {
+		plan.note = "bind access list " + list.ID + " to " + s.Name
+	}
+	if err := m.prepareHtpasswdChange(&plan, list); err != nil {
+		return accessListSyncPlan{}, err
+	}
+	if err := m.prepareEdgeAuthHtaccessChange(&plan, list); err != nil {
+		return accessListSyncPlan{}, err
+	}
+	return plan, nil
+}
 
-	needHtpasswd := list != nil && accesslist.HasAuth(*list)
-	if needHtpasswd {
-		if merr := HardenVHostAuthDir(m.Cfg.OLSRoot, htpasswdPath, workerGID); merr != nil {
-			return bindUndo{}, merr
-		}
-		changes = append(changes, olsconf.FileChange{
-			Path:         htpasswdPath,
-			Content:      accesslist.RenderHtpasswd(*list),
-			Perm:         0o640,
-			UID:          0,
-			GID:          workerGID,
-			HasOwnership: true,
-		})
-	} else {
-		changes = append(changes, olsconf.FileChange{
-			Path:   htpasswdPath,
+func (m *Manager) prepareHtpasswdChange(plan *accessListSyncPlan, list *accesslist.AccessList) error {
+	plan.htpasswdPath = filepath.Join(m.Cfg.OLSVHostsDir(), plan.site.Name, accesslist.HtpasswdFilename)
+	plan.workerGID = ResolveOLSWorkerGID(m.Cfg.OLSRoot)
+	plan.needHtpasswd = list != nil && accesslist.HasAuth(*list)
+	if !plan.needHtpasswd {
+		plan.changes = append(plan.changes, olsconf.FileChange{
+			Path:   plan.htpasswdPath,
 			Delete: true,
 		})
+		return nil
 	}
+	if merr := HardenVHostAuthDir(m.Cfg.OLSRoot, plan.htpasswdPath, plan.workerGID); merr != nil {
+		return merr
+	}
+	plan.htpasswdContent = accesslist.RenderHtpasswd(*list)
+	plan.changes = append(plan.changes, olsconf.FileChange{
+		Path:         plan.htpasswdPath,
+		Content:      plan.htpasswdContent,
+		Perm:         0o640,
+		UID:          0,
+		GID:          plan.workerGID,
+		HasOwnership: true,
+	})
+	return nil
+}
 
-	note := "unbind access list from " + s.Name
+func (m *Manager) prepareEdgeAuthHtaccessChange(plan *accessListSyncPlan, list *accesslist.AccessList) error {
+	hasEdge := list != nil && accesslist.HasEdgeAuth(*list)
+	edgeBlock := ""
 	if list != nil {
-		note = "bind access list " + list.ID + " to " + s.Name
+		if verr := ValidateEdgeJWTSecretFileForSite(m.Cfg.OLSRoot, plan.site.DocRoot, *list); verr != nil {
+			return verr
+		}
+		var rerr error
+		edgeBlock, rerr = accesslist.RenderEdgeAuthHtaccessBlock(*list)
+		if rerr != nil {
+			return fmt.Errorf("%w: %w", ErrValidation, rerr)
+		}
+	}
+	if hasEdge {
+		if err := requireRealDocRootForEdgeAuth(plan.site.DocRoot); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(plan.site.DocRoot) == "" {
+		return nil
 	}
 
-	var prevHT []byte
-	var hadHT bool
-	var applyRes olsconf.MultiApplyResult
+	docRootClean := filepath.Clean(plan.site.DocRoot)
+	plan.docRootClean = docRootClean
+	existingHT, hadHT, origETag, skip, rerr := readExistingHtaccess(docRootClean, edgeBlock == "")
+	if rerr != nil {
+		return rerr
+	}
+	if skip {
+		return nil
+	}
+	plan.hadHTAccess = hadHT
+	plan.prevHTAccess = existingHT
+	plan.origHTAccessETag = origETag
+
+	merged, merr := mergeEdgeAuthHtaccess(string(existingHT), edgeBlock)
+	if merr != nil {
+		return fmt.Errorf("%w: %w", ErrValidation, merr)
+	}
+	plan.htChanged = (hadHT && merged != string(existingHT)) || (!hadHT && edgeBlock != "")
+	if !plan.htChanged {
+		return nil
+	}
+	plan.nextHTAccess = []byte(merged)
+	if int64(len(plan.nextHTAccess)) > MaxHtaccessBytes {
+		return fmt.Errorf("%w: updated .htaccess exceeds max size %d", ErrValidation, MaxHtaccessBytes)
+	}
+	if err := requireRealDocRootForEdgeAuth(docRootClean); err != nil {
+		return err
+	}
+	plan.htaccessPath = filepath.Join(docRootClean, ".htaccess")
 	if m.Tx != nil {
-		var aerr error
-		applyRes, aerr = m.Tx.ApplyMulti(ctx, olsconf.MultiApplyRequest{
-			Changes:    changes,
-			Note:       note,
-			SkipReload: m.Tx.SkipReload,
-		})
-		if aerr != nil {
-			return bindUndo{}, aerr
+		return m.appendTxHtaccessChange(plan, docRootClean)
+	}
+	return nil
+}
+
+func requireRealDocRootForEdgeAuth(docRoot string) error {
+	if strings.TrimSpace(docRoot) == "" {
+		return validationf("native edge auth requires a site with an existing document root")
+	}
+	docRootClean := filepath.Clean(docRoot)
+	linfo, lerr := os.Lstat(docRootClean)
+	if lerr != nil || !linfo.IsDir() || linfo.Mode()&os.ModeSymlink != 0 {
+		return validationf("native edge auth requires a site with an existing document root: %q", docRoot)
+	}
+	return nil
+}
+
+func readExistingHtaccess(docRootClean string, allowMissingDocRoot bool) (data []byte, exists bool, etag string, skip bool, err error) {
+	existingHT, hReadErr := ReadConfinedFile(docRootClean, ".htaccess", MaxHtaccessBytes)
+	switch {
+	case hReadErr == nil:
+		sum := sha256.Sum256(existingHT)
+		return existingHT, true, hex.EncodeToString(sum[:]), false, nil
+	case errors.Is(hReadErr, os.ErrNotExist):
+		return nil, false, "", false, nil
+	default:
+		if allowMissingDocRoot {
+			if _, stErr := os.Lstat(docRootClean); errors.Is(stErr, os.ErrNotExist) {
+				return nil, false, "", true, nil
+			}
 		}
+		return nil, false, "", false, fmt.Errorf("read %s/.htaccess: %w", docRootClean, hReadErr)
+	}
+}
+
+func (m *Manager) appendTxHtaccessChange(plan *accessListSyncPlan, docRootClean string) error {
+	if len(m.Tx.AllowedRoots) == 0 && strings.TrimSpace(m.Tx.OLSRoot) != "" {
+		if aerr := m.Tx.EnsureAllowedRoot(filepath.Join(filepath.Clean(m.Tx.OLSRoot), "conf")); aerr != nil {
+			return aerr
+		}
+	}
+	if aerr := m.Tx.EnsureAllowedRoot(docRootClean); aerr != nil {
+		return aerr
+	}
+	fc := olsconf.FileChange{
+		Path:    plan.htaccessPath,
+		Content: plan.nextHTAccess,
+		Perm:    0o644,
+	}
+	if plan.hadHTAccess {
+		fc.ExpectedSHA256 = plan.origHTAccessETag
 	} else {
-		if oldHT, _, herr := store.ReadRegularBounded(htpasswdPath, 4*1024*1024); herr == nil {
+		fc.MustNotExist = true
+	}
+	plan.changes = append(plan.changes, fc)
+	return nil
+}
+
+func (m *Manager) applyAccessListChanges(ctx context.Context, plan accessListSyncPlan) (applyRes olsconf.MultiApplyResult, hadHT bool, prevHT []byte, err error) {
+	if m.Tx != nil {
+		// Capture existing htpasswd best-effort so rollback can still restore disk files if SnapshotID is empty.
+		if oldHT, _, herr := store.ReadRegularBounded(plan.htpasswdPath, 4*1024*1024); herr == nil {
 			hadHT = true
 			prevHT = oldHT
-		} else if !errors.Is(herr, os.ErrNotExist) {
-			return bindUndo{}, fmt.Errorf("read existing htpasswd %s: %w", htpasswdPath, herr)
 		}
-		if werr := store.AtomicWrite(s.VHConfPath, []byte(vhConf), 0o644); werr != nil {
-			return bindUndo{}, werr
-		}
-		if needHtpasswd {
-			if werr := store.AtomicWriteOwner(htpasswdPath, accesslist.RenderHtpasswd(*list), 0o640, 0, workerGID); werr != nil {
-				if rbErr := store.AtomicWrite(s.VHConfPath, vhBytes, 0o644); rbErr != nil {
-					return bindUndo{}, fmt.Errorf("write htpasswd %s: %w (restore vhconf failed: %w)", htpasswdPath, werr, rbErr)
-				}
-				return bindUndo{}, werr
-			}
-		} else if rErr := removeConfinedFile(filepath.Dir(htpasswdPath), accesslist.HtpasswdFilename); rErr != nil {
-			if rbErr := store.AtomicWrite(s.VHConfPath, vhBytes, 0o644); rbErr != nil {
-				return bindUndo{}, fmt.Errorf("remove htpasswd %s: %w (restore vhconf failed: %w)", htpasswdPath, rErr, rbErr)
-			}
-			return bindUndo{}, rErr
-		}
+		applyRes, err = m.Tx.ApplyMulti(ctx, olsconf.MultiApplyRequest{
+			Changes:    plan.changes,
+			Note:       plan.note,
+			SkipReload: m.Tx.SkipReload,
+		})
+		return applyRes, hadHT, prevHT, err
 	}
+	hadHT, prevHT, err = m.applyAccessListNonTx(plan)
+	return olsconf.MultiApplyResult{}, hadHT, prevHT, err
+}
 
-	if list != nil {
-		s.AccessListID = list.ID
+func (m *Manager) applyAccessListNonTx(plan accessListSyncPlan) (hadHT bool, prevHT []byte, err error) {
+	if oldHT, _, herr := store.ReadRegularBounded(plan.htpasswdPath, 4*1024*1024); herr == nil {
+		hadHT = true
+		prevHT = oldHT
+	} else if !errors.Is(herr, os.ErrNotExist) {
+		return false, nil, fmt.Errorf("read existing htpasswd %s: %w", plan.htpasswdPath, herr)
+	}
+	run := func() error {
+		return m.commitAccessListNonTx(plan, hadHT, prevHT)
+	}
+	if plan.htChanged && m.Store != nil {
+		err = m.Store.LockFile("htaccess.lock", run)
 	} else {
-		s.AccessListID = ""
+		err = run()
 	}
-	s.Generation++
-	sites[idx] = s
-	if werr := m.saveManaged(sites); werr != nil {
-		sites[idx] = prevSite
-		if m.Tx != nil && applyRes.SnapshotID != "" {
-			rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-			defer rbCancel()
-			if _, rbErr := m.Tx.RollbackMulti(rbCtx, applyRes.SnapshotID); rbErr != nil {
-				return bindUndo{}, fmt.Errorf("persist %s: %w (rollback failed: %w)", sitesFile, werr, rbErr)
-			}
-		} else if m.Tx == nil {
-			var extraErrs []string
-			if rbErr := store.AtomicWrite(s.VHConfPath, vhBytes, 0o644); rbErr != nil {
-				extraErrs = append(extraErrs, fmt.Sprintf("restore vhconf: %v", rbErr))
-			}
-			if hadHT {
-				if rbErr := store.AtomicWriteOwner(htpasswdPath, prevHT, 0o640, 0, workerGID); rbErr != nil {
-					extraErrs = append(extraErrs, fmt.Sprintf("restore htpasswd: %v", rbErr))
-				}
-			} else if rbErr := removeConfinedFile(filepath.Dir(htpasswdPath), accesslist.HtpasswdFilename); rbErr != nil {
-				extraErrs = append(extraErrs, fmt.Sprintf("remove htpasswd: %v", rbErr))
-			}
-			if len(extraErrs) > 0 {
-				return bindUndo{}, fmt.Errorf("persist %s: %w (rollback failed: %s)", sitesFile, werr, strings.Join(extraErrs, "; "))
-			}
+	return hadHT, prevHT, err
+}
+
+func (m *Manager) commitAccessListNonTx(plan accessListSyncPlan, hadHT bool, prevHT []byte) error {
+	if plan.htChanged {
+		if verr := verifyHtaccessETag(plan.docRootClean, plan.hadHTAccess, plan.origHTAccessETag); verr != nil {
+			return verr
 		}
-		return bindUndo{}, fmt.Errorf("persist %s: %w", sitesFile, werr)
 	}
-	enrichCertDaysLeft(&s)
-	return bindUndo{
-		idx:          idx,
-		site:         s,
-		prevSite:     prevSite,
-		snapshotID:   applyRes.SnapshotID,
-		vhConfPath:   s.VHConfPath,
-		prevVH:       vhBytes,
-		htpasswdPath: htpasswdPath,
-		hadHT:        hadHT,
-		prevHT:       prevHT,
-		workerGID:    workerGID,
-	}, nil
+	if werr := store.AtomicWrite(plan.site.VHConfPath, []byte(plan.vhConf), 0o644); werr != nil {
+		return werr
+	}
+	if err := applyHtpasswdNonTx(plan); err != nil {
+		return err
+	}
+	if !plan.htChanged {
+		return nil
+	}
+	if werr := WriteConfinedHtaccess(plan.docRootClean, ".htaccess", plan.nextHTAccess); werr != nil {
+		if rbErr := restoreBackupFiles(plan.site.VHConfPath, plan.vhBytes, plan.htpasswdPath, hadHT, prevHT, plan.workerGID, plan.docRootClean, false, false, nil); rbErr != nil {
+			return fmt.Errorf("write %s: %w (rollback failed: %w)", plan.htaccessPath, werr, rbErr)
+		}
+		return werr
+	}
+	return nil
+}
+
+func applyHtpasswdNonTx(plan accessListSyncPlan) error {
+	var err error
+	if plan.needHtpasswd {
+		err = store.AtomicWriteOwner(plan.htpasswdPath, plan.htpasswdContent, 0o640, 0, plan.workerGID)
+	} else {
+		err = removeConfinedFile(filepath.Dir(plan.htpasswdPath), accesslist.HtpasswdFilename)
+	}
+	if err == nil {
+		return nil
+	}
+	if rbErr := store.AtomicWrite(plan.site.VHConfPath, plan.vhBytes, 0o644); rbErr != nil {
+		return fmt.Errorf("update htpasswd %s: %w (restore vhconf failed: %w)", plan.htpasswdPath, err, rbErr)
+	}
+	return err
+}
+
+func verifyHtaccessETag(docRootClean string, hadHTAccess bool, expectedETag string) error {
+	cur, err := ReadConfinedFile(docRootClean, ".htaccess", MaxHtaccessBytes)
+	switch {
+	case err == nil:
+		if !hadHTAccess {
+			return fmt.Errorf("%w: %s/.htaccess was created concurrently", ErrConflict, docRootClean)
+		}
+		sum := sha256.Sum256(cur)
+		if hex.EncodeToString(sum[:]) != expectedETag {
+			return fmt.Errorf("%w: %s/.htaccess was modified concurrently", ErrConflict, docRootClean)
+		}
+		return nil
+	case errors.Is(err, os.ErrNotExist):
+		if hadHTAccess {
+			return fmt.Errorf("%w: %s/.htaccess was removed concurrently", ErrConflict, docRootClean)
+		}
+		return nil
+	default:
+		return fmt.Errorf("re-read %s/.htaccess: %w", docRootClean, err)
+	}
+}
+
+func (m *Manager) rollbackAccessListChanges(ctx context.Context, plan accessListSyncPlan, snapshotID string, hadHT bool, prevHT []byte) error {
+	if m.Tx != nil && snapshotID != "" {
+		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer rbCancel()
+		_, rbErr := m.Tx.RollbackMulti(rbCtx, snapshotID)
+		return rbErr
+	}
+	return m.restoreBackupFilesWithLock(
+		plan.site.VHConfPath,
+		plan.vhBytes,
+		plan.htpasswdPath,
+		hadHT,
+		prevHT,
+		plan.workerGID,
+		plan.docRootClean,
+		plan.htChanged,
+		plan.hadHTAccess,
+		plan.prevHTAccess,
+	)
+}
+
+func (m *Manager) restoreBackupFilesWithLock(vhConfPath string, prevVH []byte, htpasswdPath string, hadHT bool, prevHT []byte, workerGID int, docRoot string, htChanged, hadHTAccess bool, prevHTAccess []byte) error {
+	run := func() error {
+		return restoreBackupFiles(vhConfPath, prevVH, htpasswdPath, hadHT, prevHT, workerGID, docRoot, htChanged, hadHTAccess, prevHTAccess)
+	}
+	if htChanged && m.Store != nil {
+		return m.Store.LockFile("htaccess.lock", run)
+	}
+	return run()
+}
+
+func restoreBackupFiles(vhConfPath string, prevVH []byte, htpasswdPath string, hadHT bool, prevHT []byte, workerGID int, docRoot string, htChanged, hadHTAccess bool, prevHTAccess []byte) error {
+	var extraErrs []string
+	if rbErr := store.AtomicWrite(vhConfPath, prevVH, 0o644); rbErr != nil {
+		extraErrs = append(extraErrs, fmt.Sprintf("restore vhconf: %v", rbErr))
+	}
+	if hadHT {
+		if rbErr := store.AtomicWriteOwner(htpasswdPath, prevHT, 0o640, 0, workerGID); rbErr != nil {
+			extraErrs = append(extraErrs, fmt.Sprintf("restore htpasswd: %v", rbErr))
+		}
+	} else if rbErr := removeConfinedFile(filepath.Dir(htpasswdPath), accesslist.HtpasswdFilename); rbErr != nil {
+		extraErrs = append(extraErrs, fmt.Sprintf("remove htpasswd: %v", rbErr))
+	}
+	if htChanged {
+		if hadHTAccess {
+			if rbErr := WriteConfinedHtaccess(docRoot, ".htaccess", prevHTAccess); rbErr != nil {
+				extraErrs = append(extraErrs, fmt.Sprintf("restore .htaccess: %v", rbErr))
+			}
+		} else if rbErr := removeConfinedFile(docRoot, ".htaccess"); rbErr != nil {
+			extraErrs = append(extraErrs, fmt.Sprintf("remove .htaccess: %v", rbErr))
+		}
+	}
+	if len(extraErrs) > 0 {
+		return errors.New(strings.Join(extraErrs, "; "))
+	}
+	return nil
 }
 
 // ApplyEjectedBackends renders vhconf.conf excluding runtime-ejected backend IDs
@@ -470,11 +746,20 @@ func applyAccessListToVHostDoc(doc *olsconf.Document, s Site, list *accesslist.A
 		return nil
 	}
 
+	if accesslist.HasEdgeAuth(*list) {
+		if val, ok := olsconf.GetDirective(doc.Nodes, "allowOverride"); ok && isAllowOverrideDisabled(val) {
+			return validationf("native edge auth requires allowOverride enabled in vhconf for site %s (got %q)", s.Name, val)
+		}
+	}
 	realm, ac, err := accesslist.BuildOLSConfig(s.Name, *list)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrValidation, err)
 	}
 	if realm == nil && ac == nil {
+		if accesslist.HasEdgeAuth(*list) {
+			// Native Edge Auth enforces 401/429 in docRoot/.htaccess; do not inject deny ALL into vhconf.conf.
+			return nil
+		}
 		// Defense in depth: a bound AccessList with neither auth credentials
 		// nor IP rules must fail closed instead of opening the protected site.
 		ac = &olsconf.AccessControl{Deny: "ALL"}
@@ -506,6 +791,17 @@ func applyAccessListToVHostDoc(doc *olsconf.Document, s Site, list *accesslist.A
 		}
 	}
 	return nil
+}
+
+func isAllowOverrideDisabled(raw string) bool {
+	v := strings.TrimSpace(raw)
+	if v == "" || strings.EqualFold(v, "none") {
+		return true
+	}
+	if n, err := strconv.ParseInt(v, 0, 64); err == nil {
+		return n == 0
+	}
+	return false
 }
 
 func clearManagedAccessListNodes(doc *olsconf.Document) {
@@ -709,6 +1005,28 @@ func HardenVHostAuthDir(olsRoot, htpasswdPath string, workerGID int) error {
 	return nil
 }
 
+func ensureConfFileAncestorWithin(baseReal, dir, confBase string) error {
+	cur := dir
+	for {
+		realPath, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			rrel, rerr := filepath.Rel(baseReal, realPath)
+			if rerr != nil || rrel == ".." || strings.HasPrefix(rrel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rrel) {
+				return validationf("hs256_secret_file directory %q escapes %s via symlink", dir, confBase)
+			}
+			return nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("resolve hs256_secret_file dir %s: %w", cur, err)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil
+		}
+		cur = parent
+	}
+}
+
 func ensureAuthDirAncestorWithin(baseReal, dir, confBase string) error {
 	cur := dir
 	for {
@@ -776,4 +1094,153 @@ func lookupGroupGID(name string) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+// ValidateEdgeJWTSecretFileForSite validates that an enabled hs256_file JWT secret path
+// resides strictly inside an allowed outside-webroot secret root (<olsRoot>/conf or /etc/litehttpd)
+// without symlink escape, matching C11 auth_open_confined_secret_file().
+func ValidateEdgeJWTSecretFileForSite(olsRoot, docRoot string, list accesslist.AccessList) error {
+	if !accesslist.HasEdgeAuth(list) || list.EdgeJWT == nil || !list.EdgeJWT.Enabled || list.EdgeJWT.Mode != accesslist.EdgeJWTModeHS256File {
+		return nil
+	}
+	secretPath := strings.TrimSpace(list.EdgeJWT.HS256SecretFile)
+	if err := accesslist.ValidateEdgeHS256SecretFile(secretPath); err != nil {
+		return fmt.Errorf("%w: %w", ErrValidation, err)
+	}
+	cleanSecret := filepath.Clean(secretPath)
+	confBase := filepath.Join(filepath.Clean(olsRoot), "conf")
+	allowedBases := []string{confBase, "/etc/litehttpd"}
+	matchedBase := ""
+	for _, base := range allowedBases {
+		rel, err := filepath.Rel(base, cleanSecret)
+		if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && !filepath.IsAbs(rel) {
+			matchedBase = base
+			break
+		}
+	}
+	if matchedBase == "" {
+		return validationf("hs256_secret_file %q must reside strictly inside %s or /etc/litehttpd", secretPath, confBase)
+	}
+	if baseReal, berr := filepath.EvalSymlinks(matchedBase); berr == nil {
+		if aerr := ensureConfFileAncestorWithin(baseReal, filepath.Dir(cleanSecret), matchedBase); aerr != nil {
+			return aerr
+		}
+		if secReal, serr := filepath.EvalSymlinks(cleanSecret); serr == nil {
+			srel, rerr := filepath.Rel(baseReal, secReal)
+			if rerr != nil || srel == "." || srel == ".." || strings.HasPrefix(srel, ".."+string(os.PathSeparator)) || filepath.IsAbs(srel) {
+				return validationf("hs256_secret_file %q escapes %s via symlink", secretPath, matchedBase)
+			}
+		} else if !errors.Is(serr, os.ErrNotExist) {
+			return fmt.Errorf("resolve hs256_secret_file %q: %w", secretPath, serr)
+		}
+	}
+	if docRoot != "" {
+		cleanDoc := filepath.Clean(docRoot)
+		if drel, derr := filepath.Rel(cleanDoc, cleanSecret); derr == nil && (drel == "." || (drel != ".." && !strings.HasPrefix(drel, ".."+string(os.PathSeparator)))) {
+			return validationf("hs256_secret_file %q must reside outside docRoot %s", secretPath, cleanDoc)
+		}
+	}
+	return nil
+}
+
+func mergeEdgeAuthHtaccess(existing, block string) (string, error) {
+	before, after, found, err := scanEdgeAuthMarkers(existing)
+	if err != nil {
+		return "", err
+	}
+	if !found {
+		if block == "" {
+			return existing, nil
+		}
+		if existing == "" {
+			return block, nil
+		}
+		if strings.HasPrefix(existing, "\n") || strings.HasPrefix(existing, "\r\n") {
+			return block + existing, nil
+		}
+		return block + "\n" + existing, nil
+	}
+	if block == "" {
+		switch {
+		case before == "" && after == "":
+			return "", nil
+		case before == "":
+			return stripOneLeadingNewline(after), nil
+		case after == "":
+			if strings.HasSuffix(before, "\r\n\r\n") {
+				return strings.TrimSuffix(before, "\r\n"), nil
+			}
+			if strings.HasSuffix(before, "\n\n") {
+				return strings.TrimSuffix(before, "\n"), nil
+			}
+			return before, nil
+		default:
+			return before + stripOneLeadingNewline(after), nil
+		}
+	}
+	var b strings.Builder
+	b.WriteString(before)
+	b.WriteString(block)
+	b.WriteString(after)
+	return b.String(), nil
+}
+
+func stripOneLeadingNewline(s string) string {
+	if strings.HasPrefix(s, "\r\n") {
+		return s[2:]
+	}
+	if strings.HasPrefix(s, "\n") {
+		return s[1:]
+	}
+	return s
+}
+
+func scanEdgeAuthMarkers(src string) (before, after string, found bool, err error) {
+	inBlock := false
+	blockStart := -1
+	offset := 0
+	for offset < len(src) {
+		nlRel := strings.IndexByte(src[offset:], '\n')
+		lineEnd := len(src)
+		nextOffset := len(src)
+		if nlRel >= 0 {
+			lineEnd = offset + nlRel
+			nextOffset = lineEnd + 1
+		}
+		line := strings.TrimSuffix(src[offset:lineEnd], "\r")
+		switch {
+		case matchEdgeMarkerLine(line, accesslist.EdgeAuthBlockBegin):
+			if inBlock {
+				return "", "", false, errors.New("malformed edge auth block: nested begin marker")
+			}
+			if found {
+				return "", "", false, errors.New("malformed edge auth block: duplicate managed block")
+			}
+			if nlRel < 0 {
+				return "", "", false, errors.New("malformed edge auth block: unclosed begin marker")
+			}
+			inBlock = true
+			blockStart = offset
+		case matchEdgeMarkerLine(line, accesslist.EdgeAuthBlockEnd):
+			if !inBlock {
+				return "", "", false, errors.New("malformed edge auth block: stray end marker")
+			}
+			inBlock = false
+			found = true
+			before = src[:blockStart]
+			after = src[nextOffset:]
+		}
+		offset = nextOffset
+	}
+	if inBlock {
+		return "", "", false, errors.New("malformed edge auth block: unclosed begin marker")
+	}
+	return before, after, found, nil
+}
+
+func matchEdgeMarkerLine(line, marker string) bool {
+	if !strings.HasPrefix(line, marker) {
+		return false
+	}
+	return strings.TrimRight(line[len(marker):], " \t") == ""
 }

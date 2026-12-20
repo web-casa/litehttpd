@@ -296,7 +296,25 @@ func syncDir(dir string) error {
 }
 
 // ReadRegularBounded reads a regular file using O_NOFOLLOW up to maxBytes.
+// Retries briefly if a concurrent atomic rename unlinks the just-opened inode (Nlink == 0),
+// while strictly rejecting hardlinks (Nlink > 1) and non-regular files.
 func ReadRegularBounded(path string, maxBytes int64) (data []byte, info os.FileInfo, err error) {
+	const maxUnlinkRetries = 3
+	for attempt := 0; attempt <= maxUnlinkRetries; attempt++ {
+		data, info, err = readRegularBoundedOnce(path, maxBytes)
+		if err == nil {
+			return data, info, nil
+		}
+		if !errors.Is(err, errConcurrentUnlink) || attempt == maxUnlinkRetries {
+			return nil, nil, err
+		}
+	}
+	return nil, nil, err
+}
+
+var errConcurrentUnlink = errors.New("concurrently unlinked during read")
+
+func readRegularBoundedOnce(path string, maxBytes int64) (data []byte, info os.FileInfo, err error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, nil, err
@@ -310,6 +328,9 @@ func ReadRegularBounded(path string, maxBytes int64) (data []byte, info os.FileI
 		return nil, nil, fmt.Errorf("%s is not a regular file", path)
 	}
 	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink != 1 {
+		if st.Nlink == 0 {
+			return nil, nil, fmt.Errorf("%s has unexpected link count 0: %w", path, errConcurrentUnlink)
+		}
 		return nil, nil, fmt.Errorf("%s has unexpected link count %d", path, st.Nlink)
 	}
 	if info.Size() > maxBytes {

@@ -159,7 +159,40 @@ typedef struct {
     auth_status_t auth_status;
     const char *auth_user; /* NULL when not authenticated (or legacy auth_ok mode) */
     int legacy_auth_ok;    /* 1 when called via legacy exec_require(..., auth_ok=1) */
+    int saw_group_denied;  /* AUTH-08: authenticated user failed Require group */
+    int saw_invalid_req;   /* DIR_REQUIRE_INVALID encountered */
 } authz_ctx_t;
+
+static __thread lht_authz_reason_t g_last_authz_reason = LHT_AUTHZ_REASON_NONE;
+
+lht_authz_reason_t exec_require_last_reason(void)
+{
+    return g_last_authz_reason;
+}
+
+const char *exec_require_reason_str(lht_authz_reason_t reason)
+{
+    switch (reason) {
+    case LHT_AUTHZ_REASON_GRANTED:
+        return "granted";
+    case LHT_AUTHZ_REASON_NO_USER:
+        return "no_user";
+    case LHT_AUTHZ_REASON_DENIED:
+        return "denied";
+    case LHT_AUTHZ_REASON_GROUP_DENIED:
+        return "group_denied";
+    case LHT_AUTHZ_REASON_NOT_EXPR_NEUTRAL:
+        return "not_expr_neutral";
+    case LHT_AUTHZ_REASON_CONFIG_ERR:
+        return "config_err";
+    case LHT_AUTHZ_REASON_NO_AUTH_TYPE:
+        return "no_auth_type";
+    case LHT_AUTHZ_REASON_INVALID_REQUIRE:
+        return "invalid_require";
+    default:
+        return "none";
+    }
+}
 
 #define REQUIRE_MAX_EVAL_DEPTH 32
 
@@ -256,7 +289,7 @@ static void scan_require_tree(const htaccess_directive_t *list, int depth, int *
 /**
  * Evaluate a single leaf Require directive with true Apache 2.4 3-state semantics.
  */
-static authz_result_t eval_single_require(const htaccess_directive_t *dir, const authz_ctx_t *ctx)
+static authz_result_t eval_single_require(const htaccess_directive_t *dir, authz_ctx_t *ctx)
 {
     switch (dir->type) {
     case DIR_REQUIRE_ALL_GRANTED:
@@ -334,6 +367,7 @@ static authz_result_t eval_single_require(const htaccess_directive_t *dir, const
                 return AUTHZ_GRANTED;
             if (gr == AUTH_GROUP_CONFIG_ERR)
                 return AUTHZ_CONFIG_ERR;
+            ctx->saw_group_denied = 1;
             return AUTHZ_DENIED;
         }
         if (ctx->legacy_auth_ok)
@@ -341,6 +375,7 @@ static authz_result_t eval_single_require(const htaccess_directive_t *dir, const
         return AUTHZ_DENIED_NO_USER;
     case DIR_REQUIRE_INVALID:
         /* Unsupported/malformed Require (e.g. ldap-group, broken expr) -> fail-closed */
+        ctx->saw_invalid_req = 1;
         return AUTHZ_DENIED;
     default:
         return AUTHZ_SKIP;
@@ -348,12 +383,12 @@ static authz_result_t eval_single_require(const htaccess_directive_t *dir, const
 }
 
 /* Forward declarations for mutual recursion */
-static authz_result_t eval_require_any_list(const htaccess_directive_t *list,
-                                            const authz_ctx_t *ctx, int depth);
-static authz_result_t eval_require_all_list(const htaccess_directive_t *list,
-                                            const authz_ctx_t *ctx, int depth);
-static authz_result_t eval_require_none_list(const htaccess_directive_t *list,
-                                             const authz_ctx_t *ctx, int depth);
+static authz_result_t eval_require_any_list(const htaccess_directive_t *list, authz_ctx_t *ctx,
+                                            int depth);
+static authz_result_t eval_require_all_list(const htaccess_directive_t *list, authz_ctx_t *ctx,
+                                            int depth);
+static authz_result_t eval_require_none_list(const htaccess_directive_t *list, authz_ctx_t *ctx,
+                                             int depth);
 
 /**
  * Evaluate OR container (<RequireAny> or top-level implicit RequireAny).
@@ -363,8 +398,8 @@ static authz_result_t eval_require_none_list(const htaccess_directive_t *list,
  * - Else if any child returns DENIED -> DENIED (403).
  * - Else (empty or only NEUTRAL) -> NEUTRAL (becomes 403 at top level).
  */
-static authz_result_t eval_require_any_list(const htaccess_directive_t *list,
-                                            const authz_ctx_t *ctx, int depth)
+static authz_result_t eval_require_any_list(const htaccess_directive_t *list, authz_ctx_t *ctx,
+                                            int depth)
 {
     if (depth > REQUIRE_MAX_EVAL_DEPTH)
         return AUTHZ_DENIED;
@@ -413,8 +448,8 @@ static authz_result_t eval_require_any_list(const htaccess_directive_t *list,
  * - After loop: if saw_no_user -> DENIED_NO_USER (401); else if saw_granted -> GRANTED; else
  * DENIED.
  */
-static authz_result_t eval_require_all_list(const htaccess_directive_t *list,
-                                            const authz_ctx_t *ctx, int depth)
+static authz_result_t eval_require_all_list(const htaccess_directive_t *list, authz_ctx_t *ctx,
+                                            int depth)
 {
     if (depth > REQUIRE_MAX_EVAL_DEPTH)
         return AUTHZ_DENIED;
@@ -460,8 +495,8 @@ static authz_result_t eval_require_all_list(const htaccess_directive_t *list,
  * - DENIED_NO_USER is folded into NEUTRAL (does not trigger 401 on anonymous).
  * - Never grants access on its own: returns NEUTRAL if no child grants.
  */
-static authz_result_t eval_require_none_list(const htaccess_directive_t *list,
-                                             const authz_ctx_t *ctx, int depth)
+static authz_result_t eval_require_none_list(const htaccess_directive_t *list, authz_ctx_t *ctx,
+                                             int depth)
 {
     if (depth > REQUIRE_MAX_EVAL_DEPTH)
         return AUTHZ_DENIED;
@@ -512,6 +547,7 @@ int exec_require_with_auth(lsi_session_t *session, const htaccess_directive_t *d
                            const char *client_ip, const auth_cfg_t *parent_auth_cfg,
                            int *auth_failed_out)
 {
+    g_last_authz_reason = LHT_AUTHZ_REASON_NONE;
     if (auth_failed_out)
         *auth_failed_out = 0;
     if (!session || !directives)
@@ -558,10 +594,13 @@ int exec_require_with_auth(lsi_session_t *session, const htaccess_directive_t *d
 
     authz_result_t res = eval_require_any_list(directives, &ctx, 0);
 
-    if (res == AUTHZ_GRANTED)
+    if (res == AUTHZ_GRANTED) {
+        g_last_authz_reason = LHT_AUTHZ_REASON_GRANTED;
         return LSI_OK;
+    }
 
     if (res == AUTHZ_CONFIG_ERR) {
+        g_last_authz_reason = LHT_AUTHZ_REASON_CONFIG_ERR;
         lsi_session_set_status(session, 500);
         return LSI_ERROR;
     }
@@ -569,6 +608,7 @@ int exec_require_with_auth(lsi_session_t *session, const htaccess_directive_t *d
     if (res == AUTHZ_DENIED_NO_USER) {
         if (!cfg.auth_type || strcasecmp(cfg.auth_type, "Basic") != 0) {
             /* Require valid-user/user/group without AuthType Basic — fail closed */
+            g_last_authz_reason = LHT_AUTHZ_REASON_NO_AUTH_TYPE;
             lsi_log(session, LSI_LOG_WARN,
                     "[htaccess] Require user/group/valid-user without AuthType Basic — denying "
                     "(403)");
@@ -576,10 +616,12 @@ int exec_require_with_auth(lsi_session_t *session, const htaccess_directive_t *d
             return LSI_ERROR;
         }
         if (!cfg.auth_user_file || ctx.auth_status == AUTH_STATUS_CONFIG_ERR) {
+            g_last_authz_reason = LHT_AUTHZ_REASON_CONFIG_ERR;
             lsi_log(session, LSI_LOG_ERROR, "[htaccess] AuthUserFile missing or unreadable");
             lsi_session_set_status(session, 500);
             return LSI_ERROR;
         }
+        g_last_authz_reason = LHT_AUTHZ_REASON_NO_USER;
         auth_send_challenge(session, &cfg);
         if (auth_failed_out)
             *auth_failed_out = 1;
@@ -587,6 +629,14 @@ int exec_require_with_auth(lsi_session_t *session, const htaccess_directive_t *d
     }
 
     /* AUTHZ_DENIED or AUTHZ_NEUTRAL (no positive grant) -> 403 Forbidden */
+    if (res == AUTHZ_NEUTRAL)
+        g_last_authz_reason = LHT_AUTHZ_REASON_NOT_EXPR_NEUTRAL;
+    else if (ctx.saw_group_denied)
+        g_last_authz_reason = LHT_AUTHZ_REASON_GROUP_DENIED;
+    else if (ctx.saw_invalid_req)
+        g_last_authz_reason = LHT_AUTHZ_REASON_INVALID_REQUIRE;
+    else
+        g_last_authz_reason = LHT_AUTHZ_REASON_DENIED;
     lsi_session_set_status(session, 403);
     return LSI_ERROR;
 }

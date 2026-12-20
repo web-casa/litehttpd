@@ -179,7 +179,8 @@ inline rc::Gen<directive_type_t> directiveTypeV11()
 {
     return rc::gen::element(DIR_VERIFIED_BOT, DIR_VERIFIED_BOT_NONCE_REPLAY,
                             DIR_VERIFIED_BOT_MAX_WINDOW, DIR_VERIFIED_BOT_SIG_POLICY,
-                            DIR_AI_POLICY_VERIFY, DIR_CACHE_LOOKUP, DIR_LITEMAGE);
+                            DIR_AI_POLICY_VERIFY, DIR_CACHE_LOOKUP, DIR_LITEMAGE, DIR_EDGE_API_KEY,
+                            DIR_EDGE_API_KEY_HEADER, DIR_EDGE_JWT_VERIFY);
 }
 
 /**
@@ -988,7 +989,8 @@ inline rc::Gen<htaccess_directive_t *> directiveOfType(directive_type_t type)
                             });
 
     case DIR_BOT_CHALLENGE_PRESET:
-        return rc::gen::map(rc::gen::element(std::string("wp-login"), std::string("ai-bots")),
+        return rc::gen::map(rc::gen::element(std::string("wp-login"), std::string("ai-bots"),
+                                             std::string("wp-dynamic")),
                             [](const std::string &v) {
                                 auto *d = allocDir(DIR_BOT_CHALLENGE_PRESET);
                                 d->value = strdup(v.c_str());
@@ -1125,6 +1127,42 @@ inline rc::Gen<htaccess_directive_t *> directiveOfType(directive_type_t type)
                                 d->value = strdup(v.c_str());
                                 return d;
                             });
+
+    case DIR_EDGE_API_KEY:
+        return rc::gen::map(
+            rc::gen::element(
+                std::string("Off"),
+                std::string(
+                    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+                std::string(
+                    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "
+                    "label=app1 rate=60/60s")),
+            [](const std::string &v) {
+                auto *d = allocDir(DIR_EDGE_API_KEY);
+                d->value = strdup(v.c_str());
+                return d;
+            });
+
+    case DIR_EDGE_API_KEY_HEADER:
+        return rc::gen::map(rc::gen::element(std::string("default"), std::string("X-API-Key"),
+                                             std::string("X-Custom-Token")),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_EDGE_API_KEY_HEADER);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
+
+    case DIR_EDGE_JWT_VERIFY:
+        return rc::gen::map(
+            rc::gen::element(
+                std::string("Off"),
+                std::string("eddsa:pub:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+                std::string("hs256:file:/etc/litehttpd/jwt.key iss=issuer aud=api leeway=30")),
+            [](const std::string &v) {
+                auto *d = allocDir(DIR_EDGE_JWT_VERIFY);
+                d->value = strdup(v.c_str());
+                return d;
+            });
 
     default:
         /* Fallback: generate a simple Header set directive */

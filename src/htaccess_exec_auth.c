@@ -28,7 +28,7 @@
 
 /** Maximum base64-encoded credential length we accept (user:pass). */
 #define MAX_AUTH_B64_LEN 1024
-_Static_assert(LHT_RS_ABI_VERSION == 6u, "litehttpd_rs ABI version mismatch");
+_Static_assert(LHT_RS_ABI_VERSION == 7u, "litehttpd_rs ABI version mismatch");
 _Static_assert(LHT_AUTH_MAX_B64_LEN == MAX_AUTH_B64_LEN, "auth b64 cap mismatch");
 
 /** Default and clamp bounds for bcrypt cost factor protection against CPU DoS. */
@@ -806,6 +806,223 @@ static FILE *open_confined_auth_file(lsi_session_t *session, const char *path, c
     if (out_st)
         *out_st = st;
     return fp;
+}
+
+int auth_open_confined_secret_file(lsi_session_t *session, const char *path, const char *label,
+                                   size_t max_bytes, struct stat *out_st)
+{
+    if (!session || !path || path[0] != '/' || path_has_dotdot_component(path) || max_bytes == 0)
+        return -1;
+
+    int dr_len = 0;
+    const char *doc_root = lsi_session_get_doc_root(session, &dr_len);
+    if (!doc_root || dr_len <= 0)
+        return -1;
+
+    auth_path_scratch_t *sc = (auth_path_scratch_t *)malloc(sizeof(*sc));
+    if (!sc)
+        return -1;
+
+    /* Canonicalize doc_root so we can guarantee the secret is strictly OUTSIDE webroot. */
+    if (!realpath(doc_root, sc->allowed_roots[0])) {
+        free(sc);
+        return -1;
+    }
+    size_t doc_root_len = strip_trailing_slashes(sc->allowed_roots[0]);
+    if (strcmp(sc->allowed_roots[0], "/") == 0) {
+        free(sc);
+        return -1;
+    }
+    /* Copy real doc_root aside into tmp_path? No, keep allowed_roots[0] as doc_root
+     * and start allowed secret roots at index 1. */
+    int secret_start = 1;
+    int count = secret_start;
+
+    /* 1. Standard outside-webroot secret directories (if present on disk). */
+    static const char *const default_secret_roots[] = {
+        "/usr/local/lsws/conf/vhosts",
+        "/usr/local/lsws/conf",
+        "/etc/litehttpd",
+        NULL,
+    };
+    const char *raw_roots[AUTH_MAX_ALLOWED_ROOTS] = {0};
+    for (int i = 0; default_secret_roots[i] != NULL && count < AUTH_MAX_ALLOWED_ROOTS; i++) {
+        if (realpath(default_secret_roots[i], sc->tmp_path) != NULL) {
+            size_t rlen = strip_trailing_slashes(sc->tmp_path);
+            struct stat dst;
+            if (strcmp(sc->tmp_path, "/") != 0 && stat(sc->tmp_path, &dst) == 0 &&
+                S_ISDIR(dst.st_mode)) {
+                raw_roots[count] = default_secret_roots[i];
+                memcpy(sc->allowed_roots[count], sc->tmp_path, rlen + 1);
+                count++;
+            }
+        }
+    }
+
+    /* 2. Process-level LITEHTTPD_AUTH_ALLOWED_DIRS (fail-closed if any entry invalid). */
+    const char *allow_env = getenv("LITEHTTPD_AUTH_ALLOWED_DIRS");
+    if (allow_env && allow_env[0]) {
+        size_t alen = strlen(allow_env);
+        if (alen >= sizeof(sc->env_copy)) {
+            lsi_log(session, LSI_LOG_ERROR,
+                    "[htaccess] LITEHTTPD_AUTH_ALLOWED_DIRS too long for %s — rejecting",
+                    label ? label : "SecretFile");
+            free(sc);
+            return -1;
+        }
+        memcpy(sc->env_copy, allow_env, alen + 1);
+        int extra_start = count;
+        int valid = 1;
+        char *p = sc->env_copy;
+        for (;;) {
+            char *colon = strchr(p, ':');
+            if (colon)
+                *colon = '\0';
+            if (!p[0] || p[0] != '/' || path_has_dotdot_component(p) ||
+                count >= AUTH_MAX_ALLOWED_ROOTS || !realpath(p, sc->tmp_path)) {
+                valid = 0;
+                break;
+            }
+            size_t rlen = strip_trailing_slashes(sc->tmp_path);
+            struct stat dst;
+            if (strcmp(sc->tmp_path, "/") == 0 || stat(sc->tmp_path, &dst) != 0 ||
+                !S_ISDIR(dst.st_mode)) {
+                valid = 0;
+                break;
+            }
+            strip_trailing_slashes(p);
+            raw_roots[count] = p;
+            memcpy(sc->allowed_roots[count], sc->tmp_path, rlen + 1);
+            count++;
+            if (!colon)
+                break;
+            p = colon + 1;
+        }
+        if (!valid) {
+            lsi_log(session, LSI_LOG_ERROR,
+                    "[htaccess] Invalid LITEHTTPD_AUTH_ALLOWED_DIRS — rejecting allowlist for %s",
+                    label ? label : "SecretFile");
+            count = extra_start;
+        }
+    }
+
+    if (count <= secret_start) {
+        free(sc);
+        return -1;
+    }
+
+    /* Reject symlink leaf or non-regular file BEFORE matching/opening. Do NOT call
+     * realpath(path) because that would silently dereference symlinks inside the
+     * secret root instead of failing closed under O_NOFOLLOW. */
+    struct stat lst;
+    if (lstat(path, &lst) != 0 || S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode)) {
+        free(sc);
+        return -1;
+    }
+
+    const char *matched_root = NULL;
+    size_t matched_len = 0;
+    for (int i = secret_start; i < count; i++) {
+        size_t canon_len = strlen(sc->allowed_roots[i]);
+        if (is_strict_path_under(path, sc->allowed_roots[i], canon_len)) {
+            if (strlen(path) >= sizeof(sc->real_auth)) {
+                free(sc);
+                return -1;
+            }
+            snprintf(sc->real_auth, sizeof(sc->real_auth), "%s", path);
+            matched_root = sc->allowed_roots[i];
+            matched_len = canon_len;
+            break;
+        }
+        if (raw_roots[i]) {
+            size_t raw_len = strlen(raw_roots[i]);
+            if (is_strict_path_under(path, raw_roots[i], raw_len)) {
+                const char *suffix = path + raw_len;
+                size_t suffix_len = strlen(suffix);
+                if (canon_len + suffix_len >= sizeof(sc->real_auth)) {
+                    free(sc);
+                    return -1;
+                }
+                memcpy(sc->real_auth, sc->allowed_roots[i], canon_len);
+                memcpy(sc->real_auth + canon_len, suffix, suffix_len + 1u);
+                matched_root = sc->allowed_roots[i];
+                matched_len = canon_len;
+                break;
+            }
+        }
+    }
+    if (!matched_root) {
+        free(sc);
+        return -1;
+    }
+
+    /* Strictly forbid any secret file inside or equal to doc_root. */
+    if (strcmp(sc->real_auth, sc->allowed_roots[0]) == 0 ||
+        is_strict_path_under(sc->real_auth, sc->allowed_roots[0], doc_root_len)) {
+        lsi_log(session, LSI_LOG_ERROR,
+                "[htaccess] %s '%s' is inside webroot '%s' — rejected (must be outside docroot)",
+                label ? label : "SecretFile", sc->real_auth, sc->allowed_roots[0]);
+        free(sc);
+        return -1;
+    }
+
+    int fd = open_under_confined_root(matched_root, matched_len, sc->real_auth, sc->comp);
+    if (fd < 0) {
+        free(sc);
+        return -1;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (size_t)st.st_size > max_bytes) {
+        close(fd);
+        free(sc);
+        return -1;
+    }
+
+    /* Hard security gate: reject world-readable (0004) or world-writable (0002) key files. */
+    if ((st.st_mode & 0006) != 0) {
+        lsi_log(session, LSI_LOG_ERROR,
+                "[htaccess] %s '%s' has insecure permissions (mode %o) — rejecting "
+                "(must not be world-readable or world-writable)",
+                label ? label : "SecretFile", sc->real_auth, (unsigned)(st.st_mode & 0777));
+        close(fd);
+        free(sc);
+        return -1;
+    }
+
+    /* TOCTOU defense-in-depth: confirm opened fd still lies under matched_root and outside
+     * doc_root. */
+    {
+        char fdlink[64];
+        snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", fd);
+        ssize_t rl = readlink(fdlink, sc->opened, sizeof(sc->opened) - 1);
+        if (rl < 0) {
+            close(fd);
+            free(sc);
+            return -1;
+        }
+        sc->opened[rl] = '\0';
+        if (!is_strict_path_under(sc->opened, matched_root, matched_len) ||
+            strcmp(sc->opened, sc->allowed_roots[0]) == 0 ||
+            is_strict_path_under(sc->opened, sc->allowed_roots[0], doc_root_len)) {
+            close(fd);
+            free(sc);
+            return -1;
+        }
+    }
+
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) != 0) {
+        close(fd);
+        free(sc);
+        return -1;
+    }
+
+    free(sc);
+    if (out_st)
+        *out_st = st;
+    return fd;
 }
 
 /* ------------------------------------------------------------------ */

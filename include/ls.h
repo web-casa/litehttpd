@@ -585,6 +585,11 @@ const char *lsi_session_get_auth_header(lsi_session_t *session, int *len);
 const char *lsi_session_get_query_string(lsi_session_t *session, int *len);
 int lsi_session_set_www_authenticate(lsi_session_t *session, const char *realm, int realm_len);
 const char *lsi_session_get_req_handler_type(lsi_session_t *session);
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+const char *
+lsi_session_get_req_file_path(lsi_session_t *session, int *len);
 
 /* litehttpd private LSIAPI extension helpers.
  * These must be used instead of reading appended lsi_api_t fields directly:

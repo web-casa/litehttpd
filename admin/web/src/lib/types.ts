@@ -31,15 +31,96 @@ export interface SetupStatus {
   failed_attempts: number;
 }
 
+export type UserRole = 'admin' | 'operator' | 'viewer';
+export type SiteScopeMode = 'all' | 'restricted';
+
 export interface AuthResponse {
   username: string;
   csrf_token: string;
   expires_at?: string;
+  role?: UserRole;
+  scopes?: string[];
+  site_scope_mode?: SiteScopeMode;
+  allowed_sites?: string[];
+  totp_enabled?: boolean;
+  recovery_codes_remaining?: number;
+  session_id?: string;
+  mfa_required?: boolean;
+  challenge_token?: string;
+}
+
+export interface TOTPSetupResponse {
+  secret_base32: string;
+  otpauth_uri: string;
+  qr_svg: string;
+  expires_at?: string;
+}
+
+export interface TOTPEnableResponse {
+  enabled: boolean;
+  recovery_codes: string[];
+  csrf_token: string;
+  session_id?: string;
+  expires_at?: string;
+}
+
+export interface TOTPDisableResponse {
+  enabled: boolean;
+}
+
+export interface TOTPRecoveryRegenerateResponse {
+  recovery_codes: string[];
+  csrf_token?: string;
+  session_id?: string;
+}
+
+export interface SessionView {
+  id: string;
+  username: string;
+  role?: UserRole | string;
+  remote_ip?: string;
+  user_agent?: string;
+  auth_method: 'password' | 'totp' | 'recovery_code' | string;
+  created_at: string;
+  last_seen: string;
+  expires_at: string;
+  is_current: boolean;
+}
+
+export interface UserView {
+  username: string;
+  user_gen?: number;
+  role: UserRole;
+  enabled: boolean;
+  site_scope_mode: SiteScopeMode;
+  allowed_sites: string[];
+  totp_enabled: boolean;
+  recovery_codes_remaining: number;
+  last_login_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateUserRequest {
+  username: string;
+  password: string;
+  role: UserRole;
+  enabled?: boolean;
+  site_scope_mode: SiteScopeMode;
+  allowed_sites: string[];
+}
+
+export interface UpdateUserRequest {
+  role?: UserRole;
+  enabled?: boolean;
+  site_scope_mode?: SiteScopeMode;
+  allowed_sites?: string[];
 }
 
 export interface PasswordChangeResponse {
   ok: boolean;
   csrf_token: string;
+  session_id?: string;
 }
 
 /* ── Capabilities & Field Metadata ── */
@@ -267,15 +348,17 @@ export interface SystemStats {
 
 export interface MetricsResponse {
   timestamp: string;
-  shm: ShmMetrics;
-  system: SystemStats;
+  restricted?: boolean;
+  shm?: ShmMetrics;
+  system?: SystemStats;
   shm_error?: string;
 }
 
 export interface StreamMetricsEvent {
   ts: string;
-  shm: ShmMetrics;
-  system: SystemStats;
+  restricted?: boolean;
+  shm?: ShmMetrics;
+  system?: SystemStats;
 }
 
 /* ── 5D Defense & Firewalld ── */
@@ -289,6 +372,23 @@ export interface DefenseConfig {
   ai_policy: string;
   verified_bot: string;
   policy_sign_mode: string;
+  bot_challenge_mode?: string;
+  bot_challenge_provider?: string;
+  bot_challenge_difficulty?: string;
+  bot_challenge_ttl?: string;
+  bot_challenge_action?: string;
+  bot_challenge_escalate?: string;
+  bot_challenge_preset?: string;
+  altcha_max_number?: string;
+  altcha_invisible?: string;
+  brute_force_protection?: string;
+  brute_force_allowed_attempts?: string;
+  brute_force_window?: string;
+  brute_force_action?: string;
+  ai_policy_signal?: string;
+  ai_policy_verify?: string;
+  verified_bot_sig_policy?: string;
+  clear_keys?: string[];
   extra_params?: Record<string, string>;
 }
 
@@ -481,6 +581,12 @@ export interface ExplainWalked {
   parse_errors: number;
 }
 
+export interface ExplainParityInfo {
+  case: string;
+  apache_equivalent: string;
+  note: string;
+}
+
 export interface ExplainStageEvent {
   stage: string;
   line: number;
@@ -488,6 +594,7 @@ export interface ExplainStageEvent {
   outcome: string;
   fidelity: string;
   detail: string;
+  parity?: ExplainParityInfo;
 }
 
 export interface ExplainReport {
@@ -534,7 +641,10 @@ export interface ExplainReport {
   php_ini?: Array<{ name: string; value: string; type: number }>;
   logs?: Array<{ level: number; message: string }>;
   assertions?: Array<{ check: string; passed: boolean; detail: string }>;
+  parity_divergences?: ExplainParityInfo[];
 }
+
+export type ExplainResponse = ExplainReport;
 
 /* ── OpenLiteSpeed Server Configuration ── */
 
@@ -1034,7 +1144,34 @@ export interface SiteDetailUpdate {
   note?: string;
 }
 
-export type DNSProviderType = 'cloudflare' | 'aliyun' | 'dnspod' | 'route53' | 'webhook';
+export type DNSProviderType =
+  | 'cloudflare'
+  | 'aliyun'
+  | 'dnspod'
+  | 'route53'
+  | 'hetzner'
+  | 'porkbun'
+  | 'digitalocean'
+  | 'webhook';
+
+export interface HetznerCredentials {
+  api_token?: string;
+  zone?: string;
+  endpoint?: string;
+}
+
+export interface PorkbunCredentials {
+  api_key?: string;
+  secret_api_key?: string;
+  domain?: string;
+  endpoint?: string;
+}
+
+export interface DigitalOceanCredentials {
+  api_token?: string;
+  domain?: string;
+  endpoint?: string;
+}
 
 export interface DNSProviderView {
   id: string;
@@ -1073,6 +1210,9 @@ export interface DNSProviderInput {
     session_token?: string;
     hosted_zone_id?: string;
   };
+  hetzner?: HetznerCredentials;
+  porkbun?: PorkbunCredentials;
+  digitalocean?: DigitalOceanCredentials;
   webhook?: {
     endpoint_url?: string;
     allow_loopback?: boolean;
@@ -1398,6 +1538,36 @@ export interface AccessListCreatedAPIKey {
   basic_auth: string;
 }
 
+/* ── v3.4.0: Native Edge Auth (EdgeApiKey & EdgeJwtVerify) ── */
+
+export type EdgeAuthMode = 'off' | 'native';
+export type EdgeJWTMode = 'eddsa' | 'hs256_file';
+
+export interface EdgeAPIKeyEntry {
+  id: string;
+  label?: string;
+  rate_limit?: string;
+  enabled: boolean;
+  created_at?: string;
+}
+
+export interface CreatedEdgeAPIKey {
+  entry: EdgeAPIKeyEntry;
+  secret: string;
+}
+
+export interface EdgeJWTConfig {
+  enabled: boolean;
+  mode?: EdgeJWTMode;
+  eddsa_pub_key?: string;
+  hs256_secret_file?: string;
+  has_hs256_secret?: boolean;
+  issuer?: string;
+  audience?: string;
+  leeway_sec?: number;
+  header?: string;
+}
+
 export interface AccessList {
   id: string;
   name: string;
@@ -1409,6 +1579,10 @@ export interface AccessList {
   api_keys?: AccessListAPIKey[];
   path_prefixes?: string[];
   auth_realm_title?: string;
+  edge_auth_mode?: EdgeAuthMode;
+  edge_api_key_header?: string;
+  edge_api_keys?: EdgeAPIKeyEntry[];
+  edge_jwt?: EdgeJWTConfig | null;
   updated_at: string;
 }
 
@@ -1422,6 +1596,9 @@ export interface AccessListCreateRequest {
   api_key_labels?: string[];
   path_prefixes?: string[];
   auth_realm_title?: string;
+  edge_auth_mode?: EdgeAuthMode;
+  edge_api_key_header?: string;
+  edge_jwt?: EdgeJWTConfig | null;
 }
 
 export interface AccessListUpdateRequest {
@@ -1433,6 +1610,9 @@ export interface AccessListUpdateRequest {
   basic_users?: AccessListBasicUserInput[];
   path_prefixes?: string[];
   auth_realm_title?: string;
+  edge_auth_mode?: EdgeAuthMode;
+  edge_api_key_header?: string;
+  edge_jwt?: EdgeJWTConfig | null;
 }
 
 /* ── v3.3.0: Upstream Health Monitor ── */

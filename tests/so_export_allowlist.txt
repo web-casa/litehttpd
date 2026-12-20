@@ -13,6 +13,7 @@ auth_cache_get_stats
 auth_collect_config
 auth_get_max_bcrypt_cost
 auth_group_cache_clear
+auth_open_confined_secret_file
 auth_send_challenge
 auth_user_in_groups
 auth_username_in_list
@@ -84,6 +85,10 @@ cidr_v6_match
 cidr_v6_parse
 directive_category
 directive_default_name
+edge_auth_apply_resp_isolation
+edge_auth_strip_spoofed_headers
+edge_auth_tree_has_any
+edge_auth_tree_has_if_block
 esi_content_has_tags
 esi_ctx_free
 esi_ctx_init
@@ -117,6 +122,7 @@ exec_browser_match
 exec_brute_force
 exec_cache_bridge
 exec_directory_index
+exec_edge_auth
 exec_error_document
 exec_expires
 exec_files_match
@@ -136,6 +142,8 @@ exec_redirect
 exec_redirect_match
 exec_request_header
 exec_require
+exec_require_last_reason
+exec_require_reason_str
 exec_require_with_auth
 exec_rewrite_rules
 exec_set_handler
@@ -247,6 +255,8 @@ lht_ct_eq
 lht_ed25519_pubkey_from_seed
 lht_ed25519_sign
 lht_ed25519_verify
+lht_edge_apikey_verify
+lht_edge_jwt_verify
 lht_esi_content_has_tags
 lht_esi_dyn_splice
 lht_esi_dyn_splice_calc
@@ -372,6 +382,7 @@ rewrite_native_exec
 rewrite_native_inspect_cache_optout
 rewrite_native_prepare_early_cache
 rewrite_native_simulate_early
+shm_atomic_ak_window_increment
 shm_atomic_clear_challenge_state
 shm_atomic_http_fail_inc
 shm_atomic_increment

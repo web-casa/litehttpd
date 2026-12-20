@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -18,13 +19,16 @@ import (
 )
 
 const (
-	ProviderTypeCloudflare = "cloudflare"
-	ProviderTypeAliyun     = "aliyun"
-	ProviderTypeWebhook    = "webhook"
-	ProviderTypeDNSPod     = "dnspod"
-	ProviderTypeRoute53    = "route53"
-	ProviderDNSPod         = ProviderTypeDNSPod
-	ProviderRoute53        = ProviderTypeRoute53
+	ProviderTypeCloudflare   = "cloudflare"
+	ProviderTypeAliyun       = "aliyun"
+	ProviderTypeWebhook      = "webhook"
+	ProviderTypeDNSPod       = "dnspod"
+	ProviderTypeRoute53      = "route53"
+	ProviderTypeHetzner      = "hetzner"
+	ProviderTypePorkbun      = "porkbun"
+	ProviderTypeDigitalOcean = "digitalocean"
+	ProviderDNSPod           = ProviderTypeDNSPod
+	ProviderRoute53          = ProviderTypeRoute53
 
 	secretsKeyFile       = "secrets.key"
 	secretsNextKeyFile   = "secrets.key.next"
@@ -86,6 +90,29 @@ type Route53Credentials struct {
 	HostedZoneID    string `json:"hosted_zone_id,omitempty"`
 }
 
+// HetznerCredentials holds API token credentials for Hetzner Cloud DNS-01
+// (modern unified https://api.hetzner.cloud/v1 RRSet API).
+type HetznerCredentials struct {
+	APIToken string `json:"api_token"`
+	Zone     string `json:"zone,omitempty"`
+	Endpoint string `json:"endpoint,omitempty"`
+}
+
+// PorkbunCredentials holds API key pair credentials for Porkbun DNS v3.
+type PorkbunCredentials struct {
+	APIKey       string `json:"api_key"`
+	SecretAPIKey string `json:"secret_api_key"`
+	Domain       string `json:"domain,omitempty"`
+	Endpoint     string `json:"endpoint,omitempty"`
+}
+
+// DigitalOceanCredentials holds bearer token credentials for DigitalOcean DNS v2.
+type DigitalOceanCredentials struct {
+	APIToken string `json:"api_token"`
+	Domain   string `json:"domain,omitempty"`
+	Endpoint string `json:"endpoint,omitempty"`
+}
+
 func boolVal(p *bool) bool {
 	return p != nil && *p
 }
@@ -96,13 +123,16 @@ func boolPtr(v bool) *bool {
 
 // DNSProviderInput specifies parameters for creating or updating a DNS provider.
 type DNSProviderInput struct {
-	Name       string                 `json:"name"`
-	Type       string                 `json:"type"`
-	Cloudflare *CloudflareCredentials `json:"cloudflare,omitempty"`
-	Aliyun     *AliyunCredentials     `json:"aliyun,omitempty"`
-	Webhook    *WebhookCredentials    `json:"webhook,omitempty"`
-	DNSPod     *DNSPodCredentials     `json:"dnspod,omitempty"`
-	Route53    *Route53Credentials    `json:"route53,omitempty"`
+	Name         string                   `json:"name"`
+	Type         string                   `json:"type"`
+	Cloudflare   *CloudflareCredentials   `json:"cloudflare,omitempty"`
+	Aliyun       *AliyunCredentials       `json:"aliyun,omitempty"`
+	Webhook      *WebhookCredentials      `json:"webhook,omitempty"`
+	DNSPod       *DNSPodCredentials       `json:"dnspod,omitempty"`
+	Route53      *Route53Credentials      `json:"route53,omitempty"`
+	Hetzner      *HetznerCredentials      `json:"hetzner,omitempty"`
+	Porkbun      *PorkbunCredentials      `json:"porkbun,omitempty"`
+	DigitalOcean *DigitalOceanCredentials `json:"digitalocean,omitempty"`
 }
 
 // DNSProviderView is a redacted, API-safe view of a stored DNS provider.
@@ -119,11 +149,14 @@ type DNSProviderView struct {
 }
 
 type providerPayload struct {
-	Cloudflare *CloudflareCredentials `json:"cloudflare,omitempty"`
-	Aliyun     *AliyunCredentials     `json:"aliyun,omitempty"`
-	Webhook    *WebhookCredentials    `json:"webhook,omitempty"`
-	DNSPod     *DNSPodCredentials     `json:"dnspod,omitempty"`
-	Route53    *Route53Credentials    `json:"route53,omitempty"`
+	Cloudflare   *CloudflareCredentials   `json:"cloudflare,omitempty"`
+	Aliyun       *AliyunCredentials       `json:"aliyun,omitempty"`
+	Webhook      *WebhookCredentials      `json:"webhook,omitempty"`
+	DNSPod       *DNSPodCredentials       `json:"dnspod,omitempty"`
+	Route53      *Route53Credentials      `json:"route53,omitempty"`
+	Hetzner      *HetznerCredentials      `json:"hetzner,omitempty"`
+	Porkbun      *PorkbunCredentials      `json:"porkbun,omitempty"`
+	DigitalOcean *DigitalOceanCredentials `json:"digitalocean,omitempty"`
 }
 
 type vaultFile struct {
@@ -271,9 +304,111 @@ func normalizeAndValidatePayload(typ string, p providerPayload) (providerPayload
 		return validateDNSPodPayload(p)
 	case ProviderTypeRoute53:
 		return validateRoute53Payload(p)
+	case ProviderTypeHetzner:
+		return validateHetznerPayload(p)
+	case ProviderTypePorkbun:
+		return validatePorkbunPayload(p)
+	case ProviderTypeDigitalOcean:
+		return validateDigitalOceanPayload(p)
 	default:
 		return providerPayload{}, fmt.Errorf("%w: unsupported provider type %q", ErrInvalidProvider, typ)
 	}
+}
+
+func validateOptionalProviderEndpoint(provider, raw string) (string, error) {
+	ep := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if ep == "" {
+		return "", nil
+	}
+	u, err := netguard.ValidateHTTPURL(ep, netguard.PolicyPublicOnly, false)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid %s endpoint: %w", ErrInvalidProvider, provider, err)
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+func validateHetznerPayload(p providerPayload) (providerPayload, error) {
+	if p.Hetzner == nil {
+		return providerPayload{}, fmt.Errorf("%w: hetzner credentials are required", ErrInvalidProvider)
+	}
+	tok := strings.TrimSpace(p.Hetzner.APIToken)
+	if tok == "" || hasControlChars(tok) || strings.ContainsAny(tok, " \t") {
+		return providerPayload{}, fmt.Errorf("%w: hetzner api_token is required", ErrInvalidProvider)
+	}
+	zone := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(p.Hetzner.Zone), "."))
+	if zone != "" {
+		if digitsOnlyRE.MatchString(zone) {
+			if len(zone) > 32 {
+				return providerPayload{}, fmt.Errorf("%w: invalid hetzner zone id", ErrInvalidProvider)
+			}
+		} else if err := config.ValidateDomain(zone); err != nil {
+			return providerPayload{}, fmt.Errorf("%w: invalid hetzner zone: %w", ErrInvalidProvider, err)
+		}
+	}
+	ep, err := validateOptionalProviderEndpoint("hetzner", p.Hetzner.Endpoint)
+	if err != nil {
+		return providerPayload{}, err
+	}
+	return providerPayload{Hetzner: &HetznerCredentials{
+		APIToken: tok,
+		Zone:     zone,
+		Endpoint: ep,
+	}}, nil
+}
+
+func validatePorkbunPayload(p providerPayload) (providerPayload, error) {
+	if p.Porkbun == nil {
+		return providerPayload{}, fmt.Errorf("%w: porkbun credentials are required", ErrInvalidProvider)
+	}
+	apiKey := strings.TrimSpace(p.Porkbun.APIKey)
+	secretKey := strings.TrimSpace(p.Porkbun.SecretAPIKey)
+	if apiKey == "" || hasControlChars(apiKey) || strings.ContainsAny(apiKey, " \t") {
+		return providerPayload{}, fmt.Errorf("%w: porkbun api_key is required", ErrInvalidProvider)
+	}
+	if secretKey == "" || hasControlChars(secretKey) || strings.ContainsAny(secretKey, " \t") {
+		return providerPayload{}, fmt.Errorf("%w: porkbun secret_api_key is required", ErrInvalidProvider)
+	}
+	dom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(p.Porkbun.Domain), "."))
+	if dom != "" {
+		if err := config.ValidateDomain(dom); err != nil {
+			return providerPayload{}, fmt.Errorf("%w: invalid porkbun domain: %w", ErrInvalidProvider, err)
+		}
+	}
+	ep, err := validateOptionalProviderEndpoint("porkbun", p.Porkbun.Endpoint)
+	if err != nil {
+		return providerPayload{}, err
+	}
+	return providerPayload{Porkbun: &PorkbunCredentials{
+		APIKey:       apiKey,
+		SecretAPIKey: secretKey,
+		Domain:       dom,
+		Endpoint:     ep,
+	}}, nil
+}
+
+func validateDigitalOceanPayload(p providerPayload) (providerPayload, error) {
+	if p.DigitalOcean == nil {
+		return providerPayload{}, fmt.Errorf("%w: digitalocean credentials are required", ErrInvalidProvider)
+	}
+	tok := strings.TrimSpace(p.DigitalOcean.APIToken)
+	if tok == "" || hasControlChars(tok) || strings.ContainsAny(tok, " \t") {
+		return providerPayload{}, fmt.Errorf("%w: digitalocean api_token is required", ErrInvalidProvider)
+	}
+	dom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(p.DigitalOcean.Domain), "."))
+	if dom != "" {
+		if err := config.ValidateDomain(dom); err != nil {
+			return providerPayload{}, fmt.Errorf("%w: invalid digitalocean domain: %w", ErrInvalidProvider, err)
+		}
+	}
+	ep, err := validateOptionalProviderEndpoint("digitalocean", p.DigitalOcean.Endpoint)
+	if err != nil {
+		return providerPayload{}, err
+	}
+	return providerPayload{DigitalOcean: &DigitalOceanCredentials{
+		APIToken: tok,
+		Domain:   dom,
+		Endpoint: ep,
+	}}, nil
 }
 
 func validateDNSPodPayload(p providerPayload) (providerPayload, error) {
@@ -410,140 +545,247 @@ func validateWebhookPayload(p providerPayload) (providerPayload, error) {
 	}}, nil
 }
 
-func mergeProviderPayload(typ string, existing, incoming providerPayload) providerPayload {
-	switch typ {
-	case ProviderTypeCloudflare:
-		if incoming.Cloudflare == nil {
-			return existing
-		}
-		tok := strings.TrimSpace(incoming.Cloudflare.APIToken)
-		if tok == "" && existing.Cloudflare != nil {
-			tok = existing.Cloudflare.APIToken
-		}
-		zoneID := strings.TrimSpace(incoming.Cloudflare.ZoneID)
-		if zoneID == "" && existing.Cloudflare != nil {
-			zoneID = existing.Cloudflare.ZoneID
-		}
-		return providerPayload{Cloudflare: &CloudflareCredentials{
-			APIToken: tok,
-			ZoneID:   zoneID,
-		}}
-	case ProviderTypeAliyun:
-		if incoming.Aliyun == nil {
-			return existing
-		}
-		akID := strings.TrimSpace(incoming.Aliyun.AccessKeyID)
-		akVal := strings.TrimSpace(incoming.Aliyun.AccessKeySecret)
-		if akID == "" && existing.Aliyun != nil {
-			akID = existing.Aliyun.AccessKeyID
-		}
-		if akVal == "" && existing.Aliyun != nil {
-			akVal = existing.Aliyun.AccessKeySecret
-		}
-		domainName := strings.TrimSpace(incoming.Aliyun.DomainName)
-		if domainName == "" && existing.Aliyun != nil {
-			domainName = existing.Aliyun.DomainName
-		}
-		return providerPayload{Aliyun: &AliyunCredentials{
-			AccessKeyID:     akID,
-			AccessKeySecret: akVal,
-			DomainName:      domainName,
-		}}
-	case ProviderTypeWebhook:
-		if incoming.Webhook == nil {
-			return existing
-		}
-		endpoint := strings.TrimSpace(incoming.Webhook.EndpointURL)
-		if endpoint == "" && existing.Webhook != nil {
-			endpoint = existing.Webhook.EndpointURL
-		}
-		allowLoopback := incoming.Webhook.AllowLoopback
-		if allowLoopback == nil && existing.Webhook != nil {
-			allowLoopback = boolPtr(boolVal(existing.Webhook.AllowLoopback))
-		}
-		bearer := strings.TrimSpace(incoming.Webhook.BearerToken)
-		if bearer == "" && existing.Webhook != nil {
-			bearer = existing.Webhook.BearerToken
-		}
-		hmacKey := strings.TrimSpace(incoming.Webhook.HMACSecret)
-		if hmacKey == "" && existing.Webhook != nil {
-			hmacKey = existing.Webhook.HMACSecret
-		}
-		return providerPayload{Webhook: &WebhookCredentials{
-			EndpointURL:   endpoint,
-			AllowLoopback: allowLoopback,
-			BearerToken:   bearer,
-			HMACSecret:    hmacKey,
-		}}
-	case ProviderTypeDNSPod:
-		if incoming.DNSPod == nil {
-			return existing
-		}
-		secretID := strings.TrimSpace(incoming.DNSPod.SecretID)
-		secretKey := strings.TrimSpace(incoming.DNSPod.SecretKey)
-		region := strings.TrimSpace(incoming.DNSPod.Region)
-		dom := strings.TrimSpace(incoming.DNSPod.DomainName)
-		line := strings.TrimSpace(incoming.DNSPod.RecordLine)
-		lineID := strings.TrimSpace(incoming.DNSPod.RecordLineID)
-		if existing.DNSPod != nil {
-			if secretID == "" {
-				secretID = existing.DNSPod.SecretID
-			}
-			if secretKey == "" {
-				secretKey = existing.DNSPod.SecretKey
-			}
-			if region == "" {
-				region = existing.DNSPod.Region
-			}
-			if dom == "" {
-				dom = existing.DNSPod.DomainName
-			}
-			if line == "" {
-				line = existing.DNSPod.RecordLine
-			}
-			if lineID == "" {
-				lineID = existing.DNSPod.RecordLineID
-			}
-		}
-		return providerPayload{DNSPod: &DNSPodCredentials{
-			SecretID:     secretID,
-			SecretKey:    secretKey,
-			Region:       region,
-			DomainName:   dom,
-			RecordLine:   line,
-			RecordLineID: lineID,
-		}}
-	case ProviderTypeRoute53:
-		if incoming.Route53 == nil {
-			return existing
-		}
-		akID := strings.TrimSpace(incoming.Route53.AccessKeyID)
-		akVal := strings.TrimSpace(incoming.Route53.SecretAccessKey)
-		tok := strings.TrimSpace(incoming.Route53.SessionToken)
-		zoneID := strings.TrimSpace(incoming.Route53.HostedZoneID)
-		if existing.Route53 != nil {
-			if akID == "" {
-				akID = existing.Route53.AccessKeyID
-			}
-			if akVal == "" {
-				akVal = existing.Route53.SecretAccessKey
-			}
-			if tok == "" {
-				tok = existing.Route53.SessionToken
-			}
-			if zoneID == "" {
-				zoneID = existing.Route53.HostedZoneID
-			}
-		}
-		return providerPayload{Route53: &Route53Credentials{
-			AccessKeyID:     akID,
-			SecretAccessKey: akVal,
-			SessionToken:    tok,
-			HostedZoneID:    zoneID,
-		}}
+func canonicalEndpoint(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return trimmed
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
+		port = ""
+	}
+	switch {
+	case port != "":
+		u.Host = net.JoinHostPort(host, port)
+	case strings.Contains(host, ":"):
+		u.Host = "[" + host + "]"
 	default:
+		u.Host = host
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawPath = ""
+	return u.String()
+}
+
+func endpointChanged(existing, incoming string) bool {
+	return incoming != "" && canonicalEndpoint(incoming) != canonicalEndpoint(existing)
+}
+
+func errEndpointChangeRequiresCreds(provider string) error {
+	return fmt.Errorf("%w: changing provider endpoint for %s requires re-entering credentials", ErrInvalidProvider, provider)
+}
+
+func mergeField(incoming, existing string) string {
+	if incoming != "" {
 		return incoming
 	}
+	return existing
+}
+
+func mergeProviderPayload(typ string, existing, incoming providerPayload) (providerPayload, error) {
+	switch typ {
+	case ProviderTypeCloudflare:
+		return mergeCloudflarePayload(existing, incoming), nil
+	case ProviderTypeAliyun:
+		return mergeAliyunPayload(existing, incoming), nil
+	case ProviderTypeWebhook:
+		return mergeWebhookPayload(existing, incoming)
+	case ProviderTypeDNSPod:
+		return mergeDNSPodPayload(existing, incoming)
+	case ProviderTypeRoute53:
+		return mergeRoute53Payload(existing, incoming), nil
+	case ProviderTypeHetzner:
+		return mergeHetznerPayload(existing, incoming)
+	case ProviderTypePorkbun:
+		return mergePorkbunPayload(existing, incoming)
+	case ProviderTypeDigitalOcean:
+		return mergeDigitalOceanPayload(existing, incoming)
+	default:
+		return incoming, nil
+	}
+}
+
+func mergeCloudflarePayload(existing, incoming providerPayload) providerPayload {
+	if incoming.Cloudflare == nil {
+		return existing
+	}
+	var prev CloudflareCredentials
+	if existing.Cloudflare != nil {
+		prev = *existing.Cloudflare
+	}
+	return providerPayload{Cloudflare: &CloudflareCredentials{
+		APIToken: mergeField(strings.TrimSpace(incoming.Cloudflare.APIToken), prev.APIToken),
+		ZoneID:   mergeField(strings.TrimSpace(incoming.Cloudflare.ZoneID), prev.ZoneID),
+	}}
+}
+
+func mergeAliyunPayload(existing, incoming providerPayload) providerPayload {
+	if incoming.Aliyun == nil {
+		return existing
+	}
+	var prev AliyunCredentials
+	if existing.Aliyun != nil {
+		prev = *existing.Aliyun
+	}
+	return providerPayload{Aliyun: &AliyunCredentials{
+		AccessKeyID:     mergeField(strings.TrimSpace(incoming.Aliyun.AccessKeyID), prev.AccessKeyID),
+		AccessKeySecret: mergeField(strings.TrimSpace(incoming.Aliyun.AccessKeySecret), prev.AccessKeySecret),
+		DomainName:      mergeField(strings.TrimSpace(incoming.Aliyun.DomainName), prev.DomainName),
+	}}
+}
+
+func mergeWebhookPayload(existing, incoming providerPayload) (providerPayload, error) {
+	if incoming.Webhook == nil {
+		return existing, nil
+	}
+	endpoint := strings.TrimSpace(incoming.Webhook.EndpointURL)
+	bearer := strings.TrimSpace(incoming.Webhook.BearerToken)
+	hmacKey := strings.TrimSpace(incoming.Webhook.HMACSecret)
+	allowLoopback := incoming.Webhook.AllowLoopback
+	if existing.Webhook != nil {
+		epChanged := endpointChanged(existing.Webhook.EndpointURL, endpoint)
+		lbChanged := allowLoopback != nil && *allowLoopback != boolVal(existing.Webhook.AllowLoopback)
+		if (epChanged || lbChanged) && ((existing.Webhook.BearerToken != "" && bearer == "") || (existing.Webhook.HMACSecret != "" && hmacKey == "")) {
+			return providerPayload{}, errEndpointChangeRequiresCreds(ProviderTypeWebhook)
+		}
+		endpoint = mergeField(endpoint, existing.Webhook.EndpointURL)
+		if allowLoopback == nil {
+			allowLoopback = boolPtr(boolVal(existing.Webhook.AllowLoopback))
+		}
+		bearer = mergeField(bearer, existing.Webhook.BearerToken)
+		hmacKey = mergeField(hmacKey, existing.Webhook.HMACSecret)
+	}
+	return providerPayload{Webhook: &WebhookCredentials{
+		EndpointURL:   endpoint,
+		AllowLoopback: allowLoopback,
+		BearerToken:   bearer,
+		HMACSecret:    hmacKey,
+	}}, nil
+}
+
+func mergeDNSPodPayload(existing, incoming providerPayload) (providerPayload, error) {
+	if incoming.DNSPod == nil {
+		return existing, nil
+	}
+	secretID := strings.TrimSpace(incoming.DNSPod.SecretID)
+	secretKey := strings.TrimSpace(incoming.DNSPod.SecretKey)
+	region := strings.TrimSpace(incoming.DNSPod.Region)
+	dom := strings.TrimSpace(incoming.DNSPod.DomainName)
+	line := strings.TrimSpace(incoming.DNSPod.RecordLine)
+	lineID := strings.TrimSpace(incoming.DNSPod.RecordLineID)
+	if existing.DNSPod != nil {
+		rawRegion := strings.ToLower(region)
+		if rawRegion != "" && (rawRegion == DNSPodRegionCN || rawRegion == DNSPodRegionIntl) &&
+			rawRegion != normalizeDNSPodRegion(existing.DNSPod.Region) &&
+			(secretID == "" || secretKey == "") {
+			return providerPayload{}, errEndpointChangeRequiresCreds(ProviderTypeDNSPod)
+		}
+		secretID = mergeField(secretID, existing.DNSPod.SecretID)
+		secretKey = mergeField(secretKey, existing.DNSPod.SecretKey)
+		region = mergeField(region, existing.DNSPod.Region)
+		dom = mergeField(dom, existing.DNSPod.DomainName)
+		line = mergeField(line, existing.DNSPod.RecordLine)
+		lineID = mergeField(lineID, existing.DNSPod.RecordLineID)
+	}
+	return providerPayload{DNSPod: &DNSPodCredentials{
+		SecretID:     secretID,
+		SecretKey:    secretKey,
+		Region:       region,
+		DomainName:   dom,
+		RecordLine:   line,
+		RecordLineID: lineID,
+	}}, nil
+}
+
+func mergeRoute53Payload(existing, incoming providerPayload) providerPayload {
+	if incoming.Route53 == nil {
+		return existing
+	}
+	var prev Route53Credentials
+	if existing.Route53 != nil {
+		prev = *existing.Route53
+	}
+	return providerPayload{Route53: &Route53Credentials{
+		AccessKeyID:     mergeField(strings.TrimSpace(incoming.Route53.AccessKeyID), prev.AccessKeyID),
+		SecretAccessKey: mergeField(strings.TrimSpace(incoming.Route53.SecretAccessKey), prev.SecretAccessKey),
+		SessionToken:    mergeField(strings.TrimSpace(incoming.Route53.SessionToken), prev.SessionToken),
+		HostedZoneID:    mergeField(strings.TrimSpace(incoming.Route53.HostedZoneID), prev.HostedZoneID),
+	}}
+}
+
+func mergeHetznerPayload(existing, incoming providerPayload) (providerPayload, error) {
+	if incoming.Hetzner == nil {
+		return existing, nil
+	}
+	tok := strings.TrimSpace(incoming.Hetzner.APIToken)
+	zone := strings.TrimSpace(incoming.Hetzner.Zone)
+	ep := strings.TrimSpace(incoming.Hetzner.Endpoint)
+	if existing.Hetzner != nil {
+		if endpointChanged(existing.Hetzner.Endpoint, ep) && tok == "" {
+			return providerPayload{}, errEndpointChangeRequiresCreds(ProviderTypeHetzner)
+		}
+		tok = mergeField(tok, existing.Hetzner.APIToken)
+		zone = mergeField(zone, existing.Hetzner.Zone)
+		ep = mergeField(ep, existing.Hetzner.Endpoint)
+	}
+	return providerPayload{Hetzner: &HetznerCredentials{
+		APIToken: tok,
+		Zone:     zone,
+		Endpoint: ep,
+	}}, nil
+}
+
+func mergePorkbunPayload(existing, incoming providerPayload) (providerPayload, error) {
+	if incoming.Porkbun == nil {
+		return existing, nil
+	}
+	apiKey := strings.TrimSpace(incoming.Porkbun.APIKey)
+	secretKey := strings.TrimSpace(incoming.Porkbun.SecretAPIKey)
+	dom := strings.TrimSpace(incoming.Porkbun.Domain)
+	ep := strings.TrimSpace(incoming.Porkbun.Endpoint)
+	if existing.Porkbun != nil {
+		if endpointChanged(existing.Porkbun.Endpoint, ep) && (apiKey == "" || secretKey == "") {
+			return providerPayload{}, errEndpointChangeRequiresCreds(ProviderTypePorkbun)
+		}
+		apiKey = mergeField(apiKey, existing.Porkbun.APIKey)
+		secretKey = mergeField(secretKey, existing.Porkbun.SecretAPIKey)
+		dom = mergeField(dom, existing.Porkbun.Domain)
+		ep = mergeField(ep, existing.Porkbun.Endpoint)
+	}
+	return providerPayload{Porkbun: &PorkbunCredentials{
+		APIKey:       apiKey,
+		SecretAPIKey: secretKey,
+		Domain:       dom,
+		Endpoint:     ep,
+	}}, nil
+}
+
+func mergeDigitalOceanPayload(existing, incoming providerPayload) (providerPayload, error) {
+	if incoming.DigitalOcean == nil {
+		return existing, nil
+	}
+	tok := strings.TrimSpace(incoming.DigitalOcean.APIToken)
+	dom := strings.TrimSpace(incoming.DigitalOcean.Domain)
+	ep := strings.TrimSpace(incoming.DigitalOcean.Endpoint)
+	if existing.DigitalOcean != nil {
+		if endpointChanged(existing.DigitalOcean.Endpoint, ep) && tok == "" {
+			return providerPayload{}, errEndpointChangeRequiresCreds(ProviderTypeDigitalOcean)
+		}
+		tok = mergeField(tok, existing.DigitalOcean.APIToken)
+		dom = mergeField(dom, existing.DigitalOcean.Domain)
+		ep = mergeField(ep, existing.DigitalOcean.Endpoint)
+	}
+	return providerPayload{DigitalOcean: &DigitalOceanCredentials{
+		APIToken: tok,
+		Domain:   dom,
+		Endpoint: ep,
+	}}, nil
 }
 
 func redactWebhookURL(rawURL string) string {
@@ -601,6 +843,24 @@ func buildProviderView(rec vaultProvider, p providerPayload) DNSProviderView {
 			if len(p.Route53.AccessKeyID) >= 8 {
 				view.MaskedSummary = p.Route53.AccessKeyID[:4] + "****"
 			}
+		}
+	case ProviderTypeHetzner:
+		view.MaskedSummary = "configured (••••)"
+		if p.Hetzner != nil && p.Hetzner.Zone != "" {
+			view.ZoneHint = p.Hetzner.Zone
+			view.MaskedSummary = "configured (••••) · zone " + p.Hetzner.Zone
+		}
+	case ProviderTypePorkbun:
+		view.MaskedSummary = "configured (••••)"
+		if p.Porkbun != nil && p.Porkbun.Domain != "" {
+			view.ZoneHint = p.Porkbun.Domain
+			view.MaskedSummary = "configured (••••) · domain " + p.Porkbun.Domain
+		}
+	case ProviderTypeDigitalOcean:
+		view.MaskedSummary = "configured (••••)"
+		if p.DigitalOcean != nil && p.DigitalOcean.Domain != "" {
+			view.ZoneHint = p.DigitalOcean.Domain
+			view.MaskedSummary = "configured (••••) · domain " + p.DigitalOcean.Domain
 		}
 	default:
 		view.MaskedSummary = "configured (••••)"
@@ -739,11 +999,14 @@ func (v *Vault) Create(in DNSProviderInput) (DNSProviderView, error) {
 	}
 	typ := strings.ToLower(strings.TrimSpace(in.Type))
 	payload, err := normalizeAndValidatePayload(typ, providerPayload{
-		Cloudflare: in.Cloudflare,
-		Aliyun:     in.Aliyun,
-		Webhook:    in.Webhook,
-		DNSPod:     in.DNSPod,
-		Route53:    in.Route53,
+		Cloudflare:   in.Cloudflare,
+		Aliyun:       in.Aliyun,
+		Webhook:      in.Webhook,
+		DNSPod:       in.DNSPod,
+		Route53:      in.Route53,
+		Hetzner:      in.Hetzner,
+		Porkbun:      in.Porkbun,
+		DigitalOcean: in.DigitalOcean,
 	})
 	if err != nil {
 		return DNSProviderView{}, err
@@ -838,11 +1101,14 @@ func (v *Vault) Update(id string, in DNSProviderInput) (DNSProviderView, error) 
 
 			targetType := rec.Type
 			incoming := providerPayload{
-				Cloudflare: in.Cloudflare,
-				Aliyun:     in.Aliyun,
-				Webhook:    in.Webhook,
-				DNSPod:     in.DNSPod,
-				Route53:    in.Route53,
+				Cloudflare:   in.Cloudflare,
+				Aliyun:       in.Aliyun,
+				Webhook:      in.Webhook,
+				DNSPod:       in.DNSPod,
+				Route53:      in.Route53,
+				Hetzner:      in.Hetzner,
+				Porkbun:      in.Porkbun,
+				DigitalOcean: in.DigitalOcean,
 			}
 			if strings.TrimSpace(in.Type) != "" {
 				targetType = strings.ToLower(strings.TrimSpace(in.Type))
@@ -853,7 +1119,11 @@ func (v *Vault) Update(id string, in DNSProviderInput) (DNSProviderView, error) 
 				// Switching provider type strictly requires fresh credentials for the new type.
 				merged = incoming
 			} else {
-				merged = mergeProviderPayload(targetType, existingPayload, incoming)
+				var merr error
+				merged, merr = mergeProviderPayload(targetType, existingPayload, incoming)
+				if merr != nil {
+					return merr
+				}
 			}
 			validated, verr := normalizeAndValidatePayload(targetType, merged)
 			if verr != nil {
@@ -1047,6 +1317,37 @@ func (v *Vault) buildDNSProvider(typ string, p providerPayload) (DNSProvider, er
 			hostedZoneID:    normalizeRoute53ZoneID(p.Route53.HostedZoneID),
 			Store:           v.store,
 			HTTPClient:      v.HTTPClient,
+		}, nil
+	case ProviderTypeHetzner:
+		if p.Hetzner == nil {
+			return nil, fmt.Errorf("%w: missing hetzner credentials", ErrInvalidProvider)
+		}
+		return &HetznerProvider{
+			apiToken:   p.Hetzner.APIToken,
+			zone:       p.Hetzner.Zone,
+			BaseURL:    p.Hetzner.Endpoint,
+			HTTPClient: v.HTTPClient,
+		}, nil
+	case ProviderTypePorkbun:
+		if p.Porkbun == nil {
+			return nil, fmt.Errorf("%w: missing porkbun credentials", ErrInvalidProvider)
+		}
+		return &PorkbunProvider{
+			apiKey:       p.Porkbun.APIKey,
+			secretAPIKey: p.Porkbun.SecretAPIKey,
+			domain:       p.Porkbun.Domain,
+			BaseURL:      p.Porkbun.Endpoint,
+			HTTPClient:   v.HTTPClient,
+		}, nil
+	case ProviderTypeDigitalOcean:
+		if p.DigitalOcean == nil {
+			return nil, fmt.Errorf("%w: missing digitalocean credentials", ErrInvalidProvider)
+		}
+		return &DigitalOceanProvider{
+			apiToken:   p.DigitalOcean.APIToken,
+			domain:     p.DigitalOcean.Domain,
+			BaseURL:    p.DigitalOcean.Endpoint,
+			HTTPClient: v.HTTPClient,
 		}, nil
 	default:
 		return nil, fmt.Errorf("%w: unsupported provider type %q", ErrInvalidProvider, typ)

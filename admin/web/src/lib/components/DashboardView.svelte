@@ -22,6 +22,7 @@
 
   let shm = $state.raw<ShmMetrics | null>(null);
   let system = $state.raw<SystemStats | null>(null);
+  let metricsRestricted = $state(false);
   let shmError = $state('');
   let lastTs = $state('');
   let streamState = $state<'connecting' | 'live' | 'paused' | 'error'>('connecting');
@@ -55,11 +56,31 @@
 
   let isZh = $derived(appState.locale === 'zh');
 
-  function applySnapshot(nextShm: ShmMetrics | null, nextSys: SystemStats, ts: string) {
+  function applySnapshot(
+    nextShm: ShmMetrics | null,
+    nextSys: SystemStats | null,
+    ts: string,
+    restricted = false,
+  ) {
+    metricsRestricted = restricted;
+    lastTs = ts;
+    if (restricted) {
+      shm = null;
+      system = null;
+      shmError = '';
+      appState.shmAvailable = false;
+      return;
+    }
     shm = nextShm;
     system = nextSys;
-    lastTs = ts;
-    appState.olsRunning = nextSys.ols_running;
+    if (nextSys) {
+      appState.olsRunning = nextSys.ols_running;
+      cpuHistory = [...cpuHistory.slice(-(MAX_SAMPLES - 1)), Math.round(nextSys.cpu_percent * 10) / 10];
+      memHistory = [
+        ...memHistory.slice(-(MAX_SAMPLES - 1)),
+        Math.round(nextSys.mem_used_percent * 10) / 10,
+      ];
+    }
     if (nextShm?.available) {
       shmError = '';
       appState.shmAvailable = true;
@@ -74,8 +95,6 @@
     } else {
       appState.shmAvailable = false;
     }
-    cpuHistory = [...cpuHistory.slice(-(MAX_SAMPLES - 1)), Math.round(nextSys.cpu_percent * 10) / 10];
-    memHistory = [...memHistory.slice(-(MAX_SAMPLES - 1)), Math.round(nextSys.mem_used_percent * 10) / 10];
   }
 
   function isProxyEntry(s: Site): boolean {
@@ -86,8 +105,14 @@
   async function refreshMetrics() {
     try {
       const res = await api.metrics();
-      shmError = res.shm_error ?? '';
-      applySnapshot(res.shm?.available ? res.shm : null, res.system, res.timestamp);
+      const restricted = Boolean(res.restricted);
+      shmError = restricted ? '' : (res.shm_error ?? '');
+      applySnapshot(
+        !restricted && res.shm?.available ? res.shm : null,
+        restricted ? null : (res.system ?? null),
+        res.timestamp,
+        restricted,
+      );
     } catch (err) {
       if (err instanceof ApiError && err.status !== 401) {
         appState.toast('err', err.message);
@@ -98,14 +123,15 @@
   async function loadOverviewData() {
     sitesLoading = true;
     sitesError = '';
-    logsLoading = true;
+    const isAdmin = appState.isAdmin;
+    logsLoading = isAdmin;
     logsError = '';
 
-    const [sitesRes, fwdRes, certsRes, logsRes] = await Promise.allSettled([
+    const [sitesRes, certsRes, fwdRes, logsRes] = await Promise.allSettled([
       api.sitesList(),
-      api.firewalldStatus(),
       api.certsList(),
-      api.logs({ file: 'error', lines: MAX_COMPACT_LOGS }),
+      isAdmin ? api.firewalldStatus() : Promise.resolve(null),
+      isAdmin ? api.logs({ file: 'error', lines: MAX_COMPACT_LOGS }) : Promise.resolve(null),
     ]);
 
     if (sitesRes.status === 'fulfilled') {
@@ -119,12 +145,17 @@
     }
     sitesLoading = false;
 
-    if (fwdRes.status === 'fulfilled') {
-      fwdOnline = true;
-      banCount = fwdRes.value.active_count + fwdRes.value.active_cidr_count;
-      appState.banCount = banCount;
+    if (isAdmin) {
+      if (fwdRes.status === 'fulfilled' && fwdRes.value) {
+        fwdOnline = true;
+        banCount = fwdRes.value.active_count + fwdRes.value.active_cidr_count;
+        appState.banCount = banCount;
+      } else {
+        fwdOnline = false;
+        banCount = null;
+      }
     } else {
-      fwdOnline = false;
+      fwdOnline = null;
       banCount = null;
     }
 
@@ -132,18 +163,23 @@
       certs = certsRes.value.certificates ?? [];
     }
 
-    if (logsRes.status === 'fulfilled') {
-      compactLogs = (logsRes.value.entries ?? [])
-        .slice(-MAX_COMPACT_LOGS)
-        .map((entry) => ({ key: logKeySeq++, entry }));
+    if (isAdmin) {
+      if (logsRes.status === 'fulfilled' && logsRes.value) {
+        compactLogs = (logsRes.value.entries ?? [])
+          .slice(-MAX_COMPACT_LOGS)
+          .map((entry) => ({ key: logKeySeq++, entry }));
+      } else if (logsRes.status === 'rejected') {
+        logsError =
+          logsRes.reason instanceof ApiError ? logsRes.reason.message : String(logsRes.reason);
+      }
     } else {
-      logsError =
-        logsRes.reason instanceof ApiError ? logsRes.reason.message : String(logsRes.reason);
+      compactLogs = [];
     }
     logsLoading = false;
   }
 
   async function loadRTReport() {
+    if (!appState.isAdmin) return;
     try {
       rtReport = await api.telemetryRTReport();
       rtError = '';
@@ -153,6 +189,7 @@
   }
 
   async function loadTelemetrySeries(tier: TelemetryTier) {
+    if (!appState.isAdmin) return;
     seriesLoading = true;
     try {
       const res = await api.telemetrySeries(tier);
@@ -193,7 +230,7 @@
   });
 
   $effect(() => {
-    if (paused) return;
+    if (paused || !appState.isAdmin) return;
     const timer = window.setInterval(() => {
       void loadRTReport();
     }, 10000);
@@ -212,11 +249,13 @@
       try {
         const data = JSON.parse(ev.data) as StreamMetricsEvent;
         streamState = 'live';
-        if (data.shm && data.shm.available) {
-          applySnapshot(data.shm, data.system, data.ts);
-        } else {
-          applySnapshot(null, data.system, data.ts);
-        }
+        const restricted = Boolean(data.restricted);
+        applySnapshot(
+          !restricted && data.shm?.available ? data.shm : null,
+          restricted ? null : (data.system ?? null),
+          data.ts,
+          restricted,
+        );
       } catch {
         // Ignore malformed SSE frame.
       }
@@ -475,7 +514,16 @@
     </div>
   </header>
 
-  {#if !shm && (shmError || lastTs)}
+  {#if metricsRestricted}
+    <div class="pg-alert info" style="margin-bottom: 18px">
+      <Icon name="info" size={15} />
+      <span>
+        {isZh
+          ? '当前账户受站点范围限制，仅展示已授权站点的摘要与证书；全局服务器与 SHM 指标已隐藏。'
+          : 'Site-scoped session: showing authorized sites and certificates only. Global server and SHM metrics are hidden.'}
+      </span>
+    </div>
+  {:else if !shm && (shmError || lastTs)}
     <div class="pg-alert warn" style="margin-bottom: 18px">
       <Icon name="warn" size={15} />
       <span>{appState.t.dashboard.shmUnavailable}</span>
@@ -565,6 +613,7 @@
   </section>
 
   <!-- v3.3.0: OLS Live RTReport Overview Card -->
+  {#if appState.isAdmin && !metricsRestricted}
   <section class="pg-surface rt-card" aria-label={isZh ? 'OLS 实时运行报表' : 'OLS live RTReport'}>
     <div class="pg-section-head">
       <div class="row" style="gap:8px">
@@ -705,6 +754,7 @@
       />
     </div>
   </section>
+  {/if}
 
   <!-- v3.3.0: Top VHosts & ExtApp WAITQ Live Table -->
   {#if topVHosts.length > 0 || extAppsSorted.length > 0}
@@ -930,13 +980,15 @@
                       >
                         5D
                       </button>
-                      <button
-                        type="button"
-                        class="pg-btn ghost sm mono"
-                        onclick={() => appState.openSiteHtaccess(site.name)}
-                      >
-                        .htaccess
-                      </button>
+                      {#if appState.hasScope('diag:read')}
+                        <button
+                          type="button"
+                          class="pg-btn ghost sm mono"
+                          onclick={() => appState.openSiteHtaccess(site.name)}
+                        >
+                          .htaccess
+                        </button>
+                      {/if}
                     </div>
                   </td>
                 </tr>
@@ -1018,13 +1070,13 @@
             {engineLabel}
           </span>
           <span class={['pg-badge mono', appState.capabilities?.has_zstd_static ? 'ok' : 'neutral']}>
-            Zstd {appState.capabilities?.has_zstd_static ? 'ON' : 'OFF'}
+            Zstd {appState.capabilities === null ? '—' : appState.capabilities.has_zstd_static ? 'ON' : 'OFF'}
           </span>
           <span class={['pg-badge mono', appState.capabilities?.has_pqc ? 'ok' : 'neutral']}>
-            PQC {appState.capabilities?.has_pqc ? 'ON' : 'OFF'}
+            PQC {appState.capabilities === null ? '—' : appState.capabilities.has_pqc ? 'ON' : 'OFF'}
           </span>
           <span class={['pg-badge mono', appState.capabilities?.has_shm_cl9 ? 'ok' : 'neutral']}>
-            SHM CL9
+            SHM CL9 {appState.capabilities === null ? '—' : appState.capabilities.has_shm_cl9 ? 'ON' : 'OFF'}
           </span>
           <span
             class={[
@@ -1032,7 +1084,7 @@
               fwdOnline === true || appState.capabilities?.has_firewalld ? 'ok' : 'neutral',
             ]}
           >
-            Firewalld
+            Firewalld {fwdOnline === true ? 'ON' : appState.capabilities === null ? '—' : appState.capabilities.has_firewalld ? 'ON' : 'OFF'}
           </span>
         </div>
 
@@ -1066,17 +1118,21 @@
             <Icon name="terminal" size={14} />
             {isZh ? '实时错误日志' : 'Live Error Log'}
           </h2>
-          <button
-            type="button"
-            class="pg-btn ghost sm"
-            onclick={() => appState.openSystemTab('logs')}
-          >
-            {isZh ? '完整日志' : 'Full Logs'}
-            <Icon name="chevron-right" size={13} />
-          </button>
+          {#if appState.isAdmin}
+            <button
+              type="button"
+              class="pg-btn ghost sm"
+              onclick={() => appState.openSystemTab('logs')}
+            >
+              {isZh ? '完整日志' : 'Full Logs'}
+              <Icon name="chevron-right" size={13} />
+            </button>
+          {/if}
         </div>
 
-        {#if logsError}
+        {#if !appState.isAdmin}
+          <div class="dim" style="font-size:12.5px">{appState.t.roles.accessDeniedDesc}</div>
+        {:else if logsError}
           <div class="pg-alert err">
             <Icon name="error" size={14} />
             <span>{logsError}</span>

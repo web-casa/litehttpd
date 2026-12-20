@@ -153,9 +153,7 @@ func TestV31FullAPISurface(t *testing.T) {
 		ExplainBin:  explainBin,
 	})
 	srv.OLS.CLI = srv.CLI
-	if serr := srv.Auth.SetPassword("admin", "StrongV31Pass!123"); serr != nil {
-		t.Fatal(serr)
-	}
+	seedTestAdmin(t, srv.Auth, "admin", "StrongV31Pass!123")
 	h := srv.Handler()
 
 	doReq := func(method, path string, payload any, cookie *http.Cookie, csrf string) *httptest.ResponseRecorder {

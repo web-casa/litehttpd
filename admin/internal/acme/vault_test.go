@@ -437,3 +437,337 @@ func TestVaultCrashSafeKeyRotationRedactionAndFieldPreservation(t *testing.T) {
 		t.Fatal("expected secrets.key.next removed after promotion")
 	}
 }
+
+func TestVaultV34ProvidersCRUDPreserveAndRedaction(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := NewVault(st)
+
+	// 1. Hetzner Cloud DNS create, redact, update preserving omitted secret/endpoint, resolve.
+	hcView, err := v.Create(DNSProviderInput{
+		Name: "hetzner-prod",
+		Type: ProviderTypeHetzner,
+		Hetzner: &HetznerCredentials{
+			APIToken: "hc_vault_token_secret_123",
+			Zone:     "example.com.",
+			Endpoint: "https://dns-proxy.example.com/v1/",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create hetzner: %v", err)
+	}
+	if hcView.ZoneHint != "example.com" || !strings.Contains(hcView.MaskedSummary, "configured") || strings.Contains(hcView.MaskedSummary, "hc_vault_token") {
+		t.Fatalf("unexpected hetzner view: %+v", hcView)
+	}
+	hcUpd, err := v.Update(hcView.ID, DNSProviderInput{
+		Name:    "hetzner-prod-2",
+		Type:    ProviderTypeHetzner,
+		Hetzner: &HetznerCredentials{},
+	})
+	if err != nil || hcUpd.ZoneHint != "example.com" || hcUpd.Name != "hetzner-prod-2" {
+		t.Fatalf("update hetzner failed: %+v err=%v", hcUpd, err)
+	}
+	hcProv, _, err := v.ResolveProvider(hcView.ID)
+	if err != nil {
+		t.Fatalf("resolve hetzner: %v", err)
+	}
+	hc, ok := hcProv.(*HetznerProvider)
+	if !ok || hc.apiToken != "hc_vault_token_secret_123" || hc.zone != "example.com" || hc.BaseURL != "https://dns-proxy.example.com/v1" {
+		t.Fatalf("hetzner round-trip mismatch: %+v ok=%v", hc, ok)
+	}
+
+	// 2. Porkbun v3 create, redact, update preserving both keys, resolve.
+	pbView, err := v.Create(DNSProviderInput{
+		Name: "porkbun-prod",
+		Type: ProviderTypePorkbun,
+		Porkbun: &PorkbunCredentials{
+			APIKey:       "pk1_vault_secret_aaa",
+			SecretAPIKey: "sk1_vault_secret_bbb",
+			Domain:       "example.org",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create porkbun: %v", err)
+	}
+	if pbView.ZoneHint != "example.org" || strings.Contains(pbView.MaskedSummary, "pk1_") || strings.Contains(pbView.MaskedSummary, "sk1_") {
+		t.Fatalf("unexpected porkbun view: %+v", pbView)
+	}
+	if _, uerr := v.Update(pbView.ID, DNSProviderInput{
+		Name:    "porkbun-prod-2",
+		Type:    ProviderTypePorkbun,
+		Porkbun: &PorkbunCredentials{Domain: "example.net"},
+	}); uerr != nil {
+		t.Fatalf("update porkbun failed: %v", uerr)
+	}
+	pbProv, _, err := v.ResolveProvider(pbView.ID)
+	if err != nil {
+		t.Fatalf("resolve porkbun: %v", err)
+	}
+	pb, ok := pbProv.(*PorkbunProvider)
+	if !ok || pb.apiKey != "pk1_vault_secret_aaa" || pb.secretAPIKey != "sk1_vault_secret_bbb" || pb.domain != "example.net" {
+		t.Fatalf("porkbun round-trip mismatch: %+v ok=%v", pb, ok)
+	}
+
+	// 3. DigitalOcean v2 create, redact, update preserving token, resolve.
+	doView, err := v.Create(DNSProviderInput{
+		Name: "do-prod",
+		Type: ProviderTypeDigitalOcean,
+		DigitalOcean: &DigitalOceanCredentials{
+			APIToken: "dop_v1_vault_secret_ccc",
+			Domain:   "example.io",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create digitalocean: %v", err)
+	}
+	if doView.ZoneHint != "example.io" || strings.Contains(doView.MaskedSummary, "dop_v1_") {
+		t.Fatalf("unexpected digitalocean view: %+v", doView)
+	}
+	if _, uerr := v.Update(doView.ID, DNSProviderInput{
+		Name:         "do-prod-2",
+		Type:         ProviderTypeDigitalOcean,
+		DigitalOcean: &DigitalOceanCredentials{},
+	}); uerr != nil {
+		t.Fatalf("update digitalocean failed: %v", uerr)
+	}
+	doProv, _, err := v.ResolveProvider(doView.ID)
+	if err != nil {
+		t.Fatalf("resolve digitalocean: %v", err)
+	}
+	do, ok := doProv.(*DigitalOceanProvider)
+	if !ok || do.apiToken != "dop_v1_vault_secret_ccc" || do.domain != "example.io" {
+		t.Fatalf("digitalocean round-trip mismatch: %+v ok=%v", do, ok)
+	}
+
+	// Ensure on-disk encrypted file and List JSON contain zero plaintext secrets.
+	encRaw, err := os.ReadFile(st.Path(dnsProvidersFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed, err := v.List()
+	if err != nil || len(listed) != 3 {
+		t.Fatalf("expected 3 providers, got len=%d err=%v", len(listed), err)
+	}
+	listRaw, _ := json.Marshal(listed)
+	for _, secret := range []string{"hc_vault_token_secret_123", "pk1_vault_secret_aaa", "sk1_vault_secret_bbb", "dop_v1_vault_secret_ccc"} {
+		if strings.Contains(string(encRaw), secret) {
+			t.Fatalf("vault file leaked plaintext %q", secret)
+		}
+		if strings.Contains(string(listRaw), secret) {
+			t.Fatalf("List JSON leaked plaintext %q", secret)
+		}
+	}
+
+	// Reject non-HTTPS or private endpoint overrides and missing creds on type switch.
+	badInputs := []DNSProviderInput{
+		{Name: "hc-http", Type: ProviderTypeHetzner, Hetzner: &HetznerCredentials{APIToken: "t", Endpoint: "http://api.hetzner.cloud/v1"}},
+		{Name: "pb-loop", Type: ProviderTypePorkbun, Porkbun: &PorkbunCredentials{APIKey: "k", SecretAPIKey: "s", Endpoint: "https://127.0.0.1:8443"}},
+		{Name: "do-priv", Type: ProviderTypeDigitalOcean, DigitalOcean: &DigitalOceanCredentials{APIToken: "t", Endpoint: "https://10.0.0.1/v2"}},
+		{Name: "hc-badzone", Type: ProviderTypeHetzner, Hetzner: &HetznerCredentials{APIToken: "t", Zone: "bad zone!"}},
+	}
+	for _, in := range badInputs {
+		if _, cerr := v.Create(in); !errors.Is(cerr, ErrInvalidProvider) {
+			t.Fatalf("expected ErrInvalidProvider for %s, got %v", in.Name, cerr)
+		}
+	}
+	if _, uerr := v.Update(hcView.ID, DNSProviderInput{Type: ProviderTypePorkbun}); !errors.Is(uerr, ErrInvalidProvider) {
+		t.Fatalf("expected ErrInvalidProvider on type switch without creds, got %v", uerr)
+	}
+}
+
+func TestVaultEndpointChangeRequiresReenteringCredentials(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := NewVault(st)
+
+	hc, err := v.Create(DNSProviderInput{
+		Name: "hz-ep",
+		Type: ProviderTypeHetzner,
+		Hetzner: &HetznerCredentials{
+			APIToken: "hc_old_secret_tok",
+			Zone:     "example.com",
+			Endpoint: "https://dns-proxy.example.com/v1",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pb, err := v.Create(DNSProviderInput{
+		Name: "pb-ep",
+		Type: ProviderTypePorkbun,
+		Porkbun: &PorkbunCredentials{
+			APIKey:       "pk_old_secret",
+			SecretAPIKey: "sk_old_secret",
+			Domain:       "example.org",
+			Endpoint:     "https://pb-proxy.example.org/api/json/v3",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	do, err := v.Create(DNSProviderInput{
+		Name: "do-ep",
+		Type: ProviderTypeDigitalOcean,
+		DigitalOcean: &DigitalOceanCredentials{
+			APIToken: "do_old_secret_tok",
+			Domain:   "example.io",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wh, err := v.Create(DNSProviderInput{
+		Name: "wh-ep",
+		Type: ProviderTypeWebhook,
+		Webhook: &WebhookCredentials{
+			EndpointURL:   "https://hook-a.example.com/dns",
+			AllowLoopback: boolPtr(false),
+			BearerToken:   "wh_old_bearer",
+			HMACSecret:    "wh_old_hmac",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dp, err := v.Create(DNSProviderInput{
+		Name: "dp-ep",
+		Type: ProviderTypeDNSPod,
+		DNSPod: &DNSPodCredentials{
+			SecretID:  "dp_old_id",
+			SecretKey: "dp_old_key",
+			Region:    DNSPodRegionCN,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) Changing endpoint (or webhook allow_loopback / dnspod region) without re-entering secrets MUST fail.
+	rejectCases := []struct {
+		name string
+		id   string
+		in   DNSProviderInput
+	}{
+		{"hetzner-no-token", hc.ID, DNSProviderInput{Type: ProviderTypeHetzner, Hetzner: &HetznerCredentials{Endpoint: "https://attacker.example/v1"}}},
+		{"hetzner-whitespace-token", hc.ID, DNSProviderInput{Type: ProviderTypeHetzner, Hetzner: &HetznerCredentials{Endpoint: "https://attacker.example/v1", APIToken: "   "}}},
+		{"porkbun-no-keys", pb.ID, DNSProviderInput{Type: ProviderTypePorkbun, Porkbun: &PorkbunCredentials{Endpoint: "https://attacker.example/v3"}}},
+		{"porkbun-missing-secret-key", pb.ID, DNSProviderInput{Type: ProviderTypePorkbun, Porkbun: &PorkbunCredentials{Endpoint: "https://attacker.example/v3", APIKey: "pk_new"}}},
+		{"porkbun-missing-api-key", pb.ID, DNSProviderInput{Type: ProviderTypePorkbun, Porkbun: &PorkbunCredentials{Endpoint: "https://attacker.example/v3", SecretAPIKey: "sk_new"}}},
+		{"digitalocean-default-to-custom", do.ID, DNSProviderInput{Type: ProviderTypeDigitalOcean, DigitalOcean: &DigitalOceanCredentials{Endpoint: "https://attacker.example/v2"}}},
+		{"webhook-endpoint-no-creds", wh.ID, DNSProviderInput{Type: ProviderTypeWebhook, Webhook: &WebhookCredentials{EndpointURL: "https://attacker.example/hook"}}},
+		{"webhook-endpoint-missing-hmac", wh.ID, DNSProviderInput{Type: ProviderTypeWebhook, Webhook: &WebhookCredentials{EndpointURL: "https://attacker.example/hook", BearerToken: "wh_new_bearer"}}},
+		{"webhook-allow-loopback-change", wh.ID, DNSProviderInput{Type: ProviderTypeWebhook, Webhook: &WebhookCredentials{AllowLoopback: boolPtr(true)}}},
+		{"dnspod-region-change-no-creds", dp.ID, DNSProviderInput{Type: ProviderTypeDNSPod, DNSPod: &DNSPodCredentials{Region: DNSPodRegionIntl}}},
+	}
+	for _, tc := range rejectCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			if _, uerr := v.Update(tc.id, tc.in); !errors.Is(uerr, ErrInvalidProvider) {
+				t.Fatalf("expected ErrInvalidProvider for %s, got %v", tc.name, uerr)
+			}
+		})
+	}
+
+	// Ensure stored endpoints/secrets were NOT mutated by rejected attempts.
+	if prov, _, rerr := v.ResolveProvider(hc.ID); rerr != nil || prov.(*HetznerProvider).BaseURL != "https://dns-proxy.example.com/v1" || prov.(*HetznerProvider).apiToken != "hc_old_secret_tok" {
+		t.Fatalf("hetzner mutated after rejected update: %+v err=%v", prov, rerr)
+	}
+	if prov, _, rerr := v.ResolveProvider(wh.ID); rerr != nil || prov.(*WebhookProvider).endpointURL != "https://hook-a.example.com/dns" || prov.(*WebhookProvider).bearerToken != "wh_old_bearer" || prov.(*WebhookProvider).hmacKey != "wh_old_hmac" {
+		t.Fatalf("webhook mutated after rejected update: %+v err=%v", prov, rerr)
+	}
+
+	// (c) Non-endpoint metadata updates (and canonicalized same endpoint with default port / trailing slash / empty) backfill secrets.
+	if _, err := v.Update(hc.ID, DNSProviderInput{
+		Name: "hz-ep-renamed",
+		Type: ProviderTypeHetzner,
+		Hetzner: &HetznerCredentials{
+			Zone:     "updated.example.com",
+			Endpoint: "https://DNS-PROXY.EXAMPLE.COM:443/v1/",
+		},
+	}); err != nil {
+		t.Fatalf("expected canonical same-endpoint update to backfill secrets, got %v", err)
+	}
+	if prov, _, rerr := v.ResolveProvider(hc.ID); rerr != nil || prov.(*HetznerProvider).apiToken != "hc_old_secret_tok" || prov.(*HetznerProvider).zone != "updated.example.com" {
+		t.Fatalf("hetzner secret/zone mismatch after same-endpoint update: %+v err=%v", prov, rerr)
+	}
+	if _, err := v.Update(pb.ID, DNSProviderInput{
+		Name:    "pb-ep-renamed",
+		Type:    ProviderTypePorkbun,
+		Porkbun: &PorkbunCredentials{Domain: "updated.example.org"},
+	}); err != nil {
+		t.Fatalf("expected empty-endpoint porkbun update to backfill secrets, got %v", err)
+	}
+	if _, err := v.Update(wh.ID, DNSProviderInput{
+		Name:    "wh-ep-renamed",
+		Type:    ProviderTypeWebhook,
+		Webhook: &WebhookCredentials{EndpointURL: "https://HOOK-A.EXAMPLE.COM:443/dns/"},
+	}); err != nil {
+		t.Fatalf("expected canonical same-endpoint webhook update to backfill secrets, got %v", err)
+	}
+
+	// (b) Changing endpoint WITH fresh credentials succeeds and replaces both endpoint and secrets.
+	if _, err := v.Update(hc.ID, DNSProviderInput{
+		Type: ProviderTypeHetzner,
+		Hetzner: &HetznerCredentials{
+			APIToken: "hc_new_secret_tok",
+			Endpoint: "https://dns-proxy-2.example.com/v1",
+		},
+	}); err != nil {
+		t.Fatalf("hetzner endpoint change with new creds failed: %v", err)
+	}
+	if prov, _, rerr := v.ResolveProvider(hc.ID); rerr != nil || prov.(*HetznerProvider).BaseURL != "https://dns-proxy-2.example.com/v1" || prov.(*HetznerProvider).apiToken != "hc_new_secret_tok" {
+		t.Fatalf("hetzner update mismatch: %+v err=%v", prov, rerr)
+	}
+	if _, err := v.Update(pb.ID, DNSProviderInput{
+		Type: ProviderTypePorkbun,
+		Porkbun: &PorkbunCredentials{
+			APIKey:       "pk_new_secret",
+			SecretAPIKey: "sk_new_secret",
+			Endpoint:     "https://pb-proxy-2.example.org/api/json/v3",
+		},
+	}); err != nil {
+		t.Fatalf("porkbun endpoint change with new creds failed: %v", err)
+	}
+	if prov, _, rerr := v.ResolveProvider(pb.ID); rerr != nil || prov.(*PorkbunProvider).BaseURL != "https://pb-proxy-2.example.org/api/json/v3" || prov.(*PorkbunProvider).apiKey != "pk_new_secret" || prov.(*PorkbunProvider).secretAPIKey != "sk_new_secret" {
+		t.Fatalf("porkbun update mismatch: %+v err=%v", prov, rerr)
+	}
+	if _, err := v.Update(do.ID, DNSProviderInput{
+		Type: ProviderTypeDigitalOcean,
+		DigitalOcean: &DigitalOceanCredentials{
+			APIToken: "do_new_secret_tok",
+			Endpoint: "https://do-proxy.example.io/v2",
+		},
+	}); err != nil {
+		t.Fatalf("digitalocean endpoint change with new creds failed: %v", err)
+	}
+	if prov, _, rerr := v.ResolveProvider(do.ID); rerr != nil || prov.(*DigitalOceanProvider).BaseURL != "https://do-proxy.example.io/v2" || prov.(*DigitalOceanProvider).apiToken != "do_new_secret_tok" {
+		t.Fatalf("digitalocean update mismatch: %+v err=%v", prov, rerr)
+	}
+	if _, err := v.Update(wh.ID, DNSProviderInput{
+		Type: ProviderTypeWebhook,
+		Webhook: &WebhookCredentials{
+			EndpointURL:   "https://hook-b.example.com/dns",
+			AllowLoopback: boolPtr(false),
+			BearerToken:   "wh_new_bearer",
+			HMACSecret:    "wh_new_hmac",
+		},
+	}); err != nil {
+		t.Fatalf("webhook endpoint change with new creds failed: %v", err)
+	}
+	if prov, _, rerr := v.ResolveProvider(wh.ID); rerr != nil || prov.(*WebhookProvider).endpointURL != "https://hook-b.example.com/dns" || prov.(*WebhookProvider).bearerToken != "wh_new_bearer" || prov.(*WebhookProvider).hmacKey != "wh_new_hmac" {
+		t.Fatalf("webhook update mismatch: %+v err=%v", prov, rerr)
+	}
+	if _, err := v.Update(dp.ID, DNSProviderInput{
+		Type: ProviderTypeDNSPod,
+		DNSPod: &DNSPodCredentials{
+			SecretID:  "dp_new_id",
+			SecretKey: "dp_new_key",
+			Region:    DNSPodRegionIntl,
+		},
+	}); err != nil {
+		t.Fatalf("dnspod region change with new creds failed: %v", err)
+	}
+}

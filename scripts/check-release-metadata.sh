@@ -120,8 +120,8 @@ if [ -n "$TAG" ]; then
         fail "release tag $TAG does not match release version $release_version"
 fi
 
-if [ "$directive_count" -lt 132 ]; then
-    fail "directive count unexpectedly low (expected >= 132): $directive_count"
+if [ "$directive_count" -lt 135 ]; then
+    fail "directive count unexpectedly low (expected >= 135): $directive_count"
 fi
 
 grep -Fq "Apache .htaccess compatibility module for OpenLiteSpeed (${directive_count} directive types" \

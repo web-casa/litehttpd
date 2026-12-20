@@ -17,6 +17,34 @@ const SpecVersion = "3.1.0"
 // JSONSchemaDialect is the JSON Schema dialect referenced by the emitted spec.
 const JSONSchemaDialect = "https://json-schema.org/draft/2020-12/schema"
 
+// AccessPolicy constants classify authorization requirements for both Cookie Sessions
+// and Bearer Tokens on every route descriptor.
+const (
+	PolicyPublic                    = "public"
+	PolicySessionSelf               = "session_self"
+	PolicyAdminOnly                 = "admin_only"
+	PolicyAdminSessionOrScopedToken = "admin_session_or_scoped_token"
+	PolicyUnrestrictedOp            = "unrestricted_op"
+	PolicySiteScoped                = "site_scoped"
+	PolicyFilteredList              = "filtered_list"
+)
+
+// IsValidAccessPolicy reports whether policy is a recognized LiteHTTPD access policy.
+func IsValidAccessPolicy(policy string) bool {
+	switch policy {
+	case PolicyPublic,
+		PolicySessionSelf,
+		PolicyAdminOnly,
+		PolicyAdminSessionOrScopedToken,
+		PolicyUnrestrictedOp,
+		PolicySiteScoped,
+		PolicyFilteredList:
+		return true
+	default:
+		return false
+	}
+}
+
 // AuthMode constants classify how a route authenticates callers.
 const (
 	AuthPublic      = "public"
@@ -35,6 +63,7 @@ type RouteDescriptor struct {
 	Method              string   // "GET", "POST", "PUT", "DELETE"
 	Path                string   // e.g. "/api/v1/sites/{name}"
 	AuthMode            string   // AuthPublic | AuthSessionOnly | AuthAny
+	AccessPolicy        string   // PolicyPublic | PolicySessionSelf | PolicyAdminOnly | PolicyAdminSessionOrScopedToken | PolicyUnrestrictedOp | PolicySiteScoped | PolicyFilteredList
 	Scope               string   // required Bearer scope, e.g. "read", "diag:read", "proxy:write", "cert:write", "defense:write", "admin"
 	CSRF                bool     // true if cookie-authenticated requests must supply X-CSRF-Token
 	Summary             string   // short human-readable summary
@@ -83,7 +112,7 @@ func Build(version string, routes []RouteDescriptor) map[string]any {
 		"info": map[string]any{
 			"title":       "LiteHTTPD Admin API",
 			"version":     version,
-			"description": "Zero-PHP standalone HTTPS/UDS control plane API for LiteHTTPD and OpenLiteSpeed. Supports cookie sessions with CSRF protection and least-privilege scoped Bearer tokens.",
+			"description": "Zero-PHP standalone HTTPS/UDS control plane API for LiteHTTPD and OpenLiteSpeed. Supports cookie sessions with CSRF protection and least-privilege scoped Bearer tokens. Access policies (x-litehttpd-access-policy): public (unauthenticated), session_self (authenticated self-service/metadata; no admin requirement), admin_only (requires admin scope for both Cookie Sessions and Bearer Tokens), admin_session_or_scoped_token (Cookie Sessions require admin; Bearer Tokens require unrestricted scope matching x-litehttpd-scope), unrestricted_op (requires unrestricted site scope for both Sessions and Tokens), site_scoped (authorized per site), filtered_list (returns authorized subset only).",
 			"license": map[string]any{
 				"name": "GPL-3.0-or-later",
 			},
@@ -116,6 +145,9 @@ func buildOperation(r RouteDescriptor) map[string]any {
 		"x-litehttpd-csrf":  r.CSRF,
 		"security":          buildSecurity(r.AuthMode, r.Scope),
 		"responses":         buildResponses(r),
+	}
+	if r.AccessPolicy != "" {
+		op["x-litehttpd-access-policy"] = r.AccessPolicy
 	}
 	if r.Summary != "" {
 		op["summary"] = r.Summary
@@ -420,7 +452,7 @@ func buildSchemas() map[string]any {
 			"required": []string{"name", "type"},
 			"properties": map[string]any{
 				"name": map[string]any{"type": "string"},
-				"type": map[string]any{"type": "string", "enum": []string{"cloudflare", "aliyun", "webhook", "dnspod", "route53"}},
+				"type": map[string]any{"type": "string", "enum": []string{"cloudflare", "aliyun", "webhook", "dnspod", "route53", "hetzner", "porkbun", "digitalocean"}},
 				"cloudflare": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -465,6 +497,31 @@ func buildSchemas() map[string]any {
 						"hosted_zone_id":    map[string]any{"type": "string"},
 					},
 				},
+				"hetzner": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"api_token": map[string]any{"type": "string", "writeOnly": true},
+						"zone":      map[string]any{"type": "string"},
+						"endpoint":  map[string]any{"type": "string", "format": "uri"},
+					},
+				},
+				"porkbun": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"api_key":        map[string]any{"type": "string", "writeOnly": true},
+						"secret_api_key": map[string]any{"type": "string", "writeOnly": true},
+						"domain":         map[string]any{"type": "string"},
+						"endpoint":       map[string]any{"type": "string", "format": "uri"},
+					},
+				},
+				"digitalocean": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"api_token": map[string]any{"type": "string", "writeOnly": true},
+						"domain":    map[string]any{"type": "string"},
+						"endpoint":  map[string]any{"type": "string", "format": "uri"},
+					},
+				},
 			},
 		},
 		"DNSProviderView": map[string]any{
@@ -473,7 +530,7 @@ func buildSchemas() map[string]any {
 			"properties": map[string]any{
 				"id":             map[string]any{"type": "string"},
 				"name":           map[string]any{"type": "string"},
-				"type":           map[string]any{"type": "string", "enum": []string{"cloudflare", "aliyun", "webhook", "dnspod", "route53"}},
+				"type":           map[string]any{"type": "string", "enum": []string{"cloudflare", "aliyun", "webhook", "dnspod", "route53", "hetzner", "porkbun", "digitalocean"}},
 				"zone_hint":      map[string]any{"type": "string"},
 				"masked_summary": map[string]any{"type": "string"},
 				"allow_loopback": map[string]any{"type": "boolean"},
@@ -779,45 +836,91 @@ func buildSchemas() map[string]any {
 			"type":     "object",
 			"required": []string{"id", "name", "ip_mode", "updated_at"},
 			"properties": map[string]any{
-				"id":               map[string]any{"type": "string"},
-				"name":             map[string]any{"type": "string"},
-				"description":      map[string]any{"type": "string"},
-				"ip_mode":          map[string]any{"type": "string", "enum": []string{"off", "allow", "deny"}},
-				"ip_cidrs":         stringArraySchema(),
-				"presets":          stringArraySchema(),
-				"basic_users":      map[string]any{"type": "array", "items": schemaRef("GenericObject")},
-				"api_keys":         map[string]any{"type": "array", "items": schemaRef("GenericObject")},
-				"path_prefixes":    stringArraySchema(),
-				"auth_realm_title": map[string]any{"type": "string"},
-				"updated_at":       map[string]any{"type": "string", "format": "date-time"},
+				"id":                  map[string]any{"type": "string"},
+				"name":                map[string]any{"type": "string"},
+				"description":         map[string]any{"type": "string"},
+				"ip_mode":             map[string]any{"type": "string", "enum": []string{"off", "allow", "deny"}},
+				"ip_cidrs":            stringArraySchema(),
+				"presets":             stringArraySchema(),
+				"basic_users":         map[string]any{"type": "array", "items": schemaRef("GenericObject")},
+				"api_keys":            map[string]any{"type": "array", "items": schemaRef("GenericObject")},
+				"path_prefixes":       stringArraySchema(),
+				"auth_realm_title":    map[string]any{"type": "string"},
+				"edge_auth_mode":      map[string]any{"type": "string", "enum": []string{"off", "native"}},
+				"edge_api_key_header": map[string]any{"type": "string"},
+				"edge_api_keys":       map[string]any{"type": "array", "items": schemaRef("GenericObject")},
+				"edge_jwt":            schemaRef("EdgeJWTConfig"),
+				"updated_at":          map[string]any{"type": "string", "format": "date-time"},
+			},
+		},
+		"EdgeJWTConfig": map[string]any{
+			"type":     "object",
+			"required": []string{"enabled", "mode"},
+			"properties": map[string]any{
+				"enabled":           map[string]any{"type": "boolean"},
+				"mode":              map[string]any{"type": "string", "enum": []string{"eddsa", "hs256_file"}},
+				"eddsa_pub_key":     map[string]any{"type": "string"},
+				"hs256_secret_file": map[string]any{"type": "string"},
+				"has_hs256_secret":  map[string]any{"type": "boolean"},
+				"issuer":            map[string]any{"type": "string"},
+				"audience":          map[string]any{"type": "string"},
+				"leeway_sec":        map[string]any{"type": "integer", "minimum": 0, "maximum": 300},
+				"header":            map[string]any{"type": "string"},
 			},
 		},
 		"AccessListCreateRequest": map[string]any{
 			"type":     "object",
 			"required": []string{"name"},
 			"properties": map[string]any{
-				"name":             map[string]any{"type": "string"},
-				"description":      map[string]any{"type": "string"},
-				"ip_mode":          map[string]any{"type": "string", "enum": []string{"off", "allow", "deny"}},
-				"ip_cidrs":         stringArraySchema(),
-				"presets":          stringArraySchema(),
-				"basic_users":      map[string]any{"type": "array", "items": schemaRef("AccessListBasicUserInput")},
-				"api_key_labels":   stringArraySchema(),
-				"path_prefixes":    stringArraySchema(),
-				"auth_realm_title": map[string]any{"type": "string"},
+				"name":                map[string]any{"type": "string"},
+				"description":         map[string]any{"type": "string"},
+				"ip_mode":             map[string]any{"type": "string", "enum": []string{"off", "allow", "deny"}},
+				"ip_cidrs":            stringArraySchema(),
+				"presets":             stringArraySchema(),
+				"basic_users":         map[string]any{"type": "array", "items": schemaRef("AccessListBasicUserInput")},
+				"api_key_labels":      stringArraySchema(),
+				"path_prefixes":       stringArraySchema(),
+				"auth_realm_title":    map[string]any{"type": "string"},
+				"edge_auth_mode":      map[string]any{"type": "string", "enum": []string{"off", "native"}},
+				"edge_api_key_header": map[string]any{"type": "string"},
+				"edge_jwt":            schemaRef("EdgeJWTConfig"),
 			},
 		},
 		"AccessListUpdateRequest": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"name":             map[string]any{"type": "string"},
-				"description":      map[string]any{"type": "string"},
-				"ip_mode":          map[string]any{"type": "string", "enum": []string{"off", "allow", "deny"}},
-				"ip_cidrs":         stringArraySchema(),
-				"presets":          stringArraySchema(),
-				"basic_users":      map[string]any{"type": "array", "items": schemaRef("AccessListBasicUserInput")},
-				"path_prefixes":    stringArraySchema(),
-				"auth_realm_title": map[string]any{"type": "string"},
+				"name":                map[string]any{"type": "string"},
+				"description":         map[string]any{"type": "string"},
+				"ip_mode":             map[string]any{"type": "string", "enum": []string{"off", "allow", "deny"}},
+				"ip_cidrs":            stringArraySchema(),
+				"presets":             stringArraySchema(),
+				"basic_users":         map[string]any{"type": "array", "items": schemaRef("AccessListBasicUserInput")},
+				"path_prefixes":       stringArraySchema(),
+				"auth_realm_title":    map[string]any{"type": "string"},
+				"edge_auth_mode":      map[string]any{"type": "string", "enum": []string{"off", "native"}},
+				"edge_api_key_header": map[string]any{"type": "string"},
+				"edge_jwt":            schemaRef("EdgeJWTConfig"),
+			},
+		},
+		"AccessListEdgeKeyCreateRequest": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"label":      map[string]any{"type": "string", "maxLength": 32},
+				"rate_limit": map[string]any{"type": "string"},
+			},
+		},
+		"AccessListEdgeKeyCreatedResponse": map[string]any{
+			"type":     "object",
+			"required": []string{"item"},
+			"properties": map[string]any{
+				"item": map[string]any{
+					"type":     "object",
+					"required": []string{"entry", "secret"},
+					"properties": map[string]any{
+						"entry":  schemaRef("GenericObject"),
+						"secret": map[string]any{"type": "string", "description": "Plaintext native Edge API key returned once at creation time."},
+					},
+				},
 			},
 		},
 		"AccessListKeyCreateRequest": map[string]any{
@@ -1096,6 +1199,204 @@ func buildSchemas() map[string]any {
 			"properties": map[string]any{
 				"version_key": map[string]any{"type": "string"},
 				"custom_pool": map[string]any{"type": "string"},
+			},
+		},
+		"LoginRequest": map[string]any{
+			"type":     "object",
+			"required": []string{"username", "password"},
+			"properties": map[string]any{
+				"username": map[string]any{"type": "string"},
+				"password": map[string]any{"type": "string", "writeOnly": true},
+			},
+		},
+		"MFAVerifyRequest": map[string]any{
+			"type":     "object",
+			"required": []string{"challenge_token", "code"},
+			"properties": map[string]any{
+				"challenge_token": map[string]any{"type": "string", "writeOnly": true},
+				"code":            map[string]any{"type": "string", "writeOnly": true},
+			},
+		},
+		"TOTPSetupResponse": map[string]any{
+			"type":     "object",
+			"required": []string{"secret_base32", "otpauth_uri", "qr_svg", "expires_at"},
+			"properties": map[string]any{
+				"secret_base32": map[string]any{"type": "string"},
+				"otpauth_uri":   map[string]any{"type": "string"},
+				"qr_svg":        map[string]any{"type": "string"},
+				"expires_at":    map[string]any{"type": "string", "format": "date-time"},
+			},
+		},
+		"TOTPEnableRequest": map[string]any{
+			"type":     "object",
+			"required": []string{"code"},
+			"properties": map[string]any{
+				"code": map[string]any{"type": "string", "writeOnly": true},
+			},
+		},
+		"HtaccessPutRequest": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"site":          map[string]any{"type": "string"},
+				"path":          map[string]any{"type": "string"},
+				"content":       map[string]any{"type": "string"},
+				"expected_etag": map[string]any{"type": "string"},
+			},
+		},
+		"TOTPEnableResponse": map[string]any{
+			"type":     "object",
+			"required": []string{"enabled", "recovery_codes"},
+			"properties": map[string]any{
+				"enabled":          map[string]any{"type": "boolean"},
+				"recovery_codes":   stringArraySchema(),
+				"csrf_token":       map[string]any{"type": "string"},
+				"session_id":       map[string]any{"type": "string"},
+				"expires_at":       map[string]any{"type": "string", "format": "date-time"},
+				"relogin_required": map[string]any{"type": "boolean"},
+				"session_rotated":  map[string]any{"type": "boolean"},
+			},
+		},
+		"TOTPDisableRequest": map[string]any{
+			"type":     "object",
+			"required": []string{"password", "code"},
+			"properties": map[string]any{
+				"password": map[string]any{"type": "string", "writeOnly": true},
+				"code":     map[string]any{"type": "string", "writeOnly": true},
+			},
+		},
+		"TOTPRecoveryRegenRequest": map[string]any{
+			"type":     "object",
+			"required": []string{"password", "code"},
+			"properties": map[string]any{
+				"password": map[string]any{"type": "string", "writeOnly": true},
+				"code":     map[string]any{"type": "string", "writeOnly": true},
+			},
+		},
+		"TOTPRecoveryRegenResponse": map[string]any{
+			"type":     "object",
+			"required": []string{"recovery_codes"},
+			"properties": map[string]any{
+				"recovery_codes":   stringArraySchema(),
+				"csrf_token":       map[string]any{"type": "string"},
+				"session_id":       map[string]any{"type": "string"},
+				"relogin_required": map[string]any{"type": "boolean"},
+				"session_rotated":  map[string]any{"type": "boolean"},
+			},
+		},
+		"SessionView": map[string]any{
+			"type":     "object",
+			"required": []string{"id", "username", "auth_method", "created_at", "last_seen", "expires_at", "is_current"},
+			"properties": map[string]any{
+				"id":          map[string]any{"type": "string"},
+				"username":    map[string]any{"type": "string"},
+				"role":        map[string]any{"type": "string", "enum": []string{"admin", "operator", "viewer"}},
+				"remote_ip":   map[string]any{"type": "string"},
+				"user_agent":  map[string]any{"type": "string"},
+				"auth_method": map[string]any{"type": "string", "enum": []string{"password", "totp", "recovery_code"}},
+				"created_at":  map[string]any{"type": "string", "format": "date-time"},
+				"last_seen":   map[string]any{"type": "string", "format": "date-time"},
+				"expires_at":  map[string]any{"type": "string", "format": "date-time"},
+				"is_current":  map[string]any{"type": "boolean"},
+			},
+		},
+		"SessionListResponse": map[string]any{
+			"type":     "object",
+			"required": []string{"items"},
+			"properties": map[string]any{
+				"items": map[string]any{"type": "array", "items": schemaRef("SessionView")},
+			},
+		},
+		"UserView": map[string]any{
+			"type":     "object",
+			"required": []string{"username", "user_gen", "role", "enabled", "site_scope_mode", "allowed_sites", "totp_enabled", "recovery_codes_remaining", "created_at", "updated_at"},
+			"properties": map[string]any{
+				"username":                 map[string]any{"type": "string"},
+				"user_gen":                 map[string]any{"type": "integer"},
+				"role":                     map[string]any{"type": "string", "enum": []string{"admin", "operator", "viewer"}},
+				"enabled":                  map[string]any{"type": "boolean"},
+				"site_scope_mode":          map[string]any{"type": "string", "enum": []string{"all", "restricted"}},
+				"allowed_sites":            stringArraySchema(),
+				"totp_enabled":             map[string]any{"type": "boolean"},
+				"recovery_codes_remaining": map[string]any{"type": "integer"},
+				"last_login_at":            map[string]any{"type": "string", "format": "date-time"},
+				"created_at":               map[string]any{"type": "string", "format": "date-time"},
+				"updated_at":               map[string]any{"type": "string", "format": "date-time"},
+			},
+		},
+		"UserListResponse": map[string]any{
+			"type":     "object",
+			"required": []string{"items"},
+			"properties": map[string]any{
+				"items": map[string]any{"type": "array", "items": schemaRef("UserView")},
+			},
+		},
+		"UserItemResponse": map[string]any{
+			"type":     "object",
+			"required": []string{"item"},
+			"properties": map[string]any{
+				"item": schemaRef("UserView"),
+			},
+		},
+		"UserCreateRequest": map[string]any{
+			"type":     "object",
+			"required": []string{"username", "password", "role", "site_scope_mode"},
+			"properties": map[string]any{
+				"username":        map[string]any{"type": "string"},
+				"password":        map[string]any{"type": "string", "writeOnly": true, "minLength": 12, "maxLength": 256},
+				"role":            map[string]any{"type": "string", "enum": []string{"admin", "operator", "viewer"}},
+				"enabled":         map[string]any{"type": "boolean"},
+				"site_scope_mode": map[string]any{"type": "string", "enum": []string{"all", "restricted"}},
+				"allowed_sites":   stringArraySchema(),
+			},
+		},
+		"UserUpdateRequest": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"role":            map[string]any{"type": "string", "enum": []string{"admin", "operator", "viewer"}},
+				"enabled":         map[string]any{"type": "boolean"},
+				"site_scope_mode": map[string]any{"type": "string", "enum": []string{"all", "restricted"}},
+				"allowed_sites":   stringArraySchema(),
+			},
+		},
+		"UserResetPasswordRequest": map[string]any{
+			"type":     "object",
+			"required": []string{"password"},
+			"properties": map[string]any{
+				"password": map[string]any{"type": "string", "writeOnly": true, "minLength": 12, "maxLength": 256},
+			},
+		},
+		"AuthMeResponse": map[string]any{
+			"type":     "object",
+			"required": []string{"username", "auth_kind", "principal_id", "scopes"},
+			"properties": map[string]any{
+				"username":                 map[string]any{"type": "string"},
+				"role":                     map[string]any{"type": "string", "enum": []string{"admin", "operator", "viewer"}},
+				"scopes":                   stringArraySchema(),
+				"site_scope_mode":          map[string]any{"type": "string", "enum": []string{"all", "restricted"}},
+				"allowed_sites":            stringArraySchema(),
+				"totp_enabled":             map[string]any{"type": "boolean"},
+				"recovery_codes_remaining": map[string]any{"type": "integer"},
+				"csrf_token":               map[string]any{"type": "string"},
+				"expires_at":               map[string]any{"type": "string", "format": "date-time"},
+				"session_id":               map[string]any{"type": "string"},
+				"auth_kind":                map[string]any{"type": "string", "enum": []string{"session", "token"}},
+				"principal_id":             map[string]any{"type": "string"},
+			},
+		},
+		"SessionRevokeResponse": map[string]any{
+			"type":     "object",
+			"required": []string{"ok", "id"},
+			"properties": map[string]any{
+				"ok": map[string]any{"type": "boolean"},
+				"id": map[string]any{"type": "string"},
+			},
+		},
+		"SessionRevokeOthersResponse": map[string]any{
+			"type":     "object",
+			"required": []string{"ok", "revoked"},
+			"properties": map[string]any{
+				"ok":      map[string]any{"type": "boolean"},
+				"revoked": map[string]any{"type": "integer"},
 			},
 		},
 	}
@@ -1401,6 +1702,17 @@ func compareOpExtensions(key string, r RouteDescriptor, op map[string]any) []str
 	gotCSRF, ok := op["x-litehttpd-csrf"].(bool)
 	if !ok || gotCSRF != r.CSRF {
 		problems = append(problems, fmt.Sprintf("%s x-litehttpd-csrf = %v (present=%t), want %t", key, op["x-litehttpd-csrf"], ok, r.CSRF))
+	}
+	if r.AccessPolicy != "" {
+		gotPolicy, pOK := op["x-litehttpd-access-policy"].(string)
+		switch {
+		case !pOK || gotPolicy != r.AccessPolicy:
+			problems = append(problems, fmt.Sprintf("%s x-litehttpd-access-policy = %v (present=%t), want %q", key, op["x-litehttpd-access-policy"], pOK, r.AccessPolicy))
+		case !IsValidAccessPolicy(gotPolicy):
+			problems = append(problems, fmt.Sprintf("%s invalid x-litehttpd-access-policy %q", key, gotPolicy))
+		case gotPolicy == PolicyAdminOnly && r.AuthMode == AuthAny && r.Scope != "admin":
+			problems = append(problems, fmt.Sprintf("%s access policy %q requires scope %q, got %q", key, PolicyAdminOnly, "admin", r.Scope))
+		}
 	}
 	return problems
 }

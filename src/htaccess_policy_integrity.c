@@ -21,8 +21,8 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Compile-time ABI v6 layout verification (`AGENTS.md` §2). */
-_Static_assert(LHT_RS_ABI_VERSION == 6u, "litehttpd_rs ABI version must be 6");
+/* Compile-time ABI v7 layout verification (`AGENTS.md` §2). */
+_Static_assert(LHT_RS_ABI_VERSION == 7u, "litehttpd_rs ABI version must be 7");
 _Static_assert(sizeof(lht_policy_pubkey_t) == 104u, "lht_policy_pubkey_t size mismatch");
 _Static_assert(offsetof(lht_policy_pubkey_t, kid) == 0u, "pubkey.kid offset");
 _Static_assert(offsetof(lht_policy_pubkey_t, pubkey) == 33u, "pubkey.pubkey offset");

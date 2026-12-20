@@ -10,6 +10,7 @@ mod auth;
 pub mod b64;
 mod botchallenge;
 pub mod ed25519;
+pub mod edge_auth;
 mod esi;
 mod esi_http;
 mod expr;
@@ -63,7 +64,7 @@ unsafe fn write_c_buf(src: &[u8], dst: *mut u8, cap: usize, out_len: *mut usize)
 
 #[no_mangle]
 pub extern "C" fn lht_rs_abi_version() -> u32 {
-    catch_unwind(|| 6u32).unwrap_or(0u32)
+    catch_unwind(|| 7u32).unwrap_or(0u32)
 }
 
 /// Validate an Apache `ap_expr` byte slice using the exact same parser used by
@@ -2135,13 +2136,141 @@ pub unsafe extern "C" fn lht_vb_evaluate(
     .unwrap_or(LHT_RS_ERR_PANIC)
 }
 
+/// # Safety
+/// Caller must pass valid pointers for the declared lengths and optional output index.
+#[no_mangle]
+pub unsafe extern "C" fn lht_edge_apikey_verify(
+    token: *const u8,
+    token_len: usize,
+    hashes_32: *const u8,
+    hash_count: usize,
+    out_matched_idx: *mut usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if !out_matched_idx.is_null() {
+            *out_matched_idx = 0;
+        }
+        if token_len == 0 || hash_count == 0 {
+            return LHT_RS_ERR_ARG;
+        }
+        let tok_slice = match slice_from_raw(token, token_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let hashes_len = match hash_count.checked_mul(32) {
+            Some(n) => n,
+            None => return LHT_RS_ERR_ARG,
+        };
+        let hashes_slice = match slice_from_raw(hashes_32, hashes_len) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        match edge_auth::verify_api_key(tok_slice, hashes_slice, hash_count) {
+            Some(idx) => {
+                if !out_matched_idx.is_null() {
+                    *out_matched_idx = idx;
+                }
+                LHT_RS_OK
+            }
+            None => LHT_RS_ERR_VERIFY,
+        }
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
+/// # Safety
+/// Caller must pass valid non-NULL request and response pointers.
+#[no_mangle]
+pub unsafe extern "C" fn lht_edge_jwt_verify(
+    req: *const edge_auth::LhtEdgeJwtReq,
+    res: *mut edge_auth::LhtEdgeJwtRes,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        if req.is_null() || res.is_null() {
+            return LHT_RS_ERR_ARG;
+        }
+        *res = edge_auth::LhtEdgeJwtRes::ZERO;
+        let r = &*req;
+        let out = &mut *res;
+        let token = match slice_from_raw(r.token_ptr, r.token_len) {
+            Ok(s) => s,
+            Err(e) => {
+                out.status = e;
+                edge_auth::write_fixed_cstr(&mut out.reason, b"bad_token_ptr");
+                return e;
+            }
+        };
+        let key = match slice_from_raw(r.key_ptr, r.key_len) {
+            Ok(s) => s,
+            Err(e) => {
+                out.status = e;
+                edge_auth::write_fixed_cstr(&mut out.reason, b"bad_key_ptr");
+                return e;
+            }
+        };
+        let iss = if r.iss_len == 0 {
+            None
+        } else {
+            let b = match slice_from_raw(r.iss_ptr, r.iss_len) {
+                Ok(s) => s,
+                Err(e) => {
+                    out.status = e;
+                    edge_auth::write_fixed_cstr(&mut out.reason, b"bad_iss_ptr");
+                    return e;
+                }
+            };
+            match core::str::from_utf8(b) {
+                Ok(s) => Some(s),
+                Err(_) => {
+                    out.status = LHT_RS_ERR_ARG;
+                    edge_auth::write_fixed_cstr(&mut out.reason, b"bad_iss_utf8");
+                    return LHT_RS_ERR_ARG;
+                }
+            }
+        };
+        let aud = if r.aud_len == 0 {
+            None
+        } else {
+            let b = match slice_from_raw(r.aud_ptr, r.aud_len) {
+                Ok(s) => s,
+                Err(e) => {
+                    out.status = e;
+                    edge_auth::write_fixed_cstr(&mut out.reason, b"bad_aud_ptr");
+                    return e;
+                }
+            };
+            match core::str::from_utf8(b) {
+                Ok(s) => Some(s),
+                Err(_) => {
+                    out.status = LHT_RS_ERR_ARG;
+                    edge_auth::write_fixed_cstr(&mut out.reason, b"bad_aud_utf8");
+                    return LHT_RS_ERR_ARG;
+                }
+            }
+        };
+        edge_auth::verify_jwt(
+            &edge_auth::JwtVerifyParams {
+                token,
+                key,
+                iss,
+                aud,
+                now_unix: r.now_unix,
+                leeway_sec: r.leeway_sec,
+                alg_mode: r.alg_mode,
+            },
+            out,
+        )
+    }))
+    .unwrap_or(LHT_RS_ERR_PANIC)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn ffi_abi_version() {
-        assert_eq!(lht_rs_abi_version(), 6);
+        assert_eq!(lht_rs_abi_version(), 7);
     }
 
     #[test]

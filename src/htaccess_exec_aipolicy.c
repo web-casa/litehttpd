@@ -15,8 +15,8 @@
 #include <string.h>
 #include <strings.h>
 
-/* Compile-time ABI v6 layout checks for AIPolicy FFI structs. */
-_Static_assert(LHT_RS_ABI_VERSION == 6u, "litehttpd_rs ABI version must be 6");
+/* Compile-time ABI v7 layout checks for AIPolicy FFI structs. */
+_Static_assert(LHT_RS_ABI_VERSION == 7u, "litehttpd_rs ABI version must be 7");
 _Static_assert(sizeof(lht_ai_custom_rule_t) == 8u + 2u * sizeof(size_t),
                "lht_ai_custom_rule_t size mismatch");
 _Static_assert(offsetof(lht_ai_custom_rule_t, category) == 0u, "ai_rule.category offset");

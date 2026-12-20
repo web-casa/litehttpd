@@ -160,22 +160,27 @@ type CreatedAPIKey struct {
 	BasicAuth string      `json:"basic_auth"`
 }
 
-// AccessList defines an OLS-native realm + accessControl gate template.
+// AccessList defines an OLS-native realm + accessControl gate template,
+// with optional native Edge Auth (.htaccess EdgeApiKey / EdgeJwtVerify) support.
 type AccessList struct {
-	ID             string        `json:"id"`
-	Name           string        `json:"name"`
-	Description    string        `json:"description,omitempty"`
-	IPMode         string        `json:"ip_mode"`
-	IPCIDRs        []string      `json:"ip_cidrs,omitempty"`
-	Presets        []string      `json:"presets,omitempty"`
-	BasicUsers     []BasicUser   `json:"basic_users,omitempty"`
-	APIKeys        []APIKeyEntry `json:"api_keys,omitempty"`
-	PathPrefixes   []string      `json:"path_prefixes,omitempty"`
-	AuthRealmTitle string        `json:"auth_realm_title,omitempty"`
-	UpdatedAt      string        `json:"updated_at"`
+	ID               string            `json:"id"`
+	Name             string            `json:"name"`
+	Description      string            `json:"description,omitempty"`
+	IPMode           string            `json:"ip_mode"`
+	IPCIDRs          []string          `json:"ip_cidrs,omitempty"`
+	Presets          []string          `json:"presets,omitempty"`
+	BasicUsers       []BasicUser       `json:"basic_users,omitempty"`
+	APIKeys          []APIKeyEntry     `json:"api_keys,omitempty"`
+	PathPrefixes     []string          `json:"path_prefixes,omitempty"`
+	AuthRealmTitle   string            `json:"auth_realm_title,omitempty"`
+	EdgeAuthMode     string            `json:"edge_auth_mode,omitempty"`
+	EdgeAPIKeyHeader string            `json:"edge_api_key_header,omitempty"`
+	EdgeAPIKeys      []EdgeAPIKeyEntry `json:"edge_api_keys,omitempty"`
+	EdgeJWT          *EdgeJWTConfig    `json:"edge_jwt,omitempty"`
+	UpdatedAt        string            `json:"updated_at"`
 }
 
-// Sanitized returns a deep copy with all password and API key hashes cleared.
+// Sanitized returns a deep copy with all password, API key, and Edge API key hashes cleared.
 func (a AccessList) Sanitized() AccessList {
 	cp := a
 	if a.IPCIDRs != nil {
@@ -201,6 +206,18 @@ func (a AccessList) Sanitized() AccessList {
 			cp.APIKeys[i] = k
 		}
 	}
+	if a.EdgeAPIKeys != nil {
+		cp.EdgeAPIKeys = make([]EdgeAPIKeyEntry, len(a.EdgeAPIKeys))
+		for i, k := range a.EdgeAPIKeys {
+			k.SHA256Hex = ""
+			cp.EdgeAPIKeys[i] = k
+		}
+	}
+	if a.EdgeJWT != nil {
+		jwtCopy := *a.EdgeJWT
+		jwtCopy.HasHS256Secret = jwtCopy.Mode == EdgeJWTModeHS256File && jwtCopy.HS256SecretFile != ""
+		cp.EdgeJWT = &jwtCopy
+	}
 	return cp
 }
 
@@ -214,29 +231,35 @@ type BasicUserInput struct {
 
 // CreateRequest defines inputs for creating a new Access List.
 type CreateRequest struct {
-	Name           string           `json:"name"`
-	Description    string           `json:"description,omitempty"`
-	IPMode         string           `json:"ip_mode,omitempty"`
-	IPCIDRs        []string         `json:"ip_cidrs,omitempty"`
-	Presets        []string         `json:"presets,omitempty"`
-	BasicUsers     []BasicUserInput `json:"basic_users,omitempty"`
-	APIKeyLabels   []string         `json:"api_key_labels,omitempty"`
-	PathPrefixes   []string         `json:"path_prefixes,omitempty"`
-	AuthRealmTitle string           `json:"auth_realm_title,omitempty"`
+	Name             string           `json:"name"`
+	Description      string           `json:"description,omitempty"`
+	IPMode           string           `json:"ip_mode,omitempty"`
+	IPCIDRs          []string         `json:"ip_cidrs,omitempty"`
+	Presets          []string         `json:"presets,omitempty"`
+	BasicUsers       []BasicUserInput `json:"basic_users,omitempty"`
+	APIKeyLabels     []string         `json:"api_key_labels,omitempty"`
+	PathPrefixes     []string         `json:"path_prefixes,omitempty"`
+	AuthRealmTitle   string           `json:"auth_realm_title,omitempty"`
+	EdgeAuthMode     string           `json:"edge_auth_mode,omitempty"`
+	EdgeAPIKeyHeader string           `json:"edge_api_key_header,omitempty"`
+	EdgeJWT          *EdgeJWTConfig   `json:"edge_jwt,omitempty"`
 }
 
 // UpdateRequest defines inputs for updating an existing Access List.
 // Nil slice fields preserve existing values; empty non-nil slices clear them.
 // For BasicUsers, omitting Password preserves the existing user's stored hash.
 type UpdateRequest struct {
-	Name           *string          `json:"name,omitempty"`
-	Description    *string          `json:"description,omitempty"`
-	IPMode         *string          `json:"ip_mode,omitempty"`
-	IPCIDRs        []string         `json:"ip_cidrs,omitempty"`
-	Presets        []string         `json:"presets,omitempty"`
-	BasicUsers     []BasicUserInput `json:"basic_users,omitempty"`
-	PathPrefixes   []string         `json:"path_prefixes,omitempty"`
-	AuthRealmTitle *string          `json:"auth_realm_title,omitempty"`
+	Name             *string          `json:"name,omitempty"`
+	Description      *string          `json:"description,omitempty"`
+	IPMode           *string          `json:"ip_mode,omitempty"`
+	IPCIDRs          []string         `json:"ip_cidrs,omitempty"`
+	Presets          []string         `json:"presets,omitempty"`
+	BasicUsers       []BasicUserInput `json:"basic_users,omitempty"`
+	PathPrefixes     []string         `json:"path_prefixes,omitempty"`
+	AuthRealmTitle   *string          `json:"auth_realm_title,omitempty"`
+	EdgeAuthMode     *string          `json:"edge_auth_mode,omitempty"`
+	EdgeAPIKeyHeader *string          `json:"edge_api_key_header,omitempty"`
+	EdgeJWT          *EdgeJWTConfig   `json:"edge_jwt,omitempty"`
 }
 
 type accessListStore struct {
@@ -851,17 +874,20 @@ func buildNewAccessList(req CreateRequest) (AccessList, []CreatedAPIKey, error) 
 		created = append(created, ck)
 	}
 	al := AccessList{
-		ID:             id,
-		Name:           strings.TrimSpace(req.Name),
-		Description:    strings.TrimSpace(req.Description),
-		IPMode:         ipMode,
-		IPCIDRs:        req.IPCIDRs,
-		Presets:        req.Presets,
-		BasicUsers:     users,
-		APIKeys:        keys,
-		PathPrefixes:   req.PathPrefixes,
-		AuthRealmTitle: strings.TrimSpace(req.AuthRealmTitle),
-		UpdatedAt:      time.Now().UTC().Format(time.RFC3339),
+		ID:               id,
+		Name:             strings.TrimSpace(req.Name),
+		Description:      strings.TrimSpace(req.Description),
+		IPMode:           ipMode,
+		IPCIDRs:          req.IPCIDRs,
+		Presets:          req.Presets,
+		BasicUsers:       users,
+		APIKeys:          keys,
+		PathPrefixes:     req.PathPrefixes,
+		AuthRealmTitle:   strings.TrimSpace(req.AuthRealmTitle),
+		EdgeAuthMode:     req.EdgeAuthMode,
+		EdgeAPIKeyHeader: req.EdgeAPIKeyHeader,
+		EdgeJWT:          cloneEdgeJWT(req.EdgeJWT),
+		UpdatedAt:        time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := validateAccessList(&al); err != nil {
 		return AccessList{}, nil, err
@@ -902,6 +928,19 @@ func applyUpdate(cur AccessList, req UpdateRequest) (AccessList, error) {
 	}
 	if req.AuthRealmTitle != nil {
 		next.AuthRealmTitle = strings.TrimSpace(*req.AuthRealmTitle)
+	}
+	if req.EdgeAuthMode != nil {
+		next.EdgeAuthMode = normalizeEdgeAuthMode(*req.EdgeAuthMode)
+	}
+	if req.EdgeAPIKeyHeader != nil {
+		next.EdgeAPIKeyHeader = *req.EdgeAPIKeyHeader
+	}
+	if req.EdgeJWT != nil {
+		if !req.EdgeJWT.Enabled && strings.TrimSpace(req.EdgeJWT.Mode) == "" {
+			next.EdgeJWT = nil
+		} else {
+			next.EdgeJWT = cloneEdgeJWT(req.EdgeJWT)
+		}
 	}
 	if err := validateAccessList(&next); err != nil {
 		return AccessList{}, err
@@ -973,7 +1012,7 @@ func validateAccessList(al *AccessList) error {
 	if err := validateTextField("description", al.Description, maxDescriptionLen); err != nil {
 		return err
 	}
-	if err := validateRealmTitle(al.AuthRealmTitle); err != nil {
+	if err := ValidateRealmTitle(al.AuthRealmTitle); err != nil {
 		return err
 	}
 	mode := strings.ToLower(strings.TrimSpace(al.IPMode))
@@ -1030,11 +1069,16 @@ func validateAccessList(al *AccessList) error {
 		return err
 	}
 	al.PathPrefixes = prefixes
+	if err := validateEdgeAuthFields(al); err != nil {
+		return err
+	}
 	return nil
 }
 
 func ensureNotDegradedToOpen(prev, next AccessList) error {
-	if HasAuth(prev) && !HasAuth(next) && !HasIPRules(next) {
+	prevProtected := HasAuth(prev) || HasEdgeAuth(prev)
+	nextProtected := HasAuth(next) || HasEdgeAuth(next) || HasIPRules(next)
+	if prevProtected && !nextProtected {
 		return fmt.Errorf("%w: cannot remove the last enabled credential while ip_mode is %q and no IP rules are configured; unbind sites or configure IP rules or another credential first", ErrConflict, next.IPMode)
 	}
 	return nil
@@ -1052,7 +1096,9 @@ func validateTextField(label, val string, maxLen int) error {
 	return nil
 }
 
-func validateRealmTitle(title string) error {
+// ValidateRealmTitle checks that an OLS authName realm title stays within bounds
+// and contains no control characters or OLS config delimiters.
+func ValidateRealmTitle(title string) error {
 	if title == "" {
 		return nil
 	}
@@ -1150,6 +1196,10 @@ func cloneAccessList(a AccessList) AccessList {
 	if a.APIKeys != nil {
 		cp.APIKeys = append([]APIKeyEntry(nil), a.APIKeys...)
 	}
+	if a.EdgeAPIKeys != nil {
+		cp.EdgeAPIKeys = append([]EdgeAPIKeyEntry(nil), a.EdgeAPIKeys...)
+	}
+	cp.EdgeJWT = cloneEdgeJWT(a.EdgeJWT)
 	return cp
 }
 

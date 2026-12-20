@@ -2,12 +2,15 @@ package bundle
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/web-casa/litehttpd/admin/internal/accesslist"
 	"github.com/web-casa/litehttpd/admin/internal/defense"
 )
 
@@ -349,5 +352,142 @@ func TestRouteValidationAndExportQueryStripping(t *testing.T) {
 		if err := Validate(testB); !errors.Is(err, ErrInvalidBundle) {
 			t.Fatalf("expected ErrInvalidBundle for action=%q path=%q target=%q, got %v", tc.action, tc.path, tc.target, err)
 		}
+	}
+}
+
+func TestBundleV34DNSProvidersAndEdgeAuthMetadata(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	seed := make([]byte, ed25519.SeedSize)
+	for i := range seed {
+		seed[i] = byte(i + 7)
+	}
+	pub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	pubB64 := base64.RawURLEncoding.EncodeToString(pub)
+
+	b := sampleBundle()
+	b.AccessLists[0].EdgeAuthMode = accesslist.EdgeAuthModeNative
+	b.AccessLists[0].EdgeAPIKeyHeader = "X-Edge-Token"
+	b.AccessLists[0].EdgeJWT = &ExportedEdgeJWT{
+		Enabled:     true,
+		Mode:        accesslist.EdgeJWTModeEdDSA,
+		EdDSAPubKey: pubB64,
+		Issuer:      "https://auth.example.com",
+		Audience:    "edge-api",
+		LeewaySec:   15,
+	}
+	b.DNSProviders = []ExportedDNSProvider{
+		{ID: "dns_hz", Name: "Hetzner Prod", Provider: "hetzner", Enabled: true},
+		{ID: "dns_pb", Name: "Porkbun Main", Provider: "porkbun", Enabled: true},
+		{ID: "dns_do", Name: "DigitalOcean", Provider: "digitalocean", Enabled: false},
+	}
+
+	fs := &fakeState{bundle: b, etags: map[string]string{}}
+	exported, raw, err := Export(context.Background(), fs, "3.4.0", now)
+	if err != nil {
+		t.Fatalf("Export failed: %v", err)
+	}
+	if len(exported.DNSProviders) != 3 {
+		t.Fatalf("expected 3 exported DNS providers, got %+v", exported.DNSProviders)
+	}
+	if exported.AccessLists[0].EdgeAuthMode != accesslist.EdgeAuthModeNative || exported.AccessLists[0].EdgeJWT == nil {
+		t.Fatalf("expected sanitized EdgeAuth metadata exported, got %+v", exported.AccessLists[0])
+	}
+	if _, perr := ParseStrict(raw); perr != nil {
+		t.Fatalf("ParseStrict round-trip failed: %v", perr)
+	}
+
+	badPayloads := []struct {
+		name string
+		raw  string
+	}{
+		{"unknown_dns_provider", `{"schema_version":1,"sites":[],"access_lists":[],"defense_policies":[],"alert_rules":[],"dns_providers":[{"id":"p1","name":"Bad","provider":"namecheap","enabled":true}],"placeholders":{}}`},
+		{"dns_provider_secret_field", `{"schema_version":1,"sites":[],"access_lists":[],"defense_policies":[],"alert_rules":[],"dns_providers":[{"id":"p1","name":"HZ","provider":"hetzner","enabled":true,"api_token":"secret"}],"placeholders":{}}`},
+		{"edge_api_key_hash_field", `{"schema_version":1,"sites":[],"access_lists":[{"id":"al_0123456789ab","name":"g","ip_mode":"off","edge_auth_mode":"native","edge_api_keys":[{"id":"edgk_01020304","sha256_hex":"00"}],"redacted_credentials":true}],"defense_policies":[],"alert_rules":[],"placeholders":{}}`},
+		{"edge_jwt_inline_hs256", `{"schema_version":1,"sites":[],"access_lists":[{"id":"al_0123456789ab","name":"g","ip_mode":"off","edge_auth_mode":"native","edge_jwt":{"enabled":true,"mode":"hs256","eddsa_pub_key":"secret"},"redacted_credentials":true}],"defense_policies":[],"alert_rules":[],"placeholders":{}}`},
+	}
+	for _, tc := range badPayloads {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseStrict([]byte(tc.raw)); !errors.Is(err, ErrInvalidBundle) {
+				t.Fatalf("expected ErrInvalidBundle for %s, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestBundleRedactsEdgeJWTSecretFileAndMatchesAccessListValidation(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	b := sampleBundle()
+	b.AccessLists[0].EdgeAuthMode = accesslist.EdgeAuthModeNative
+	b.AccessLists[0].EdgeJWT = &ExportedEdgeJWT{
+		Enabled:         true,
+		Mode:            accesslist.EdgeJWTModeHS256File,
+		HS256SecretFile: "/usr/local/lsws/conf/edge_hs256.key",
+		Issuer:          "https://auth.example.com",
+		Audience:        "edge-api",
+		LeewaySec:       10,
+	}
+
+	fs := &fakeState{bundle: b, etags: map[string]string{}}
+	exported, raw, err := Export(context.Background(), fs, "3.4.0", now)
+	if err != nil {
+		t.Fatalf("Export failed: %v", err)
+	}
+	text := string(raw)
+	for _, leaked := range []string{"/usr/local/lsws", "edge_hs256.key", `"hs256_secret_file"`} {
+		if strings.Contains(text, leaked) {
+			t.Fatalf("exported bundle leaked raw server filesystem path %q:\n%s", leaked, text)
+		}
+	}
+	ej := exported.AccessLists[0].EdgeJWT
+	if ej == nil || ej.HS256SecretFile != "" || !ej.HasHS256SecretFile {
+		t.Fatalf("expected redacted HS256SecretFile with HasHS256SecretFile=true, got %+v", ej)
+	}
+	if len(exported.Placeholders.EdgeJWTSecretFiles) != 1 || exported.Placeholders.EdgeJWTSecretFiles[0] != "al_0123456789ab" {
+		t.Fatalf("expected placeholder entry in EdgeJWTSecretFiles, got %+v", exported.Placeholders)
+	}
+	if _, perr := ParseStrict(raw); perr != nil {
+		t.Fatalf("ParseStrict on redacted HS256 export failed: %v", perr)
+	}
+	// Caller input must not be mutated.
+	if b.AccessLists[0].EdgeJWT.HS256SecretFile != "/usr/local/lsws/conf/edge_hs256.key" {
+		t.Fatalf("Export mutated caller EdgeJWT.HS256SecretFile")
+	}
+
+	// Strict parity with accesslist.ValidateRealmTitle, NormalizePathPrefixes, and EdgeJWT validation.
+	badCases := []struct {
+		name   string
+		mutate func(*BundleV1)
+	}{
+		{"realm_quote", func(x *BundleV1) { x.AccessLists[0].AuthRealmTitle = `Bad "Realm"` }},
+		{"realm_brace", func(x *BundleV1) { x.AccessLists[0].AuthRealmTitle = "Bad {Realm}" }},
+		{"realm_hash", func(x *BundleV1) { x.AccessLists[0].AuthRealmTitle = "Bad #Realm" }},
+		{"realm_backslash", func(x *BundleV1) { x.AccessLists[0].AuthRealmTitle = `Bad \Realm` }},
+		{"prefix_brace", func(x *BundleV1) { x.AccessLists[0].PathPrefixes = []string{"/admin{x}"} }},
+		{"prefix_hash", func(x *BundleV1) { x.AccessLists[0].PathPrefixes = []string{"/admin#frag"} }},
+		{"prefix_query", func(x *BundleV1) { x.AccessLists[0].PathPrefixes = []string{"/admin?a=1"} }},
+		{"prefix_space", func(x *BundleV1) { x.AccessLists[0].PathPrefixes = []string{"/admin area"} }},
+		{"prefix_double_slash", func(x *BundleV1) { x.AccessLists[0].PathPrefixes = []string{"/admin//sub"} }},
+		{"prefix_dot_segment", func(x *BundleV1) { x.AccessLists[0].PathPrefixes = []string{"/admin/./sub"} }},
+		{"hs256_empty_unredacted", func(x *BundleV1) {
+			x.AccessLists[0].EdgeJWT = &ExportedEdgeJWT{Enabled: true, Mode: accesslist.EdgeJWTModeHS256File}
+		}},
+		{"hs256_redacted_with_eddsa_key", func(x *BundleV1) {
+			x.AccessLists[0].EdgeJWT = &ExportedEdgeJWT{Enabled: true, Mode: accesslist.EdgeJWTModeHS256File, HasHS256SecretFile: true, EdDSAPubKey: "extra"}
+		}},
+		{"hs256_redacted_bad_leeway", func(x *BundleV1) {
+			x.AccessLists[0].EdgeJWT = &ExportedEdgeJWT{Enabled: true, Mode: accesslist.EdgeJWTModeHS256File, HasHS256SecretFile: true, LeewaySec: 999}
+		}},
+		{"hs256_webroot_path", func(x *BundleV1) {
+			x.AccessLists[0].EdgeJWT = &ExportedEdgeJWT{Enabled: true, Mode: accesslist.EdgeJWTModeHS256File, HS256SecretFile: "/var/www/html/jwt.key"}
+		}},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cand := sampleBundle()
+			tc.mutate(&cand)
+			if err := Validate(cand); !errors.Is(err, ErrInvalidBundle) {
+				t.Fatalf("expected ErrInvalidBundle for %s, got %v", tc.name, err)
+			}
+		})
 	}
 }

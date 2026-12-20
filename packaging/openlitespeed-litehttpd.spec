@@ -1,5 +1,5 @@
 %global ols_version  1.9.6
-%global litehttpd_version 3.3.0
+%global litehttpd_version 3.4.0
 %global install_dir  /usr/local/lsws
 %global third_party_commit 0ef87715ec57d67d01964cb45e21532b0c97a12b
 %global php_version 7.4.33
@@ -46,7 +46,7 @@
 
 Name:           openlitespeed-litehttpd
 Version:        %{ols_version}
-Release:        8.litehttpd%{?dist}
+Release:        9.litehttpd%{?dist}
 Summary:        OpenLiteSpeed with LiteHTTPD patches (fully static, like official)
 AutoReqProv:    no
 
@@ -1650,6 +1650,14 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Mon Dec 21 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.6-9.litehttpd
+- Release LiteHTTPD 3.4.0 on OpenLiteSpeed 1.9.6 (135 DIR_* directives,
+  Rust FFI ABI v7, TOTP 2FA + SVG QR + recovery codes, Multi-Admin RBAC,
+  Active Sessions, Native Edge Auth EdgeApiKey/EdgeApiKeyHeader/EdgeJwtVerify
+  with LSCache isolation & SHM v4 LHTak4 rate limiting, BotChallengePreset
+  wp-dynamic, litehttpd-audit LHT-OLS-006, litehttpd-explain Apache parity
+  annotations, 8 DNS-01 providers incl. Hetzner/Porkbun/DigitalOcean,
+  135 OpenAPI routes, and OLS 1.9.6 StaticUrlFileCache Options -Indexes fix)
 * Mon Dec 21 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.6-8.litehttpd
 - Release LiteHTTPD 3.3.0 on OpenLiteSpeed 1.9.6 (zero C11 hot-path/OLS patch
   changes; Proxy Gateway Pro with Edge Access Lists & active health monitoring,

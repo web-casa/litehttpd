@@ -835,6 +835,7 @@ typedef struct {
     int escalate_fw;
     int preset_wp_login;
     int preset_ai_bots;
+    int preset_wp_dynamic;
     int debug_header;
     int provider;
     int altcha_max_number;
@@ -940,6 +941,163 @@ static int bc_uri_matches_wp_login(const char *uri, int uri_len)
         if ((size_t)plen >= tl && strncasecmp(uri + plen - (int)tl, targets[t], tl) == 0)
             return 1;
     }
+    return 0;
+}
+
+static int bc_hex_digit(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+static size_t bc_pct_decode(const char *src, size_t src_len, char *dst, size_t dst_cap,
+                            int plus_to_space)
+{
+    size_t w = 0;
+    for (size_t i = 0; i < src_len && w + 1u < dst_cap; i++) {
+        if (src[i] == '%' && i + 2u < src_len) {
+            int hi = bc_hex_digit(src[i + 1u]);
+            int lo = bc_hex_digit(src[i + 2u]);
+            if (hi >= 0 && lo >= 0) {
+                dst[w++] = (char)((hi << 4) | lo);
+                i += 2u;
+                continue;
+            }
+        }
+        dst[w++] = (plus_to_space && src[i] == '+') ? ' ' : src[i];
+    }
+    dst[w] = '\0';
+    return w;
+}
+
+static int bc_path_matches_wp_dynamic(const char *path, size_t plen)
+{
+    if (!path || plen == 0)
+        return 0;
+
+    /* Exact endpoint suffixes (supports subdirectory installs, case-insensitive). */
+    static const char *const exact_targets[] = {
+        "/wp-login.php",
+        "/xmlrpc.php",
+        "/wp-comments-post.php",
+    };
+    for (size_t t = 0; t < sizeof(exact_targets) / sizeof(exact_targets[0]); t++) {
+        size_t tl = strlen(exact_targets[t]);
+        if (plen >= tl && strncasecmp(path + plen - tl, exact_targets[t], tl) == 0)
+            return 1;
+    }
+
+    /* /wp-json/wp/v2 or /wp-json/wp/v2/... (case-insensitive, supports subdirs).
+     * Does NOT match /wp-json/wc-webhook/, /wp-json/wc/v3/, /wp-json/wp/v20/,
+     * or /wp-cron.php. */
+    static const char rest_prefix[] = "/wp-json/wp/v2";
+    const size_t rlen = sizeof(rest_prefix) - 1u;
+    if (plen >= rlen) {
+        for (size_t i = 0; i + rlen <= plen; i++) {
+            if (strncasecmp(path + i, rest_prefix, rlen) == 0) {
+                size_t after = i + rlen;
+                if (after == plen || path[after] == '/')
+                    return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int bc_qs_matches_wp_dynamic(const char *qs, size_t qlen)
+{
+    if (!qs || qlen == 0)
+        return 0;
+    size_t i = 0;
+    while (i < qlen) {
+        size_t seg_start = i;
+        while (i < qlen && qs[i] != '&')
+            i++;
+        size_t seg_len = i - seg_start;
+        if (i < qlen && qs[i] == '&')
+            i++;
+        if (seg_len == 0)
+            continue;
+
+        const char *seg = qs + seg_start;
+        const char *eq = (const char *)memchr(seg, '=', seg_len);
+        size_t raw_klen = eq ? (size_t)(eq - seg) : seg_len;
+        const char *raw_val = eq ? (eq + 1) : NULL;
+        size_t raw_vlen = eq ? (seg_len - raw_klen - 1u) : 0;
+
+        char key[64];
+        size_t klen = bc_pct_decode(seg, raw_klen, key, sizeof(key), 0);
+        if (klen == 1u && (key[0] == 's' || key[0] == 'S')) {
+            if (raw_val && raw_vlen > 0) {
+                const size_t max_raw_scan = 8192u;
+                size_t limit = raw_vlen < max_raw_scan ? raw_vlen : max_raw_scan;
+                size_t vi = 0;
+                while (vi < limit) {
+                    char ch;
+                    if (raw_val[vi] == '%' && vi + 2u < raw_vlen) {
+                        int hi = bc_hex_digit(raw_val[vi + 1u]);
+                        int lo = bc_hex_digit(raw_val[vi + 2u]);
+                        if (hi >= 0 && lo >= 0) {
+                            if (vi + 2u >= max_raw_scan)
+                                return 1;
+                            ch = (char)((hi << 4) | lo);
+                            vi += 3u;
+                        } else {
+                            ch = raw_val[vi++];
+                        }
+                    } else {
+                        ch = (raw_val[vi] == '+') ? ' ' : raw_val[vi];
+                        vi++;
+                    }
+                    if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n')
+                        return 1;
+                }
+                if (raw_vlen > max_raw_scan)
+                    return 1;
+            }
+        } else if (klen == 7u && strncasecmp(key, "wc-ajax", 7) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int bc_uri_matches_wp_dynamic(lsi_session_t *session, const char *uri, int uri_len)
+{
+    if (!uri || uri_len <= 0)
+        return 0;
+
+    size_t plen = (size_t)uri_len;
+    const char *q_in_uri = NULL;
+    size_t q_in_uri_len = 0;
+    const char *q = (const char *)memchr(uri, '?', (size_t)uri_len);
+    if (q) {
+        plen = (size_t)(q - uri);
+        q_in_uri = q + 1;
+        q_in_uri_len = (size_t)uri_len - plen - 1u;
+    }
+
+    if (bc_path_matches_wp_dynamic(uri, plen))
+        return 1;
+
+    /* Also check percent-decoded path so /%77p-login.php or /wp-json/wp%2fv2 cannot evade. */
+    char dec_path[2048];
+    size_t dlen = bc_pct_decode(uri, plen < 2047u ? plen : 2047u, dec_path, sizeof(dec_path), 0);
+    if (dlen > 0 && bc_path_matches_wp_dynamic(dec_path, dlen))
+        return 1;
+
+    /* Check session query string AND any embedded query string in uri. */
+    int qs_len = 0;
+    const char *qs = session ? lsi_session_get_query_string(session, &qs_len) : NULL;
+    if (qs && qs_len > 0 && bc_qs_matches_wp_dynamic(qs, (size_t)qs_len))
+        return 1;
+    if (q_in_uri && q_in_uri_len > 0 && bc_qs_matches_wp_dynamic(q_in_uri, q_in_uri_len))
+        return 1;
     return 0;
 }
 
@@ -1142,6 +1300,8 @@ static void bc_collect_cfg(const htaccess_directive_t *directives, bc_cfg_t *cfg
                 cfg->preset_wp_login = 1;
             else if (d->value && strcasecmp(d->value, "ai-bots") == 0)
                 cfg->preset_ai_bots = 1;
+            else if (d->value && strcasecmp(d->value, "wp-dynamic") == 0)
+                cfg->preset_wp_dynamic = 1;
             break;
         case DIR_BOT_CHALLENGE_DEBUG_HEADER:
             cfg->debug_header = (d->value && strcasecmp(d->value, "on") == 0) ? 1 : 0;
@@ -1489,6 +1649,9 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
             } else if (cfg.preset_wp_login && bc_uri_matches_wp_login(uri, uri_len)) {
                 trigger = 1;
                 reason = "preset:wp-login";
+            } else if (cfg.preset_wp_dynamic && bc_uri_matches_wp_dynamic(session, uri, uri_len)) {
+                trigger = 1;
+                reason = "preset:wp-dynamic";
             } else if (cfg.preset_ai_bots && bc_ua_matches_regex(session, 7, BC_AI_BOTS_REGEX)) {
                 trigger = 1;
                 reason = "preset:ai-bots";

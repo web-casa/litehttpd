@@ -14,6 +14,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/stat.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -131,6 +132,17 @@ void auth_cache_clear(void);
  * Read per-worker positive AuthType Basic cache hit/miss counters.
  */
 void auth_cache_get_stats(uint64_t *hits, uint64_t *misses);
+
+/**
+ * Open a secret file strictly outside doc_root, confined to allowed secret roots
+ * (standard /usr/local/lsws/conf/vhosts, /etc/litehttpd, and process-level
+ * LITEHTTPD_AUTH_ALLOWED_DIRS). Enforces O_NOFOLLOW component traversal, S_ISREG,
+ * non-empty size <= max_bytes, rejects world-readable (0004) and world-writable
+ * (0002) modes, and verifies /proc/self/fd containment after open.
+ * Returns fd >= 0 on success (caller closes), or -1 on error/rejection.
+ */
+int auth_open_confined_secret_file(lsi_session_t *session, const char *path, const char *label,
+                                   size_t max_bytes, struct stat *out_st);
 
 #ifdef HTACCESS_UNIT_TEST
 /** Advance the auth cache monotonic clock offset (unit tests only). */

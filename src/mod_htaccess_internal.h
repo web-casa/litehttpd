@@ -38,6 +38,7 @@
 #include "htaccess_exec_rewrite.h"
 #include "htaccess_rewrite_native.h"
 #include "htaccess_exec_auth.h"
+#include "htaccess_exec_edge_auth.h"
 #include "htaccess_exec_handler.h"
 #include "htaccess_exec_dirindex.h"
 #include "htaccess_exec_forcetype.h"
@@ -168,6 +169,7 @@ LHT_INTERNAL int decode_and_check_uri_guards(lsi_session_t *session, const char 
 LHT_INTERNAL int di_has_disabled_token(const char *val);
 LHT_INTERNAL int dir_has_descendant_htaccess(const char *dir_path);
 LHT_INTERNAL int dir_has_safe_local_index(lsi_session_t *session, const char *target_dir);
+LHT_INTERNAL int dir_has_safe_static_local_index(lsi_session_t *session, const char *target_dir);
 LHT_INTERNAL int dirs_has_directory_index(const htaccess_directive_t *list, int depth);
 LHT_INTERNAL int uri_filename_is_common_index(const char *uri, int uri_len);
 LHT_INTERNAL int dir_unresolved_index_needs_cache_veto(lsi_session_t *session,

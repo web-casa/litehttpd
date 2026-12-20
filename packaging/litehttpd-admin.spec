@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           litehttpd-admin
-Version:        3.3.0
+Version:        3.4.0
 Release:        1%{?dist}
 Summary:        Standalone zero-PHP HTTPS/UDS control panel for LiteHTTPD
 
@@ -132,6 +132,14 @@ echo ""
 %dir %attr(0700,root,root) /var/lib/litehttpd-admin
 
 %changelog
+* Mon Dec 21 2026 LiteHTTPD <noreply@litehttpd.com> - 3.4.0-1
+- Release litehttpd-admin 3.4.0: pure-stdlib RFC 6238/4226 TOTP 2FA with SVG
+  QR code and recovery codes (plus reset-totp CLI), Schema v2 Multi-Admin RBAC
+  (admin/operator/viewer with site_scope_mode), Active Sessions visibility &
+  revocation, Native Edge Auth UI (EdgeApiKey/EdgeApiKeyHeader/EdgeJwtVerify),
+  litehttpd-explain Apache parity annotations, 8 built-in DNS-01 providers
+  (adds Hetzner Cloud DNS, Porkbun v3, DigitalOcean v2), and 135 OpenAPI 3.1.0
+  routes
 * Mon Dec 21 2026 LiteHTTPD <noreply@litehttpd.com> - 3.3.0-1
 - Release litehttpd-admin 3.3.0: Proxy Gateway Pro (weighted load balancing,
   header presets, Edge Access Lists, active upstream health monitoring), OLS

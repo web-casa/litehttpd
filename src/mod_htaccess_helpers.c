@@ -873,6 +873,12 @@ LHT_INTERNAL const char *directive_type_str(directive_type_t type)
         return "CacheLookup";
     case DIR_LITEMAGE:
         return "LiteMage";
+    case DIR_EDGE_API_KEY:
+        return "EdgeApiKey";
+    case DIR_EDGE_API_KEY_HEADER:
+        return "EdgeApiKeyHeader";
+    case DIR_EDGE_JWT_VERIFY:
+        return "EdgeJwtVerify";
     default:
         return "Unknown";
     }
@@ -2830,6 +2836,19 @@ LHT_INTERNAL int dir_has_safe_local_index(lsi_session_t *session, const char *ta
 {
     int count = 0;
     return dir_collect_local_common_indexes(session, target_dir, NULL, &count);
+}
+
+LHT_INTERNAL int dir_has_safe_static_local_index(lsi_session_t *session, const char *target_dir)
+{
+    const char *names[5] = {NULL};
+    int count = 0;
+    if (!dir_collect_local_common_indexes(session, target_dir, names, &count))
+        return 0;
+    for (int i = 0; i < count; i++) {
+        if (names[i] && !uri_has_php_extension(names[i], (int)strlen(names[i])))
+            return 1;
+    }
+    return 0;
 }
 
 /* Returns 1 when an unresolved directory scope contains any directive whose

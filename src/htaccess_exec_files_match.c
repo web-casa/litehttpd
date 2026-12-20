@@ -148,6 +148,9 @@ static int dispatch_child(lsi_session_t *session, const htaccess_directive_t *ch
     case DIR_AUTH_USER_FILE:
     case DIR_AUTH_GROUP_FILE:
     case DIR_SATISFY:
+    case DIR_EDGE_API_KEY:
+    case DIR_EDGE_API_KEY_HEADER:
+    case DIR_EDGE_JWT_VERIFY:
     case DIR_ELSEIF:
     case DIR_ELSE:
     /* Cache/ESI policy directives — handled during RCVD_RESP_HEADER bridge pass */

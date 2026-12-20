@@ -435,6 +435,7 @@ void htaccess_req_ctx_reset_for_early_uri_map(htaccess_req_ctx_t *ctx)
     ctx->esi_resolved = 0;
     ctx->early_pass_pending = 1;
     ctx->early_cache_checked = 1;
+    ctx->ols_static_url_cache_pre_hit = 0;
     if (ctx->early_cache_key_count > 0) {
         memset(ctx->early_cache_keys, 0,
                (size_t)ctx->early_cache_key_count * sizeof(ctx->early_cache_keys[0]));
@@ -446,6 +447,9 @@ void htaccess_req_ctx_reset_for_early_uri_map(htaccess_req_ctx_t *ctx)
     ctx->early_vary_had_post = 0;
     ctx->early_vary_init[0] = '\0';
     ctx->early_vary_post[0] = '\0';
+    /* Preserve edge_auth_cache_lock, edge_auth_pass_counted, edge_auth_rate_counted,
+     * edge_auth_rate_key, and recorded Vary header names across internal rewrites
+     * within the same HTTP session (LSI_DATA_HTTP frees rctx when the request ends). */
 }
 
 void htaccess_req_ctx_reset_for_uri_map(htaccess_req_ctx_t *ctx)
@@ -496,6 +500,7 @@ void htaccess_req_ctx_reset_for_uri_map(htaccess_req_ctx_t *ctx)
         ctx->esi_cache_veto = 0;
         ctx->rewrite_cache_veto = 0;
         ctx->early_cache_checked = 0;
+        ctx->ols_static_url_cache_pre_hit = 0;
         if (ctx->early_cache_key_count > 0) {
             memset(ctx->early_cache_keys, 0,
                    (size_t)ctx->early_cache_key_count * sizeof(ctx->early_cache_keys[0]));
@@ -507,6 +512,7 @@ void htaccess_req_ctx_reset_for_uri_map(htaccess_req_ctx_t *ctx)
         ctx->early_vary_had_post = 0;
         ctx->early_vary_init[0] = '\0';
         ctx->early_vary_post[0] = '\0';
+        /* Preserve edge_auth_* latches across internal rewrites in the same HTTP session. */
     }
 }
 

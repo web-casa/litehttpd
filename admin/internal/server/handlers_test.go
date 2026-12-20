@@ -59,9 +59,7 @@ func TestAPIHandlersCoverage(t *testing.T) {
 	})
 	srv.OLS.CLI = srv.CLI
 
-	if serr := srv.Auth.SetPassword("admin", "StrongCoveragePass!1"); serr != nil {
-		t.Fatal(serr)
-	}
+	seedTestAdmin(t, srv.Auth, "admin", "StrongCoveragePass!1")
 	h := srv.Handler()
 
 	doReq := func(method, path string, payload any, cookie *http.Cookie, csrf string) *httptest.ResponseRecorder {

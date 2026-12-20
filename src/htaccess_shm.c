@@ -33,10 +33,12 @@
 #define SHM_SC_HASH_NAME "LHTsc4"
 #define SHM_AL_HASH_NAME "LHTal4"
 #define SHM_VB_HASH_NAME "LHTvb4"
+#define SHM_AK_HASH_NAME "LHTak4"
 
 #define SHM_POOL_SIZE (4 * 1024 * 1024)
 #define SHM_RING_GROUPS 512u
 #define SHM_SC_RING_GROUPS 256u
+#define SHM_AK_RING_GROUPS 256u
 #define SHM_RING_WAYS 4u
 #define SHM_SLOT_KEY_LEN 6 /* "_sXXXX" */
 #define SHM_DEFAULT_EXPIRE 3600
@@ -58,7 +60,8 @@ typedef enum {
     SHM_TBL_SC = 3,
     SHM_TBL_AL = 4,
     SHM_TBL_VB = 5,
-    SHM_TBL_COUNT = 6
+    SHM_TBL_AK = 6,
+    SHM_TBL_COUNT = 7
 } shm_table_id_t;
 
 static shm_table_id_t table_id_for_key(const char *key)
@@ -77,6 +80,8 @@ static shm_table_id_t table_id_for_key(const char *key)
             return SHM_TBL_AL;
         case 'v':
             return SHM_TBL_VB;
+        case 'k':
+            return SHM_TBL_AK;
         default:
             break;
         }
@@ -95,7 +100,11 @@ static int g_use_native_shm = 0;
 
 static uint32_t native_groups_for_tbl(shm_table_id_t tid)
 {
-    return (tid == SHM_TBL_SC) ? SHM_SC_RING_GROUPS : SHM_RING_GROUPS;
+    if (tid == SHM_TBL_SC)
+        return SHM_SC_RING_GROUPS;
+    if (tid == SHM_TBL_AK)
+        return SHM_AK_RING_GROUPS;
+    return SHM_RING_GROUPS;
 }
 
 static ls_shmhash_t native_ht_for_key(const char *key, uint32_t *groups_out)
@@ -148,8 +157,8 @@ static int native_shm_init(size_t max_records)
         return -1;
 
     static const char *const names[SHM_TBL_COUNT] = {
-        SHM_BF_HASH_NAME, SHM_RL_HASH_NAME, SHM_BC_HASH_NAME,
-        SHM_SC_HASH_NAME, SHM_AL_HASH_NAME, SHM_VB_HASH_NAME,
+        SHM_BF_HASH_NAME, SHM_RL_HASH_NAME, SHM_BC_HASH_NAME, SHM_SC_HASH_NAME,
+        SHM_AL_HASH_NAME, SHM_VB_HASH_NAME, SHM_AK_HASH_NAME,
     };
 
     for (int i = 0; i < SHM_TBL_COUNT; i++) {
@@ -241,9 +250,23 @@ static brute_force_record_t *native_shm_get(const char *key)
     return (native_shm_lookup(key, &g_shm_get_buf) == 1) ? &g_shm_get_buf : NULL;
 }
 
+static int shm_is_ak_key(const char *key)
+{
+    return (key && key[0] == 'k' && key[1] == ':');
+}
+
+static time_t shm_ak_expiry_ts(time_t now, int window_secs)
+{
+    if (window_secs <= 0 || now <= 0)
+        return 0;
+    return (now > (time_t)(INT64_MAX - (int64_t)window_secs)) ? (time_t)INT64_MAX
+                                                              : (now + (time_t)window_secs);
+}
+
 static brute_force_record_t *native_select_slot(const ols_native_api_t *api, ls_shmhash_t ht,
                                                 uint32_t groups, const char *key, time_t now,
-                                                int window_secs, int *matched_out)
+                                                int window_secs, int no_evict_active,
+                                                int *matched_out)
 {
     uint32_t base = (shm_fnv1a(key) & (groups - 1u)) * SHM_RING_WAYS;
     brute_force_record_t *empty_slot = NULL;
@@ -267,6 +290,18 @@ static brute_force_record_t *native_select_slot(const ols_native_api_t *api, ls_
         if (strncmp(rec->ip, key, sizeof(rec->ip)) == 0) {
             *matched_out = 1;
             return rec;
+        }
+        if (no_evict_active) {
+            int is_expired = 0;
+            if (now > 0) {
+                if (rec->last_update > 0)
+                    is_expired = (now >= rec->last_update);
+                else
+                    is_expired = ((now - rec->first_attempt) >= (time_t)exp_window);
+            }
+            if (!expired_slot && is_expired)
+                expired_slot = rec;
+            continue;
         }
         int actively_blocked = (rec->blocked_until > 0 && now > 0 && rec->blocked_until > now);
         if (!actively_blocked) {
@@ -293,6 +328,8 @@ static brute_force_record_t *native_select_slot(const ols_native_api_t *api, ls_
         return empty_slot;
     if (expired_slot)
         return expired_slot;
+    if (no_evict_active)
+        return NULL;
     if (oldest_unblocked)
         return oldest_unblocked;
     return oldest_blocked;
@@ -315,7 +352,7 @@ static int native_shm_update(const char *key, const brute_force_record_t *record
     if (api->shmhash_lock(ht) != 0)
         return -1;
     brute_force_record_t *slot =
-        native_select_slot(api, ht, groups, key, now, SHM_DEFAULT_EXPIRE, &matched);
+        native_select_slot(api, ht, groups, key, now, SHM_DEFAULT_EXPIRE, 0, &matched);
     if (slot) {
         memcpy(slot, record, sizeof(brute_force_record_t));
         slot->magic = BF_RECORD_MAGIC;
@@ -335,13 +372,14 @@ static int native_shm_atomic_window_increment(const char *key, time_t now, int w
     if (!ht || !api || !key)
         return -1;
 
+    int is_ak = shm_is_ak_key(key);
     int matched = 0;
     int rc = -1;
 
     if (api->shmhash_lock(ht) != 0)
         return -1;
     brute_force_record_t *slot =
-        native_select_slot(api, ht, groups, key, now, window_secs, &matched);
+        native_select_slot(api, ht, groups, key, now, window_secs, is_ak, &matched);
     if (slot) {
         if (!matched) {
             memset(slot, 0, sizeof(*slot));
@@ -349,6 +387,8 @@ static int native_shm_atomic_window_increment(const char *key, time_t now, int w
             snprintf(slot->ip, sizeof(slot->ip), "%s", key);
             slot->attempt_count = 1;
             slot->first_attempt = now;
+            if (is_ak)
+                slot->last_update = shm_ak_expiry_ts(now, window_secs);
         } else {
             int actively_blocked = (slot->blocked_until > 0 && now < slot->blocked_until);
             int within_window =
@@ -361,6 +401,8 @@ static int native_shm_atomic_window_increment(const char *key, time_t now, int w
                 slot->attempt_count = 1;
                 slot->first_attempt = now;
                 slot->blocked_until = 0;
+                if (is_ak)
+                    slot->last_update = shm_ak_expiry_ts(now, window_secs);
             }
         }
         if (out)
@@ -410,7 +452,7 @@ static int native_shm_get_or_create(const char *key, time_t now, brute_force_rec
     if (api->shmhash_lock(ht) != 0)
         return -1;
     brute_force_record_t *slot =
-        native_select_slot(api, ht, groups, key, now, SHM_DEFAULT_EXPIRE, &matched);
+        native_select_slot(api, ht, groups, key, now, SHM_DEFAULT_EXPIRE, 0, &matched);
     if (slot) {
         if (!matched) {
             memset(slot, 0, sizeof(*slot));
@@ -463,7 +505,7 @@ static int native_shm_atomic_inflight_add(const char *key, int delta, brute_forc
 
     int matched = 0;
     brute_force_record_t *slot =
-        native_select_slot(api, ht, groups, key, now, SHM_DEFAULT_EXPIRE, &matched);
+        native_select_slot(api, ht, groups, key, now, SHM_DEFAULT_EXPIRE, 0, &matched);
     if (slot) {
         if (!matched) {
             memset(slot, 0, sizeof(*slot));
@@ -506,7 +548,7 @@ static int native_shm_atomic_http_fail_inc(const char *key, time_t now, int wind
     if (api->shmhash_lock(ht) != 0)
         return -1;
     brute_force_record_t *slot =
-        native_select_slot(api, ht, groups, key, now, window_secs, &matched);
+        native_select_slot(api, ht, groups, key, now, window_secs, 0, &matched);
     if (slot) {
         if (!matched) {
             memset(slot, 0, sizeof(*slot));
@@ -551,7 +593,7 @@ static int native_shm_atomic_robot_hit(const char *key, time_t now, int window_s
     if (api->shmhash_lock(ht) != 0)
         return -1;
     brute_force_record_t *slot =
-        native_select_slot(api, ht, groups, key, now, window_secs, &matched);
+        native_select_slot(api, ht, groups, key, now, window_secs, 0, &matched);
     if (slot) {
         if (!matched) {
             memset(slot, 0, sizeof(*slot));
@@ -690,11 +732,13 @@ typedef struct {
 } shm_store_t;
 
 static shm_store_t *g_stores[SHM_TBL_COUNT] = {0};
-/* Dedicated 4-way rings for ALTCHA (LHTal4) and VerifiedBot (LHTvb4) replay testing */
+/* Dedicated 4-way rings for ALTCHA (LHTal4), VerifiedBot (LHTvb4), and API Key (LHTak4) */
 static brute_force_record_t *g_al_ring = NULL;
 static uint32_t g_al_groups = 0;
 static brute_force_record_t *g_vb_ring = NULL;
 static uint32_t g_vb_groups = 0;
+static brute_force_record_t *g_ak_ring = NULL;
+static uint32_t g_ak_groups = 0;
 
 static size_t shm_hash(const char *key, size_t capacity)
 {
@@ -734,6 +778,9 @@ static void builtin_shm_destroy(void)
     free(g_vb_ring);
     g_vb_ring = NULL;
     g_vb_groups = 0;
+    free(g_ak_ring);
+    g_ak_ring = NULL;
+    g_ak_groups = 0;
 }
 
 static int builtin_shm_init(size_t max_records)
@@ -743,7 +790,7 @@ static int builtin_shm_init(size_t max_records)
         return -1;
 
     for (int i = 0; i < SHM_TBL_COUNT; i++) {
-        if (i == SHM_TBL_AL || i == SHM_TBL_VB)
+        if (i == SHM_TBL_AL || i == SHM_TBL_VB || i == SHM_TBL_AK)
             continue;
         size_t cap = max_records;
         if (i == SHM_TBL_SC && cap < 64)
@@ -754,7 +801,7 @@ static int builtin_shm_init(size_t max_records)
             return -1;
         }
     }
-    /* Power-of-two group count for ALTCHA & VerifiedBot 4-way fail-closed replay rings.
+    /* Power-of-two group count for ALTCHA, VerifiedBot & API Key 4-way fail-closed rings.
      * Respect small max_records (e.g. 4..16) so unit tests can easily exercise
      * 4-way saturation fail-closed semantics. */
     uint32_t groups = (uint32_t)(max_records / SHM_RING_WAYS);
@@ -769,7 +816,11 @@ static int builtin_shm_init(size_t max_records)
     g_vb_groups = p2;
     g_vb_ring = (brute_force_record_t *)calloc((size_t)g_vb_groups * SHM_RING_WAYS,
                                                sizeof(brute_force_record_t));
-    if (!g_al_ring || !g_vb_ring) {
+    uint32_t ak_p2 = (p2 > SHM_AK_RING_GROUPS) ? SHM_AK_RING_GROUPS : p2;
+    g_ak_groups = ak_p2;
+    g_ak_ring = (brute_force_record_t *)calloc((size_t)g_ak_groups * SHM_RING_WAYS,
+                                               sizeof(brute_force_record_t));
+    if (!g_al_ring || !g_vb_ring || !g_ak_ring) {
         builtin_shm_destroy();
         return -1;
     }
@@ -779,7 +830,7 @@ static int builtin_shm_init(size_t max_records)
 static shm_store_t *builtin_store_for_key(const char *key)
 {
     shm_table_id_t tid = table_id_for_key(key);
-    if (tid == SHM_TBL_AL || tid == SHM_TBL_VB)
+    if (tid == SHM_TBL_AL || tid == SHM_TBL_VB || tid == SHM_TBL_AK)
         return NULL;
     return g_stores[tid];
 }
@@ -805,9 +856,13 @@ static brute_force_record_t *builtin_shm_get(const char *key)
     if (!key)
         return NULL;
     shm_table_id_t tid = table_id_for_key(key);
-    if (tid == SHM_TBL_AL || tid == SHM_TBL_VB) {
-        brute_force_record_t *ring = (tid == SHM_TBL_VB) ? g_vb_ring : g_al_ring;
-        uint32_t groups = (tid == SHM_TBL_VB) ? g_vb_groups : g_al_groups;
+    if (tid == SHM_TBL_AL || tid == SHM_TBL_VB || tid == SHM_TBL_AK) {
+        brute_force_record_t *ring = (tid == SHM_TBL_VB)   ? g_vb_ring
+                                     : (tid == SHM_TBL_AK) ? g_ak_ring
+                                                           : g_al_ring;
+        uint32_t groups = (tid == SHM_TBL_VB)   ? g_vb_groups
+                          : (tid == SHM_TBL_AK) ? g_ak_groups
+                                                : g_al_groups;
         if (!ring || groups == 0)
             return NULL;
         uint32_t base = (shm_fnv1a(key) & (groups - 1u)) * SHM_RING_WAYS;
@@ -949,9 +1004,77 @@ static int builtin_shm_update(const char *key, const brute_force_record_t *recor
     return builtin_store_update(builtin_store_for_key(key), key, record);
 }
 
+static int builtin_shm_atomic_ak_ring_inc(const char *key, time_t now, int window_secs,
+                                          brute_force_record_t *out)
+{
+    if (!g_ak_ring || g_ak_groups == 0 || !key)
+        return -1;
+    uint32_t base = (shm_fnv1a(key) & (g_ak_groups - 1u)) * SHM_RING_WAYS;
+    int exp_window = window_secs > 0 ? window_secs : SHM_DEFAULT_EXPIRE;
+    brute_force_record_t *empty_slot = NULL;
+    brute_force_record_t *expired_slot = NULL;
+    brute_force_record_t *slot = NULL;
+    int matched = 0;
+
+    for (uint32_t w = 0; w < SHM_RING_WAYS; w++) {
+        brute_force_record_t *rec = &g_ak_ring[base + w];
+        if (rec->magic != BF_RECORD_MAGIC) {
+            if (!empty_slot)
+                empty_slot = rec;
+            continue;
+        }
+        if (strncmp(rec->ip, key, sizeof(rec->ip)) == 0) {
+            slot = rec;
+            matched = 1;
+            break;
+        }
+        int is_expired = 0;
+        if (now > 0) {
+            if (rec->last_update > 0)
+                is_expired = (now >= rec->last_update);
+            else
+                is_expired = ((now - rec->first_attempt) >= (time_t)exp_window);
+        }
+        if (!expired_slot && is_expired)
+            expired_slot = rec;
+    }
+    if (!slot)
+        slot = empty_slot ? empty_slot : expired_slot;
+    if (!slot)
+        return -1; /* All 4 ways actively unexpired -> fail closed */
+
+    if (!matched) {
+        memset(slot, 0, sizeof(*slot));
+        slot->magic = BF_RECORD_MAGIC;
+        snprintf(slot->ip, sizeof(slot->ip), "%s", key);
+        slot->attempt_count = 1;
+        slot->first_attempt = now;
+        slot->last_update = shm_ak_expiry_ts(now, window_secs);
+    } else {
+        int actively_blocked = (slot->blocked_until > 0 && now < slot->blocked_until);
+        int within_window =
+            (window_secs <= 0 || (slot->first_attempt > 0 && slot->first_attempt <= now &&
+                                  (now - slot->first_attempt) < (time_t)window_secs));
+        if (within_window || actively_blocked) {
+            if (slot->attempt_count < INT_MAX)
+                slot->attempt_count++;
+        } else {
+            slot->attempt_count = 1;
+            slot->first_attempt = now;
+            slot->blocked_until = 0;
+            slot->last_update = shm_ak_expiry_ts(now, window_secs);
+        }
+    }
+    if (out)
+        memcpy(out, slot, sizeof(*out));
+    return 0;
+}
+
 static int builtin_shm_atomic_window_increment(const char *key, time_t now, int window_secs,
                                                brute_force_record_t *out)
 {
+    if (shm_is_ak_key(key))
+        return builtin_shm_atomic_ak_ring_inc(key, now, window_secs, out);
     shm_store_t *st = builtin_store_for_key(key);
     if (!st || !key)
         return -1;
@@ -1273,9 +1396,13 @@ int shm_lookup_record(const char *ip, brute_force_record_t *out)
         return native_shm_lookup(ip, out);
 
     shm_table_id_t tid = table_id_for_key(ip);
-    if (tid == SHM_TBL_AL || tid == SHM_TBL_VB) {
-        brute_force_record_t *ring = (tid == SHM_TBL_VB) ? g_vb_ring : g_al_ring;
-        uint32_t groups = (tid == SHM_TBL_VB) ? g_vb_groups : g_al_groups;
+    if (tid == SHM_TBL_AL || tid == SHM_TBL_VB || tid == SHM_TBL_AK) {
+        brute_force_record_t *ring = (tid == SHM_TBL_VB)   ? g_vb_ring
+                                     : (tid == SHM_TBL_AK) ? g_ak_ring
+                                                           : g_al_ring;
+        uint32_t groups = (tid == SHM_TBL_VB)   ? g_vb_groups
+                          : (tid == SHM_TBL_AK) ? g_ak_groups
+                                                : g_al_groups;
         if (!ring || groups == 0)
             return -1;
         brute_force_record_t *rec = builtin_shm_get(ip);
@@ -1312,6 +1439,20 @@ int shm_atomic_window_increment(const char *ip, time_t now, int window_secs,
     if (g_use_native_shm)
         return native_shm_atomic_window_increment(ip, now, window_secs, out);
     return builtin_shm_atomic_window_increment(ip, now, window_secs, out);
+}
+
+int shm_atomic_ak_window_increment(const char *key, time_t now, int window_secs,
+                                   brute_force_record_t *out)
+{
+    /* EdgeApiKey rate limiting enforces cross-worker budgets: fail closed
+     * (-1 -> HTTP 503) if native OLS SHM is unavailable in production. */
+    if (!key || key[0] != 'k' || key[1] != ':')
+        return -1;
+    if (shm_cross_worker_required_but_missing())
+        return -1;
+    if (g_use_native_shm)
+        return native_shm_atomic_window_increment(key, now, window_secs, out);
+    return builtin_shm_atomic_window_increment(key, now, window_secs, out);
 }
 
 int shm_set_blocked_until(const char *ip, time_t blocked_until)

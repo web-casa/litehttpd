@@ -998,3 +998,412 @@ TEST(ExplainCli, LscwpEscapedSpaceRewriteCondAndVaryRouting)
         << mob.output;
     EXPECT_NE(mob.output.find("VIP_TIER=gold"), std::string::npos) << mob.output;
 }
+
+TEST(ExplainCli, VersionAndApacheParityAnnotationsAndFullRedaction)
+{
+    /* 1. --version prints injected 3.4.0 */
+    auto ver = run_cmd(LITEHTTPD_EXPLAIN_BIN, {"--version"});
+    EXPECT_EQ(ver.exit_code, 0) << ver.output;
+    EXPECT_NE(ver.output.find("3.4.0"), std::string::npos) << ver.output;
+
+    /* 2. AUTH-08: authenticated user failing Require group -> 403 + AUTH-08;
+     *    anonymous -> 401 MUST NOT emit AUTH-08 */
+    TmpSite auth_site;
+    std::string doc = auth_site.mkdir_rel("public_html");
+    auth_site.mkdir_rel("conf");
+    std::string pw =
+        auth_site.write_file("conf/.htpasswd", std::string("alice:") + kAliceHash + "\n");
+    std::string gf = auth_site.write_file("conf/.htgroups", "admins: root\n");
+    auth_site.write_file("public_html/.htaccess", "AuthType Basic\n"
+                                                  "AuthName \"Admins\"\n"
+                                                  "AuthUserFile " +
+                                                      pw +
+                                                      "\n"
+                                                      "AuthGroupFile " +
+                                                      gf +
+                                                      "\n"
+                                                      "Require group admins\n");
+
+    auto a08_anon =
+        run_cmd(LITEHTTPD_EXPLAIN_BIN, {"--root", doc, "--vhroot", auth_site.root(), "--uri", "/",
+                                        "--format", "json", "--expect-status", "401"});
+    EXPECT_EQ(a08_anon.exit_code, 0) << a08_anon.output;
+    EXPECT_EQ(a08_anon.output.find("AUTH-08"), std::string::npos) << a08_anon.output;
+
+    auto a08_json =
+        run_cmd(LITEHTTPD_EXPLAIN_BIN,
+                {"--root", doc, "--vhroot", auth_site.root(), "--uri", "/", "--auth-env",
+                 "TEST_A08_AUTH", "--format", "json", "--expect-status", "403"},
+                {{"TEST_A08_AUTH", kAliceAuth}});
+    EXPECT_EQ(a08_json.exit_code, 0) << a08_json.output;
+    EXPECT_NE(a08_json.output.find("\"parity\":{\"case\":\"AUTH-08\""), std::string::npos)
+        << a08_json.output;
+    EXPECT_NE(a08_json.output.find("\"parity_divergences\":[{\"case\":\"AUTH-08\""),
+              std::string::npos)
+        << a08_json.output;
+    EXPECT_EQ(a08_json.output.find("YWxpY2U6cGFzc3dvcmQ="), std::string::npos) << a08_json.output;
+
+    auto a08_text = run_cmd(LITEHTTPD_EXPLAIN_BIN,
+                            {"--root", doc, "--vhroot", auth_site.root(), "--uri", "/",
+                             "--auth-env", "TEST_A08_AUTH", "--expect-status", "403"},
+                            {{"TEST_A08_AUTH", kAliceAuth}});
+    EXPECT_EQ(a08_text.exit_code, 0) << a08_text.output;
+    EXPECT_NE(a08_text.output.find("  parity [AUTH-08] Apache:"), std::string::npos)
+        << a08_text.output;
+
+    /* 3. AUTH-13: standalone Require not expr -> 403 + AUTH-13 */
+    TmpSite a13_site;
+    a13_site.write_file(".htaccess", "Require not expr \"%{REQUEST_METHOD} == 'DELETE'\"\n");
+    auto a13_json = run_cmd(LITEHTTPD_EXPLAIN_BIN, {"--root", a13_site.root(), "--uri", "/item",
+                                                    "--format", "json", "--expect-status", "403"});
+    EXPECT_EQ(a13_json.exit_code, 0) << a13_json.output;
+    EXPECT_NE(a13_json.output.find("\"case\":\"AUTH-13\""), std::string::npos) << a13_json.output;
+    EXPECT_NE(a13_json.output.find("\"parity_divergences\":[{\"case\":\"AUTH-13\""),
+              std::string::npos)
+        << a13_json.output;
+
+    /* 4. HDR-05 (top-level AND inside <If> only; <Files>, <FilesMatch>, <Limit>
+     *    RequestHeader MUST be SKIPPED without mutating headers) +
+     *    SECRULE + LITEMAGE + REWRITE-ESI */
+    TmpSite misc_site;
+    misc_site.write_file("index.html", "ok\n");
+    misc_site.write_file(".htaccess",
+                         "SecRuleEngine DetectionOnly\n"
+                         "LiteMage on\n"
+                         "RequestHeader unset X-Top-Secret\n"
+                         "<If \"%{REQUEST_METHOD} == 'GET'\">\n"
+                         "  RequestHeader unset X-If-Secret\n"
+                         "</If>\n"
+                         "<Files \"index.html\">\n"
+                         "  RequestHeader unset X-Files-Secret\n"
+                         "</Files>\n"
+                         "<FilesMatch \"\\.html$\">\n"
+                         "  RequestHeader unset X-FilesMatch-Secret\n"
+                         "</FilesMatch>\n"
+                         "<Limit GET>\n"
+                         "  RequestHeader unset X-Limit-Secret\n"
+                         "</Limit>\n"
+                         "RewriteEngine On\n"
+                         "RewriteRule ^index\\.html$ - [E=\"Cache-Control:public,esi=on\"]\n");
+    auto misc_json = run_cmd(
+        LITEHTTPD_EXPLAIN_BIN,
+        {"--root", misc_site.root(), "--uri", "/index.html", "--header", "X-Top-Secret: topval123",
+         "--header", "X-If-Secret: ifval123", "--header", "X-Files-Secret: filesval123", "--header",
+         "X-FilesMatch-Secret: fmval123", "--header", "X-Limit-Secret: limval123", "--format",
+         "json", "--expect-status", "200"});
+    EXPECT_EQ(misc_json.exit_code, 0) << misc_json.output;
+    for (const char *tag : {"X-Top-Secret", "X-If-Secret"}) {
+        std::string needle = std::string("RequestHeader unset ") + tag;
+        size_t pos = misc_json.output.find(needle);
+        ASSERT_NE(pos, std::string::npos) << "missing HDR-05 event for " << tag << ":\n"
+                                          << misc_json.output;
+        size_t end = misc_json.output.find("}}", pos);
+        std::string slice =
+            misc_json.output.substr(pos, end == std::string::npos ? 256 : end - pos + 2);
+        EXPECT_NE(slice.find("\"case\":\"HDR-05\""), std::string::npos) << slice;
+    }
+    EXPECT_EQ(misc_json.output.find("\"name\":\"X-Top-Secret\""), std::string::npos)
+        << "top-level RequestHeader unset should strip header:\n"
+        << misc_json.output;
+    EXPECT_EQ(misc_json.output.find("\"name\":\"X-If-Secret\""), std::string::npos)
+        << "<If> RequestHeader unset should strip header:\n"
+        << misc_json.output;
+    for (const char *tag : {"X-Files-Secret", "X-FilesMatch-Secret", "X-Limit-Secret"}) {
+        std::string needle = std::string("RequestHeader unset ") + tag + " skipped at runtime";
+        size_t pos = misc_json.output.find(needle);
+        ASSERT_NE(pos, std::string::npos)
+            << "expected SKIPPED event for container RequestHeader " << tag << ":\n"
+            << misc_json.output;
+        size_t line_start = misc_json.output.rfind('{', pos);
+        std::string ev = misc_json.output.substr(line_start, pos - line_start + needle.size() + 32);
+        EXPECT_NE(ev.find("\"outcome\":\"SKIPPED\""), std::string::npos) << ev;
+        EXPECT_EQ(ev.find("\"HDR-05\""), std::string::npos) << ev;
+        std::string hdr_needle = std::string("\"name\":\"") + tag + "\"";
+        EXPECT_NE(misc_json.output.find(hdr_needle), std::string::npos)
+            << "container RequestHeader unset MUST NOT strip " << tag << ":\n"
+            << misc_json.output;
+    }
+    EXPECT_NE(misc_json.output.find("\"case\":\"HDR-05\""), std::string::npos) << misc_json.output;
+    EXPECT_NE(misc_json.output.find("\"case\":\"SECRULE\""), std::string::npos) << misc_json.output;
+    EXPECT_NE(misc_json.output.find("\"case\":\"LITEMAGE\""), std::string::npos)
+        << misc_json.output;
+    EXPECT_NE(misc_json.output.find("\"case\":\"REWRITE-ESI\""), std::string::npos)
+        << misc_json.output;
+
+    /* LiteMage off MUST NOT emit LITEMAGE parity annotation */
+    TmpSite lm_off;
+    lm_off.write_file(".htaccess", "LiteMage off\n");
+    auto lm_off_res =
+        run_cmd(LITEHTTPD_EXPLAIN_BIN, {"--root", lm_off.root(), "--uri", "/", "--format", "json",
+                                        "--expect-status", "200"});
+    EXPECT_EQ(lm_off_res.exit_code, 0) << lm_off_res.output;
+    EXPECT_EQ(lm_off_res.output.find("LITEMAGE"), std::string::npos) << lm_off_res.output;
+
+    /* 5. REDIRECT-FRAG: only when target contains '#' (no '?') and request has query string */
+    TmpSite rf_site;
+    rf_site.write_file(".htaccess", "RedirectMatch 302 ^/docs/(.*)$ /guide/$1#intro\n");
+    auto rf_qs =
+        run_cmd(LITEHTTPD_EXPLAIN_BIN,
+                {"--root", rf_site.root(), "--uri", "/docs/start?tab=1", "--format", "json",
+                 "--expect-status", "302", "--expect-location", "/guide/start?tab=1#intro"});
+    EXPECT_EQ(rf_qs.exit_code, 0) << rf_qs.output;
+    EXPECT_NE(rf_qs.output.find("\"case\":\"REDIRECT-FRAG\""), std::string::npos) << rf_qs.output;
+
+    auto rf_noqs = run_cmd(LITEHTTPD_EXPLAIN_BIN,
+                           {"--root", rf_site.root(), "--uri", "/docs/start", "--format", "json",
+                            "--expect-status", "302", "--expect-location", "/guide/start#intro"});
+    EXPECT_EQ(rf_noqs.exit_code, 0) << rf_noqs.output;
+    EXPECT_EQ(rf_noqs.output.find("REDIRECT-FRAG"), std::string::npos) << rf_noqs.output;
+}
+
+TEST(ExplainCli, EdgeApiKeyAndJwtVerifyWithCustomHeaderRedaction)
+{
+    auto b64url = [](const uint8_t *d, size_t n) -> std::string {
+        static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        std::string o;
+        size_t i = 0;
+        while (i + 3 <= n) {
+            uint32_t v = ((uint32_t)d[i] << 16) | ((uint32_t)d[i + 1] << 8) | d[i + 2];
+            o.push_back(t[(v >> 18) & 0x3f]);
+            o.push_back(t[(v >> 12) & 0x3f]);
+            o.push_back(t[(v >> 6) & 0x3f]);
+            o.push_back(t[v & 0x3f]);
+            i += 3;
+        }
+        if (n - i == 1) {
+            uint32_t v = (uint32_t)d[i] << 16;
+            o.push_back(t[(v >> 18) & 0x3f]);
+            o.push_back(t[(v >> 12) & 0x3f]);
+        } else if (n - i == 2) {
+            uint32_t v = ((uint32_t)d[i] << 16) | ((uint32_t)d[i + 1] << 8);
+            o.push_back(t[(v >> 18) & 0x3f]);
+            o.push_back(t[(v >> 12) & 0x3f]);
+            o.push_back(t[(v >> 6) & 0x3f]);
+        }
+        return o;
+    };
+    auto to_hex = [](const uint8_t *d, size_t n) -> std::string {
+        char buf[129];
+        for (size_t i = 0; i < n; i++)
+            snprintf(buf + i * 2, 3, "%02x", d[i]);
+        buf[n * 2] = '\0';
+        return std::string(buf);
+    };
+
+    TmpSite site;
+    std::string doc = site.mkdir_rel("public_html");
+    std::string conf_dir = site.mkdir_rel("conf");
+    std::string secret_key = "s3cr3t-hs256-signing-key-at-least-32-bytes!!";
+    std::string hs_file = site.write_file("conf/jwt_hs256.key", secret_key + "\n");
+
+    const std::string raw_api_key = "lht_secret_api_key_999888777";
+    uint8_t ak_sha[32];
+    ASSERT_EQ(lht_sha256(reinterpret_cast<const uint8_t *>(raw_api_key.data()), raw_api_key.size(),
+                         ak_sha),
+              LHT_RS_OK);
+
+    uint8_t ed_seed[32];
+    for (size_t i = 0; i < 32; i++)
+        ed_seed[i] = static_cast<uint8_t>(0x33 + i);
+    uint8_t ed_pub[32];
+    ASSERT_EQ(lht_ed25519_pubkey_from_seed(ed_seed, ed_pub), LHT_RS_OK);
+
+    site.write_file("public_html/.htaccess",
+                    "EdgeApiKeyHeader X-Partner-Key\n"
+                    "EdgeApiKey sha256:" +
+                        to_hex(ak_sha, 32) +
+                        " label=ci rate=5/60s\n"
+                        "EdgeJwtVerify eddsa:pub:" +
+                        b64url(ed_pub, 32) +
+                        " iss=https://issuer.test aud=api leeway=30 header=X-Edge-JWT\n");
+
+    /* 1. Valid custom API key -> 200, HIT, isolation headers, raw key redacted */
+    auto ak_ok = run_cmd(LITEHTTPD_EXPLAIN_BIN,
+                         {"--root", doc, "--vhroot", site.root(), "--uri", "/v1/data", "--header",
+                          "X-Partner-Key: " + raw_api_key, "--format", "json", "--expect-status",
+                          "200", "--expect-header", "Cache-Control: private, no-store",
+                          "--expect-header", "X-LiteSpeed-Cache-Control: no-cache"});
+    EXPECT_EQ(ak_ok.exit_code, 0) << ak_ok.output;
+    EXPECT_NE(ak_ok.output.find("\"stage\":\"edge_auth\""), std::string::npos) << ak_ok.output;
+    EXPECT_NE(ak_ok.output.find("\"outcome\":\"HIT\""), std::string::npos) << ak_ok.output;
+    EXPECT_NE(ak_ok.output.find("LITEHTTPD_EDGE_AUTH_KEY"), std::string::npos) << ak_ok.output;
+    EXPECT_NE(ak_ok.output.find("SHM bucket simulated offline"), std::string::npos) << ak_ok.output;
+    EXPECT_EQ(ak_ok.output.find(raw_api_key), std::string::npos)
+        << "Custom EdgeApiKeyHeader value MUST be redacted";
+    EXPECT_NE(ak_ok.output.find("X-Partner-Key"), std::string::npos) << ak_ok.output;
+
+    /* 2. Valid EdDSA JWT in custom header -> 200, raw JWT redacted */
+    std::string ed_hdr =
+        b64url(reinterpret_cast<const uint8_t *>("{\"alg\":\"EdDSA\",\"typ\":\"JWT\"}"), 27);
+    std::string ed_pay =
+        "{\"iss\":\"https://issuer.test\",\"aud\":\"api\",\"sub\":\"svc-1\",\"exp\":1800000600}";
+    std::string ed_pay_b64 =
+        b64url(reinterpret_cast<const uint8_t *>(ed_pay.data()), ed_pay.size());
+    std::string ed_signing = ed_hdr + "." + ed_pay_b64;
+    uint8_t ed_sig[64];
+    ASSERT_EQ(lht_ed25519_sign(ed_seed, reinterpret_cast<const uint8_t *>(ed_signing.data()),
+                               ed_signing.size(), ed_sig),
+              LHT_RS_OK);
+    std::string ed_jwt = ed_signing + "." + b64url(ed_sig, 64);
+
+    auto jwt_ok = run_cmd(LITEHTTPD_EXPLAIN_BIN,
+                          {"--root", doc, "--vhroot", site.root(), "--uri", "/v1/data", "--bot-now",
+                           "1800000000", "--header", "X-Edge-JWT: " + ed_jwt, "--format", "json",
+                           "--expect-status", "200"});
+    EXPECT_EQ(jwt_ok.exit_code, 0) << jwt_ok.output;
+    EXPECT_NE(jwt_ok.output.find("svc-1"), std::string::npos) << jwt_ok.output;
+    EXPECT_EQ(jwt_ok.output.find(ed_jwt), std::string::npos)
+        << "Custom EdgeJwtVerify header value MUST be redacted";
+
+    /* 3. Both headers supplied, API key valid but JWT invalid -> 401 DENIED (anti-smuggling) */
+    auto both_bad =
+        run_cmd(LITEHTTPD_EXPLAIN_BIN,
+                {"--root", doc, "--vhroot", site.root(), "--uri", "/v1/data", "--bot-now",
+                 "1800000000", "--header", "X-Partner-Key: " + raw_api_key, "--header",
+                 "X-Edge-JWT: bad.jwt.token", "--format", "json", "--expect-status", "401"});
+    EXPECT_EQ(both_bad.exit_code, 0) << both_bad.output;
+    EXPECT_NE(both_bad.output.find("\"outcome\":\"DENIED\""), std::string::npos) << both_bad.output;
+    EXPECT_EQ(both_bad.output.find(raw_api_key), std::string::npos);
+    EXPECT_EQ(both_bad.output.find("bad.jwt.token"), std::string::npos);
+
+    /* 4. HS256 JWT via hs256:file: + --auth-allowed-dirs -> 200 */
+    site.write_file("public_html/.htaccess",
+                    "EdgeJwtVerify hs256:file:" + hs_file + " iss=https://hs.test\n");
+    std::string hs_hdr =
+        b64url(reinterpret_cast<const uint8_t *>("{\"alg\":\"HS256\",\"typ\":\"JWT\"}"), 27);
+    std::string hs_pay = "{\"iss\":\"https://hs.test\",\"sub\":\"hs-user\",\"exp\":1800000600}";
+    std::string hs_pay_b64 =
+        b64url(reinterpret_cast<const uint8_t *>(hs_pay.data()), hs_pay.size());
+    std::string hs_signing = hs_hdr + "." + hs_pay_b64;
+    uint8_t hs_mac[32];
+    ASSERT_EQ(lht_hmac_sha256(
+                  reinterpret_cast<const uint8_t *>(secret_key.data()), secret_key.size(),
+                  reinterpret_cast<const uint8_t *>(hs_signing.data()), hs_signing.size(), hs_mac),
+              LHT_RS_OK);
+    std::string hs_jwt = hs_signing + "." + b64url(hs_mac, 32);
+
+    auto hs_ok = run_cmd(LITEHTTPD_EXPLAIN_BIN,
+                         {"--root", doc, "--auth-allowed-dirs", conf_dir, "--uri", "/v1/hs",
+                          "--bot-now", "1800000000", "--header", "Authorization: Bearer " + hs_jwt,
+                          "--format", "json", "--expect-status", "200"});
+    EXPECT_EQ(hs_ok.exit_code, 0) << hs_ok.output;
+    EXPECT_NE(hs_ok.output.find("hs-user"), std::string::npos) << hs_ok.output;
+    EXPECT_EQ(hs_ok.output.find(hs_jwt), std::string::npos) << "Bearer JWT MUST be redacted";
+    EXPECT_NE(hs_ok.output.find("Bearer <redacted>"), std::string::npos) << hs_ok.output;
+
+    /* 5. Invalid EdgeApiKey (plaintext forbidden) -> fail-closed 500 ERROR */
+    site.write_file("public_html/.htaccess", "EdgeApiKey plaintext_forbidden_key\n");
+    auto bad_cfg = run_cmd(LITEHTTPD_EXPLAIN_BIN, {"--root", doc, "--uri", "/v1/data", "--format",
+                                                   "json", "--expect-status", "500"});
+    EXPECT_EQ(bad_cfg.exit_code, 0) << bad_cfg.output;
+    EXPECT_NE(bad_cfg.output.find("\"stage\":\"edge_auth\""), std::string::npos) << bad_cfg.output;
+    EXPECT_NE(bad_cfg.output.find("\"outcome\":\"ERROR\""), std::string::npos) << bad_cfg.output;
+}
+
+TEST(ExplainCli, PipelinePhaseOrderAndCompleteCredentialRedaction)
+{
+    auto to_hex = [](const uint8_t *d, size_t n) -> std::string {
+        char buf[129];
+        for (size_t i = 0; i < n; i++)
+            snprintf(buf + i * 2, 3, "%02x", d[i]);
+        buf[n * 2] = '\0';
+        return std::string(buf);
+    };
+
+    /* 1. [P1-1] EdgeApiKey runs BEFORE top-level RequestHeader: injecting X-API-Key
+     *    via RequestHeader MUST NOT bypass EdgeApiKey (must return 401, not 200). */
+    TmpSite order_site;
+    const std::string key = "injected-api-key-12345";
+    uint8_t ak_sha[32];
+    ASSERT_EQ(lht_sha256(reinterpret_cast<const uint8_t *>(key.data()), key.size(), ak_sha),
+              LHT_RS_OK);
+    order_site.write_file(".htaccess", "RequestHeader set X-API-Key " + key +
+                                           "\n"
+                                           "EdgeApiKey sha256:" +
+                                           to_hex(ak_sha, 32) + "\n");
+    auto order_edge =
+        run_cmd(LITEHTTPD_EXPLAIN_BIN, {"--root", order_site.root(), "--uri", "/api", "--format",
+                                        "json", "--expect-status", "401"});
+    EXPECT_EQ(order_edge.exit_code, 0) << order_edge.output;
+    EXPECT_NE(order_edge.output.find("\"stage\":\"edge_auth\""), std::string::npos)
+        << order_edge.output;
+    EXPECT_NE(order_edge.output.find("\"outcome\":\"DENIED\""), std::string::npos)
+        << order_edge.output;
+
+    /* 2. [P1-1] Redirect runs BEFORE top-level RequestHeader. */
+    TmpSite redir_site;
+    redir_site.write_file(".htaccess", "Redirect 301 /old /new\n"
+                                       "RequestHeader set X-Test 1\n");
+    auto order_redir = run_cmd(LITEHTTPD_EXPLAIN_BIN,
+                               {"--root", redir_site.root(), "--uri", "/old", "--format", "json",
+                                "--expect-status", "301", "--expect-location", "/new"});
+    EXPECT_EQ(order_redir.exit_code, 0) << order_redir.output;
+    EXPECT_EQ(order_redir.output.find("\"directive\":\"RequestHeader\""), std::string::npos)
+        << "RequestHeader MUST NOT run before Redirect:\n"
+        << order_redir.output;
+    EXPECT_EQ(order_redir.output.find("\"name\":\"X-Test\""), std::string::npos)
+        << order_redir.output;
+
+    /* 3. [P1-3] Duplicate secret across Authorization, non-sensitive X-Debug,
+     *    response Header value, query string, php_ini, Cookie, and Proxy-Authorization
+     *    MUST all be redacted in both JSON and text outputs. */
+    TmpSite echo_site;
+    echo_site.write_file("index.html", "ok\n");
+    echo_site.write_file(".htaccess", "Header set X-Echo \"tok=SUPERSECRET123\"\n"
+                                      "php_value include_path /tmp/SUPERSECRET123.log\n");
+    auto red_json =
+        run_cmd(LITEHTTPD_EXPLAIN_BIN,
+                {"--root", echo_site.root(), "--uri", "/index.html?k=SUPERSECRET123", "--header",
+                 "Authorization: Bearer SUPERSECRET123", "--header", "X-Debug: SUPERSECRET123",
+                 "--header", "Cookie: session=COOKIEVAL999", "--header",
+                 "Proxy-Authorization: Basic QUJD", "--format", "json", "--expect-status", "200"});
+    EXPECT_EQ(red_json.exit_code, 0) << red_json.output;
+    EXPECT_EQ(red_json.output.find("SUPERSECRET123"), std::string::npos) << red_json.output;
+    EXPECT_EQ(red_json.output.find("COOKIEVAL999"), std::string::npos) << red_json.output;
+    EXPECT_EQ(red_json.output.find("QUJD"), std::string::npos) << red_json.output;
+    EXPECT_NE(red_json.output.find("Bearer <redacted>"), std::string::npos) << red_json.output;
+    EXPECT_NE(red_json.output.find("Basic <redacted>"), std::string::npos) << red_json.output;
+    EXPECT_NE(red_json.output.find("{\"name\":\"X-Debug\",\"value\":\"<redacted>\"}"),
+              std::string::npos)
+        << red_json.output;
+    EXPECT_NE(red_json.output.find("{\"name\":\"X-Echo\",\"value\":\"tok=<redacted>\"}"),
+              std::string::npos)
+        << red_json.output;
+    EXPECT_NE(red_json.output.find("\"query_string\":\"k=<redacted>\""), std::string::npos)
+        << red_json.output;
+    EXPECT_NE(red_json.output.find("/tmp/<redacted>.log"), std::string::npos) << red_json.output;
+
+    auto red_text =
+        run_cmd(LITEHTTPD_EXPLAIN_BIN,
+                {"--root", echo_site.root(), "--uri", "/index.html?k=SUPERSECRET123", "--header",
+                 "Authorization: Bearer SUPERSECRET123", "--header", "X-Debug: SUPERSECRET123",
+                 "--header", "Cookie: session=COOKIEVAL999", "--header",
+                 "Proxy-Authorization: Basic QUJD", "--expect-status", "200"});
+    EXPECT_EQ(red_text.exit_code, 0) << red_text.output;
+    EXPECT_EQ(red_text.output.find("SUPERSECRET123"), std::string::npos) << red_text.output;
+    EXPECT_EQ(red_text.output.find("COOKIEVAL999"), std::string::npos) << red_text.output;
+    EXPECT_EQ(red_text.output.find("QUJD"), std::string::npos) << red_text.output;
+    EXPECT_NE(red_text.output.find("X-Echo: tok=<redacted>"), std::string::npos) << red_text.output;
+    EXPECT_NE(red_text.output.find("?k=<redacted>"), std::string::npos) << red_text.output;
+    EXPECT_NE(red_text.output.find("/tmp/<redacted>.log"), std::string::npos) << red_text.output;
+
+    /* 4. [P1-3] Redirect Location echoing secret MUST be redacted in JSON and text outputs. */
+    TmpSite loc_site;
+    loc_site.write_file(".htaccess", "Redirect 302 /a https://example.com/?tok=SUPERSECRET123\n");
+    auto loc_json =
+        run_cmd(LITEHTTPD_EXPLAIN_BIN, {"--root", loc_site.root(), "--uri", "/a", "--header",
+                                        "Authorization: Bearer SUPERSECRET123", "--format", "json",
+                                        "--expect-status", "302"});
+    EXPECT_EQ(loc_json.exit_code, 0) << loc_json.output;
+    EXPECT_EQ(loc_json.output.find("SUPERSECRET123"), std::string::npos) << loc_json.output;
+    EXPECT_NE(loc_json.output.find("https://example.com/?tok=<redacted>"), std::string::npos)
+        << loc_json.output;
+
+    auto loc_text = run_cmd(LITEHTTPD_EXPLAIN_BIN,
+                            {"--root", loc_site.root(), "--uri", "/a", "--header",
+                             "Authorization: Bearer SUPERSECRET123", "--expect-status", "302"});
+    EXPECT_EQ(loc_text.exit_code, 0) << loc_text.output;
+    EXPECT_EQ(loc_text.output.find("SUPERSECRET123"), std::string::npos) << loc_text.output;
+    EXPECT_NE(loc_text.output.find("https://example.com/?tok=<redacted>"), std::string::npos)
+        << loc_text.output;
+}

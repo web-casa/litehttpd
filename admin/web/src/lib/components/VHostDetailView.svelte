@@ -220,10 +220,10 @@
     try {
       const [detRes, lisRes, dnsRes, alRes, phpRes] = await Promise.allSettled([
         api.sitesDetailGet(targetName),
-        api.olsListenersList(),
-        api.dnsProvidersList(),
+        appState.isAdmin ? api.olsListenersList() : Promise.resolve({ etag: '', listeners: [] }),
+        appState.isAdmin ? api.dnsProvidersList() : Promise.resolve({ providers: [] }),
         api.accessListsList(),
-        api.phpVersions(),
+        appState.isAdmin ? api.phpVersions() : Promise.resolve(null),
       ]);
       if (seq !== loadSeq) return;
       if (detRes.status !== 'fulfilled') {
@@ -239,7 +239,7 @@
       if (alRes.status === 'fulfilled') {
         accessLists = alRes.value.items ?? [];
       }
-      if (phpRes.status === 'fulfilled') {
+      if (phpRes.status === 'fulfilled' && phpRes.value) {
         phpInventory = phpRes.value;
       }
       if (lisRes.status === 'fulfilled') {
@@ -343,7 +343,7 @@
         note: `update vhost ${siteName}`,
       });
       applyResult = res.result;
-      const lis = await api.olsListenersList().catch(() => null);
+      const lis = appState.isAdmin ? await api.olsListenersList().catch(() => null) : null;
       if (lis) {
         listenersLoaded = true;
         applyLoadedState(res.detail, lis.listeners ?? []);

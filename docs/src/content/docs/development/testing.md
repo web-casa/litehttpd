@@ -10,7 +10,7 @@ description: Test infrastructure and how to run tests
 | Real Apache 2.4 Differential Conformance | 76 cases (70 `shared` + 6 `litehttpd_only`) | `tests/e2e/compare/conformance.py` | Live Apache 2.4 vs OLS side-by-side comparison across 9 directive families (`COMPATIBILITY_SCOREBOARD.md`) |
 | C/C++ Unit, Property, Compat, Confconv & Explain | 1,390+ | GoogleTest / RapidCheck | Parser, executors, native rewrite `[QSD]`, dirwalker (`AllowOverrideList`), SHM, security gates, confconv, `litehttpd-explain`, `.so` export allowlist (`scripts/check-so-exports.sh`) |
 | Rust `litehttpd-core` | 65 | `cargo test --offline` (incl. `rustc 1.75.0` MSRV) | RFC 9421 Web Bot Auth, Ed25519 policy integrity, `AIPolicy`, ALTCHA v1, ESI + chunked HTTP, `ap_expr`, crypto/Auth, BotChallenge, deterministic mutation fuzz |
-| Rust `litehttpd-audit` | 16 | `cargo test --offline` (incl. `rustc 1.75.0` MSRV) | 132-directive coverage, `ap_expr` parity (`Require expr`), `LHT-AI-001`, `LHT-BOT-001`, `LHT-STRUCT-001`, `LHT-CFG-001`, `LHT-SEC-001`, SARIF 2.1.0, `explain` passthrough |
+| Rust `litehttpd-audit` | 16 | `cargo test --offline` (incl. `rustc 1.75.0` MSRV) | 135-directive coverage, `ap_expr` parity (`Require expr`), `LHT-AI-001`, `LHT-BOT-001`, `LHT-STRUCT-001`, `LHT-CFG-001`, `LHT-SEC-001`, `LHT-OLS-001..006`, SARIF 2.1.0, `explain` passthrough |
 | Rust `litehttpd-policy` | 4 | `cargo test --offline` (incl. `rustc 1.75.0` MSRV) | Ed25519 `.htaccess` policy signing/verification/manifest + RFC 9421 bot bundle signing |
 | Rust `litehttpd-firewalld` | 52 | `cargo test --offline` (incl. `rustc 1.75.0` MSRV) | CIDR canonical/overlap/protected guards, 3-state backend, persistence, capacity cap, `SO_PEERCRED` UDS ops, metrics |
 | Cross-language Clang libFuzzer | 9 targets | libFuzzer + ASan/UBSan | `fuzz_parser`, `fuzz_cidr`, `fuzz_redirect`, `fuzz_rewrite_native`, `fuzz_header`, `fuzz_rust_ffi`, `fuzz_policysig`, `fuzz_aipolicy`, `fuzz_webbotauth` |
@@ -34,7 +34,7 @@ cmake --build build-rel -j$(nproc)
 
 ## Consistency Check
 
-Validates all 132 directive types are implemented across parser, printer, executor, dirwalker, free, and generator:
+Validates all 135 directive types are implemented across parser, printer, executor, dirwalker, free, and generator:
 
 ```bash
 bash tests/check_consistency.sh

@@ -142,7 +142,7 @@ func (s *Server) handlePutSiteDefense(w http.ResponseWriter, r *http.Request, pr
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) handleDefensePreview(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+func (s *Server) handleDefensePreview(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	var req struct {
 		Scope   string                 `json:"scope"`
 		Defense *olsconf.DefenseConfig `json:"defense"`
@@ -153,6 +153,9 @@ func (s *Server) handleDefensePreview(w http.ResponseWriter, r *http.Request, _ 
 		return
 	}
 	scope := normalizeDefenseScope(req.Scope)
+	if !s.authorizeDefenseScope(w, r, principal, scope) {
+		return
+	}
 	if scope == "global" {
 		if req.Defense == nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "defense object is required for global preview"})

@@ -24,6 +24,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/web-casa/litehttpd/admin/internal/accesslist"
 	"github.com/web-casa/litehttpd/admin/internal/config"
 	"github.com/web-casa/litehttpd/admin/internal/defense"
 	"github.com/web-casa/litehttpd/admin/internal/diff"
@@ -115,6 +116,16 @@ var (
 		"defense_spike": true,
 		"extapp_waitq":  true,
 	}
+	allowedDNSProviderTypes = map[string]bool{
+		"cloudflare":   true,
+		"aliyun":       true,
+		"webhook":      true,
+		"dnspod":       true,
+		"route53":      true,
+		"hetzner":      true,
+		"porkbun":      true,
+		"digitalocean": true,
+	}
 	allowedSeverities = map[string]bool{
 		"info":     true,
 		"warn":     true,
@@ -133,15 +144,16 @@ var (
 // BundleV1 is the strongly typed, field-allowlisted LiteHTTPD migration bundle.
 // It intentionally excludes raw OLS configs, filesystem paths, and secrets.
 type BundleV1 struct {
-	SchemaVersion    int                  `json:"schema_version"`
-	PanelVersion     string               `json:"panel_version"`
-	ExportedAt       string               `json:"exported_at"`
-	Sites            []ExportedSite       `json:"sites"`
-	AccessLists      []ExportedAccessList `json:"access_lists"`
-	DefensePolicies  []ExportedDefense    `json:"defense_policies"`
-	AlertRules       []ExportedAlertRule  `json:"alert_rules"`
-	ServerTuningSafe *SafeTuning          `json:"server_tuning_safe,omitempty"`
-	Placeholders     BundlePlaceholders   `json:"placeholders"`
+	SchemaVersion    int                   `json:"schema_version"`
+	PanelVersion     string                `json:"panel_version"`
+	ExportedAt       string                `json:"exported_at"`
+	Sites            []ExportedSite        `json:"sites"`
+	AccessLists      []ExportedAccessList  `json:"access_lists"`
+	DefensePolicies  []ExportedDefense     `json:"defense_policies"`
+	AlertRules       []ExportedAlertRule   `json:"alert_rules"`
+	DNSProviders     []ExportedDNSProvider `json:"dns_providers,omitempty"`
+	ServerTuningSafe *SafeTuning           `json:"server_tuning_safe,omitempty"`
+	Placeholders     BundlePlaceholders    `json:"placeholders"`
 }
 
 // ExportedBackend represents a typed upstream backend target without arbitrary directives.
@@ -197,6 +209,28 @@ type ExportedAPIKey struct {
 	Label string `json:"label,omitempty"`
 }
 
+// ExportedEdgeJWT exports non-secret native EdgeJwtVerify metadata (Ed25519 public key or
+// redacted HS256 secret file flag). Server filesystem paths are never exported.
+type ExportedEdgeJWT struct {
+	Enabled            bool   `json:"enabled"`
+	Mode               string `json:"mode"`
+	EdDSAPubKey        string `json:"eddsa_pub_key,omitempty"`
+	HS256SecretFile    string `json:"hs256_secret_file,omitempty"`
+	HasHS256SecretFile bool   `json:"has_hs256_secret_file,omitempty"`
+	Issuer             string `json:"issuer,omitempty"`
+	Audience           string `json:"audience,omitempty"`
+	LeewaySec          int    `json:"leeway_sec,omitempty"`
+	Header             string `json:"header,omitempty"`
+}
+
+// ExportedDNSProvider exports sanitized DNS-01 provider metadata without any tokens or secret keys.
+type ExportedDNSProvider struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Provider string `json:"provider"`
+	Enabled  bool   `json:"enabled"`
+}
+
 // ExportedAccessList exports IP rules and redacted auth metadata without any hashes or secrets.
 type ExportedAccessList struct {
 	ID                  string              `json:"id"`
@@ -209,6 +243,9 @@ type ExportedAccessList struct {
 	AuthRealmTitle      string              `json:"auth_realm_title,omitempty"`
 	BasicUsers          []ExportedBasicUser `json:"basic_users,omitempty"`
 	APIKeys             []ExportedAPIKey    `json:"api_keys,omitempty"`
+	EdgeAuthMode        string              `json:"edge_auth_mode,omitempty"`
+	EdgeAPIKeyHeader    string              `json:"edge_api_key_header,omitempty"`
+	EdgeJWT             *ExportedEdgeJWT    `json:"edge_jwt,omitempty"`
 	RedactedCredentials bool                `json:"redacted_credentials"`
 	UpdatedAt           string              `json:"updated_at,omitempty"`
 }
@@ -254,6 +291,7 @@ type BundlePlaceholders struct {
 	RequiresTLSCertRebind        bool     `json:"requires_tls_cert_rebind"`
 	RequiresAlertChannelSecrets  bool     `json:"requires_alert_channel_secrets"`
 	RequiresDNSProviderSecrets   bool     `json:"requires_dns_provider_secrets"`
+	EdgeJWTSecretFiles           []string `json:"edge_jwt_secret_files,omitempty"`
 	Notes                        []string `json:"notes,omitempty"`
 }
 
@@ -368,15 +406,40 @@ func sanitizeForExport(in BundleV1, panelVersion string, now time.Time) BundleV1
 	sort.Slice(out.Sites, func(i, j int) bool { return out.Sites[i].Name < out.Sites[j].Name })
 
 	hasRedactedCreds := false
+	var edgeJWTSecretFiles []string
 	for i, al := range in.AccessLists {
 		cp := al
 		if len(cp.BasicUsers) > 0 || len(cp.APIKeys) > 0 {
 			hasRedactedCreds = true
 		}
+		if al.EdgeJWT != nil {
+			jwtCopy := *al.EdgeJWT
+			if strings.EqualFold(strings.TrimSpace(jwtCopy.Mode), accesslist.EdgeJWTModeHS256File) &&
+				(strings.TrimSpace(jwtCopy.HS256SecretFile) != "" || jwtCopy.HasHS256SecretFile) {
+				jwtCopy.HS256SecretFile = ""
+				jwtCopy.HasHS256SecretFile = true
+				edgeJWTSecretFiles = append(edgeJWTSecretFiles, cp.ID)
+			}
+			cp.EdgeJWT = &jwtCopy
+		}
 		cp.RedactedCredentials = true
 		out.AccessLists[i] = cp
 	}
 	sort.Slice(out.AccessLists, func(i, j int) bool { return out.AccessLists[i].ID < out.AccessLists[j].ID })
+	sort.Strings(edgeJWTSecretFiles)
+
+	if len(in.DNSProviders) > 0 {
+		out.DNSProviders = make([]ExportedDNSProvider, len(in.DNSProviders))
+		for i, p := range in.DNSProviders {
+			out.DNSProviders[i] = ExportedDNSProvider{
+				ID:       p.ID,
+				Name:     p.Name,
+				Provider: strings.ToLower(strings.TrimSpace(p.Provider)),
+				Enabled:  p.Enabled,
+			}
+		}
+		sort.Slice(out.DNSProviders, func(i, j int) bool { return out.DNSProviders[i].ID < out.DNSProviders[j].ID })
+	}
 
 	for i, d := range in.DefensePolicies {
 		cp := ExportedDefense{
@@ -395,16 +458,21 @@ func sanitizeForExport(in BundleV1, panelVersion string, now time.Time) BundleV1
 	copy(out.AlertRules, in.AlertRules)
 	sort.Slice(out.AlertRules, func(i, j int) bool { return out.AlertRules[i].ID < out.AlertRules[j].ID })
 
+	notes := []string{
+		"Raw OLS configuration files, executable paths, and private keys are never exported.",
+		"Access list BasicAuth hashes and API keys are redacted; choose credential_policy on import.",
+	}
+	if len(edgeJWTSecretFiles) > 0 {
+		notes = append(notes, "Edge JWT hs256_secret_file server paths are redacted on export; re-bind secret files locally on import.")
+	}
 	out.Placeholders = BundlePlaceholders{
 		HasRedactedAccessCredentials: hasRedactedCreds,
 		CredentialPolicyHint:         "keep_existing | require_reenter | clear",
 		RequiresTLSCertRebind:        len(out.Sites) > 0,
 		RequiresAlertChannelSecrets:  len(out.AlertRules) > 0,
 		RequiresDNSProviderSecrets:   true,
-		Notes: []string{
-			"Raw OLS configuration files, executable paths, and private keys are never exported.",
-			"Access list BasicAuth hashes and API keys are redacted; choose credential_policy on import.",
-		},
+		EdgeJWTSecretFiles:           edgeJWTSecretFiles,
+		Notes:                        notes,
 	}
 	return out
 }
@@ -452,6 +520,9 @@ func Validate(b BundleV1) error {
 		return err
 	}
 	if err := validateAlertRules(b.AlertRules); err != nil {
+		return err
+	}
+	if err := validateDNSProviders(b.DNSProviders); err != nil {
 		return err
 	}
 	if b.ServerTuningSafe != nil {
@@ -585,51 +656,138 @@ func validateAccessLists(lists []ExportedAccessList) error {
 			return fmt.Errorf("%w: duplicate access list id %q", ErrInvalidBundle, al.ID)
 		}
 		seen[al.ID] = true
-		if strings.TrimSpace(al.Name) == "" || len(al.Name) > 64 || hasControlChars(al.Name) {
-			return fmt.Errorf("%w: access list %q invalid name", ErrInvalidBundle, al.ID)
+		if err := validateAccessListEntry(al); err != nil {
+			return err
 		}
-		if len(al.Description) > 256 || hasControlChars(al.Description) {
-			return fmt.Errorf("%w: access list %q invalid description", ErrInvalidBundle, al.ID)
+	}
+	return nil
+}
+
+func validateAccessListEntry(al ExportedAccessList) error {
+	if strings.TrimSpace(al.Name) == "" || len(al.Name) > 64 || hasControlChars(al.Name) {
+		return fmt.Errorf("%w: access list %q invalid name", ErrInvalidBundle, al.ID)
+	}
+	if len(al.Description) > 256 || hasControlChars(al.Description) {
+		return fmt.Errorf("%w: access list %q invalid description", ErrInvalidBundle, al.ID)
+	}
+	if err := accesslist.ValidateRealmTitle(al.AuthRealmTitle); err != nil {
+		return fmt.Errorf("%w: access list %q %w", ErrInvalidBundle, al.ID, err)
+	}
+	if !allowedIPModes[al.IPMode] {
+		return fmt.Errorf("%w: access list %q invalid ip_mode %q", ErrInvalidBundle, al.ID, al.IPMode)
+	}
+	if len(al.IPCIDRs) > maxListEntries || len(al.PathPrefixes) > maxListEntries || len(al.BasicUsers) > maxListEntries || len(al.APIKeys) > maxListEntries {
+		return fmt.Errorf("%w: access list %q exceeds entry limit (%d)", ErrInvalidBundle, al.ID, maxListEntries)
+	}
+	if err := validateAccessListRules(al); err != nil {
+		return err
+	}
+	if err := validateAccessListCreds(al); err != nil {
+		return err
+	}
+	return validateAccessListEdgeAuth(al)
+}
+
+func validateAccessListRules(al ExportedAccessList) error {
+	for _, raw := range al.IPCIDRs {
+		if _, err := parseIPOrCIDR(raw); err != nil {
+			return fmt.Errorf("%w: access list %q invalid ip_cidr %q: %w", ErrInvalidBundle, al.ID, raw, err)
 		}
-		if len(al.AuthRealmTitle) > 64 || hasControlChars(al.AuthRealmTitle) {
-			return fmt.Errorf("%w: access list %q invalid auth_realm_title", ErrInvalidBundle, al.ID)
+	}
+	for _, p := range al.Presets {
+		if !allowedPresets[p] {
+			return fmt.Errorf("%w: access list %q invalid preset %q", ErrInvalidBundle, al.ID, p)
 		}
-		if !allowedIPModes[al.IPMode] {
-			return fmt.Errorf("%w: access list %q invalid ip_mode %q", ErrInvalidBundle, al.ID, al.IPMode)
+	}
+	if _, err := accesslist.NormalizePathPrefixes(al.PathPrefixes); err != nil {
+		return fmt.Errorf("%w: access list %q %w", ErrInvalidBundle, al.ID, err)
+	}
+	return nil
+}
+
+func validateAccessListCreds(al ExportedAccessList) error {
+	for _, u := range al.BasicUsers {
+		if strings.TrimSpace(u.Username) == "" || len(u.Username) > 64 || hasControlChars(u.Username) || strings.Contains(u.Username, ":") || containsRedactedPlaceholder(u.Username) {
+			return fmt.Errorf("%w: access list %q invalid basic_user %q", ErrInvalidBundle, al.ID, u.Username)
 		}
-		if len(al.IPCIDRs) > maxListEntries || len(al.PathPrefixes) > maxListEntries || len(al.BasicUsers) > maxListEntries || len(al.APIKeys) > maxListEntries {
-			return fmt.Errorf("%w: access list %q exceeds entry limit (%d)", ErrInvalidBundle, al.ID, maxListEntries)
+	}
+	for _, k := range al.APIKeys {
+		if !safeIDRE.MatchString(k.KeyID) || containsRedactedPlaceholder(k.KeyID) {
+			return fmt.Errorf("%w: access list %q invalid api_key id %q", ErrInvalidBundle, al.ID, k.KeyID)
 		}
-		for _, raw := range al.IPCIDRs {
-			if _, err := parseIPOrCIDR(raw); err != nil {
-				return fmt.Errorf("%w: access list %q invalid ip_cidr %q: %w", ErrInvalidBundle, al.ID, raw, err)
-			}
+		if len(k.Label) > 64 || hasControlChars(k.Label) || containsRedactedPlaceholder(k.Label) {
+			return fmt.Errorf("%w: access list %q invalid api_key label", ErrInvalidBundle, al.ID)
 		}
-		for _, p := range al.Presets {
-			if !allowedPresets[p] {
-				return fmt.Errorf("%w: access list %q invalid preset %q", ErrInvalidBundle, al.ID, p)
-			}
+	}
+	if (len(al.BasicUsers) > 0 || len(al.APIKeys) > 0) && !al.RedactedCredentials {
+		return fmt.Errorf("%w: access list %q with auth metadata must set redacted_credentials=true", ErrInvalidBundle, al.ID)
+	}
+	return nil
+}
+
+func validateAccessListEdgeAuth(al ExportedAccessList) error {
+	edgeMode := strings.ToLower(strings.TrimSpace(al.EdgeAuthMode))
+	if edgeMode != "" && edgeMode != accesslist.EdgeAuthModeOff && edgeMode != accesslist.EdgeAuthModeNative {
+		return fmt.Errorf("%w: access list %q invalid edge_auth_mode %q", ErrInvalidBundle, al.ID, al.EdgeAuthMode)
+	}
+	if _, herr := accesslist.ValidateEdgeAPIKeyHeader(al.EdgeAPIKeyHeader); herr != nil {
+		return fmt.Errorf("%w: access list %q %w", ErrInvalidBundle, al.ID, herr)
+	}
+	return validateExportedEdgeJWT(al.ID, al.EdgeJWT)
+}
+
+func validateExportedEdgeJWT(alID string, jwt *ExportedEdgeJWT) error {
+	if jwt == nil {
+		return nil
+	}
+	mode := strings.ToLower(strings.TrimSpace(jwt.Mode))
+	if !jwt.Enabled && mode == "" {
+		return nil
+	}
+	if mode == accesslist.EdgeJWTModeHS256File && strings.TrimSpace(jwt.HS256SecretFile) == "" && jwt.HasHS256SecretFile {
+		if strings.TrimSpace(jwt.EdDSAPubKey) != "" {
+			return fmt.Errorf("%w: access list %q eddsa_pub_key must be empty when edge_jwt mode is %q", ErrInvalidBundle, alID, accesslist.EdgeJWTModeHS256File)
 		}
-		for _, pfx := range al.PathPrefixes {
-			if !strings.HasPrefix(pfx, "/") || hasControlChars(pfx) || strings.Contains(pfx, "..") {
-				return fmt.Errorf("%w: access list %q invalid path_prefix %q", ErrInvalidBundle, al.ID, pfx)
-			}
+		if _, cerr := accesslist.ValidateEdgeJWTClaims(jwt.Issuer, jwt.Audience, jwt.LeewaySec, jwt.Header); cerr != nil {
+			return fmt.Errorf("%w: access list %q %w", ErrInvalidBundle, alID, cerr)
 		}
-		for _, u := range al.BasicUsers {
-			if strings.TrimSpace(u.Username) == "" || len(u.Username) > 64 || hasControlChars(u.Username) || strings.Contains(u.Username, ":") || containsRedactedPlaceholder(u.Username) {
-				return fmt.Errorf("%w: access list %q invalid basic_user %q", ErrInvalidBundle, al.ID, u.Username)
-			}
+		return nil
+	}
+	jwtCfg := accesslist.EdgeJWTConfig{
+		Enabled:         jwt.Enabled,
+		Mode:            jwt.Mode,
+		EdDSAPubKey:     jwt.EdDSAPubKey,
+		HS256SecretFile: jwt.HS256SecretFile,
+		Issuer:          jwt.Issuer,
+		Audience:        jwt.Audience,
+		LeewaySec:       jwt.LeewaySec,
+		Header:          jwt.Header,
+	}
+	if jerr := accesslist.ValidateEdgeJWTConfig(&jwtCfg); jerr != nil {
+		return fmt.Errorf("%w: access list %q %w", ErrInvalidBundle, alID, jerr)
+	}
+	return nil
+}
+
+func validateDNSProviders(providers []ExportedDNSProvider) error {
+	if len(providers) > maxListEntries {
+		return fmt.Errorf("%w: too many dns_providers (%d)", ErrInvalidBundle, len(providers))
+	}
+	seen := make(map[string]bool, len(providers))
+	for _, p := range providers {
+		if !safeIDRE.MatchString(p.ID) || containsRedactedPlaceholder(p.ID) {
+			return fmt.Errorf("%w: invalid dns_provider id %q", ErrInvalidBundle, p.ID)
 		}
-		for _, k := range al.APIKeys {
-			if !safeIDRE.MatchString(k.KeyID) || containsRedactedPlaceholder(k.KeyID) {
-				return fmt.Errorf("%w: access list %q invalid api_key id %q", ErrInvalidBundle, al.ID, k.KeyID)
-			}
-			if len(k.Label) > 64 || hasControlChars(k.Label) || containsRedactedPlaceholder(k.Label) {
-				return fmt.Errorf("%w: access list %q invalid api_key label", ErrInvalidBundle, al.ID)
-			}
+		if seen[p.ID] {
+			return fmt.Errorf("%w: duplicate dns_provider id %q", ErrInvalidBundle, p.ID)
 		}
-		if (len(al.BasicUsers) > 0 || len(al.APIKeys) > 0) && !al.RedactedCredentials {
-			return fmt.Errorf("%w: access list %q with auth metadata must set redacted_credentials=true", ErrInvalidBundle, al.ID)
+		seen[p.ID] = true
+		if strings.TrimSpace(p.Name) == "" || len(p.Name) > 64 || hasControlChars(p.Name) {
+			return fmt.Errorf("%w: dns_provider %q invalid name", ErrInvalidBundle, p.ID)
+		}
+		pt := strings.ToLower(strings.TrimSpace(p.Provider))
+		if !allowedDNSProviderTypes[pt] {
+			return fmt.Errorf("%w: dns_provider %q unsupported provider %q", ErrInvalidBundle, p.ID, p.Provider)
 		}
 	}
 	return nil

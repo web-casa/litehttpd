@@ -1,9 +1,9 @@
 ---
 title: Directive Overview
-description: All 132 supported .htaccess DIR_* directive types across 18 categories.
+description: All 135 supported .htaccess DIR_* directive types across 19 categories.
 ---
 
-LiteHTTPD `v2.14.0` supports **132** Apache and LiteHTTPD-native `.htaccess` `DIR_*` directive types organized into **18 categories** (0 consistency gaps across parser, printer, executor, dirwalker, free, and generator), continuously verified against live Apache httpd 2.4 via [`COMPATIBILITY_SCOREBOARD.md`](https://github.com/web-casa/litehttpd/blob/main/COMPATIBILITY_SCOREBOARD.md) (76 cases passing: 70 shared + 6 native extensions).
+LiteHTTPD `v3.4.0` supports **135** Apache and LiteHTTPD-native `.htaccess` `DIR_*` directive types organized into **19 categories** (0 consistency gaps across parser, printer, executor, dirwalker, free, and generator), continuously verified against live Apache httpd 2.4 via [`COMPATIBILITY_SCOREBOARD.md`](https://github.com/web-casa/litehttpd/blob/main/COMPATIBILITY_SCOREBOARD.md) (76 cases passing: 70 shared + 6 native extensions).
 
 | Category | Count | Page & Key Directives |
 | :--- | ---: | :--- |
@@ -22,9 +22,10 @@ LiteHTTPD `v2.14.0` supports **132** Apache and LiteHTTPD-native `.htaccess` `DI
 | [Brute Force](/directives/brute-force/) | 9 | `BruteForceProtection`, `BruteForceAction` (`block\|throttle\|log\|challenge\|challenge-drop`), and related |
 | [Rate Limit](/directives/rate-limit/) | 1 | `RateLimit` (`action=deny\|throttle\|challenge\|ban`) |
 | [ModSecurity & ESI](/directives/modsecurity/) | 2 | `SecRuleEngine`, `EsiEnable` |
-| [Bot Challenge & ALTCHA](/directives/bot-challenge/) | 25 | `BotChallenge*` (5D triggers, presets, firewall escalation) + `Altcha*` (pure-`std` Rust ALTCHA v1) |
+| [Bot Challenge & ALTCHA](/directives/bot-challenge/) | 25 | `BotChallenge*` (5D triggers, presets `wp-login\|ai-bots\|wp-dynamic`, firewall escalation) + `Altcha*` (pure-`std` Rust ALTCHA v1) |
 | [AI Policy & Content-Signal](/directives/ai-policy/) | 6 | `AIPolicy`, `AIPolicySignal`, `AIPolicyLicense`, `AIPolicyExempt`, `AIPolicyBot`, `AIPolicyVerify` |
 | [Verified Bot Auth (RFC 9421)](/directives/verified-bot-auth/) | 4 | `VerifiedBot`, `VerifiedBotNonceReplay`, `VerifiedBotMaxWindow`, `VerifiedBotSigPolicy` |
-| **Total (`DIR_*` enum types)** | **132** | Plus process-level [Ed25519 Policy Integrity](/directives/policy-integrity/) (`LHTSIG-V1`) |
+| Native Edge Auth (`v3.4.0+`) | 3 | `EdgeApiKey` (constant-time SHA-256 + `LHTak4` rate limit), `EdgeApiKeyHeader`, `EdgeJwtVerify` (Ed25519 `eddsa:pub:` / outside-webroot `hs256:file:`) |
+| **Total (`DIR_*` enum types)** | **135** | Plus process-level [Ed25519 Policy Integrity](/directives/policy-integrity/) (`LHTSIG-V1`) |
 
 > Tip: Run `litehttpd-audit <path>` for static migration auditing and `litehttpd-explain --root <docroot> --uri <path>` to simulate `.htaccess` execution offline and assert status/headers in CI. See [Operational CLI Toolchain](/ols/cli-tools/).

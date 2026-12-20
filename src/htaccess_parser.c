@@ -1081,6 +1081,373 @@ static htaccess_directive_t *parse_litemage(const char *args, int line)
     return d;
 }
 
+/* ── v3.4.0: Native Edge Auth directive parsers (strict, fail-closed) ── */
+
+static int edge_auth_is_valid_header_name(const char *s, size_t len)
+{
+    if (!s || len == 0 || len > 64u)
+        return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        int ok =
+            (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+        if (!ok)
+            return 0;
+    }
+    return 1;
+}
+
+static int edge_auth_is_valid_label(const char *s, size_t len)
+{
+    if (!s || len == 0 || len > 32u)
+        return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                 c == '.' || c == '_' || c == '-';
+        if (!ok)
+            return 0;
+    }
+    return 1;
+}
+
+static int edge_auth_is_printable_nospace(const char *s, size_t len, size_t max_len)
+{
+    if (!s || len == 0 || len > max_len)
+        return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= 0x20 || c >= 0x7f)
+            return 0;
+    }
+    return 1;
+}
+
+static int edge_auth_b64url_char_val(unsigned char c)
+{
+    if (c >= 'A' && c <= 'Z')
+        return (int)(c - 'A');
+    if (c >= 'a' && c <= 'z')
+        return (int)(c - 'a' + 26);
+    if (c >= '0' && c <= '9')
+        return (int)(c - '0' + 52);
+    if (c == '-')
+        return 62;
+    if (c == '_')
+        return 63;
+    return -1;
+}
+
+static int edge_auth_path_has_dotdot(const char *p)
+{
+    const char *cur = p;
+    while (*cur) {
+        while (*cur == '/')
+            cur++;
+        const char *start = cur;
+        while (*cur && *cur != '/')
+            cur++;
+        size_t clen = (size_t)(cur - start);
+        if (clen == 2 && start[0] == '.' && start[1] == '.')
+            return 1;
+    }
+    return 0;
+}
+
+static int edge_auth_parse_uint_bound(const char *s, size_t len, long min_v, long max_v, long *out)
+{
+    if (!s || len == 0 || len >= 16u)
+        return -1;
+    char buf[16];
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9')
+            return -1;
+        buf[i] = s[i];
+    }
+    buf[len] = '\0';
+    char *ep = NULL;
+    errno = 0;
+    long v = strtol(buf, &ep, 10);
+    if (errno != 0 || !ep || *ep != '\0' || v < min_v || v > max_v)
+        return -1;
+    if (out)
+        *out = v;
+    return 0;
+}
+
+static htaccess_directive_t *alloc_edge_auth_invalid(directive_type_t type, int line)
+{
+    htaccess_directive_t *d = alloc_directive(type, line);
+    if (!d)
+        return NULL;
+    d->value = strdup("__invalid__");
+    if (!d->value) {
+        free(d);
+        return NULL;
+    }
+    return d;
+}
+
+static htaccess_directive_t *parse_edge_api_key(const char *args, int line)
+{
+    const char *p = skip_ws(args);
+    char *t1 = next_token(&p);
+    if (!t1)
+        return alloc_edge_auth_invalid(DIR_EDGE_API_KEY, line);
+
+    if (strcasecmp(t1, "Off") == 0) {
+        free(t1);
+        char *extra = next_token(&p);
+        if (extra) {
+            free(extra);
+            return alloc_edge_auth_invalid(DIR_EDGE_API_KEY, line);
+        }
+        htaccess_directive_t *d = alloc_directive(DIR_EDGE_API_KEY, line);
+        if (!d)
+            return NULL;
+        d->value = strdup("Off");
+        if (!d->value) {
+            free(d);
+            return NULL;
+        }
+        return d;
+    }
+
+    /* Strictly forbid plaintext keys: ONLY sha256:<64hex> is permitted. */
+    if (strncasecmp(t1, "sha256:", 7) != 0 || strlen(t1 + 7) != 64u) {
+        free(t1);
+        return alloc_edge_auth_invalid(DIR_EDGE_API_KEY, line);
+    }
+    char canon[256];
+    memcpy(canon, "sha256:", 7);
+    for (size_t i = 0; i < 64u; i++) {
+        unsigned char c = (unsigned char)t1[7 + i];
+        int is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!is_hex) {
+            free(t1);
+            return alloc_edge_auth_invalid(DIR_EDGE_API_KEY, line);
+        }
+        canon[7 + i] = (char)tolower(c);
+    }
+    canon[71] = '\0';
+    free(t1);
+    size_t pos = 71u;
+
+    int seen_label = 0, seen_rate = 0;
+    char *opt;
+    while ((opt = next_token(&p)) != NULL) {
+        if (strncmp(opt, "label=", 6) == 0 && !seen_label) {
+            size_t llen = strlen(opt + 6);
+            if (!edge_auth_is_valid_label(opt + 6, llen)) {
+                free(opt);
+                return alloc_edge_auth_invalid(DIR_EDGE_API_KEY, line);
+            }
+            int added = snprintf(canon + pos, sizeof(canon) - pos, " label=%s", opt + 6);
+            free(opt);
+            if (added <= 0 || (size_t)added >= sizeof(canon) - pos)
+                return alloc_edge_auth_invalid(DIR_EDGE_API_KEY, line);
+            pos += (size_t)added;
+            seen_label = 1;
+        } else if (strncmp(opt, "rate=", 5) == 0 && !seen_rate) {
+            const char *rs = opt + 5;
+            size_t rlen = strlen(rs);
+            const char *slash = strchr(rs, '/');
+            if (!slash || rlen < 4u || (rs[rlen - 1u] != 's' && rs[rlen - 1u] != 'S')) {
+                free(opt);
+                return alloc_edge_auth_invalid(DIR_EDGE_API_KEY, line);
+            }
+            size_t nlen = (size_t)(slash - rs);
+            size_t wlen = rlen - nlen - 2u;
+            long lim = 0, win = 0;
+            if (edge_auth_parse_uint_bound(rs, nlen, 1, 1000000, &lim) != 0 ||
+                edge_auth_parse_uint_bound(slash + 1, wlen, 1, 86400, &win) != 0) {
+                free(opt);
+                return alloc_edge_auth_invalid(DIR_EDGE_API_KEY, line);
+            }
+            free(opt);
+            int added = snprintf(canon + pos, sizeof(canon) - pos, " rate=%ld/%lds", lim, win);
+            if (added <= 0 || (size_t)added >= sizeof(canon) - pos)
+                return alloc_edge_auth_invalid(DIR_EDGE_API_KEY, line);
+            pos += (size_t)added;
+            seen_rate = 1;
+        } else {
+            free(opt);
+            return alloc_edge_auth_invalid(DIR_EDGE_API_KEY, line);
+        }
+    }
+
+    htaccess_directive_t *d = alloc_directive(DIR_EDGE_API_KEY, line);
+    if (!d)
+        return NULL;
+    d->value = strdup(canon);
+    if (!d->value) {
+        free(d);
+        return NULL;
+    }
+    return d;
+}
+
+static htaccess_directive_t *parse_edge_api_key_header(const char *args, int line)
+{
+    const char *p = skip_ws(args);
+    char *t1 = next_token(&p);
+    char *extra = next_token(&p);
+    if (!t1 || extra) {
+        free(t1);
+        free(extra);
+        return alloc_edge_auth_invalid(DIR_EDGE_API_KEY_HEADER, line);
+    }
+    size_t len = strlen(t1);
+    int is_def = (strcasecmp(t1, "default") == 0);
+    if (!is_def && !edge_auth_is_valid_header_name(t1, len)) {
+        free(t1);
+        return alloc_edge_auth_invalid(DIR_EDGE_API_KEY_HEADER, line);
+    }
+    htaccess_directive_t *d = alloc_directive(DIR_EDGE_API_KEY_HEADER, line);
+    if (!d) {
+        free(t1);
+        return NULL;
+    }
+    d->value = is_def ? strdup("default") : t1;
+    if (is_def)
+        free(t1);
+    if (!d->value) {
+        free(d);
+        return NULL;
+    }
+    return d;
+}
+
+static htaccess_directive_t *parse_edge_jwt_verify(const char *args, int line)
+{
+    const char *p = skip_ws(args);
+    char *t1 = next_token(&p);
+    if (!t1)
+        return alloc_edge_auth_invalid(DIR_EDGE_JWT_VERIFY, line);
+
+    if (strcasecmp(t1, "Off") == 0) {
+        free(t1);
+        char *extra = next_token(&p);
+        if (extra) {
+            free(extra);
+            return alloc_edge_auth_invalid(DIR_EDGE_JWT_VERIFY, line);
+        }
+        htaccess_directive_t *d = alloc_directive(DIR_EDGE_JWT_VERIFY, line);
+        if (!d)
+            return NULL;
+        d->value = strdup("Off");
+        if (!d->value) {
+            free(d);
+            return NULL;
+        }
+        return d;
+    }
+
+    char canon[1024];
+    size_t pos = 0;
+    if (strncmp(t1, "eddsa:pub:", 10) == 0) {
+        const char *pk = t1 + 10;
+        if (strlen(pk) != 43u) {
+            free(t1);
+            return alloc_edge_auth_invalid(DIR_EDGE_JWT_VERIFY, line);
+        }
+        for (size_t i = 0; i < 43u; i++) {
+            int v = edge_auth_b64url_char_val((unsigned char)pk[i]);
+            if (v < 0 || (i == 42u && (v & 0x03) != 0)) {
+                free(t1);
+                return alloc_edge_auth_invalid(DIR_EDGE_JWT_VERIFY, line);
+            }
+        }
+        int n = snprintf(canon, sizeof(canon), "eddsa:pub:%s", pk);
+        free(t1);
+        if (n <= 0 || (size_t)n >= sizeof(canon))
+            return alloc_edge_auth_invalid(DIR_EDGE_JWT_VERIFY, line);
+        pos = (size_t)n;
+    } else if (strncmp(t1, "hs256:file:", 11) == 0) {
+        /* Strictly forbid inline HS256 secrets; only absolute outside-webroot file paths. */
+        const char *fpath = t1 + 11;
+        size_t flen = strlen(fpath);
+        if (flen < 2u || flen > 511u || fpath[0] != '/' ||
+            !edge_auth_is_printable_nospace(fpath, flen, 511u) ||
+            edge_auth_path_has_dotdot(fpath)) {
+            free(t1);
+            return alloc_edge_auth_invalid(DIR_EDGE_JWT_VERIFY, line);
+        }
+        int n = snprintf(canon, sizeof(canon), "hs256:file:%s", fpath);
+        free(t1);
+        if (n <= 0 || (size_t)n >= sizeof(canon))
+            return alloc_edge_auth_invalid(DIR_EDGE_JWT_VERIFY, line);
+        pos = (size_t)n;
+    } else {
+        free(t1);
+        return alloc_edge_auth_invalid(DIR_EDGE_JWT_VERIFY, line);
+    }
+
+    int seen_iss = 0, seen_aud = 0, seen_leeway = 0, seen_hdr = 0;
+    char *opt;
+    while ((opt = next_token(&p)) != NULL) {
+        if (strncmp(opt, "iss=", 4) == 0 && !seen_iss) {
+            if (!edge_auth_is_printable_nospace(opt + 4, strlen(opt + 4), 256u)) {
+                free(opt);
+                return alloc_edge_auth_invalid(DIR_EDGE_JWT_VERIFY, line);
+            }
+            int added = snprintf(canon + pos, sizeof(canon) - pos, " iss=%s", opt + 4);
+            free(opt);
+            if (added <= 0 || (size_t)added >= sizeof(canon) - pos)
+                return alloc_edge_auth_invalid(DIR_EDGE_JWT_VERIFY, line);
+            pos += (size_t)added;
+            seen_iss = 1;
+        } else if (strncmp(opt, "aud=", 4) == 0 && !seen_aud) {
+            if (!edge_auth_is_printable_nospace(opt + 4, strlen(opt + 4), 256u)) {
+                free(opt);
+                return alloc_edge_auth_invalid(DIR_EDGE_JWT_VERIFY, line);
+            }
+            int added = snprintf(canon + pos, sizeof(canon) - pos, " aud=%s", opt + 4);
+            free(opt);
+            if (added <= 0 || (size_t)added >= sizeof(canon) - pos)
+                return alloc_edge_auth_invalid(DIR_EDGE_JWT_VERIFY, line);
+            pos += (size_t)added;
+            seen_aud = 1;
+        } else if (strncmp(opt, "leeway=", 7) == 0 && !seen_leeway) {
+            long lv = 0;
+            if (edge_auth_parse_uint_bound(opt + 7, strlen(opt + 7), 0, 300, &lv) != 0) {
+                free(opt);
+                return alloc_edge_auth_invalid(DIR_EDGE_JWT_VERIFY, line);
+            }
+            free(opt);
+            int added = snprintf(canon + pos, sizeof(canon) - pos, " leeway=%ld", lv);
+            if (added <= 0 || (size_t)added >= sizeof(canon) - pos)
+                return alloc_edge_auth_invalid(DIR_EDGE_JWT_VERIFY, line);
+            pos += (size_t)added;
+            seen_leeway = 1;
+        } else if (strncmp(opt, "header=", 7) == 0 && !seen_hdr) {
+            if (!edge_auth_is_valid_header_name(opt + 7, strlen(opt + 7))) {
+                free(opt);
+                return alloc_edge_auth_invalid(DIR_EDGE_JWT_VERIFY, line);
+            }
+            int added = snprintf(canon + pos, sizeof(canon) - pos, " header=%s", opt + 7);
+            free(opt);
+            if (added <= 0 || (size_t)added >= sizeof(canon) - pos)
+                return alloc_edge_auth_invalid(DIR_EDGE_JWT_VERIFY, line);
+            pos += (size_t)added;
+            seen_hdr = 1;
+        } else {
+            free(opt);
+            return alloc_edge_auth_invalid(DIR_EDGE_JWT_VERIFY, line);
+        }
+    }
+
+    htaccess_directive_t *d = alloc_directive(DIR_EDGE_JWT_VERIFY, line);
+    if (!d)
+        return NULL;
+    d->value = strdup(canon);
+    if (!d->value) {
+        free(d);
+        return NULL;
+    }
+    return d;
+}
+
 /**
  * Parse: RateLimit N/M [burst=B] [action=deny|throttle|log]
  */
@@ -2539,6 +2906,17 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     if (after)
         return parse_litemage(after, line_num);
 
+    /* v3.4.0: Native Edge Auth (check longer EdgeApiKeyHeader before EdgeApiKey) */
+    after = match_kw(p, "EdgeApiKeyHeader");
+    if (after)
+        return parse_edge_api_key_header(after, line_num);
+    after = match_kw(p, "EdgeApiKey");
+    if (after)
+        return parse_edge_api_key(after, line_num);
+    after = match_kw(p, "EdgeJwtVerify");
+    if (after)
+        return parse_edge_jwt_verify(after, line_num);
+
     /* RateLimit */
     after = match_kw(p, "RateLimit");
     if (after)
@@ -2625,8 +3003,8 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     }
     after = match_kw(p, "BotChallengePreset");
     if (after) {
-        static const char *const presets[] = {"wp-login", "ai-bots"};
-        return parse_bot_challenge_enum(DIR_BOT_CHALLENGE_PRESET, after, line_num, presets, 2);
+        static const char *const presets[] = {"wp-login", "ai-bots", "wp-dynamic"};
+        return parse_bot_challenge_enum(DIR_BOT_CHALLENGE_PRESET, after, line_num, presets, 3);
     }
     after = match_kw(p, "BotChallengeDebugHeader");
     if (after) {
@@ -4544,6 +4922,9 @@ static int is_known_directive_kw(const char *p)
         "AIPolicyLicense",
         "AIPolicyExempt",
         "AIPolicyBot",
+        "EdgeApiKeyHeader",
+        "EdgeApiKey",
+        "EdgeJwtVerify",
         "ExpiresActive",
         "ExpiresByType",
         "ExpiresDefault",
@@ -5229,6 +5610,13 @@ htaccess_parse_status_t htaccess_parse_ex(const char *content, size_t len, const
                 }
             }
 
+            if ((dir->type == DIR_EDGE_API_KEY || dir->type == DIR_EDGE_API_KEY_HEADER ||
+                 dir->type == DIR_EDGE_JWT_VERIFY) &&
+                (!dir->value || strcmp(dir->value, "__invalid__") == 0)) {
+                record_parse_hard_err(
+                    diag, line_num,
+                    "invalid EdgeAuth directive syntax or forbidden plaintext/inline secret");
+            }
             append_to_current_scope(stack, sp, &head, &tail, dir, fp, line_num, diag);
         } else {
             const char *ckm_after = match_kw(p, "CacheKeyModify");

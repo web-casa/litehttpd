@@ -1681,6 +1681,36 @@ static int print_directive(strbuf_t *sb, const htaccess_directive_t *d)
             return -1;
         break;
 
+    case DIR_EDGE_API_KEY:
+        if (!d->value || strcmp(d->value, "__invalid__") == 0) {
+            if (strbuf_append(sb, "# invalid EdgeApiKey") != 0)
+                return -1;
+            break;
+        }
+        if (strbuf_append(sb, "EdgeApiKey ") != 0 || strbuf_append(sb, d->value) != 0)
+            return -1;
+        break;
+
+    case DIR_EDGE_API_KEY_HEADER:
+        if (!d->value || strcmp(d->value, "__invalid__") == 0) {
+            if (strbuf_append(sb, "# invalid EdgeApiKeyHeader") != 0)
+                return -1;
+            break;
+        }
+        if (strbuf_append(sb, "EdgeApiKeyHeader ") != 0 || strbuf_append(sb, d->value) != 0)
+            return -1;
+        break;
+
+    case DIR_EDGE_JWT_VERIFY:
+        if (!d->value || strcmp(d->value, "__invalid__") == 0) {
+            if (strbuf_append(sb, "# invalid EdgeJwtVerify") != 0)
+                return -1;
+            break;
+        }
+        if (strbuf_append(sb, "EdgeJwtVerify ") != 0 || strbuf_append(sb, d->value) != 0)
+            return -1;
+        break;
+
     default:
         /* Unknown directive type — skip silently */
         break;

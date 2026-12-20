@@ -1256,6 +1256,14 @@ const char *lsi_session_get_req_handler_type(lsi_session_t *session)
     return NULL;
 }
 
+const char *lsi_session_get_req_file_path(lsi_session_t *session, int *len)
+{
+    (void)session;
+    if (len)
+        *len = 0;
+    return NULL;
+}
+
 int lsiapi_has_rewrite_extensions(void)
 {
     return 0;

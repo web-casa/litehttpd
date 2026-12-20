@@ -149,7 +149,8 @@ typedef struct htaccess_req_ctx_s {
     signed char vb_envs_exported; /* 1 = VerifiedBot env vars exported on this session */
     signed char ai_envs_exported; /* 1 = AIPolicy env vars exported on this session */
     uint8_t uri_map_ended_on_dir; /* 1 = URI_MAP finished on a directory URI (vhost indexFiles) */
-    char *uri_map_tdir;           /* Directory path at end of URI_MAP when uri_map_ended_on_dir=1 */
+    uint8_t ols_static_url_cache_pre_hit; /* 1 = OLS preUriMap() set modcache=0 before URI_MAP */
+    char *uri_map_tdir; /* Directory path at end of URI_MAP when uri_map_ended_on_dir=1 */
 
     /* v3.0.0 immutable refcounted dir_plan_t ownership (NEVER freed via directives_free) */
     const struct htaccess_dir_plan_s *plan;
@@ -179,6 +180,15 @@ typedef struct htaccess_req_ctx_s {
     uint32_t if_latched_cap;
     uint32_t if_latched_count;
     const void *if_latched_plan;
+
+    /* v3.4.0 Edge Auth (API Key + JWT) cross-hook state & cache isolation */
+    uint8_t edge_auth_cache_lock; /* 1 = force private, no-store + LSCache no-cache + Vary */
+    uint8_t edge_auth_pass_counted;
+    uint8_t edge_auth_rate_counted;
+    uint8_t edge_auth_has_jwt;
+    char edge_auth_rate_key[72];
+    char edge_auth_vary_hdr[65]; /* custom EdgeApiKeyHeader (if non-default) */
+    char edge_auth_jwt_hdr[576]; /* deduplicated comma-separated EdgeJwtVerify headers */
 } htaccess_req_ctx_t;
 
 void htaccess_req_ctx_set_uri_map_tdir(htaccess_req_ctx_t *ctx, char *tdir);

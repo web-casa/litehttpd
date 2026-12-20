@@ -1,17 +1,30 @@
 ---
 title: "litehttpd-admin（零 PHP 控制面板）"
-description: "LiteHTTPD v3.3.0 Paper Grid 零 PHP HTTPS/UDS 控制面板 — Proxy Gateway Pro、Edge Access Lists、主动健康监控、OLS .rtreport/Prometheus 可观测性、多通道告警中心、DNSPod/Route53 DNS-01、OCSP、119 路由 OpenAPI 与 19 个 MCP 工具。"
+description: "LiteHTTPD v3.4.0 Paper Grid 零 PHP HTTPS/UDS 控制面板 — TOTP 2FA、多管理员 RBAC、活跃会话、原生边缘鉴权 UI、8 种 DNS-01 驱动、135 路由 OpenAPI 与 19 个 MCP 工具。"
 ---
 
-**`litehttpd-admin`** 是 **LiteHTTPD `v3.3.0`** 的可选独立**零 PHP** HTTPS 与 Unix Domain Socket（UDS）控制面板。基于纯标准库 **Go `1.27.5`**（零第三方 Go 依赖、`CGO_ENABLED=0` 静态 ELF）与全新设计的 **Svelte `5` / Vite `8` Paper Grid** 界面，提供**完整 OpenLiteSpeed `1.9.6` WebAdmin 对等能力**、**Proxy Gateway Pro**（加权负载均衡、响应头预设、Edge Access Lists、主动上游健康监控）、零补丁 **`.rtreport` 遥测与 Prometheus 导出**、**Access Log 实时流 SSE**、**多通道告警中心**、**快照 Myers Diff 与脱敏配置导出/导入**、**多版本 LSPHP 切换**、**ACME DNS-01 通配符证书（5 种驱动）与 RFC 6960 OCSP**、**三路 TLS/PQC 一致性审计**、**Systemd 与可选容器发现**、**双层 5D 边缘防御**以及 **AI Agent 自动化生态**（6 作用域 Bearer 令牌、119 路由 OpenAPI 3.1.0、19 工具 `litehttpd-admin mcp` 与 `skills/litehttpd-admin/SKILL.md`）。
+**`litehttpd-admin`** 是 **LiteHTTPD `v3.4.0`** 的可选独立**零 PHP** HTTPS 与 Unix Domain Socket（UDS）控制面板。基于纯标准库 **Go `1.27.5`**（零第三方 Go 依赖、`CGO_ENABLED=0` 静态 ELF）与全新设计的 **Svelte `5` / Vite `8` Paper Grid** 界面，提供 **TOTP 2FA（SVG QR + 恢复码）**、**Schema v2 多管理员 RBAC**（`admin`/`operator`/`viewer` + `site_scope_mode`）、**活跃会话管理与吊销**、**原生边缘鉴权 UI**（`EdgeApiKey`/`EdgeApiKeyHeader`/`EdgeJwtVerify`）、**完整 OpenLiteSpeed `1.9.6` WebAdmin 对等能力**、**Proxy Gateway Pro**（加权负载均衡、响应头预设、OLS 原生与原生边缘鉴权 Access Lists、主动上游健康监控）、零补丁 **`.rtreport` 遥测与 Prometheus 导出**、**Access Log 实时流 SSE**、**多通道告警中心**、**快照 Myers Diff 与脱敏配置导出/导入**、**多版本 LSPHP 切换**、**ACME DNS-01 通配符证书（8 种驱动）与 RFC 6960 OCSP**、**三路 TLS/PQC 一致性审计**、**Systemd 与可选容器发现**、**双层 5D 边缘防御**以及 **AI Agent 自动化生态**（6 作用域 Bearer 令牌、135 路由 OpenAPI 3.1.0、19 工具 `litehttpd-admin mcp` 与 `skills/litehttpd-admin/SKILL.md`）。
 
 :::tip
 `litehttpd-admin` 以**独立可选包**形式分发（原生支持 `x86_64` 与 `aarch64`）。安装过程不会强制接管 `7080` 端口；运维人员可按需显式执行 `sudo litehttpd-admin takeover-7080`，并可随时通过 `--revert` 一键回退至原版 WebAdmin。
 :::
 
-## `v3.3.0` 全新特性 — Proxy Gateway Pro、可观测性、告警中心、OCSP 与动态白名单
+## `v3.4.0` 全新特性 — TOTP 2FA、多管理员 RBAC、原生边缘鉴权与 8 种 DNS-01 驱动
 
-`v3.3.0` 保持 **C11 热路径与 OLS 补丁零改动**（132 条指令、`dir_plan_t` L1/L2 缓存与 5D 边缘防御零性能回归），全面增强 `litehttpd-admin` 与 `litehttpd-firewalld`：
+- **管理员安全与多管理员治理**：
+  - **纯 Go 标准库 RFC 6238/4226 TOTP 2FA**：零依赖 ISO/IEC 18004 SVG QR 二维码注册、8×80 位一次性恢复码、独立 `auth_totp.key` AES-256-GCM 密钥箱、带防重放步进跟踪的两阶段 MFA 登录，以及本地恢复命令 `sudo litehttpd-admin reset-totp --user <name>`（立即跨进程吊销活跃会话）。
+  - **Schema v2 多管理员 RBAC**：支持 `admin`、`operator`、`viewer` 角色与显式 `site_scope_mode: all | restricted` / `allowed_sites` 站点作用域，末位管理员防删防降级 fail-closed 护栏，强制 **135 路由** `AccessPolicy` 校验，并防止非管理员操作员视图请求仅管理员可用的 `/api/v1/ols/listeners`。
+  - **活跃会话查看与即时吊销**：支持查看活跃会话、逐会话吊销或调用 `POST /api/v1/auth/sessions/revoke-others`，通过跨进程 `sessions.lock` 串行化。
+- **原生边缘鉴权 UI（`EdgeApiKey`、`EdgeApiKeyHeader`、`EdgeJwtVerify`）**：
+  - 将 LiteHTTPD 推进至 **135 种 `DIR_*` 指令**与 **Rust FFI ABI v7**：统一管理 `# BEGIN LITEHTTPD-EDGE-AUTH` `.htaccess` 托管块，支持 Ed25519（`eddsa:pub:`）与 webroot 外 HS256 JWT（`hs256:file:` 限定于 `<olsRoot>/conf` 与 `/etc/litehttpd`）、恒定时间 SHA-256 API Key、LSCache 隔离（`Cache-Control: private, no-store`、`X-LiteSpeed-Cache-Control: no-cache`、`Vary`）、SHM v4 `LHTak4` 按 Key 限流（`429 Retry-After`）、Metrics SHM `CL10` 以及脱敏配置包往返导入导出。
+- **Explain 差异注释与 8 种 DNS-01 驱动**：
+  - 在 Admin Explain 工作台直接展示 Apache 2.4 有意差异注释（`AUTH-08`、`AUTH-13`、`HDR-05`、`REDIRECT-FRAG` 等），支持离线边缘鉴权模拟与全量凭据脱敏。
+  - 新增 **Hetzner Cloud DNS**（`api.hetzner.cloud/v1` RRSet API）、**Porkbun v3** 与 **DigitalOcean v2**，内置非破坏性 ACME DNS-01 驱动增至 **8 种**。
+- **135 路由 OpenAPI 3.1.0 与 19 个 MCP 工具**：OpenAPI 3.1.0 从 119 条扩展至 **135 条路由**，保持 **19 个 MCP 工具**（默认 16 只读 + 3 可选写入）。
+
+## `v3.3.0` 特性 — Proxy Gateway Pro、可观测性、告警中心、OCSP 与动态白名单
+
+`v3.3.0` 在保持 C11 热路径零改动的前提下全面增强了 `litehttpd-admin` 与 `litehttpd-firewalld`：
 
 - **Proxy Gateway Pro**：
   - **多后端加权负载均衡与响应头预设**：`proxy::<worker>` + `type loadbalancer`，采用 GCD 权重归一化（`<= 32` 槽位、至少保留 1 个启用后端），内置 `strict_security`、`cors_api`、`hide_server` 响应头预设。
@@ -35,7 +48,7 @@ description: "LiteHTTPD v3.3.0 Paper Grid 零 PHP HTTPS/UDS 控制面板 — Pro
 - **Systemd 与默认关闭的可选容器发现**：常驻零 exec `/proc/<pid>/cgroup` Systemd 单元关联（`litehttpd-admin.service` 配置 `CAP_SYS_PTRACE` 以准确关联跨进程套接字），以及默认关闭（`"container_discovery": false`）的可选 Docker/Podman UDS 容器发现（含 `SO_PEERCRED` 校验）。
 - **AI Agent 自动化生态**：
   - **6 作用域最小权限 Bearer API 令牌**（`read`、`diag:read`、`proxy:write`、`cert:write`、`defense:write`、`admin`；修改密码与登出仅限会话）。
-  - **权威 119 路由 OpenAPI 3.1.0 规范**（`GET /api/v1/openapi.json` 与 `litehttpd-admin openapi`）。
+  - **权威 135 路由 OpenAPI 3.1.0 规范**（`GET /api/v1/openapi.json` 与 `litehttpd-admin openapi`）。
   - **纯标准库 MCP JSON-RPC 2.0 Stdio 服务器**（`litehttpd-admin mcp`，默认 `--read-only`，16 只读 + 3 可选写入工具）。
   - **官方 Agent Skill**（`skills/litehttpd-admin/SKILL.md`）。
 - **可靠性与安全加固**：`ProbeUpstream` 支持 `HEAD 501 -> GET` 零体回退，并引入三策略 `netguard` 出站 SSRF 与云元数据防护（阻断 AWS/阿里云/Azure 元数据端点）。
@@ -135,11 +148,15 @@ sudo apt install -y litehttpd-admin
 
 ![litehttpd-admin 双层 5D 边缘防御（英文）](../../../../assets/admin/defense-dual-layer-en.png)
 
+![litehttpd-admin 原生边缘鉴权访问控制列表 — EdgeApiKey 与 EdgeJwtVerify（浅色主题，英文）](../../../../assets/admin/admin-v34-edge-auth-light.png)
+
 ### 6. `.htaccess` 与诊断工作台
 
 在 `os.OpenRoot` 沙箱边界内编辑站点 `.htaccess`，集成 **`litehttpd-audit`** 静态安全检查、**`litehttpd-explain`** 请求模拟、保存时跨进程 **`policy_epoch`** 即时失效，以及带 SSRF 与云元数据防护的**上游可达性 / SSE 流式 / RFC 6455 WebSocket / 路由预览**诊断工具。
 
 ![litehttpd-admin .htaccess 与诊断工作台（英文）](../../../../assets/admin/htaccess-workbench-en.png)
+
+![litehttpd-admin Explain 模拟器与 Apache 2.4 行为差异标注（深色主题，英文）](../../../../assets/admin/admin-v34-explain-parity-dark.png)
 
 ### 7. 服务器配置（完整 OLS `1.9.6` 对等与 Zstd `1.6.0`）
 
@@ -153,6 +170,10 @@ sudo apt install -y litehttpd-admin
 
 ![litehttpd-admin 日志与面板系统视图（英文）](../../../../assets/admin/system-logs-en.png)
 
+![litehttpd-admin 零依赖 SVG 二维码 TOTP 2FA 绑定（浅色主题，英文）](../../../../assets/admin/admin-v34-totp-rbac-light.png)
+
+![litehttpd-admin 活跃会话监控与多管理员 RBAC 权限治理（深色主题，英文）](../../../../assets/admin/admin-v34-sessions-users-dark.png)
+
 ## CLI 子命令参考（含 Agent 友好 JSON CLI）
 
 | 命令 | 说明 |
@@ -161,6 +182,7 @@ sudo apt install -y litehttpd-admin
 | `litehttpd-admin setup-token [--config <path>]` | 打印当前有效的一次性初始化令牌（仅在完成初始化前可用） |
 | `litehttpd-admin reset-setup [--config <path>]` | 重新启用初始化流程或解除多次输错导致的锁定 |
 | `litehttpd-admin reset-password [--config <path>] [--user admin]` | 在 root 终端本地重置管理员密码 |
+| `litehttpd-admin reset-totp --user <name> [--config <path>]` | 禁用 TOTP 2FA、清除恢复码并跨进程立即吊销活跃会话 |
 | `litehttpd-admin takeover-7080 [--config <path>] [--revert]` | 显式接管旧版 `admin_php` 的 `7080` 端口，或加 `--revert` 恢复备份 |
 | `litehttpd-admin status [--config <path>]` | 查看版本、内嵌 UI 状态与运行状态 |
 | `litehttpd-admin proxy add <domain> <target> [--profile ...] [--streaming] [--https auto\|off] [--dry-run] [--json]` | 按指定应用画像校验/预览或原子创建反向代理站点 |
@@ -171,7 +193,7 @@ sudo apt install -y litehttpd-admin
 | `litehttpd-admin config export [--config <path>] [--out <path>]` | 导出零密钥脱敏配置包 |
 | `litehttpd-admin config import --file <path> [--dry-run] [--credential-policy keep_existing\|require_reenter\|clear] [--overwrite <s1,s2>] [--json]` | 预览（服务端 HMAC `PreviewToken`）或应用脱敏配置包（默认 fail-closed `keep_existing`，禁止原始 OLS 导入） |
 | `litehttpd-admin php list [--config <path>] [--json]` | 通过 `os.OpenRoot` + `lsphp -v` 安全探测已安装的 LSPHP 版本 |
-| `litehttpd-admin openapi [--out <file>]` | 输出权威 119 路由 OpenAPI 3.1.0 JSON 规范 |
+| `litehttpd-admin openapi [--out <file>]` | 输出权威 135 路由 OpenAPI 3.1.0 JSON 规范 |
 | `litehttpd-admin mcp [--read-only=true] [--allow-write]` | 启动纯标准库 19 工具 MCP JSON-RPC 2.0 stdio 服务器（默认 16 只读 + 3 可选写入） |
 | `litehttpd-admin version` | 打印构建版本、Go 版本与 `release_webui` 标记 |
 
@@ -204,7 +226,7 @@ sudo litehttpd-admin doctor --json
 
 ## 方案对比：`litehttpd-admin` vs 旧版 OLS WebAdmin vs LLStack v2.0
 
-| 特性 | `litehttpd-admin`（`v3.3.0`） | 旧版 OLS WebAdmin | [LLStack v2.0](https://www.llstack.com/) |
+| 特性 | `litehttpd-admin`（`v3.4.0`） | 旧版 OLS WebAdmin | [LLStack v2.0](https://www.llstack.com/) |
 | :--- | :--- | :--- | :--- |
 | **运行时** | 纯标准库 Go `1.27.5`（零 PHP） | 内置 `admin_php`（PHP） | 纯 Go 双进程权限分离 |
 | **OLS `1.9.6` WebAdmin 对等** | 完整（8 标签页 VHost、监听器、Zstd 压缩、调优、安全） | 支持 | 完整 |
@@ -212,8 +234,8 @@ sudo litehttpd-admin doctor --json
 | **实时 SHM CL0–CL9 SSE** | 支持 | 不支持 | 支持 |
 | **双层 5D 防御与 `firewalld`** | 支持（`module litehttpd_htaccess` + `.htaccess` + UDS） | 不支持 | 支持 |
 | **多文件原子回滚（`ApplyMulti`）** | 支持（`ExpectedSHA256` + 快照） | 手动 | 支持 |
-| **Agent 友好 JSON CLI 与 MCP** | 支持（JSON CLI、119 路由 OpenAPI 3.1.0、19 工具 `litehttpd-admin mcp`、`SKILL.md`） | 不支持 | 支持（26 个 MCP 工具） |
-| **ACME v2 HTTP-01、DNS-01 与 OCSP** | 内置（通配符 + 5 种 DNS 驱动 + 凭据金库 + RFC 6960 OCSP） | 手动 | 内置 |
+| **Agent 友好 JSON CLI 与 MCP** | 支持（JSON CLI、135 路由 OpenAPI 3.1.0、19 工具 `litehttpd-admin mcp`、`SKILL.md`） | 不支持 | 支持（26 个 MCP 工具） |
+| **ACME v2 HTTP-01、DNS-01 与 OCSP** | 内置（通配符 + 8 种 DNS 驱动 + 凭据金库 + RFC 6960 OCSP） | 手动 | 内置 |
 | **数据库 / 多版本 PHP / 容灾 / MCP** | 不涉及（专注轻量 Web 管理） | 不支持 | 支持（PostgreSQL、MariaDB、WordPress 工具箱、加密容灾、26 个 MCP 工具） |
 | **适用场景** | 轻量单机 LiteHTTPD/OLS 运维与 AI 反代托管 | 旧版兼容 | 全栈企业级 Linux 托管 |
 

@@ -13,7 +13,7 @@ export default defineConfig({
         dark: "./src/assets/logo-dark.svg",
       },
       description:
-        "Apache .htaccess compatibility module and native edge defense engine for OpenLiteSpeed (132 directives, dual-arch RPM & APT).",
+        "Apache .htaccess compatibility module and native edge defense engine for OpenLiteSpeed (135 directives, dual-arch RPM & APT).",
       defaultLocale: "root",
       locales: {
         root: { label: "English", lang: "en" },

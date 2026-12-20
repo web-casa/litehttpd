@@ -48,8 +48,8 @@ func TestV33OpenAPIParityAndRouteCount(t *testing.T) {
 	if err := openapi.ValidateParity(rec.Body.Bytes(), DefaultRouteDescriptors()); err != nil {
 		t.Fatalf("OpenAPI parity failed against DefaultRouteDescriptors: %v", err)
 	}
-	if got := len(srv.RouteDescriptors()); got != 119 {
-		t.Fatalf("expected 119 total routes (80 legacy + 39 v3.3.0), got %d", got)
+	if got := len(srv.RouteDescriptors()); got != 135 {
+		t.Fatalf("expected 135 total routes (80 legacy + 39 v3.3.0 + 16 v3.4.0), got %d", got)
 	}
 }
 

@@ -315,6 +315,7 @@ const char *lsi_session_get_query_string(lsi_session_t *session, int *len);
 
 /* Request handler type ("module", "proxy", "lsapi", "static", etc.) */
 const char *lsi_session_get_req_handler_type(lsi_session_t *session);
+const char *lsi_session_get_req_file_path(lsi_session_t *session, int *len);
 
 /* WWW-Authenticate header (v2: AuthType Basic) */
 int lsi_session_set_www_authenticate(lsi_session_t *session, const char *realm, int realm_len);
@@ -397,6 +398,11 @@ class MockSession {
     const std::string &get_req_handler_type() const
     {
         return req_handler_type_;
+    }
+    void set_req_file_path(const std::string &file_path);
+    const std::string &get_req_file_path() const
+    {
+        return req_file_path_;
     }
     int rewrite_calls() const
     {
@@ -561,6 +567,7 @@ class MockSession {
 
     /* OLS handler type ("module", "proxy", "lsapi", etc.) */
     std::string req_handler_type_;
+    std::string req_file_path_;
 
     /* v2: Authorization header value */
     std::string auth_header_;

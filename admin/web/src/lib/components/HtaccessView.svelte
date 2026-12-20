@@ -71,6 +71,7 @@
   ];
 
   let isZh = $derived(appState.locale === 'zh');
+  let canDiagRead = $derived(appState.hasScope('diag:read'));
   let activeTab = $state<'workbench' | 'diagnostics'>('workbench');
 
   // Workbench state
@@ -170,6 +171,7 @@
   let loadSeq = 0;
 
   async function loadSnippets() {
+    if (!canDiagRead) return;
     try {
       const res = await api.htaccessSnippets();
       snippets = res.snippets ?? [];
@@ -179,6 +181,7 @@
   }
 
   async function loadListAndFile(preferredSite?: string) {
+    if (!canDiagRead) return;
     const seq = ++loadSeq;
     loading = true;
     try {
@@ -208,6 +211,7 @@
   }
 
   async function loadFile(site: string, path: string) {
+    if (!canDiagRead) return;
     const seq = ++loadSeq;
     const cleanPath = path.trim() || '.htaccess';
     relPath = cleanPath;
@@ -251,6 +255,14 @@
   let initialized = false;
   $effect(() => {
     const deepSite = appState.selectedSiteForHtaccess;
+    if (!canDiagRead) {
+      if (deepSite) {
+        untrack(() => {
+          appState.selectedSiteForHtaccess = null;
+        });
+      }
+      return;
+    }
     if (deepSite) {
       untrack(() => {
         appState.selectedSiteForHtaccess = null;
@@ -322,6 +334,7 @@
   }
 
   async function runAudit() {
+    if (!canDiagRead) return;
     auditing = true;
     auditError = '';
     try {
@@ -336,6 +349,7 @@
 
   async function runExplain(e?: SubmitEvent) {
     if (e) e.preventDefault();
+    if (!canDiagRead) return;
     explaining = true;
     explainError = '';
     try {
@@ -422,6 +436,7 @@
 
   async function runInspect(e: SubmitEvent) {
     e.preventDefault();
+    if (!appState.isAdmin) return;
     inspecting = true;
     inspectErr = '';
     inspectResult = null;
@@ -442,6 +457,7 @@
 
   async function runSSETest(e: SubmitEvent) {
     e.preventDefault();
+    if (!appState.isAdmin) return;
     sseBusy = true;
     sseErr = '';
     sseResult = null;
@@ -456,6 +472,7 @@
 
   async function runWSTest(e: SubmitEvent) {
     e.preventDefault();
+    if (!appState.isAdmin) return;
     wsBusy = true;
     wsErr = '';
     wsResult = null;
@@ -470,6 +487,7 @@
 
   async function runRoutePreview(e?: SubmitEvent) {
     if (e) e.preventDefault();
+    if (!appState.isAdmin) return;
     routeBusy = true;
     routeErr = '';
     try {
@@ -511,23 +529,33 @@
           onclick={() => (activeTab = 'workbench')}
         >
           <Icon name="code" size={14} />
-          {isZh ? '132 指令工作台' : '132-Directive Workbench'}
+          {isZh ? '135 指令工作台' : '135-Directive Workbench'}
         </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'diagnostics'}
-          class={['pg-tab', { active: activeTab === 'diagnostics' }]}
-          onclick={() => (activeTab = 'diagnostics')}
-        >
-          <Icon name="activity" size={14} />
-          {isZh ? 'Request Inspector 与流式诊断' : 'Request Inspector & Streaming'}
-        </button>
+        {#if appState.isAdmin}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'diagnostics'}
+            class={['pg-tab', { active: activeTab === 'diagnostics' }]}
+            onclick={() => (activeTab = 'diagnostics')}
+          >
+            <Icon name="activity" size={14} />
+            {isZh ? 'Request Inspector 与流式诊断' : 'Request Inspector & Streaming'}
+          </button>
+        {/if}
       </div>
     </div>
   </header>
 
-  {#if activeTab === 'workbench'}
+  {#if !canDiagRead}
+    <div class="pg-surface stack" style="gap:8px;max-width:520px">
+      <h2 class="pg-section-title">
+        <Icon name="lock" size={16} />
+        {appState.t.roles.accessDeniedTitle}
+      </h2>
+      <p class="dim" style="margin:0">{appState.t.roles.accessDeniedDesc}</p>
+    </div>
+  {:else if activeTab === 'workbench' || !appState.isAdmin}
     <!-- Workbench Toolbar -->
     <section class="pg-surface wb-bar">
       <div class="wb-bar-left">
@@ -598,19 +626,22 @@
               ? '显示模板库'
               : 'Show Library'}
         </button>
-        <button
-          type="button"
-          class="pg-btn subtle sm"
-          disabled={auditing || loading}
-          onclick={() => void runAudit()}
-        >
-          <Icon name="search" size={13} />
-          {auditing ? appState.t.htaccess.auditing : isZh ? '静态审计 (Audit)' : 'Static Audit'}
-        </button>
+        {#if canDiagRead}
+          <button
+            type="button"
+            class="pg-btn subtle sm"
+            disabled={auditing || loading}
+            onclick={() => void runAudit()}
+          >
+            <Icon name="search" size={13} />
+            {auditing ? appState.t.htaccess.auditing : isZh ? '静态审计 (Audit)' : 'Static Audit'}
+          </button>
+        {/if}
         <button
           type="button"
           class="pg-btn primary sm"
-          disabled={saving || loading || !pathMatchesLoaded}
+          disabled={saving || loading || !pathMatchesLoaded || !appState.hasScope('proxy:write')}
+          title={!appState.hasScope('proxy:write') ? appState.t.roles.viewerReadOnly : undefined}
           onclick={() => void handleSave()}
         >
           <Icon name="check" size={13} />
@@ -637,11 +668,11 @@
     <!-- 2-pane Editor + Snippet Drawer -->
     <div class={['wb-grid', { collapsed: !drawerOpen }]}>
       {#if drawerOpen}
-        <aside class="pg-surface snippet-drawer" aria-label={isZh ? '132 指令与场景模板库' : 'Snippet library'}>
+        <aside class="pg-surface snippet-drawer" aria-label={isZh ? '135 指令与场景模板库' : 'Snippet library'}>
           <div class="drawer-head">
             <h2 class="pg-section-title">
               <Icon name="file-code" size={15} />
-              {isZh ? '132 指令与模板' : 'Directive Snippets'}
+              {isZh ? '135 指令与模板' : 'Directive Snippets'}
             </h2>
             <span class="pg-badge neutral tabular">{filteredSnippets.length}</span>
           </div>
@@ -809,7 +840,7 @@
                   <span class="pg-switch-track"></span>
                   <span class="mono" style="font-size:12.5px">HTTPS</span>
                 </label>
-                <button type="submit" class="pg-btn primary" disabled={explaining}>
+                <button type="submit" class="pg-btn primary" disabled={explaining || !canDiagRead}>
                   <Icon name="zap" size={14} />
                   {explaining ? appState.t.htaccess.explaining : isZh ? '模拟评估' : 'Simulate'}
                 </button>
@@ -847,6 +878,36 @@
                 </div>
               {/if}
 
+              {#if explainReport.parity_divergences && explainReport.parity_divergences.length > 0}
+                <div class="pg-surface parity-card">
+                  <div class="parity-head">
+                    <div class="parity-title-row">
+                      <Icon name="warn" size={15} />
+                      <strong>{appState.t.htaccess.parityTitle}</strong>
+                      <span class="pg-badge warn mono tabular">{explainReport.parity_divergences.length}</span>
+                    </div>
+                    <span class="dim" style="font-size:12px">{appState.t.htaccess.paritySubtitle}</span>
+                  </div>
+                  <div class="parity-list">
+                    {#each explainReport.parity_divergences as div, idx (`${div.case}:${idx}`)}
+                      <div class="parity-item">
+                        <span class="pg-badge warn mono parity-case-badge">[{div.case}]</span>
+                        <div class="parity-compare">
+                          <div class="parity-col">
+                            <span class="parity-label">{appState.t.htaccess.parityApache}</span>
+                            <span class="mono parity-val">{div.apache_equivalent}</span>
+                          </div>
+                          <div class="parity-col">
+                            <span class="parity-label">{appState.t.htaccess.parityLitehttpd}</span>
+                            <span class="mono parity-val">{div.note}</span>
+                          </div>
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+                </div>
+              {/if}
+
               {#if explainReport.stages && explainReport.stages.length > 0}
                 <div class="pg-surface">
                   <div class="subhead">{appState.t.htaccess.traceStages}</div>
@@ -880,7 +941,19 @@
                             </td>
                             <td class="mono">{st.directive}</td>
                             <td><span class="pg-badge neutral mono">{st.outcome}</span></td>
-                            <td class="mono" style="font-size:12px;overflow-wrap:anywhere">{st.detail}</td>
+                            <td class="mono" style="font-size:12px;overflow-wrap:anywhere">
+                              <div>{st.detail}</div>
+                              {#if st.parity}
+                                <div class="stage-parity">
+                                  <span class="pg-badge warn mono parity-case-badge">[{st.parity.case}]</span>
+                                  <span class="stage-parity-text">
+                                    <strong>{appState.t.htaccess.parityApache}:</strong> {st.parity.apache_equivalent}
+                                    <span class="dim">|</span>
+                                    <strong>{appState.t.htaccess.parityLitehttpd}:</strong> {st.parity.note}
+                                  </span>
+                                </div>
+                              {/if}
+                            </td>
                           </tr>
                         {/each}
                       </tbody>
@@ -1784,6 +1857,119 @@
 
   :root[data-theme='dark'] .route-out {
     color: var(--accent);
+  }
+
+  .parity-card {
+    border: 1px solid rgba(217, 119, 6, 0.34);
+    background: var(--amber-soft);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .parity-head {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .parity-title-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    color: var(--amber-ink);
+    font-size: 13.5px;
+  }
+
+  :root[data-theme='dark'] .parity-title-row {
+    color: var(--amber);
+  }
+
+  .parity-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .parity-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 9px 11px;
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    border: 1px solid rgba(217, 119, 6, 0.25);
+  }
+
+  .parity-case-badge {
+    min-height: 20px;
+    padding: 1px 7px;
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+
+  .parity-compare {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .parity-col {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .parity-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink-3);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+
+  .parity-val {
+    font-size: 12px;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  .stage-parity {
+    margin-top: 6px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--amber-soft);
+    border: 1px solid rgba(217, 119, 6, 0.24);
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    flex-wrap: wrap;
+    font-size: 11.5px;
+    color: var(--amber-ink);
+  }
+
+  :root[data-theme='dark'] .stage-parity {
+    color: var(--amber);
+  }
+
+  .stage-parity-text {
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+  }
+
+  @media (max-width: 720px) {
+    .parity-item {
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .parity-compare {
+      grid-template-columns: minmax(0, 1fr);
+      width: 100%;
+    }
   }
 
   @media (max-width: 1080px) {

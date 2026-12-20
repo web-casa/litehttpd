@@ -94,5 +94,5 @@ Stock OLS processes `.htaccess` files for RewriteRule only (via `RewriteFile`). 
 | Docker/container environments where OLS binary cannot be replaced | **LiteHTTPD-Thin** |
 
 :::note
-LiteHTTPD data in the tables above represents the Full edition (`openlitespeed-litehttpd` RPM/DEB). **LiteHTTPD-Thin** (`litehttpd`) runs on unmodified stock OLS and still enforces all 132 directives — including ACLs, `Header`, `Options -Indexes`, 5D defense, and **built-in PCRE2 `RewriteRule` execution** — while OLS-native `RewriteEngine` fast-path, per-request `php_value`/`php_flag`, static Zstd `1.6.0`, and `readApacheConf` require the Full edition.
+LiteHTTPD data in the tables above represents the Full edition (`openlitespeed-litehttpd` RPM/DEB). **LiteHTTPD-Thin** (`litehttpd`) runs on unmodified stock OLS and still enforces all 135 directives — including ACLs, `Header`, `Options -Indexes`, Native Edge Auth, 5D defense, and **built-in PCRE2 `RewriteRule` execution** — while OLS-native `RewriteEngine` fast-path, per-request `php_value`/`php_flag`, static Zstd `1.6.0`, and `readApacheConf` require the Full edition.
 :::

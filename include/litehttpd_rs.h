@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define LHT_RS_ABI_VERSION 6u
+#define LHT_RS_ABI_VERSION 7u
 
 #define LHT_RS_OK 0
 #define LHT_RS_AGAIN 1
@@ -445,6 +445,42 @@ int lht_vb_extract_client_ip(const uint8_t *peer_ip, size_t peer_ip_len,
                              uint8_t *out_peer_trusted);
 int lht_vb_evaluate(const lht_vb_bundle_t *bundle, const lht_vb_req_in_t *req,
                     lht_vb_eval_out_t *out);
+
+/* ── v3.4.0 (ABI v7): Pure-std Rust Edge Auth (API Key + JWT EdDSA/HS256) ── */
+#define LHT_JWT_ALG_EDDSA 1u
+#define LHT_JWT_ALG_HS256 2u
+#define LHT_EDGE_JWT_MAX_TOKEN_LEN 8192u
+#define LHT_EDGE_JWT_SUB_CAP 128u
+#define LHT_EDGE_JWT_REASON_CAP 64u
+#define LHT_EDGE_JWT_MAX_LEEWAY_SEC 300
+
+typedef struct {
+    const uint8_t *token_ptr;
+    size_t token_len;
+    const uint8_t *key_ptr; /* 32B Ed25519 pubkey (EdDSA) or >=32B HMAC secret (HS256) */
+    size_t key_len;
+    const uint8_t *iss_ptr; /* optional expected iss (NULL/0 = unchecked) */
+    size_t iss_len;
+    const uint8_t *aud_ptr; /* optional expected aud (NULL/0 = unchecked) */
+    size_t aud_len;
+    int64_t now_unix;
+    int64_t leeway_sec; /* 0..300 */
+    uint32_t alg_mode;  /* LHT_JWT_ALG_EDDSA (1) or LHT_JWT_ALG_HS256 (2) */
+    uint32_t _pad;
+} lht_edge_jwt_req_t;
+
+typedef struct {
+    int32_t status; /* LHT_RS_OK (0) or LHT_RS_ERR_* */
+    uint32_t _pad0;
+    int64_t exp_unix;
+    char sub[LHT_EDGE_JWT_SUB_CAP];       /* NUL-terminated sanitized printable ASCII sub */
+    char reason[LHT_EDGE_JWT_REASON_CAP]; /* NUL-terminated short failure reason */
+} lht_edge_jwt_res_t;
+
+int lht_edge_apikey_verify(const uint8_t *token, size_t token_len, const uint8_t *hashes_32,
+                           size_t hash_count, size_t *out_matched_idx);
+
+int lht_edge_jwt_verify(const lht_edge_jwt_req_t *req, lht_edge_jwt_res_t *res);
 
 #ifdef __cplusplus
 }

@@ -26,6 +26,8 @@ litehttpd-explain \
   --expect-status 403
 
 # Assert AI Policy + Verified Bot Auth decision in JSON format
+# (v3.4.0+ also includes inline Apache 2.4 intentional parity divergence annotations
+#  such as AUTH-08/AUTH-13/HDR-05/REDIRECT-FRAG and offline Edge Auth simulation)
 litehttpd-explain \
   --root /var/www/html \
   --uri /articles/2026 \
@@ -65,6 +67,7 @@ Include-aware, path-confined auditing supports `httpd_config.conf`, `vhconf.conf
 | `LHT-OLS-003` | Missing LiteHTTPD module or virtual host `.htaccess` override setting |
 | `LHT-OLS-004` | Legacy PHP WebAdmin listening on port `7080` (advisory) |
 | `LHT-OLS-005` | Missing explicit `configFile` or literal include referenced by OLS configuration |
+| `LHT-OLS-006` | OpenLiteSpeed 1.9.6 Gzip / Brotli / Zstd compression tiering or CPU-cost optimization finding |
 | `LHT-WP-001` | WordPress `qsCache=1` enabled without excluding search query (`?s=`) |
 | `LHT-WP-002` | WordPress `wp-content/uploads/` PHP execution guard status |
 
@@ -99,6 +102,7 @@ sudo litehttpd-admin takeover-7080 --revert   # Restore backed-up admin_config.c
 sudo litehttpd-admin setup-token              # Print one-time initial setup token
 sudo litehttpd-admin reset-setup              # Re-enable setup / clear lockout
 sudo litehttpd-admin reset-password           # Reset admin password locally
+sudo litehttpd-admin reset-totp --user admin  # Disable TOTP 2FA & revoke sessions (v3.4.0+)
 sudo litehttpd-admin status                   # Show daemon & embedded UI status
 sudo litehttpd-admin version                  # Show version & release_webui flag
 
@@ -116,7 +120,7 @@ sudo litehttpd-admin config export --out litehttpd-bundle.json
 sudo litehttpd-admin config import --file litehttpd-bundle.json --dry-run \
   --credential-policy keep_existing --json
 sudo litehttpd-admin php list --json          # Safe os.OpenRoot + lsphp -v probe
-sudo litehttpd-admin openapi                  # Emit 119-route OpenAPI 3.1.0 JSON
+sudo litehttpd-admin openapi                  # Emit 135-route OpenAPI 3.1.0 JSON
 sudo litehttpd-admin mcp --read-only=true     # 19 MCP tools (16 read-only default + 3 opt-in write)
 ```
 

@@ -26,6 +26,7 @@ litehttpd-explain \
   --expect-status 403
 
 # 离线断言 AI Policy + Verified Bot Auth 结果
+# （v3.4.0+ 同时输出 AUTH-08/AUTH-13/HDR-05/REDIRECT-FRAG 等 Apache 2.4 有意差异注释，并支持离线边缘鉴权模拟）
 litehttpd-explain \
   --root /var/www/html \
   --uri /articles/2026 \
@@ -65,6 +66,7 @@ litehttpd-audit --ols-config /usr/local/lsws/conf/httpd_config.conf \
 | `LHT-OLS-003` | 缺失 LiteHTTPD 模块加载或虚拟主机 `.htaccess` 覆盖配置 |
 | `LHT-OLS-004` | 旧版 PHP WebAdmin 仍在监听 `7080` 端口（提示建议） |
 | `LHT-OLS-005` | OLS 配置引用的显式 `configFile` 或字面 include 文件缺失 |
+| `LHT-OLS-006` | OpenLiteSpeed 1.9.6 Gzip / Brotli / Zstd 压缩分级或 CPU 开销优化建议 |
 | `LHT-WP-001` | WordPress 开启 `qsCache=1` 但未排除搜索参数（`?s=`） |
 | `LHT-WP-002` | WordPress `wp-content/uploads/` PHP 执行防护状态检查 |
 
@@ -99,6 +101,7 @@ sudo litehttpd-admin takeover-7080 --revert   # 恢复原版 admin_config.conf �
 sudo litehttpd-admin setup-token              # 打印一次性初始化令牌
 sudo litehttpd-admin reset-setup              # 重新启用初始化或解除锁定
 sudo litehttpd-admin reset-password           # 本地重置管理员密码
+sudo litehttpd-admin reset-totp --user admin  # 禁用 TOTP 2FA 并跨进程吊销会话（v3.4.0+）
 sudo litehttpd-admin status                   # 查看守护进程与内嵌 UI 状态
 sudo litehttpd-admin version                  # 查看版本与 release_webui 标记
 
@@ -116,7 +119,7 @@ sudo litehttpd-admin config export --out litehttpd-bundle.json
 sudo litehttpd-admin config import --file litehttpd-bundle.json --dry-run \
   --credential-policy keep_existing --json
 sudo litehttpd-admin php list --json          # 基于 os.OpenRoot + lsphp -v 的安全探测
-sudo litehttpd-admin openapi                  # 输出 119 路由 OpenAPI 3.1.0 JSON
+sudo litehttpd-admin openapi                  # 输出 135 路由 OpenAPI 3.1.0 JSON
 sudo litehttpd-admin mcp --read-only=true     # 19 个 MCP 工具（默认 16 只读 + 3 可选写入）
 ```
 

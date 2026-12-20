@@ -282,18 +282,20 @@ static int enforce_lscache_esi_and_vb_guard(lsi_session_t *session, htaccess_req
      * firing clearHooksOnly() before priority 31. */
     int preserve_purge_hook = in_rcvd_phase && response_has_litespeed_purge(session);
 
+    int ea_lock = (rctx && rctx->edge_auth_cache_lock);
     int vb_lock = (rctx && (rctx->vb_response_lock || rctx->vb_eval.active ||
                             rctx->ai_eval.vary_sig_headers)) ||
                   (directives && verified_bot_is_active(directives));
-    if (vb_lock) {
+    if (vb_lock || ea_lock) {
         int cc_rc =
             lsi_session_set_resp_header(session, "Cache-Control", 13, "private, no-store", 17);
         int xcc_rc =
             lsi_session_set_resp_header(session, "X-LiteSpeed-Cache-Control", 25, "no-cache", 8);
+        int ea_rc = ea_lock ? edge_auth_apply_resp_isolation(session, rctx) : 0;
         int env_rc = 0;
-        if (!preserve_purge_hook || cc_rc != 0 || xcc_rc != 0)
+        if (!preserve_purge_hook || cc_rc != 0 || xcc_rc != 0 || ea_rc != 0)
             env_rc = cache_bridge_apply_veto_env(session, in_rcvd_phase);
-        return (cc_rc == 0 && xcc_rc == 0 && env_rc == 0) ? 0 : -1;
+        return (cc_rc == 0 && xcc_rc == 0 && ea_rc == 0 && env_rc == 0) ? 0 : -1;
     }
 
     int env_esi = 0;
@@ -1073,12 +1075,37 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
             int is_lscache_module_hit =
                 ((req_handler_reg || (ht && strcasecmp(ht, "module") == 0)) &&
                  !rctx->rewrite_cache_veto && !rctx->esi_cache_veto && safe_local && !has_di);
-            if (rctx->indexes_state < 0 && !is_lscache_module_hit) {
+            /* On warm OLS 1.9.6 StaticUrlFileCache HITs for directory URIs (e.g. GET /),
+             * HttpSession::preUriMap() sets env modcache=0 before URI_MAP (-20) without
+             * setting cache-control, and HttpReq::processURIEx() takes the cached
+             * m_pUrlStaticFileData fast path setting m_pRealPath=NULL and leaving
+             * req_uri on the directory path. By contrast, OLS 1.9.6 native AutoIndex
+             * ALWAYS sets m_pRealPath=&m_sRealPathStore (non-NULL directory path) in
+             * processPath(). Allow the static cache HIT through ONLY when:
+             *   1. preUriMap() signalled a warm StaticUrlFileCache HIT before URI_MAP -20
+             *   2. lsi_session_get_req_file_path() is NULL/empty (proving NOT native AutoIndex)
+             *   3. No DirectoryIndex override exists in .htaccess
+             *   4. orig_tdir contains a regular non-symlink local static index file
+             *   5. No <Files>/<FilesMatch>/<If>/URI-dependent rule in .htaccess depends
+             *      on the resolved index filename. */
+            int rfp_len = 0;
+            const char *rfp = lsi_session_get_req_file_path(session, &rfp_len);
+            int has_req_file_path = (rfp != NULL && rfp_len > 0) ? 1 : 0;
+            int safe_static_local =
+                (orig_tdir && dir_has_safe_static_local_index(session, orig_tdir)) ? 1 : 0;
+            int is_ols_static_index_hit =
+                (!is_lscache_module_hit && rctx->ols_static_url_cache_pre_hit &&
+                 !has_req_file_path && !has_di && safe_static_local &&
+                 !dir_unresolved_index_needs_cache_veto(session, orig_tdir, uri, uri_len,
+                                                        cached_dirs));
+            if (rctx->indexes_state < 0 && !is_lscache_module_hit && !is_ols_static_index_hit) {
                 lsi_log(session, LSI_LOG_DEBUG,
                         "mod_htaccess: directory listing denied by Options -Indexes "
-                        "(reg=%d ht=%s rw_veto=%d esi_veto=%d safe_local=%d has_di=%d)",
+                        "(reg=%d ht=%s rw_veto=%d esi_veto=%d safe_local=%d has_di=%d "
+                        "pre_sfc=%d has_rfp=%d)",
                         req_handler_reg, ht ? ht : "(null)", rctx->rewrite_cache_veto,
-                        rctx->esi_cache_veto, safe_local, has_di);
+                        rctx->esi_cache_veto, safe_local, has_di,
+                        (int)rctx->ols_static_url_cache_pre_hit, has_req_file_path);
                 free(orig_tdir);
                 lsi_session_set_status(session, 403);
                 lsi_session_end_resp(session);
@@ -1266,12 +1293,13 @@ LHT_INTERNAL int on_rcvd_resp_header(lsi_session_t *session)
                              : upstream_cc_optout;
     }
     int guard_rc = 0;
-    int needs_guard = has_rcvd_dirs || cache_hit || upstream_esi || pre_optout ||
-                      upstream_cc_optout || resp_cc_optout ||
-                      (rctx && (rctx->vb_response_lock || rctx->vb_eval.active ||
-                                rctx->ai_eval.vary_sig_headers || rctx->esi_enabled ||
-                                rctx->esi_cache_veto || rctx->rewrite_cache_veto ||
-                                rctx->upstream_cache_veto || rctx->upstream_private_lock));
+    int needs_guard =
+        has_rcvd_dirs || cache_hit || upstream_esi || pre_optout || upstream_cc_optout ||
+        resp_cc_optout ||
+        (rctx &&
+         (rctx->vb_response_lock || rctx->vb_eval.active || rctx->edge_auth_cache_lock ||
+          rctx->ai_eval.vary_sig_headers || rctx->esi_enabled || rctx->esi_cache_veto ||
+          rctx->rewrite_cache_veto || rctx->upstream_cache_veto || rctx->upstream_private_lock));
     if (needs_guard) {
         guard_rc = enforce_lscache_esi_and_vb_guard(
             session, rctx, has_rcvd_dirs ? directives : NULL, 1, directives ? &active_state : NULL,
@@ -1281,8 +1309,8 @@ LHT_INTERNAL int on_rcvd_resp_header(lsi_session_t *session)
     int restore_rc = 0;
     if (has_orig_cc_snap) {
         int vb_locked =
-            (rctx &&
-             (rctx->vb_response_lock || rctx->vb_eval.active || rctx->ai_eval.vary_sig_headers)) ||
+            (rctx && (rctx->vb_response_lock || rctx->vb_eval.active ||
+                      rctx->edge_auth_cache_lock || rctx->ai_eval.vary_sig_headers)) ||
             (directives && (fm & LHT_FEAT_VERIFIED_BOT) && verified_bot_is_active(directives));
         restore_rc =
             htaccess_cc_snapshot_restore_and_free(session, &orig_cc, guard_rc == 0 && !vb_locked);
@@ -1349,9 +1377,9 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
         }
         if (rctx_resp->plan && !(rctx_resp->plan->feature_mask & LHT_FEAT_SEND_RESP_ANY) &&
             !rctx_resp->vb_response_lock && !rctx_resp->vb_eval.active &&
-            !rctx_resp->ai_eval.vary_sig_headers && !rctx_resp->rewrite_cache_veto &&
-            !rctx_resp->esi_cache_veto && !rctx_resp->upstream_cache_veto &&
-            !rctx_resp->upstream_private_lock) {
+            !rctx_resp->edge_auth_cache_lock && !rctx_resp->ai_eval.vary_sig_headers &&
+            !rctx_resp->rewrite_cache_veto && !rctx_resp->esi_cache_veto &&
+            !rctx_resp->upstream_cache_veto && !rctx_resp->upstream_private_lock) {
             if (rctx_resp->hdr_shadow.count > 0)
                 htaccess_hdr_shadow_reset(&rctx_resp->hdr_shadow);
             htaccess_req_ctx_set_plan(rctx_resp, NULL);
@@ -1859,11 +1887,14 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
     {
         if (rctx_fin) {
             int fin_rc = 0;
-            if (rctx_fin->vb_response_lock || rctx_fin->vb_eval.active ||
-                rctx_fin->ai_eval.vary_sig_headers) {
+            if (rctx_fin->edge_auth_cache_lock) {
+                fin_rc = edge_auth_apply_resp_isolation(session, rctx_fin);
+            }
+            if (fin_rc == 0 && (rctx_fin->vb_response_lock || rctx_fin->vb_eval.active ||
+                                rctx_fin->ai_eval.vary_sig_headers)) {
                 rctx_fin->vb_eval.active = 1;
                 fin_rc = exec_verified_bot_apply_resp_headers(session, &rctx_fin->vb_eval);
-            } else if (rctx_fin->ai_eval.active && !rctx_fin->ai_eval.eval_error &&
+            } else if (fin_rc == 0 && rctx_fin->ai_eval.active && !rctx_fin->ai_eval.eval_error &&
                        rctx_fin->ai_eval.has_non_allow_action) {
                 static const char *const vary_ua[] = {"User-Agent"};
                 fin_rc = htaccess_merge_vary_tokens(session, vary_ua, 1);

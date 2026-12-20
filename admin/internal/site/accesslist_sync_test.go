@@ -3,6 +3,8 @@ package site
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
 	"errors"
 	"os"
 	"path/filepath"
@@ -391,5 +393,393 @@ func TestAccessListFailClosedRebuildEmptyDenyAllAndMultiSiteRollback(t *testing.
 	afterFallbackVH, _ := os.ReadFile(siteA.VHConfPath)
 	if !bytes.Equal(afterFallbackVH, preSyncVH) {
 		t.Fatalf("expected vhconf.conf restored after fallback htpasswd write failure:\n%s", string(afterFallbackVH))
+	}
+}
+
+func TestAccessListEdgeAuthHtaccessSyncUnbindAndConfinement(t *testing.T) {
+	mgr, cfg, st := newTestManager(t, "httpdWorkers 2\ngroup nobody\n")
+	ctx := context.Background()
+
+	seed := make([]byte, ed25519.SeedSize)
+	for i := range seed {
+		seed[i] = byte(0x40 + i)
+	}
+	pub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	pubB64 := base64.RawURLEncoding.EncodeToString(pub)
+
+	alMgr := &accesslist.Manager{Store: st}
+	al, _, err := alMgr.Create(ctx, accesslist.CreateRequest{
+		Name:             "EdgeOnly",
+		IPMode:           accesslist.IPModeOff,
+		EdgeAuthMode:     accesslist.EdgeAuthModeNative,
+		EdgeAPIKeyHeader: "X-Edge-Key",
+		EdgeJWT: &accesslist.EdgeJWTConfig{
+			Enabled:     true,
+			Mode:        accesslist.EdgeJWTModeEdDSA,
+			EdDSAPubKey: pubB64,
+			Issuer:      "https://idp.example.test",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, key1, err := alMgr.AddEdgeAPIKey(ctx, al.ID, "k1", "60/60s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawAL, err := alMgr.GetRaw(al.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxySite, _, err := mgr.CreateQuickProxy(ctx, QuickProxyRequest{
+		Name:   "edgeauth",
+		Domain: "edgeauth.example.test",
+		Backends: []Backend{
+			{ID: "be_1", Scheme: "http", Address: "127.0.0.1", Port: 9001, Weight: 1, Enabled: true},
+			{ID: "be_2", Scheme: "http", Address: "127.0.0.1", Port: 9002, Weight: 1, Enabled: true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	htaccessPath := filepath.Join(proxySite.DocRoot, ".htaccess")
+	userRules := "# User header\nRewriteEngine On\nRewriteRule ^old$ /new [R=301,L]\n"
+	if werr := os.WriteFile(htaccessPath, []byte(userRules), 0o644); werr != nil {
+		t.Fatal(werr)
+	}
+
+	// Bind Edge-Auth-only AccessList: must NOT inject deny ALL into vhconf.conf!
+	bound, err := mgr.BindAccessList(ctx, "edgeauth", &rawAL)
+	if err != nil {
+		t.Fatalf("BindAccessList EdgeAuth failed: %v", err)
+	}
+	vhBytes, _ := os.ReadFile(bound.VHConfPath)
+	if strings.Contains(string(vhBytes), "deny ALL") {
+		t.Fatalf("Edge-Auth-only AccessList must not inject deny ALL into vhconf.conf:\n%s", string(vhBytes))
+	}
+	htBytes, err := os.ReadFile(htaccessPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ht := string(htBytes)
+	for _, want := range []string{
+		accesslist.EdgeAuthBlockBegin,
+		"EdgeApiKeyHeader X-Edge-Key",
+		"label=k1 rate=60/60s",
+		"EdgeJwtVerify eddsa:pub:" + pubB64 + " iss=https://idp.example.test",
+		accesslist.EdgeAuthBlockEnd,
+		userRules,
+	} {
+		if !strings.Contains(ht, want) {
+			t.Fatalf("synced .htaccess missing %q:\n%s", want, ht)
+		}
+	}
+
+	// Plaintext secret must never appear in .htaccess.
+	if strings.Contains(ht, key1.Secret) {
+		t.Fatal("plaintext Edge API key leaked into .htaccess")
+	}
+
+	// Sync update via OnChange propagates newly added key into .htaccess.
+	mgr.AccessListResolver = func(id string) (*accesslist.AccessList, error) {
+		got, gerr := alMgr.GetRaw(id)
+		if gerr != nil {
+			return nil, gerr
+		}
+		return &got, nil
+	}
+	alMgr.OnChange = func(c context.Context, list *accesslist.AccessList) error {
+		_, serr := mgr.SyncAccessListToSites(c, list)
+		return serr
+	}
+	if _, _, aerr := alMgr.AddEdgeAPIKey(ctx, al.ID, "k2", "100/10s"); aerr != nil {
+		t.Fatal(aerr)
+	}
+	htUpdated, _ := os.ReadFile(htaccessPath)
+	if !strings.Contains(string(htUpdated), "label=k2 rate=100/10s") || !strings.Contains(string(htUpdated), userRules) {
+		t.Fatalf("expected k2 synced and user rules preserved:\n%s", string(htUpdated))
+	}
+
+	// ApplyEjectedBackends preserves no deny ALL for Edge-Auth-only site.
+	etag, err := mgr.GetVHConfETag("edgeauth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterSync, _ := mgr.Get("edgeauth")
+	if eerr := mgr.ApplyEjectedBackends(ctx, "edgeauth", afterSync.Generation, etag, map[string]bool{"be_2": true}); eerr != nil {
+		t.Fatalf("ApplyEjectedBackends failed: %v", eerr)
+	}
+	vhEj, _ := os.ReadFile(afterSync.VHConfPath)
+	if strings.Contains(string(vhEj), "deny ALL") {
+		t.Fatalf("ApplyEjectedBackends must not inject deny ALL for Edge-Auth-only list:\n%s", string(vhEj))
+	}
+
+	// hs256_file outside <olsRoot>/conf must be rejected.
+	badHS := rawAL
+	badHS.EdgeJWT = &accesslist.EdgeJWTConfig{
+		Enabled:         true,
+		Mode:            accesslist.EdgeJWTModeHS256File,
+		HS256SecretFile: "/etc/conf/jwt.secret",
+	}
+	if _, berr := mgr.BindAccessList(ctx, "edgeauth", &badHS); !errors.Is(berr, ErrValidation) {
+		t.Fatalf("expected ErrValidation for hs256_secret_file outside OLSRoot/conf, got %v", berr)
+	}
+
+	// Valid hs256_file under <olsRoot>/conf/vhosts/edgeauth/lht_jwt.secret succeeds.
+	validHSPath := filepath.Join(cfg.OLSVHostsDir(), "edgeauth", "lht_jwt.secret")
+	goodHS := rawAL
+	goodHS.EdgeJWT = &accesslist.EdgeJWTConfig{
+		Enabled:         true,
+		Mode:            accesslist.EdgeJWTModeHS256File,
+		HS256SecretFile: validHSPath,
+	}
+	if _, berr := mgr.BindAccessList(ctx, "edgeauth", &goodHS); berr != nil {
+		t.Fatalf("expected valid hs256_secret_file to succeed, got %v", berr)
+	}
+	htHS, _ := os.ReadFile(htaccessPath)
+	if !strings.Contains(string(htHS), "EdgeJwtVerify hs256:file:"+validHSPath) {
+		t.Fatalf("expected hs256:file directive in .htaccess:\n%s", string(htHS))
+	}
+
+	// Unbind removes ONLY the managed Edge Auth block and leaves user rules intact.
+	if _, uerr := mgr.BindAccessList(ctx, "edgeauth", nil); uerr != nil {
+		t.Fatalf("unbind failed: %v", uerr)
+	}
+	htAfterUnbind, _ := os.ReadFile(htaccessPath)
+	if strings.Contains(string(htAfterUnbind), accesslist.EdgeAuthBlockBegin) || strings.Contains(string(htAfterUnbind), accesslist.EdgeAuthBlockEnd) {
+		t.Fatalf("expected Edge Auth markers removed on unbind:\n%s", string(htAfterUnbind))
+	}
+	if !strings.Contains(string(htAfterUnbind), userRules) {
+		t.Fatalf("user rules were damaged on unbind:\ngot:  %q\nwant: %q", string(htAfterUnbind), userRules)
+	}
+
+	// Malformed existing markers fail closed.
+	if werr := os.WriteFile(htaccessPath, []byte(accesslist.EdgeAuthBlockBegin+"\nEdgeApiKey Off\n"), 0o644); werr != nil {
+		t.Fatal(werr)
+	}
+	if _, berr := mgr.BindAccessList(ctx, "edgeauth", &rawAL); !errors.Is(berr, ErrValidation) {
+		t.Fatalf("expected ErrValidation on unclosed managed marker, got %v", berr)
+	}
+}
+
+func TestEdgeAuthFailClosedDocRootAllowOverrideNonTxConflictAndRollback(t *testing.T) {
+	mgr, cfg, st := newTestManager(t, "httpdWorkers 2\ngroup nobody\n")
+	ctx := context.Background()
+
+	seed := make([]byte, ed25519.SeedSize)
+	for i := range seed {
+		seed[i] = byte(0x55 + i)
+	}
+	pub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	pubB64 := base64.RawURLEncoding.EncodeToString(pub)
+
+	alMgr := &accesslist.Manager{Store: st}
+	al, _, err := alMgr.Create(ctx, accesslist.CreateRequest{
+		Name:         "EdgeStrict",
+		IPMode:       accesslist.IPModeOff,
+		EdgeAuthMode: accesslist.EdgeAuthModeNative,
+		EdgeJWT: &accesslist.EdgeJWTConfig{
+			Enabled:     true,
+			Mode:        accesslist.EdgeJWTModeEdDSA,
+			EdDSAPubKey: pubB64,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawAL, err := alMgr.GetRaw(al.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s, _, err := mgr.CreateQuickProxy(ctx, QuickProxyRequest{
+		Name:   "strictedge",
+		Domain: "strictedge.example.test",
+		Backends: []Backend{
+			{ID: "be_s1", Scheme: "http", Address: "127.0.0.1", Port: 9101, Weight: 1, Enabled: true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// (a1) Empty DocRoot must fail closed when binding EdgeAuth-only list.
+	sites, err := mgr.listManaged()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origDocRoot := s.DocRoot
+	sites[0].DocRoot = ""
+	if serr := mgr.saveManaged(sites); serr != nil {
+		t.Fatal(serr)
+	}
+	if _, berr := mgr.BindAccessList(ctx, "strictedge", &rawAL); !errors.Is(berr, ErrValidation) {
+		t.Fatalf("expected ErrValidation for empty DocRoot on EdgeAuth bind, got %v", berr)
+	}
+
+	// (a2) Missing DocRoot directory must fail closed.
+	sites[0].DocRoot = filepath.Join(t.TempDir(), "does-not-exist")
+	if serr := mgr.saveManaged(sites); serr != nil {
+		t.Fatal(serr)
+	}
+	if _, berr := mgr.BindAccessList(ctx, "strictedge", &rawAL); !errors.Is(berr, ErrValidation) {
+		t.Fatalf("expected ErrValidation for missing DocRoot on EdgeAuth bind, got %v", berr)
+	}
+
+	// (a3) Symlink DocRoot must fail closed.
+	symDoc := filepath.Join(t.TempDir(), "symdoc")
+	if serr := os.Symlink(origDocRoot, symDoc); serr == nil {
+		sites[0].DocRoot = symDoc
+		if serr := mgr.saveManaged(sites); serr != nil {
+			t.Fatal(serr)
+		}
+		if _, berr := mgr.BindAccessList(ctx, "strictedge", &rawAL); !errors.Is(berr, ErrValidation) {
+			t.Fatalf("expected ErrValidation for symlink DocRoot on EdgeAuth bind, got %v", berr)
+		}
+	}
+
+	// Restore real DocRoot.
+	sites[0].DocRoot = origDocRoot
+	if serr := mgr.saveManaged(sites); serr != nil {
+		t.Fatal(serr)
+	}
+
+	// (a4) vhconf with allowOverride 0 must fail closed for EdgeAuth.
+	origVH, err := os.ReadFile(s.VHConfPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabledVH := strings.Replace(string(origVH), "allowOverride             255", "allowOverride             0", 1)
+	if werr := os.WriteFile(s.VHConfPath, []byte(disabledVH), 0o644); werr != nil {
+		t.Fatal(werr)
+	}
+	if _, berr := mgr.BindAccessList(ctx, "strictedge", &rawAL); !errors.Is(berr, ErrValidation) {
+		t.Fatalf("expected ErrValidation when allowOverride is 0, got %v", berr)
+	}
+	if werr := os.WriteFile(s.VHConfPath, origVH, 0o644); werr != nil {
+		t.Fatal(werr)
+	}
+
+	// (b) Non-Tx concurrent .htaccess modification is detected via ETag check before mutating vhconf.
+	origTx := mgr.Tx
+	mgr.Tx = nil
+	defer func() { mgr.Tx = origTx }()
+
+	htaccessPath := filepath.Join(origDocRoot, ".htaccess")
+	initialHT := "# initial\n"
+	if werr := os.WriteFile(htaccessPath, []byte(initialHT), 0o644); werr != nil {
+		t.Fatal(werr)
+	}
+	plan, err := mgr.prepareAccessListSync(sites[0], &rawAL)
+	if err != nil {
+		t.Fatalf("prepareAccessListSync failed: %v", err)
+	}
+	concurrentHT := "# BEGIN LITEHTTPD-DEFENSE\nBotChallenge On\n# END LITEHTTPD-DEFENSE\n"
+	if werr := os.WriteFile(htaccessPath, []byte(concurrentHT), 0o644); werr != nil {
+		t.Fatal(werr)
+	}
+	if cerr := mgr.commitAccessListNonTx(plan, false, nil); !errors.Is(cerr, ErrConflict) {
+		t.Fatalf("expected ErrConflict on concurrent .htaccess modification, got %v", cerr)
+	}
+	afterHT, _ := os.ReadFile(htaccessPath)
+	if string(afterHT) != concurrentHT {
+		t.Fatalf("concurrent .htaccess content was clobbered: %q", string(afterHT))
+	}
+	afterVH, _ := os.ReadFile(s.VHConfPath)
+	if !bytes.Equal(afterVH, origVH) {
+		t.Fatalf("vhconf should remain untouched on .htaccess ETag conflict")
+	}
+
+	// Also verify concurrent creation when !hadHTAccess triggers ErrConflict.
+	if rerr := os.Remove(htaccessPath); rerr != nil {
+		t.Fatal(rerr)
+	}
+	planNew, err := mgr.prepareAccessListSync(sites[0], &rawAL)
+	if err != nil {
+		t.Fatalf("prepareAccessListSync for new .htaccess failed: %v", err)
+	}
+	if werr := os.WriteFile(htaccessPath, []byte(concurrentHT), 0o644); werr != nil {
+		t.Fatal(werr)
+	}
+	if err := mgr.commitAccessListNonTx(planNew, false, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on concurrent .htaccess creation, got %v", err)
+	}
+
+	// (c) Rollback fallback when m.Tx != nil and SnapshotID == "" restores vhconf, htpasswd, and .htaccess.
+	mgr.Tx = origTx
+	htpasswdPath := filepath.Join(cfg.OLSVHostsDir(), "strictedge", accesslist.HtpasswdFilename)
+	prevHTPasswd := []byte("ops:$6$fakehash\n")
+	if err := HardenVHostAuthDir(cfg.OLSRoot, htpasswdPath, planNew.workerGID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(htpasswdPath, prevHTPasswd, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.VHConfPath, []byte("# mutated vhconf\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(htpasswdPath, []byte("corrupted\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(htaccessPath, []byte("# mutated htaccess\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if rbErr := mgr.rollbackAccessListChanges(ctx, planNew, "", true, prevHTPasswd); rbErr != nil {
+		t.Fatalf("rollbackAccessListChanges fallback failed: %v", rbErr)
+	}
+	restoredVH, _ := os.ReadFile(s.VHConfPath)
+	restoredHTP, _ := os.ReadFile(htpasswdPath)
+	if !bytes.Equal(restoredVH, origVH) {
+		t.Fatalf("expected vhconf restored on empty SnapshotID fallback")
+	}
+	if !bytes.Equal(restoredHTP, prevHTPasswd) {
+		t.Fatalf("expected htpasswd restored on empty SnapshotID fallback, got %q", string(restoredHTP))
+	}
+	if _, serr := os.Stat(htaccessPath); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected newly created .htaccess removed on empty SnapshotID fallback, err=%v", serr)
+	}
+}
+
+func TestValidateEdgeJWTSecretFileDirectlyUnderOLSConf(t *testing.T) {
+	tmp := t.TempDir()
+	olsRoot := filepath.Join(tmp, "lsws")
+	confDir := filepath.Join(olsRoot, "conf")
+	docRoot := filepath.Join(tmp, "www", "site-a", "public")
+	if err := os.MkdirAll(confDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(docRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	directKey := filepath.Join(confDir, "edge_hs256.key")
+	if err := os.WriteFile(directKey, []byte("0123456789abcdef0123456789abcdef"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	al := accesslist.AccessList{
+		ID:           "al_1234567890ab",
+		Name:         "direct-conf-key",
+		EdgeAuthMode: accesslist.EdgeAuthModeNative,
+		EdgeJWT: &accesslist.EdgeJWTConfig{
+			Enabled:         true,
+			Mode:            accesslist.EdgeJWTModeHS256File,
+			HS256SecretFile: directKey,
+		},
+	}
+	if err := ValidateEdgeJWTSecretFileForSite(olsRoot, docRoot, al); err != nil {
+		t.Fatalf("expected file directly inside <olsRoot>/conf to pass, got: %v", err)
+	}
+
+	outside := filepath.Join(tmp, "outside.key")
+	if err := os.WriteFile(outside, []byte("0123456789abcdef0123456789abcdef"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	escapeLink := filepath.Join(confDir, "escape.key")
+	if err := os.Symlink(outside, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	al.EdgeJWT.HS256SecretFile = escapeLink
+	if err := ValidateEdgeJWTSecretFileForSite(olsRoot, docRoot, al); err == nil {
+		t.Fatal("expected symlink escaping <olsRoot>/conf to be rejected")
 	}
 }

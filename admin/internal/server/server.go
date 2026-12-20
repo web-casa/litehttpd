@@ -384,6 +384,10 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	if _, err := s.Auth.EnsureSetupToken(); err != nil {
 		return fmt.Errorf("ensure setup token: %w", err)
 	}
+	if rerr := s.Auth.ReconcileTOTPState(); rerr != nil {
+		fmt.Fprintf(os.Stderr, "warning: TOTP state reconciliation failed: %v\n", rerr)
+		s.audit("system", "auth_totp_reconcile", "auth_totp.enc.json", "failed", "local", rerr.Error())
+	}
 	if rerr := s.ACME.RecoverPendingTransactions(); rerr != nil {
 		s.audit("system", "acme_tx_recover", "tx_journal.json", "failed", "local", rerr.Error())
 	}
@@ -710,12 +714,66 @@ func (s *Server) requireRouteAuth(spec routeSpec) http.HandlerFunc {
 		}
 		if spec.CSRF {
 			if cerr := auth.VerifyCSRF(r, sess); cerr != nil {
+				s.audit(sess.Username, "auth.csrf_denied", target, "denied", ip, cerr.Error())
 				writeJSON(w, http.StatusForbidden, map[string]string{"error": cerr.Error()})
 				return
 			}
 		}
-		spec.AuthedHandler(w, r, auth.SessionPrincipal(sess))
+		principal := auth.SessionPrincipal(sess)
+		if spec.Scope != "" && !principal.HasScope(spec.Scope) {
+			s.audit(principal.AuditActor(), "auth.scope_denied", target, "denied", ip, "required_scope="+spec.Scope)
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":          "insufficient role permissions",
+				"required_scope": spec.Scope,
+			})
+			return
+		}
+		if !s.enforceAccessPolicy(w, r, spec, target, ip, principal) {
+			return
+		}
+		spec.AuthedHandler(w, r, principal)
 	}
+}
+
+func (s *Server) enforceAccessPolicy(w http.ResponseWriter, _ *http.Request, spec routeSpec, target, ip string, principal auth.Principal) bool {
+	switch spec.AccessPolicy {
+	case PolicyAdminOnly:
+		if !principal.HasScope(auth.ScopeAdmin) {
+			s.audit(principal.AuditActor(), "auth.policy_denied", target, "denied", ip, "policy="+spec.AccessPolicy)
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":         "admin role required",
+				"access_policy": spec.AccessPolicy,
+			})
+			return false
+		}
+	case PolicyAdminSessionOrScopedToken:
+		if principal.IsSession() && !principal.HasScope(auth.ScopeAdmin) {
+			s.audit(principal.AuditActor(), "auth.policy_denied", target, "denied", ip, "policy="+spec.AccessPolicy)
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":         "admin role required",
+				"access_policy": spec.AccessPolicy,
+			})
+			return false
+		}
+		if principal.IsToken() && principal.IsSiteRestricted() {
+			s.audit(principal.AuditActor(), "auth.policy_denied", target, "denied", ip, "policy="+spec.AccessPolicy)
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":         "unrestricted token required",
+				"access_policy": spec.AccessPolicy,
+			})
+			return false
+		}
+	case PolicyUnrestrictedOp:
+		if principal.IsSiteRestricted() {
+			s.audit(principal.AuditActor(), "auth.policy_denied", target, "denied", ip, "policy="+spec.AccessPolicy)
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":         "unrestricted site scope required",
+				"access_policy": spec.AccessPolicy,
+			})
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) handleBearerRouteAuth(w http.ResponseWriter, r *http.Request, spec routeSpec, target, ip string, authValues []string) {
@@ -770,6 +828,9 @@ func (s *Server) handleBearerRouteAuth(w http.ResponseWriter, r *http.Request, s
 			"error":          "insufficient token scope",
 			"required_scope": spec.Scope,
 		})
+		return
+	}
+	if !s.enforceAccessPolicy(w, r, spec, target, ip, principal) {
 		return
 	}
 	// CSRF is intentionally exempted strictly for authenticated Bearer requests.
@@ -998,7 +1059,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
-	sid, sess, err := s.Auth.CreateSession(req.Username, ip)
+	sid, sess, err := s.Auth.CreateSessionWithMeta(req.Username, ip, r.UserAgent(), auth.AuthMethodPassword)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -1006,43 +1067,15 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	auth.SetSessionCookie(w, sid)
 	s.audit(sess.Username, "setup", "users.json", "ok", ip, "initial admin created")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"username":   sess.Username,
-		"csrf_token": sess.CSRFToken,
-	})
-}
-
-func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	ip := rateLimitKey(r)
-	if !s.Auth.AllowAuthRequest(ip) {
-		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many login attempts"})
-		return
-	}
-	var req struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-	}
-	if !decodeJSON(w, r, &req) {
-		return
-	}
-	if err := s.Auth.Authenticate(req.Username, req.Password); err != nil {
-		status := http.StatusUnauthorized
-		if errors.Is(err, auth.ErrAuthBusy) {
-			status = http.StatusServiceUnavailable
-		}
-		s.audit(unauthAuditActor(req.Username), "login", "session", "failed", ip, err.Error())
-		writeJSON(w, status, map[string]string{"error": err.Error()})
-		return
-	}
-	sid, sess, err := s.Auth.CreateSession(req.Username, ip)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	auth.SetSessionCookie(w, sid)
-	s.audit(sess.Username, "login", "session", "ok", ip, "")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"username":   sess.Username,
-		"csrf_token": sess.CSRFToken,
+		"username":        sess.Username,
+		"role":            sess.Role,
+		"scopes":          nonNilStrings(auth.RoleScopes(sess.Role)),
+		"site_scope_mode": sess.SiteScopeMode,
+		"allowed_sites":   nonNilStrings(sess.AllowedSites),
+		"totp_enabled":    sess.TOTPEnabled,
+		"csrf_token":      sess.CSRFToken,
+		"expires_at":      sess.ExpiresAt.UTC().Format(time.RFC3339),
+		"session_id":      sess.ID,
 	})
 }
 
@@ -1051,22 +1084,6 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, principal 
 	auth.ClearSessionCookie(w)
 	s.audit(principal.AuditActor(), "logout", "session", "ok", clientIP(r), "")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
-	resp := map[string]any{
-		"username":     principal.Name,
-		"csrf_token":   principal.CSRFToken,
-		"auth_kind":    principal.Kind,
-		"principal_id": principal.ID,
-		"scopes":       principal.Scopes,
-	}
-	if principal.IsSession() {
-		if _, sess, err := s.Auth.GetSession(r); err == nil {
-			resp["expires_at"] = sess.ExpiresAt.UTC().Format(time.RFC3339)
-		}
-	}
-	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
@@ -1102,7 +1119,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, pr
 		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
-	sid, newSess, err := s.Auth.CreateSession(principal.Name, auth.RemoteIP(r))
+	sid, newSess, err := s.Auth.CreateSessionWithMeta(principal.Name, ip, r.UserAgent(), auth.AuthMethodPassword)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -1112,10 +1129,19 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, pr
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"csrf_token": newSess.CSRFToken,
+		"session_id": newSess.ID,
 	})
 }
 
-func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request, _ auth.Principal) {
+func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request, principal auth.Principal) {
+	if principal.IsSiteRestricted() {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"timestamp":     time.Now().UTC().Format(time.RFC3339),
+			"restricted":    true,
+			"allowed_sites": nonNilStrings(principal.AllowedSites),
+		})
+		return
+	}
 	m, mErr := shm.ReadMetrics(s.Cfg.MetricsSHMPath)
 	sys := s.Proc.Collect()
 	resp := map[string]any{
@@ -1123,7 +1149,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request, _ auth.Pr
 		"shm":       m,
 		"system":    sys,
 	}
-	if mErr != nil {
+	if mErr != nil && principal.HasScope(auth.ScopeAdmin) {
 		resp["shm_error"] = mErr.Error()
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -1177,6 +1203,14 @@ func writeSSEEvent(w http.ResponseWriter, rc *http.ResponseController, flusher h
 	return true
 }
 
+func streamIncludeLogs(p auth.Principal) bool {
+	if p.IsSiteRestricted() {
+		return false
+	}
+	return (p.IsSession() && p.HasScope(auth.ScopeAdmin)) ||
+		(p.IsToken() && p.HasScope(auth.ScopeDiagRead))
+}
+
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -1197,14 +1231,18 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, principal 
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	includeLogs := principal.HasScope(auth.ScopeDiagRead)
+	restricted := principal.IsSiteRestricted()
+	allowedSites := nonNilStrings(principal.AllowedSites)
+	includeLogs := streamIncludeLogs(principal)
 	errLogPath := s.Cfg.OLSErrorLogPath()
 	logOffset := int64(0)
+	logOffsetInit := false
 	if includeLogs {
 		if info, err := os.Stat(errLogPath); err == nil {
 			if info.Size() > 4096 {
 				logOffset = info.Size() - 4096
 			}
+			logOffsetInit = true
 		}
 	}
 
@@ -1212,22 +1250,39 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, principal 
 	defer ticker.Stop()
 
 	sendTick := func() bool {
-		m, merr := shm.ReadMetrics(s.Cfg.MetricsSHMPath)
-		if merr != nil {
-			m = shm.Metrics{}
-		}
-		sys := s.Proc.Collect()
-		payload := map[string]any{
-			"ts":     time.Now().UTC().Format(time.RFC3339),
-			"shm":    m,
-			"system": sys,
+		var payload map[string]any
+		if restricted {
+			payload = map[string]any{
+				"ts":            time.Now().UTC().Format(time.RFC3339),
+				"restricted":    true,
+				"allowed_sites": allowedSites,
+			}
+		} else {
+			m, merr := shm.ReadMetrics(s.Cfg.MetricsSHMPath)
+			if merr != nil {
+				m = shm.Metrics{}
+			}
+			sys := s.Proc.Collect()
+			payload = map[string]any{
+				"ts":     time.Now().UTC().Format(time.RFC3339),
+				"shm":    m,
+				"system": sys,
+			}
 		}
 		if b, err := json.Marshal(payload); err == nil {
 			if !writeSSEEvent(w, rc, flusher, "metrics", b) {
 				return false
 			}
 		}
-		if includeLogs {
+		if includeLogs && !restricted {
+			if !logOffsetInit {
+				if info, err := os.Stat(errLogPath); err == nil {
+					if info.Size() > 4096 {
+						logOffset = info.Size() - 4096
+					}
+					logOffsetInit = true
+				}
+			}
 			lines, newOff := tailNewLines(errLogPath, logOffset)
 			logOffset = newOff
 			for _, ln := range lines {
@@ -1250,27 +1305,49 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, principal 
 		case <-r.Context().Done():
 			return
 		case <-ticker.C:
-			if principal.IsSession() {
-				if _, err := s.Auth.ValidateSession(r); err != nil {
-					s.audit(principal.AuditActor(), "stream_terminated", "/api/v1/dashboard/stream", "denied", clientIP(r), err.Error())
-					return
-				}
-			} else {
-				bearerVal, ok := extractBearerToken(strings.TrimSpace(r.Header.Get("Authorization")))
-				if !ok {
-					s.audit(principal.AuditActor(), "stream_terminated", "/api/v1/dashboard/stream", "denied", clientIP(r), "missing bearer token")
-					return
-				}
-				if _, err := s.Auth.ValidateBearerNoQuota(bearerVal); err != nil {
-					s.audit(principal.AuditActor(), "stream_terminated", "/api/v1/dashboard/stream", "denied", clientIP(r), err.Error())
-					return
-				}
+			live, ok := s.revalidateDashboardStreamPrincipal(r, principal)
+			if !ok {
+				return
 			}
+			restricted = live.IsSiteRestricted()
+			allowedSites = nonNilStrings(live.AllowedSites)
+			includeLogs = streamIncludeLogs(live)
 			if !sendTick() {
 				return
 			}
 		}
 	}
+}
+
+func (s *Server) revalidateDashboardStreamPrincipal(r *http.Request, principal auth.Principal) (auth.Principal, bool) {
+	if principal.IsSession() {
+		liveSess, err := s.Auth.ValidateSession(r)
+		if err != nil {
+			s.audit(principal.AuditActor(), "stream_terminated", "/api/v1/dashboard/stream", "denied", clientIP(r), err.Error())
+			return auth.Principal{}, false
+		}
+		live := auth.SessionPrincipal(liveSess)
+		if !live.HasScope(auth.ScopeRead) {
+			s.audit(live.AuditActor(), "stream_terminated", "/api/v1/dashboard/stream", "denied", clientIP(r), "read scope revoked")
+			return auth.Principal{}, false
+		}
+		return live, true
+	}
+	bearerVal, ok := extractBearerToken(strings.TrimSpace(r.Header.Get("Authorization")))
+	if !ok {
+		s.audit(principal.AuditActor(), "stream_terminated", "/api/v1/dashboard/stream", "denied", clientIP(r), "missing bearer token")
+		return auth.Principal{}, false
+	}
+	live, err := s.Auth.ValidateBearerNoQuota(bearerVal)
+	if err != nil {
+		s.audit(principal.AuditActor(), "stream_terminated", "/api/v1/dashboard/stream", "denied", clientIP(r), err.Error())
+		return auth.Principal{}, false
+	}
+	if !live.HasScope(auth.ScopeRead) {
+		s.audit(live.AuditActor(), "stream_terminated", "/api/v1/dashboard/stream", "denied", clientIP(r), "read scope revoked")
+		return auth.Principal{}, false
+	}
+	return live, true
 }
 
 func tailNewLines(path string, offset int64) (lines []string, newOffset int64) {
@@ -1312,8 +1389,11 @@ func tailNewLines(path string, offset int64) (lines []string, newOffset int64) {
 	return out, newOff
 }
 
-func (s *Server) handleGetDefense(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+func (s *Server) handleGetDefense(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	scope := normalizeDefenseScope(r.URL.Query().Get("scope"))
+	if !s.authorizeDefenseScope(w, r, principal, scope) {
+		return
+	}
 	if scope != "global" {
 		s.handleGetSiteDefense(w, r, scope)
 		return
@@ -1344,6 +1424,9 @@ func (s *Server) handleGetDefense(w http.ResponseWriter, r *http.Request, _ auth
 
 func (s *Server) handlePutDefense(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	scope := normalizeDefenseScope(r.URL.Query().Get("scope"))
+	if !s.authorizeDefenseScope(w, r, principal, scope) {
+		return
+	}
 	if scope != "global" {
 		s.handlePutSiteDefense(w, r, principal, scope)
 		return
@@ -1447,7 +1530,7 @@ func (s *Server) handleFWDUnban(w http.ResponseWriter, r *http.Request, principa
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ip": canonical})
 }
 
-func (s *Server) handleHtaccessList(w http.ResponseWriter, _ *http.Request, _ auth.Principal) {
+func (s *Server) handleHtaccessList(w http.ResponseWriter, _ *http.Request, principal auth.Principal) {
 	sites, err := s.Sites.List()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -1461,6 +1544,9 @@ func (s *Server) handleHtaccessList(w http.ResponseWriter, _ *http.Request, _ au
 	}
 	out := make([]item, 0, len(sites))
 	for _, st := range sites {
+		if !principal.CanAccessSite(st.Name) {
+			continue
+		}
 		_, err := site.ReadConfinedFile(st.DocRoot, ".htaccess", site.MaxHtaccessBytes)
 		out = append(out, item{
 			Site:    st.Name,
@@ -1536,7 +1622,7 @@ func (s *Server) confineWPRoot(wpRoot string) (string, error) {
 	return realTarget, nil
 }
 
-func (s *Server) handleHtaccessGet(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+func (s *Server) handleHtaccessGet(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	siteName := r.URL.Query().Get("site")
 	rel := r.URL.Query().Get("path")
 	if rel == "" {
@@ -1546,12 +1632,11 @@ func (s *Server) handleHtaccessGet(w http.ResponseWriter, r *http.Request, _ aut
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	docRoot, err := s.resolveSiteDocRoot(siteName)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+	docRoot, confinedRel, ok := s.authorizeAndResolveHtaccess(w, r, principal, siteName, rel)
+	if !ok {
 		return
 	}
-	data, err := site.ReadConfinedFile(docRoot, rel, site.MaxHtaccessBytes)
+	data, err := site.ReadConfinedFile(docRoot, confinedRel, site.MaxHtaccessBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			writeJSON(w, http.StatusOK, map[string]any{"site": siteName, "path": rel, "content": "", "exists": false})
@@ -1582,18 +1667,19 @@ func (s *Server) handleHtaccessPut(w http.ResponseWriter, r *http.Request, princ
 	if req.Path == "" {
 		req.Path = ".htaccess"
 	}
+	auditTarget := sanitizeAuditField(req.Site+":"+req.Path, 192)
 	if err := validateHtaccessRelPath(req.Path); err != nil {
+		s.audit(principal.AuditActor(), "htaccess_update", auditTarget, "failed", clientIP(r), err.Error())
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	docRoot, err := s.resolveSiteDocRoot(req.Site)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+	docRoot, confinedRel, ok := s.authorizeAndResolveHtaccess(w, r, principal, req.Site, req.Path)
+	if !ok {
 		return
 	}
-	err = s.Store.LockFile("htaccess.lock", func() error {
+	err := s.Store.LockFile("htaccess.lock", func() error {
 		if req.ExpectedETag != "" {
-			cur, rerr := site.ReadConfinedFile(docRoot, req.Path, site.MaxHtaccessBytes)
+			cur, rerr := site.ReadConfinedFile(docRoot, confinedRel, site.MaxHtaccessBytes)
 			if rerr != nil {
 				if errors.Is(rerr, os.ErrNotExist) {
 					return olsconf.ErrETagConflict
@@ -1604,9 +1690,10 @@ func (s *Server) handleHtaccessPut(w http.ResponseWriter, r *http.Request, princ
 				return olsconf.ErrETagConflict
 			}
 		}
-		return site.WriteConfinedHtaccess(docRoot, req.Path, []byte(req.Content))
+		return site.WriteConfinedHtaccess(docRoot, confinedRel, []byte(req.Content))
 	})
 	if err != nil {
+		s.audit(principal.AuditActor(), "htaccess_update", auditTarget, "failed", clientIP(r), err.Error())
 		writeJSON(w, conflictOrBad(err), map[string]string{"error": err.Error()})
 		return
 	}
@@ -1619,7 +1706,7 @@ func (s *Server) handleHtaccessPut(w http.ResponseWriter, r *http.Request, princ
 	} else {
 		epochWarning = berr.Error()
 	}
-	s.audit(principal.AuditActor(), "htaccess_save", req.Site+":"+req.Path, "ok", clientIP(r), fmt.Sprintf("epoch_bumped=%v", epochBumped))
+	s.audit(principal.AuditActor(), "htaccess_save", auditTarget, "ok", clientIP(r), fmt.Sprintf("epoch_bumped=%v", epochBumped))
 	resp := map[string]any{
 		"ok":           true,
 		"etag":         store.SHA256Hex([]byte(req.Content)),
@@ -1647,6 +1734,9 @@ func (s *Server) handleHtaccessAudit(w http.ResponseWriter, r *http.Request, pri
 	}
 	var data []byte
 	if req.Content != "" {
+		if principal.IsSiteRestricted() && !s.authorizeSite(w, r, principal, strings.TrimSpace(req.Site)) {
+			return
+		}
 		data = []byte(req.Content)
 	} else {
 		rel := req.Path
@@ -1659,13 +1749,12 @@ func (s *Server) handleHtaccessAudit(w http.ResponseWriter, r *http.Request, pri
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		docRoot, err := s.resolveSiteDocRoot(req.Site)
-		if err != nil {
-			s.audit(principal.AuditActor(), "htaccess_audit", auditTarget, "failed", clientIP(r), err.Error())
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		docRoot, confinedRel, ok := s.authorizeAndResolveHtaccess(w, r, principal, req.Site, rel)
+		if !ok {
 			return
 		}
-		data, err = site.ReadConfinedFile(docRoot, rel, site.MaxHtaccessBytes)
+		var err error
+		data, err = site.ReadConfinedFile(docRoot, confinedRel, site.MaxHtaccessBytes)
 		if err != nil {
 			s.audit(principal.AuditActor(), "htaccess_audit", auditTarget, "failed", clientIP(r), err.Error())
 			if errors.Is(err, os.ErrNotExist) {
@@ -1684,7 +1773,7 @@ func (s *Server) handleHtaccessAudit(w http.ResponseWriter, r *http.Request, pri
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }() //nolint:errcheck // best-effort temp audit dir cleanup
 	target := filepath.Join(tmpDir, ".htaccess")
-	if werr := os.WriteFile(target, data, 0o600); werr != nil {
+	if werr := os.WriteFile(target, data, 0o600); werr != nil { //nolint:gosec // G703: target is fixed ".htaccess" inside fresh os.MkdirTemp dir
 		s.audit(principal.AuditActor(), "htaccess_audit", auditTarget, "failed", clientIP(r), werr.Error())
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": werr.Error()})
 		return
@@ -1713,6 +1802,9 @@ func (s *Server) handleHtaccessExplain(w http.ResponseWriter, r *http.Request, p
 		return
 	}
 	auditTarget := req.Site + ":" + safeAuditTarget(req.URI)
+	if !s.authorizeSite(w, r, principal, strings.TrimSpace(req.Site)) {
+		return
+	}
 	docRoot, err := s.resolveSiteDocRoot(req.Site)
 	if err != nil {
 		s.audit(principal.AuditActor(), "htaccess_explain", auditTarget, "failed", clientIP(r), err.Error())
@@ -1906,11 +1998,20 @@ func (s *Server) handleOLSRollback(w http.ResponseWriter, r *http.Request, princ
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleSitesList(w http.ResponseWriter, _ *http.Request, _ auth.Principal) {
+func (s *Server) handleSitesList(w http.ResponseWriter, _ *http.Request, principal auth.Principal) {
 	sites, err := s.Sites.ListSites()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
+	}
+	if principal.IsSiteRestricted() {
+		filtered := make([]site.Site, 0, len(sites))
+		for _, st := range sites {
+			if principal.CanAccessSite(st.Name) {
+				filtered = append(filtered, st)
+			}
+		}
+		sites = filtered
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sites": sites})
 }
@@ -1933,6 +2034,9 @@ func (s *Server) handleSitesCreate(w http.ResponseWriter, r *http.Request, princ
 
 func (s *Server) handleSitesDelete(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	name := r.PathValue("name")
+	if !s.authorizeSite(w, r, principal, name) {
+		return
+	}
 	if err := s.Sites.Delete(r.Context(), name); err != nil {
 		status := classifySiteError(err)
 		s.audit(principal.AuditActor(), "site_delete", name, "failed", clientIP(r), err.Error())
@@ -1945,6 +2049,9 @@ func (s *Server) handleSitesDelete(w http.ResponseWriter, r *http.Request, princ
 
 func (s *Server) handleSitesSSL(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	name := r.PathValue("name")
+	if !s.authorizeSite(w, r, principal, name) {
+		return
+	}
 	var req struct {
 		Challenge       string   `json:"challenge"`
 		DNSProviderID   string   `json:"dns_provider_id"`
@@ -1969,6 +2076,16 @@ func (s *Server) handleSitesSSL(w http.ResponseWriter, r *http.Request, principa
 		domains = []string{st.Domain}
 		if challenge == acme.ChallengeDNS01 && req.IncludeWildcard && !strings.HasPrefix(st.Domain, "*.") {
 			domains = append(domains, "*."+st.Domain)
+		}
+	}
+	if principal.IsSiteRestricted() {
+		if req.IncludeWildcard {
+			s.audit(principal.AuditActor(), "auth.site_denied", safeAuditTarget(r.Method+" "+r.URL.Path), "denied", clientIP(r), "wildcard_cert_denied")
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "restricted users cannot issue wildcard certificates"})
+			return
+		}
+		if !s.authorizeCertDomains(w, r, principal, domains) {
+			return
 		}
 	}
 	issued, status, err := s.issueCertificateByChallenge(r, domains, challenge, strings.TrimSpace(req.DNSProviderID), req.Force)

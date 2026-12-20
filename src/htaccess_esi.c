@@ -33,7 +33,7 @@
 #include <unistd.h>
 
 /* Compile-time C/Rust ABI verification (AGENTS.md §2) */
-_Static_assert(LHT_RS_ABI_VERSION == 6u, "litehttpd_rs ABI version must be 6");
+_Static_assert(LHT_RS_ABI_VERSION == 7u, "litehttpd_rs ABI version must be 7");
 _Static_assert(ESI_MAX_BUFFER == LHT_ESI_MAX_BUFFER, "ESI_MAX_BUFFER mismatch");
 _Static_assert(ESI_HOLD_MAX == LHT_ESI_HOLD_MAX, "ESI_HOLD_MAX mismatch");
 _Static_assert(ESI_PH_NONCE_LEN == LHT_ESI_PH_NONCE_LEN, "ESI_PH_NONCE_LEN mismatch");

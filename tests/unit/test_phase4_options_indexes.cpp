@@ -1972,4 +1972,96 @@ TEST_F(Phase4OptionsIndexesTest, WordPressHomepageLSCachePreservedWhileIndexAclS
     EXPECT_EQ(s_sub_deny.get_status_code(), 403);
 }
 
+TEST_F(Phase4OptionsIndexesTest, Ols196WarmStaticUrlCacheHitAndNativeAutoIndex)
+{
+    /* 1. OLS 1.9.6 warm StaticUrlFileCache HIT: preUriMap() sets modcache=0 before
+     *    URI_MAP (-20), processURIEx() sets m_pRealPath=NULL and leaves URI at "/",
+     *    while index.html is a regular non-symlink file and no <Files> rule targets it.
+     *    Must return 200 OK instead of false-positive 403. */
+    std::string static_dir = mksub("static_sfc");
+    write_file_str(static_dir + "/index.html", "<h1>ok</h1>\n");
+    write_file_str(static_dir + "/.htaccess", "Options -Indexes\n");
+
+    MockSession s_hit;
+    s_hit.set_doc_root(root_);
+    s_hit.set_client_ip("10.0.0.1");
+    s_hit.set_method("GET");
+    s_hit.set_request_uri("/static_sfc/");
+    s_hit.set_status_code(200);
+    s_hit.add_env_var("modcache", "0"); /* preUriMap() signal */
+    EXPECT_EQ(run_hook_at(LSI_HKPT_URI_MAP, s_hit.handle()), LSI_OK);
+    EXPECT_EQ(run_uri_map(s_hit.handle()), LSI_OK);
+    EXPECT_EQ(run_hook_at(LSI_HKPT_HTTP_AUTH, s_hit.handle()), LSI_OK);
+    EXPECT_EQ(s_hit.get_status_code(), 200);
+
+    /* 2. OLS 1.9.6 Native AutoIndex sets m_pRealPath to the directory path even if
+     *    modcache=0 was set by a vhost rule and an unused index.html exists. Must DENY 403. */
+    MockSession s_autoidx;
+    s_autoidx.set_doc_root(root_);
+    s_autoidx.set_client_ip("10.0.0.1");
+    s_autoidx.set_method("GET");
+    s_autoidx.set_request_uri("/static_sfc/");
+    s_autoidx.set_status_code(200);
+    s_autoidx.add_env_var("modcache", "0");
+    EXPECT_EQ(run_hook_at(LSI_HKPT_URI_MAP, s_autoidx.handle()), LSI_OK);
+    EXPECT_EQ(run_uri_map(s_autoidx.handle()), LSI_OK);
+    s_autoidx.set_req_file_path(static_dir + "/");
+    EXPECT_EQ(run_hook_at(LSI_HKPT_HTTP_AUTH, s_autoidx.handle()), LSI_DENY);
+    EXPECT_EQ(s_autoidx.get_status_code(), 403);
+
+    /* 3. When <Files "index.html"> restricts index.html, warm StaticUrlFileCache HIT
+     *    MUST fail closed (403) rather than bypassing the <Files> ACL. */
+    std::string acl_dir = mksub("static_sfc_acl");
+    write_file_str(acl_dir + "/index.html", "<h1>secret</h1>\n");
+    write_file_str(acl_dir + "/.htaccess", "Options -Indexes\n"
+                                           "<Files \"index.html\">\n"
+                                           "    Require ip 10.0.0.1\n"
+                                           "</Files>\n");
+    MockSession s_acl;
+    s_acl.set_doc_root(root_);
+    s_acl.set_client_ip("203.0.113.55");
+    s_acl.set_method("GET");
+    s_acl.set_request_uri("/static_sfc_acl/");
+    s_acl.set_status_code(200);
+    s_acl.add_env_var("modcache", "0");
+    EXPECT_EQ(run_hook_at(LSI_HKPT_URI_MAP, s_acl.handle()), LSI_OK);
+    EXPECT_EQ(run_uri_map(s_acl.handle()), LSI_OK);
+    EXPECT_EQ(run_hook_at(LSI_HKPT_HTTP_AUTH, s_acl.handle()), LSI_DENY);
+    EXPECT_EQ(s_acl.get_status_code(), 403);
+
+    /* 4. PHP-only directory (index.php, no static HTML index) is never served by
+     *    StaticUrlFileCache -> must still DENY 403 even if modcache=0 is present. */
+    std::string php_dir = mksub("php_only_sfc");
+    write_file_str(php_dir + "/index.php", "<?php echo 'hi';\n");
+    write_file_str(php_dir + "/.htaccess", "Options -Indexes\n");
+    MockSession s_php;
+    s_php.set_doc_root(root_);
+    s_php.set_client_ip("10.0.0.1");
+    s_php.set_method("GET");
+    s_php.set_request_uri("/php_only_sfc/");
+    s_php.set_status_code(200);
+    s_php.add_env_var("modcache", "0");
+    EXPECT_EQ(run_hook_at(LSI_HKPT_URI_MAP, s_php.handle()), LSI_OK);
+    EXPECT_EQ(run_uri_map(s_php.handle()), LSI_OK);
+    EXPECT_EQ(run_hook_at(LSI_HKPT_HTTP_AUTH, s_php.handle()), LSI_DENY);
+    EXPECT_EQ(s_php.get_status_code(), 403);
+
+    /* 5. Symlinked index.html fails closed (403) even under warm StaticUrlFileCache. */
+    std::string sym_dir = mksub("sym_sfc");
+    write_file_str(sym_dir + "/real.html", "<h1>real</h1>\n");
+    ASSERT_EQ(symlink((sym_dir + "/real.html").c_str(), (sym_dir + "/index.html").c_str()), 0);
+    write_file_str(sym_dir + "/.htaccess", "Options -Indexes\n");
+    MockSession s_sym;
+    s_sym.set_doc_root(root_);
+    s_sym.set_client_ip("10.0.0.1");
+    s_sym.set_method("GET");
+    s_sym.set_request_uri("/sym_sfc/");
+    s_sym.set_status_code(200);
+    s_sym.add_env_var("modcache", "0");
+    EXPECT_EQ(run_hook_at(LSI_HKPT_URI_MAP, s_sym.handle()), LSI_OK);
+    EXPECT_EQ(run_uri_map(s_sym.handle()), LSI_OK);
+    EXPECT_EQ(run_hook_at(LSI_HKPT_HTTP_AUTH, s_sym.handle()), LSI_DENY);
+    EXPECT_EQ(s_sym.get_status_code(), 403);
+}
+
 } // namespace

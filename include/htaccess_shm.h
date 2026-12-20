@@ -10,6 +10,8 @@
  *   - a: -> LHTal4 (2048 slots) ALTCHA replay cache (expired-only eviction, fail-closed)
  *   - v: -> LHTvb4 (2048 slots) RFC 9421 Web Bot Auth nonce replay cache (expired-only,
  * fail-closed)
+ *   - k: -> LHTak4 (1024 slots) EdgeApiKey per-key rate-limit counters (fail-closed if no native
+ * SHM)
  */
 #ifndef HTACCESS_SHM_H
 #define HTACCESS_SHM_H
@@ -59,6 +61,10 @@ int shm_update_record(const char *ip, const brute_force_record_t *record);
 int shm_atomic_increment(const char *ip, time_t now, brute_force_record_t *out);
 int shm_atomic_window_increment(const char *ip, time_t now, int window_secs,
                                 brute_force_record_t *out);
+/* Atomically increment an EdgeApiKey rate-limit window counter in isolated LHTak4 (k: prefix).
+ * Fails closed (-1 -> HTTP 503) in production if native cross-worker SHM is unavailable. */
+int shm_atomic_ak_window_increment(const char *key, time_t now, int window_secs,
+                                   brute_force_record_t *out);
 int shm_set_blocked_until(const char *ip, time_t blocked_until);
 
 /* Atomically read existing record or create a zeroed v4 record without incrementing. */

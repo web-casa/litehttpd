@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"sort"
 	"strings"
 
 	"github.com/web-casa/litehttpd/admin/internal/auth"
@@ -72,7 +73,7 @@ func isProxySite(st site.Site) bool {
 	return false
 }
 
-func (s *Server) handleProxiesList(w http.ResponseWriter, _ *http.Request, _ auth.Principal) {
+func (s *Server) handleProxiesList(w http.ResponseWriter, _ *http.Request, principal auth.Principal) {
 	sites, err := s.Sites.ListSites()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -80,7 +81,7 @@ func (s *Server) handleProxiesList(w http.ResponseWriter, _ *http.Request, _ aut
 	}
 	proxies := make([]site.Site, 0)
 	for _, st := range sites {
-		if isProxySite(st) {
+		if isProxySite(st) && principal.CanAccessSite(st.Name) {
 			proxies = append(proxies, st)
 		}
 	}
@@ -105,6 +106,9 @@ func (s *Server) handleProxiesCreate(w http.ResponseWriter, r *http.Request, pri
 
 func (s *Server) handleProxiesUpdate(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	name := r.PathValue("name")
+	if !s.authorizeSite(w, r, principal, name) {
+		return
+	}
 	var req site.QuickProxyRequest
 	if !decodeJSON(w, r, &req) {
 		return
@@ -122,6 +126,9 @@ func (s *Server) handleProxiesUpdate(w http.ResponseWriter, r *http.Request, pri
 
 func (s *Server) handleProxiesDelete(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	name := r.PathValue("name")
+	if !s.authorizeSite(w, r, principal, name) {
+		return
+	}
 	if err := s.Sites.Delete(r.Context(), name); err != nil {
 		status := classifySiteError(err)
 		s.audit(principal.AuditActor(), "proxy_delete", name, "failed", clientIP(r), err.Error())
@@ -132,8 +139,11 @@ func (s *Server) handleProxiesDelete(w http.ResponseWriter, r *http.Request, pri
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (s *Server) handleSitesDetailGet(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+func (s *Server) handleSitesDetailGet(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	name := r.PathValue("name")
+	if !s.authorizeSite(w, r, principal, name) {
+		return
+	}
 	det, err := s.Sites.GetSiteDetail(r.Context(), name)
 	if err != nil {
 		writeJSON(w, classifySiteError(err), map[string]string{"error": err.Error()})
@@ -144,6 +154,9 @@ func (s *Server) handleSitesDetailGet(w http.ResponseWriter, r *http.Request, _ 
 
 func (s *Server) handleSitesDetailPut(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	name := r.PathValue("name")
+	if !s.authorizeSite(w, r, principal, name) {
+		return
+	}
 	var req site.SiteDetailUpdate
 	if !decodeJSON(w, r, &req) {
 		return
@@ -154,7 +167,7 @@ func (s *Server) handleSitesDetailPut(w http.ResponseWriter, r *http.Request, pr
 			writeJSON(w, classifySiteError(gerr), map[string]string{"error": gerr.Error()})
 			return
 		}
-		if reqScope, ok := requiredSiteDetailScope(cur.Detail, req.Detail, principal); !ok {
+		if reqScope, ok := requiredSiteDetailScope(cur.Detail, cur.ListenerBindings, req.Detail, req.ListenerBindings, principal); !ok {
 			s.audit(principal.AuditActor(), "auth.scope_denied", "PUT /api/v1/sites/"+name+"/detail", "denied", clientIP(r), "required_scope="+reqScope)
 			writeJSON(w, http.StatusForbidden, map[string]string{
 				"error":          "insufficient token scope for requested site detail section",
@@ -162,6 +175,9 @@ func (s *Server) handleSitesDetailPut(w http.ResponseWriter, r *http.Request, pr
 			})
 			return
 		}
+		// Never let non-admin callers trigger a rewrite of global httpd_config.conf
+		// when their submitted listener_bindings match the existing state.
+		req.ListenerBindings = nil
 	}
 	updated, res, err := s.Sites.UpdateSiteDetail(r.Context(), name, req)
 	if err != nil {
@@ -177,7 +193,10 @@ func (s *Server) handleSitesDetailPut(w http.ResponseWriter, r *http.Request, pr
 	})
 }
 
-func requiredSiteDetailScope(cur, next olsconf.VHostDetail, principal auth.Principal) (requiredScope string, allowed bool) {
+func requiredSiteDetailScope(cur olsconf.VHostDetail, curBindings []olsconf.ListenerBinding, next olsconf.VHostDetail, nextBindings []olsconf.ListenerBinding, principal auth.Principal) (requiredScope string, allowed bool) {
+	if nextBindings != nil && !equalListenerBindings(curBindings, nextBindings) && !principal.HasScope(auth.ScopeAdmin) {
+		return auth.ScopeAdmin, false
+	}
 	if cur.SSL != next.SSL && !principal.HasScope(auth.ScopeCertWrite) {
 		return auth.ScopeCertWrite, false
 	}
@@ -192,6 +211,32 @@ func requiredSiteDetailScope(cur, next olsconf.VHostDetail, principal auth.Princ
 		}
 	}
 	return "", true
+}
+
+func equalListenerBindings(a, b []olsconf.ListenerBinding) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	normA := canonicalListenerBindings(a)
+	normB := canonicalListenerBindings(b)
+	return equalStringSlices(normA, normB)
+}
+
+func canonicalListenerBindings(in []olsconf.ListenerBinding) []string {
+	out := make([]string, len(in))
+	for i, b := range in {
+		name := strings.ToLower(strings.TrimSpace(b.ListenerName))
+		tokens := strings.FieldsFunc(b.Domains, func(r rune) bool {
+			return r == ',' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
+		})
+		for j := range tokens {
+			tokens[j] = strings.ToLower(strings.TrimSpace(tokens[j]))
+		}
+		sort.Strings(tokens)
+		out[i] = name + "|" + strings.Join(tokens, ",")
+	}
+	sort.Strings(out)
+	return out
 }
 
 func equalStringSlices(a, b []string) bool {
@@ -242,6 +287,9 @@ func equalScriptHandlers(a, b []olsconf.ScriptHandler) bool {
 
 func (s *Server) handleSitesCustomSSL(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	name := r.PathValue("name")
+	if !s.authorizeSite(w, r, principal, name) {
+		return
+	}
 	var req struct {
 		CertPEM  string `json:"cert_pem"`
 		KeyPEM   string `json:"key_pem"`

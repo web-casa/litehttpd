@@ -22,8 +22,8 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Compile-time ABI v6 layout verification (`AGENTS.md` §2). */
-_Static_assert(LHT_RS_ABI_VERSION == 6u, "litehttpd_rs ABI version must be 6");
+/* Compile-time ABI v7 layout verification (`AGENTS.md` §2). */
+_Static_assert(LHT_RS_ABI_VERSION == 7u, "litehttpd_rs ABI version must be 7");
 _Static_assert(sizeof(lht_vb_header_t) == 4u * sizeof(size_t), "lht_vb_header_t size mismatch");
 _Static_assert(offsetof(lht_vb_header_t, name_ptr) == 0u, "vb_hdr.name_ptr offset");
 _Static_assert(offsetof(lht_vb_header_t, name_len) == sizeof(void *), "vb_hdr.name_len offset");

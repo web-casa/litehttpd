@@ -1,15 +1,18 @@
 import { api, setCSRFToken } from './api';
 import { getDict, type Dict } from './i18n';
 import type {
+  AuthResponse,
   Capabilities,
   ConfigField,
   ConfigTestResult,
   HealthResponse,
   Locale,
   QuickActionKind,
+  SiteScopeMode,
   Theme,
   ThemeMode,
   ToastMessage,
+  UserRole,
   ViewId,
 } from './types';
 
@@ -77,6 +80,8 @@ let toastSeq = 1;
 let mediaBound = false;
 
 export class AppState {
+  private reloginHandler: (() => void) | null = null;
+
   themeMode = $state<ThemeMode>(readInitialThemeMode());
   systemDark = $state<boolean>(readSystemDark());
   resolvedTheme = $derived<Theme>(
@@ -93,6 +98,13 @@ export class AppState {
 
   username = $state('');
   sessionExpiresAt = $state('');
+  role = $state<UserRole | ''>('');
+  scopes = $state<string[]>([]);
+  siteScopeMode = $state<SiteScopeMode>('restricted');
+  allowedSites = $state<string[]>([]);
+  totpEnabled = $state(false);
+  recoveryCodesRemaining = $state<number | null>(null);
+  sessionId = $state('');
   policyEpoch = $state<number | null>(null);
   olsRunning = $state<boolean | null>(null);
   shmAvailable = $state<boolean | null>(null);
@@ -243,15 +255,62 @@ export class AppState {
     }
   }
 
-  setSession(username: string, csrf: string, expiresAt = '') {
-    this.username = username;
-    this.sessionExpiresAt = expiresAt;
-    setCSRFToken(csrf);
+  hasScope(scope: string): boolean {
+    return this.scopes.includes('admin') || this.scopes.includes(scope);
+  }
+
+  isAdmin = $derived(this.role === 'admin' || this.scopes.includes('admin'));
+
+  setSession(auth: AuthResponse) {
+    this.username = auth.username;
+    this.sessionExpiresAt = auth.expires_at ?? '';
+    this.role = auth.role ?? 'viewer';
+    this.scopes = Array.isArray(auth.scopes) ? [...auth.scopes] : [];
+    this.siteScopeMode = auth.site_scope_mode ?? 'restricted';
+    this.allowedSites = Array.isArray(auth.allowed_sites) ? [...auth.allowed_sites] : [];
+    this.totpEnabled = Boolean(auth.totp_enabled);
+    this.recoveryCodesRemaining =
+      typeof auth.recovery_codes_remaining === 'number' ? auth.recovery_codes_remaining : null;
+    this.sessionId = auth.session_id ?? '';
+    setCSRFToken(auth.csrf_token);
+  }
+
+  setReloginHandler(fn: (() => void) | null) {
+    this.reloginHandler = fn;
+  }
+
+  forceRelogin() {
+    this.clearSession();
+    if (this.reloginHandler) {
+      this.reloginHandler();
+    }
   }
 
   clearSession() {
     this.username = '';
     this.sessionExpiresAt = '';
+    this.role = '';
+    this.scopes = [];
+    this.siteScopeMode = 'restricted';
+    this.allowedSites = [];
+    this.totpEnabled = false;
+    this.recoveryCodesRemaining = null;
+    this.sessionId = '';
+    this.policyEpoch = null;
+    this.capabilities = null;
+    this.fieldMeta = {};
+    this.selectedSiteForDetail = null;
+    this.selectedSiteForDefense = null;
+    this.selectedSiteForHtaccess = null;
+    this.selectedSystemTab = null;
+    this.quickActionModal = null;
+    this.lastConfigTest = null;
+    this.mobileMenuOpen = false;
+    this.siteCount = null;
+    this.proxyCount = null;
+    this.banCount = null;
+    this.olsTesting = false;
+    this.olsReloading = false;
     setCSRFToken('');
   }
 

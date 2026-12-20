@@ -5,7 +5,7 @@
  *   - Mutable build -> freeze -> immutable execute boundary:
  *       * Merged, flattened, AllowOverride-filtered AST owned exclusively by plan.
  *       * Per-request <If> latch_idx assigned at freeze time (>= UINT16_MAX fails closed).
- *       * Recursive 64-bit feature_mask covering all 132 DIR_* directive types.
+ *       * Recursive 64-bit feature_mask covering all 135 DIR_* directive types.
  *       * Sidecar precompiled htre regex table (never attached to copyable AST nodes).
  *   - Full composite cache key isolating vhost_id, walk_root, target_dir,
  *     access_filename, AllowOverride mask, AllowOverrideList, policy modes, and trust_ctx_hash.
@@ -44,7 +44,7 @@ extern "C" {
 #endif
 
 /* Compile-time guard: update feature_mask mapping whenever DIR_* changes. */
-#define LHT_DIR_COUNT_EXPECTED 132
+#define LHT_DIR_COUNT_EXPECTED 135
 
 /* 64-bit recursive directive-family feature mask bits */
 #define LHT_FEAT_HEADER (1ULL << 0)
@@ -77,6 +77,7 @@ extern "C" {
 #define LHT_FEAT_BOT_CHALLENGE (1ULL << 27)
 #define LHT_FEAT_AI_POLICY (1ULL << 28)
 #define LHT_FEAT_VERIFIED_BOT (1ULL << 29)
+#define LHT_FEAT_EDGE_AUTH (1ULL << 30)
 
 /* Composite phase masks */
 #define LHT_FEAT_COND_ENV_ANY                                                                      \
@@ -85,12 +86,12 @@ extern "C" {
     (LHT_FEAT_HANDLER | LHT_FEAT_PHP | LHT_FEAT_FILES | LHT_FEAT_FILES_MATCH)
 #define LHT_FEAT_RCVD_RESP_ANY                                                                     \
     (LHT_FEAT_HEADER | LHT_FEAT_CACHE | LHT_FEAT_ESI | LHT_FEAT_REWRITE | LHT_FEAT_VERIFIED_BOT |  \
-     LHT_FEAT_IF | LHT_FEAT_FILES | LHT_FEAT_FILES_MATCH)
+     LHT_FEAT_EDGE_AUTH | LHT_FEAT_IF | LHT_FEAT_FILES | LHT_FEAT_FILES_MATCH)
 #define LHT_FEAT_SEND_RESP_ANY                                                                     \
     (LHT_FEAT_HEADER | LHT_FEAT_FILES | LHT_FEAT_FILES_MATCH | LHT_FEAT_EXPIRES |                  \
      LHT_FEAT_ERROR_DOC | LHT_FEAT_MIME | LHT_FEAT_HANDLER | LHT_FEAT_IF | LHT_FEAT_CACHE |        \
-     LHT_FEAT_ESI | LHT_FEAT_AI_POLICY | LHT_FEAT_VERIFIED_BOT | LHT_FEAT_LIMIT |                  \
-     LHT_FEAT_REWRITE)
+     LHT_FEAT_ESI | LHT_FEAT_AI_POLICY | LHT_FEAT_VERIFIED_BOT | LHT_FEAT_EDGE_AUTH |              \
+     LHT_FEAT_LIMIT | LHT_FEAT_REWRITE)
 
 /* Bounded cache & per-plan hard caps */
 #define LHT_PLAN_CACHE_MAX_ENTRIES 4096u

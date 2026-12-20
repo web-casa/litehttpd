@@ -1,4 +1,4 @@
-// Package shm reads the locked LHTM v1 shared-memory metrics page (CL0..CL9)
+// Package shm reads the locked LHTM v1 shared-memory metrics page (CL0..CL10)
 // without unsafe code, and exposes BumpPolicyEpoch for CL9 atomic invalidation.
 package shm
 
@@ -16,16 +16,20 @@ const (
 	MetricsVersion    uint32 = 1
 	MetricsStructSize        = 4096
 
-	FeatCL6 uint32 = 1 << 0
-	FeatCL7 uint32 = 1 << 1
-	FeatCL8 uint32 = 1 << 2
-	FeatCL9 uint32 = 1 << 3
+	FeatCL6  uint32 = 1 << 0
+	FeatCL7  uint32 = 1 << 1
+	FeatCL8  uint32 = 1 << 2
+	FeatCL9  uint32 = 1 << 3
+	FeatCL10 uint32 = 1 << 4
 
-	OffsetCL9PolicyEpoch          = 576
-	OffsetCL9DirPlanHits          = 584
-	OffsetCL9StatCacheHits        = 592
-	OffsetCL9StatCacheNeg         = 600
-	tornReadMaxDelta       uint64 = 1 << 32
+	OffsetCL9PolicyEpoch               = 576
+	OffsetCL9DirPlanHits               = 584
+	OffsetCL9StatCacheHits             = 592
+	OffsetCL9StatCacheNeg              = 600
+	OffsetCL10EdgeAuthPass             = 640
+	OffsetCL10EdgeAuthDeny             = 648
+	OffsetCL10EdgeAuthRateLimit        = 656
+	tornReadMaxDelta            uint64 = 1 << 32
 )
 
 var (
@@ -35,7 +39,7 @@ var (
 	ErrCL9Unsupported = errors.New("metrics shm does not advertise LHT_METRICS_FEAT_CL9")
 )
 
-// Metrics holds a consistent decoded snapshot of LHTM v1 CL0..CL9.
+// Metrics holds a consistent decoded snapshot of LHTM v1 CL0..CL10.
 type Metrics struct {
 	Available    bool   `json:"available"`
 	Generation   uint32 `json:"generation"`
@@ -118,6 +122,12 @@ type Metrics struct {
 	DirPlanHitsTotal      uint64 `json:"dir_plan_hits_total"`
 	StatCacheHitsTotal    uint64 `json:"stat_cache_hits_total"`
 	StatCacheNegHitsTotal uint64 `json:"stat_cache_neg_hits_total"`
+
+	// Cacheline 10 (640..704, feature_flags & FeatCL10)
+	HasCL10           bool   `json:"has_cl10"`
+	EdgeAuthPass      uint64 `json:"edge_auth_pass_total"`
+	EdgeAuthDeny      uint64 `json:"edge_auth_deny_total"`
+	EdgeAuthRateLimit uint64 `json:"edge_auth_ratelimit_total"`
 }
 
 // ReadMetrics safely reads LHTM v1 using O_RDONLY|O_NOFOLLOW|O_NONBLOCK and
@@ -261,6 +271,12 @@ func decodePage(b []byte) (Metrics, error) {
 		m.StatCacheHitsTotal = u64(OffsetCL9StatCacheHits)
 		m.StatCacheNegHitsTotal = u64(OffsetCL9StatCacheNeg)
 	}
+	if flags&FeatCL10 != 0 {
+		m.HasCL10 = true
+		m.EdgeAuthPass = u64(OffsetCL10EdgeAuthPass)
+		m.EdgeAuthDeny = u64(OffsetCL10EdgeAuthDeny)
+		m.EdgeAuthRateLimit = u64(OffsetCL10EdgeAuthRateLimit)
+	}
 	return m, nil
 }
 
@@ -337,6 +353,10 @@ func consistentSnapshot(a, b Metrics) bool {
 		{a.DirPlanHitsTotal, b.DirPlanHitsTotal},
 		{a.StatCacheHitsTotal, b.StatCacheHitsTotal},
 		{a.StatCacheNegHitsTotal, b.StatCacheNegHitsTotal},
+		// CL10
+		{a.EdgeAuthPass, b.EdgeAuthPass},
+		{a.EdgeAuthDeny, b.EdgeAuthDeny},
+		{a.EdgeAuthRateLimit, b.EdgeAuthRateLimit},
 	}
 	for _, p := range pairs {
 		if !monotonicOK(p[0], p[1]) {

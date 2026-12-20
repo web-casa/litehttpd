@@ -15,8 +15,8 @@ const title = isZh
   ? "LiteHTTPD — OpenLiteSpeed 原生 .htaccess 引擎与边缘防御"
   : "LiteHTTPD — Native .htaccess Engine & Edge Defense for OpenLiteSpeed";
 const description = isZh
-  ? "为 OpenLiteSpeed 带来 132 种 .htaccess 指令、5D 原生边缘防御、RFC 9421 爬虫验签与统一多版本 RPM/APT 双架构分发。"
-  : "132 .htaccess directives, native 5D edge defense, RFC 9421 Web Bot Auth, and unified dual-arch RPM & APT repos for OpenLiteSpeed.";
+  ? "为 OpenLiteSpeed 带来 135 种 .htaccess 指令、5D 原生边缘防御、RFC 9421 爬虫验签与统一多版本 RPM/APT 双架构分发。"
+  : "135 .htaccess directives, native 5D edge defense, RFC 9421 Web Bot Auth, and unified dual-arch RPM & APT repos for OpenLiteSpeed.";
 
 const ecosystem = [
   {
@@ -235,7 +235,7 @@ const tracks = [
       <!-- Expandable mobile/quick drawer below the island -->
       <div class="island-drawer" id="island-drawer" hidden>
         <a href={`${prefix}/getting-started/introduction/`}>{isZh ? "快速开始" : "Getting Started"} <span>01</span></a>
-        <a href={`${prefix}/directives/overview/`}>{isZh ? "全部 132 条指令" : "132 Directives"} <span>132</span></a>
+        <a href={`${prefix}/directives/overview/`}>{isZh ? "全部 135 条指令" : "135 Directives"} <span>135</span></a>
         <a href={`${prefix}/directives/verified-bot-auth/`}>{isZh ? "RFC 9421 与 AI Policy" : "RFC 9421 & AI Policy"} <span>02</span></a>
         <a href={`${prefix}/ols/cli-tools/`}>{isZh ? "6 款运维 CLI" : "6 Operational CLIs"} <span>06</span></a>
         <a href={`${prefix}/compare/`}>{isZh ? "引擎对比与基准" : "Compare & Benchmarks"} <span>04</span></a>
@@ -294,8 +294,8 @@ const tracks = [
           <div class="hero-actions-row">
             <p class="hero-micro-note">
               {isZh
-                ? "132 种 DIR_* 指令 · 纯 std Rust ABI v6 · 零外部依赖 · 一条命令支持 EL 8–10 与 Debian 13 / Ubuntu 26.04。"
-                : "132 DIR_* directives · Pure-std Rust ABI v6 · Zero crates · One command for EL 8–10 & Debian 13 / Ubuntu 26.04."}
+                ? "135 种 DIR_* 指令 · 纯 std Rust ABI v7 · 零外部依赖 · 一条命令支持 EL 8–10 与 Debian 13 / Ubuntu 26.04。"
+                : "135 DIR_* directives · Pure-std Rust ABI v7 · Zero crates · One command for EL 8–10 & Debian 13 / Ubuntu 26.04."}
             </p>
             <div class="hero-btns">
               <a href={`${prefix}/getting-started/installation/`} class="pill-btn pill-dark">
@@ -329,7 +329,7 @@ const tracks = [
           </div>
           <div>
             <span class="ml-k">{isZh ? "指令一致性" : "Conformance"}</span>
-            <span class="ml-v">132 DIR_* · 0 {isZh ? "缺口" : "gaps"}</span>
+            <span class="ml-v">135 DIR_* · 0 {isZh ? "缺口" : "gaps"}</span>
           </div>
           <div>
             <span class="ml-k">{isZh ? "统一源" : "Packages"}</span>
@@ -358,7 +358,7 @@ const tracks = [
                 loading="eager"
               />
               <div class="gal-top-pills">
-                <span class="gal-pill-dark">132 DIR_* · Apache 2.4 Parity</span>
+                <span class="gal-pill-dark">135 DIR_* · Apache 2.4 Parity</span>
               </div>
               <div class="gal-bottom-pills">
                 <span class="gal-pill-white">
@@ -367,7 +367,7 @@ const tracks = [
                 </span>
                 <span class="gal-pill-white gal-pill-metric">
                   <span class="m-dot"></span>
-                  {isZh ? "0 缺口 · 132 种指令" : "0 gaps · 132 directives"}
+                  {isZh ? "0 缺口 · 135 种指令" : "0 gaps · 135 directives"}
                 </span>
               </div>
             </a>
@@ -418,7 +418,7 @@ const tracks = [
               <span class="giant-pill-text">{isZh ? "查看全部指令" : "All directives"}</span>
               <span class="giant-pill-badge">
                 <span class="gp-dot"></span>
-                <span>132</span>
+                <span>135</span>
               </span>
             </a>
           </div>
@@ -429,17 +429,17 @@ const tracks = [
       <section class="sec reveal">
         <div class="wrap">
           <div class="bento-grid">
-            <!-- Top Left: Lavender — 132 Directives -->
+            <!-- Top Left: Lavender — 135 Directives -->
             <div class="b-card b-lav b-span2">
-              <div class="b-num" data-count-to="132" aria-label="132">132</div>
+              <div class="b-num" data-count-to="135" aria-label="135">135</div>
               <div class="b-bottom">
                 <div class="b-pills">
-                  <span>{isZh ? "安全与认证 18" : "ACL & Auth 18"}</span>
+                  <span>{isZh ? "安全与认证 21" : "ACL & Auth 21"}</span>
                   <span>{isZh ? "Bot 与 AI 35" : "Bot & AI 35"}</span>
                   <span>{isZh ? "重写与核心 79" : "Rewrite & Core 79"}</span>
                 </div>
                 <p class="b-title">{isZh ? "已验证 .htaccess 指令类型" : "Verified .htaccess directive types"}</p>
-                <p class="b-sub">{isZh ? "v2.14.0 · 76/76 差分与扩展用例通过 · 0 缺口" : "v2.14.0 · 76/76 conformance cases · 0 gaps"}</p>
+                <p class="b-sub">{isZh ? "v3.4.0 · 76/76 差分与扩展用例通过 · 0 缺口" : "v3.4.0 · 76/76 conformance cases · 0 gaps"}</p>
               </div>
             </div>
 
@@ -538,7 +538,7 @@ const tracks = [
                 <span class="f-icon" aria-hidden="true">
                   <svg viewBox="0 0 28 28" fill="none"><rect x="4" y="4" width="8" height="8" rx="2" fill="currentColor"/><rect x="4" y="16" width="8" height="8" rx="2" fill="currentColor"/><rect x="16" y="16" width="8" height="8" rx="2" fill="currentColor" opacity=".45"/></svg>
                 </span>
-                <span class="f-pill">{isZh ? "132 条指令 ↗" : "132 directives ↗"}</span>
+                <span class="f-pill">{isZh ? "135 条指令 ↗" : "135 directives ↗"}</span>
               </div>
               <div class="f-body">
                 <h3>{isZh ? ".htaccess 引擎" : ".htaccess Engine"}</h3>
@@ -698,7 +698,7 @@ const tracks = [
                 <small>{isZh ? "OLS 1.9.6 + 绑定模块 + 6 款 CLI · GPLv3" : "OLS 1.9.6 + Bundled Module + 6 CLIs · GPLv3"}</small>
               </div>
               <ul class="ed-list">
-                <li>{isZh ? "全部 132 种 DIR_* 指令（含原生 RewriteEngine 与 php_value）" : "All 132 DIR_* directives incl. native RewriteEngine & php_value"}</li>
+                <li>{isZh ? "全部 135 种 DIR_* 指令（含原生 RewriteEngine 与 php_value）" : "All 135 DIR_* directives incl. native RewriteEngine & php_value"}</li>
                 <li>{isZh ? "3 个零偏移 OLS 补丁 + readApacheConf 启动转换" : "3 zero-offset OLS patches + readApacheConf startup loader"}</li>
                 <li>{isZh ? "静态编译 zstd 1.6.0、ModSecurity 3.0.18 与静态 admin_php" : "Static zstd 1.6.0, ModSecurity 3.0.18 & static admin_php"}</li>
                 <li>{isZh ? "统一 RPM (EL 8–10) + GPG 签名 APT (Deb 13 / Ubu 26.04)" : "Unified RPM (EL 8–10) & signed APT (Deb 13 / Ubu 26.04)"}</li>
@@ -736,7 +736,7 @@ const tracks = [
           <div class="ef-col">
             <h4>{isZh ? "文档" : "Documentation"}</h4>
             <a href={`${prefix}/getting-started/installation/`}>{isZh ? "安装指南" : "Installation"}</a>
-            <a href={`${prefix}/directives/overview/`}>{isZh ? "132 条指令" : "132 Directives"}</a>
+            <a href={`${prefix}/directives/overview/`}>{isZh ? "135 条指令" : "135 Directives"}</a>
             <a href={`${prefix}/directives/ai-policy/`}>AI Policy</a>
             <a href={`${prefix}/directives/verified-bot-auth/`}>RFC 9421 Bot Auth</a>
             <a href={`${prefix}/ols/cli-tools/`}>{isZh ? "CLI 工具链" : "CLI Toolchain"}</a>

@@ -5,7 +5,7 @@
 %global _lto_cflags %{nil}
 
 Name:           litehttpd
-Version:        3.3.0
+Version:        3.4.0
 Release:        1%{?dist}
 Summary:        Apache .htaccess compatibility module for OpenLiteSpeed
 
@@ -30,7 +30,7 @@ Requires:       python3
 
 %description
 Apache .htaccess compatibility module for OpenLiteSpeed.
-Supports 132 directive types including Header, Redirect, RedirectPermanent,
+Supports 135 directive types including Header, Redirect, RedirectPermanent,
 RedirectTemp, SetEnv, Expires, php_value/php_flag,
 RewriteRule/RewriteCond/RewriteBase/RewriteOptions (RewriteMap is intentionally
 disabled in .htaccess for security; use native OLS vhost configuration for
@@ -199,6 +199,13 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Mon Dec 21 2026 LiteHTTPD <noreply@litehttpd.com> - 3.4.0-1
+- Release LiteHTTPD 3.4.0 aligned with litehttpd-admin 3.4.0 (135 DIR_*
+  directives, Rust FFI ABI v7, Native Edge Auth EdgeApiKey/EdgeApiKeyHeader/
+  EdgeJwtVerify, BotChallengePreset wp-dynamic, litehttpd-audit LHT-OLS-006,
+  litehttpd-explain Apache parity annotations, OLS 1.9.6 StaticUrlFileCache
+  Options -Indexes fix, TOTP 2FA, Multi-Admin RBAC, 8 DNS-01 providers, and
+  135 OpenAPI routes)
 * Mon Dec 21 2026 LiteHTTPD <noreply@litehttpd.com> - 3.3.0-1
 - Release LiteHTTPD 3.3.0 aligned with litehttpd-admin 3.3.0 (zero C11 hot-path
   changes; firewalld dynamic whitelist, Proxy Gateway Pro, OLS .rtreport

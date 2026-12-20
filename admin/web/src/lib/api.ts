@@ -24,6 +24,8 @@ import type {
   ConfigField,
   ConfigTestResult,
   ContainerDiscoveryResult,
+  CreatedEdgeAPIKey,
+  CreateUserRequest,
   CredentialPolicy,
   DefenseConfig,
   DefenseGlobalResponse,
@@ -70,6 +72,7 @@ import type {
   ServerFullConfig,
   ServerFullConfigUpdate,
   ServerTuning,
+  SessionView,
   Settings,
   SettingsResponse,
   SetupStatus,
@@ -85,6 +88,12 @@ import type {
   TelemetryTier,
   TLSAuditReport,
   TLSAuditRequest,
+  TOTPDisableResponse,
+  TOTPEnableResponse,
+  TOTPRecoveryRegenerateResponse,
+  TOTPSetupResponse,
+  UpdateUserRequest,
+  UserView,
   WSTestResult,
 } from './types';
 
@@ -209,6 +218,74 @@ export const api = {
     request<PasswordChangeResponse>('api/v1/auth/password', {
       method: 'POST',
       body: { current_password, new_password },
+    }),
+
+  /* ── v3.4.0: Two-Stage TOTP 2FA, Active Sessions & Multi-Admin RBAC ── */
+  mfaVerify: (challenge_token: string, code: string) =>
+    request<AuthResponse>('api/v1/auth/mfa/verify', {
+      method: 'POST',
+      body: { challenge_token, code },
+      skipAuthRedirect: true,
+    }),
+  totpSetup: () =>
+    request<TOTPSetupResponse>('api/v1/auth/totp/setup', {
+      method: 'POST',
+      body: {},
+    }),
+  totpEnable: (code: string) =>
+    request<TOTPEnableResponse>('api/v1/auth/totp/enable', {
+      method: 'POST',
+      body: { code },
+    }),
+  totpDisable: (password: string, code: string) =>
+    request<TOTPDisableResponse>('api/v1/auth/totp/disable', {
+      method: 'POST',
+      body: { password, code },
+    }),
+  totpRegenerateRecovery: (password: string, code: string) =>
+    request<TOTPRecoveryRegenerateResponse>('api/v1/auth/totp/recovery/regenerate', {
+      method: 'POST',
+      body: { password, code },
+    }),
+  listSessions: (username?: string) =>
+    request<{ items: SessionView[] }>(
+      username
+        ? `api/v1/auth/sessions?username=${encodeURIComponent(username)}`
+        : 'api/v1/auth/sessions',
+    ),
+  revokeSession: (id: string) =>
+    request<{ ok: boolean; id?: string }>(`api/v1/auth/sessions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  revokeOtherSessions: () =>
+    request<{ ok: boolean; revoked?: number }>('api/v1/auth/sessions/revoke-others', {
+      method: 'POST',
+      body: {},
+    }),
+  listUsers: () => request<{ items: UserView[] }>('api/v1/users'),
+  createUser: (req: CreateUserRequest) =>
+    request<{ item: UserView }>('api/v1/users', {
+      method: 'POST',
+      body: req,
+    }),
+  updateUser: (username: string, req: UpdateUserRequest) =>
+    request<{ item: UserView }>(`api/v1/users/${encodeURIComponent(username)}`, {
+      method: 'PATCH',
+      body: req,
+    }),
+  deleteUser: (username: string) =>
+    request<{ ok: boolean }>(`api/v1/users/${encodeURIComponent(username)}`, {
+      method: 'DELETE',
+    }),
+  resetUserPassword: (username: string, password: string) =>
+    request<{ ok: boolean }>(`api/v1/users/${encodeURIComponent(username)}/reset-password`, {
+      method: 'POST',
+      body: { password },
+    }),
+  resetUserTOTP: (username: string) =>
+    request<{ ok: boolean }>(`api/v1/users/${encodeURIComponent(username)}/reset-totp`, {
+      method: 'POST',
+      body: {},
     }),
 
   /* ── Dashboard & Discovery ── */
@@ -606,6 +683,19 @@ export const api = {
   accessListDeleteKey: (id: string, keyId: string) =>
     request<{ item: AccessList }>(
       `api/v1/access-lists/${encodeURIComponent(id)}/keys/${encodeURIComponent(keyId)}`,
+      { method: 'DELETE' },
+    ),
+  addAccessListEdgeKey: (listId: string, payload: { label?: string; rate_limit?: string }) =>
+    request<{ item: CreatedEdgeAPIKey }>(
+      `api/v1/access-lists/${encodeURIComponent(listId)}/edge-keys`,
+      {
+        method: 'POST',
+        body: payload,
+      },
+    ),
+  deleteAccessListEdgeKey: (listId: string, keyId: string) =>
+    request<{ item: AccessList }>(
+      `api/v1/access-lists/${encodeURIComponent(listId)}/edge-keys/${encodeURIComponent(keyId)}`,
       { method: 'DELETE' },
     ),
   siteSetAccessList: (siteName: string, access_list_id: string) =>

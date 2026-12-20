@@ -73,7 +73,11 @@ _Static_assert(offsetof(lht_metrics_shm_t, stat_cache_hits_total) == 592,
                "v3.0.0 stat_cache_hits_total offset");
 _Static_assert(offsetof(lht_metrics_shm_t, stat_cache_neg_hits_total) == 600,
                "v3.0.0 stat_cache_neg_hits_total offset");
-_Static_assert(offsetof(lht_metrics_shm_t, _reserved) == 640, "reserved tail offset");
+_Static_assert(offsetof(lht_metrics_shm_t, edge_auth_pass) == 640, "v3.4.0 edge_auth_pass offset");
+_Static_assert(offsetof(lht_metrics_shm_t, edge_auth_deny) == 648, "v3.4.0 edge_auth_deny offset");
+_Static_assert(offsetof(lht_metrics_shm_t, edge_auth_ratelimit) == 656,
+               "v3.4.0 edge_auth_ratelimit offset");
+_Static_assert(offsetof(lht_metrics_shm_t, _reserved) == 704, "reserved tail offset");
 
 static lht_metrics_shm_t g_local_metrics = {
     .magic = LHT_METRICS_MAGIC,
@@ -81,8 +85,8 @@ static lht_metrics_shm_t g_local_metrics = {
     .struct_size = LHT_METRICS_STRUCT_SIZE,
     .generation = 1u,
     .started_at = 0u,
-    .feature_flags =
-        LHT_METRICS_FEAT_CL6 | LHT_METRICS_FEAT_CL7 | LHT_METRICS_FEAT_CL8 | LHT_METRICS_FEAT_CL9,
+    .feature_flags = LHT_METRICS_FEAT_CL6 | LHT_METRICS_FEAT_CL7 | LHT_METRICS_FEAT_CL8 |
+                     LHT_METRICS_FEAT_CL9 | LHT_METRICS_FEAT_CL10,
 };
 
 lht_metrics_shm_t *g_lht_metrics_ptr = &g_local_metrics;
@@ -309,6 +313,14 @@ static int metrics_try_reuse_existing(int dirfd, const struct stat *dst, const c
             __atomic_store_n(&m->_pad9[i], (uint64_t)0, __ATOMIC_RELAXED);
         new_feats |= LHT_METRICS_FEAT_CL9;
     }
+    if ((feats & LHT_METRICS_FEAT_CL10) == 0u) {
+        __atomic_store_n(&m->edge_auth_pass, (uint64_t)0, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->edge_auth_deny, (uint64_t)0, __ATOMIC_RELAXED);
+        __atomic_store_n(&m->edge_auth_ratelimit, (uint64_t)0, __ATOMIC_RELAXED);
+        for (size_t i = 0; i < 5; i++)
+            __atomic_store_n(&m->_pad10[i], (uint64_t)0, __ATOMIC_RELAXED);
+        new_feats |= LHT_METRICS_FEAT_CL10;
+    }
     if (new_feats != feats) {
         __atomic_store_n(&m->feature_flags, new_feats, __ATOMIC_RELEASE);
     }
@@ -386,8 +398,8 @@ static int metrics_create_atomic(int dirfd, const char *fname, int allow_replace
     m->struct_size = LHT_METRICS_STRUCT_SIZE;
     m->generation = 1u;
     m->started_at = (uint64_t)time(NULL);
-    m->feature_flags =
-        LHT_METRICS_FEAT_CL6 | LHT_METRICS_FEAT_CL7 | LHT_METRICS_FEAT_CL8 | LHT_METRICS_FEAT_CL9;
+    m->feature_flags = LHT_METRICS_FEAT_CL6 | LHT_METRICS_FEAT_CL7 | LHT_METRICS_FEAT_CL8 |
+                       LHT_METRICS_FEAT_CL9 | LHT_METRICS_FEAT_CL10;
     __atomic_thread_fence(__ATOMIC_RELEASE);
 
     int pub_rc;
@@ -510,8 +522,9 @@ void lht_metrics_reset_for_test(void)
     g_local_metrics.struct_size = LHT_METRICS_STRUCT_SIZE;
     g_local_metrics.generation = 1u;
     g_local_metrics.started_at = (uint64_t)time(NULL);
-    g_local_metrics.feature_flags =
-        LHT_METRICS_FEAT_CL6 | LHT_METRICS_FEAT_CL7 | LHT_METRICS_FEAT_CL8 | LHT_METRICS_FEAT_CL9;
+    g_local_metrics.feature_flags = LHT_METRICS_FEAT_CL6 | LHT_METRICS_FEAT_CL7 |
+                                    LHT_METRICS_FEAT_CL8 | LHT_METRICS_FEAT_CL9 |
+                                    LHT_METRICS_FEAT_CL10;
     g_lht_metrics_ptr = &g_local_metrics;
     g_metrics_is_shared = 0;
 }

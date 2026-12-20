@@ -62,9 +62,7 @@ func newV32TestServer(t *testing.T) (*Server, config.Config, *http.Cookie, strin
 	}
 	srv.OLS.SkipTest = true
 	srv.OLS.SkipReload = true
-	if err := srv.Auth.SetPassword("admin", "StrongV32Passphrase!9"); err != nil {
-		t.Fatal(err)
-	}
+	seedTestAdmin(t, srv.Auth, "admin", "StrongV32Passphrase!9")
 
 	h := srv.Handler()
 	loginBody, _ := json.Marshal(map[string]string{

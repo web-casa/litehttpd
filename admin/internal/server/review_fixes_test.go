@@ -38,9 +38,7 @@ func TestSPATrailingSlashRedirectAndErrorStatusMapping(t *testing.T) {
 	}
 	srv.OLS.SkipTest = true
 	srv.OLS.SkipReload = true
-	if serr := srv.Auth.SetPassword("admin", "StrongPanelPass!123"); serr != nil {
-		t.Fatal(serr)
-	}
+	seedTestAdmin(t, srv.Auth, "admin", "StrongPanelPass!123")
 	h := srv.Handler()
 
 	// 1. Prefixed SPA trailing-slash redirects (308) and non-trailing-slash 200.

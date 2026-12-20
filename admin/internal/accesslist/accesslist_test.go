@@ -2,7 +2,10 @@ package accesslist
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"os"
 	"strings"
@@ -406,5 +409,183 @@ func TestPreventLastCredentialRemovalAndLockedHelpers(t *testing.T) {
 	}
 	if _, gerr := mgr.Get(al.ID); !errors.Is(gerr, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound after DeleteLocked, got %v", gerr)
+	}
+}
+
+func TestEdgeAuthValidationCRUDRenderAndSanitization(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := &Manager{Store: st}
+	ctx := context.Background()
+
+	// Generate a valid Ed25519 public key (43-char canonical unpadded base64url).
+	seed := make([]byte, ed25519.SeedSize)
+	for i := range seed {
+		seed[i] = byte(i + 1)
+	}
+	pub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	pubB64 := base64.RawURLEncoding.EncodeToString(pub)
+
+	al, _, err := mgr.Create(ctx, CreateRequest{
+		Name:             "EdgeNative",
+		IPMode:           IPModeOff,
+		EdgeAuthMode:     EdgeAuthModeNative,
+		EdgeAPIKeyHeader: "X-Custom-Edge-Key",
+		EdgeJWT: &EdgeJWTConfig{
+			Enabled:     true,
+			Mode:        EdgeJWTModeEdDSA,
+			EdDSAPubKey: pubB64,
+			Issuer:      "https://auth.example.com",
+			Audience:    "api.example.com",
+			LeewaySec:   30,
+			Header:      "X-JWT",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create with EdgeAuth failed: %v", err)
+	}
+	if al.EdgeAuthMode != EdgeAuthModeNative || al.EdgeJWT == nil || al.EdgeJWT.HasHS256Secret {
+		t.Fatalf("unexpected EdgeAuth state: %+v", al)
+	}
+
+	// Add Edge API key: secret returned once, SHA256Hex stripped from API views, plaintext absent from disk.
+	updated, createdKey, err := mgr.AddEdgeAPIKey(ctx, al.ID, "worker-1", "120/60s")
+	if err != nil {
+		t.Fatalf("AddEdgeAPIKey failed: %v", err)
+	}
+	if !strings.HasPrefix(createdKey.Entry.ID, "edgk_") || len(createdKey.Entry.ID) != 13 {
+		t.Fatalf("unexpected edge key id: %q", createdKey.Entry.ID)
+	}
+	if !strings.HasPrefix(createdKey.Secret, "lhtek_") || len(createdKey.Secret) != 49 {
+		t.Fatalf("unexpected edge key secret format (len=%d)", len(createdKey.Secret))
+	}
+	if createdKey.Entry.SHA256Hex != "" || updated.EdgeAPIKeys[0].SHA256Hex != "" {
+		t.Fatal("SHA256Hex must be stripped from sanitized EdgeAPIKey responses")
+	}
+	wantSum := sha256.Sum256([]byte(createdKey.Secret))
+	wantHex := hex.EncodeToString(wantSum[:])
+
+	diskBytes, err := os.ReadFile(st.Path(StoreFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(diskBytes), createdKey.Secret) {
+		t.Fatal("plaintext Edge API key secret leaked to access_lists.json")
+	}
+	if !strings.Contains(string(diskBytes), wantHex) {
+		t.Fatal("expected SHA-256 hex verifier persisted in access_lists.json")
+	}
+
+	gotSan, err := mgr.Get(al.ID)
+	if err != nil || gotSan.EdgeAPIKeys[0].SHA256Hex != "" {
+		t.Fatalf("Get must strip SHA256Hex: %+v %v", gotSan, err)
+	}
+	raw, err := mgr.GetRaw(al.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !HasEdgeAuth(raw) {
+		t.Fatal("expected HasEdgeAuth(raw) == true")
+	}
+
+	block, err := RenderEdgeAuthHtaccessBlock(raw)
+	if err != nil {
+		t.Fatalf("RenderEdgeAuthHtaccessBlock failed: %v", err)
+	}
+	for _, want := range []string{
+		EdgeAuthBlockBegin,
+		"EdgeApiKeyHeader X-Custom-Edge-Key",
+		"EdgeApiKey sha256:" + wantHex + " label=worker-1 rate=120/60s",
+		"EdgeJwtVerify eddsa:pub:" + pubB64 + " iss=https://auth.example.com aud=api.example.com leeway=30 header=X-JWT",
+		EdgeAuthBlockEnd,
+	} {
+		if !strings.Contains(block, want) {
+			t.Fatalf("rendered block missing %q:\n%s", want, block)
+		}
+	}
+
+	// Deleting the Edge API key is allowed while EdgeJWT remains enabled.
+	if _, derr := mgr.DeleteEdgeAPIKey(ctx, al.ID, createdKey.Entry.ID); derr != nil {
+		t.Fatalf("DeleteEdgeAPIKey failed: %v", derr)
+	}
+	// Adding a second key and disabling JWT, then refusing removal of the last key when ip_mode=off.
+	_, lastKey, err := mgr.AddEdgeAPIKey(ctx, al.ID, "solo", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, uerr := mgr.Update(ctx, al.ID, UpdateRequest{EdgeJWT: &EdgeJWTConfig{Enabled: false}}); uerr != nil {
+		t.Fatalf("clearing EdgeJWT while key exists failed: %v", uerr)
+	}
+	if _, derr := mgr.DeleteEdgeAPIKey(ctx, al.ID, lastKey.Entry.ID); !errors.Is(derr, ErrConflict) {
+		t.Fatalf("expected ErrConflict deleting last Edge API key with ip_mode=off, got %v", derr)
+	}
+
+	// hs256_file mode keeps HasHS256Secret true in Sanitized() and renders hs256:file:<path>.
+	hsList, _, err := mgr.Create(ctx, CreateRequest{
+		Name:         "EdgeHS256File",
+		IPMode:       IPModeOff,
+		EdgeAuthMode: EdgeAuthModeNative,
+		EdgeJWT: &EdgeJWTConfig{
+			Enabled:         true,
+			Mode:            EdgeJWTModeHS256File,
+			HS256SecretFile: "/usr/local/lsws/conf/vhosts/api/lht_jwt.secret",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create with hs256_file failed: %v", err)
+	}
+	if hsList.EdgeJWT == nil || !hsList.EdgeJWT.HasHS256Secret {
+		t.Fatalf("expected HasHS256Secret=true for hs256_file mode, got %+v", hsList.EdgeJWT)
+	}
+	hsRaw, _ := mgr.GetRaw(hsList.ID)
+	hsBlock, err := RenderEdgeAuthHtaccessBlock(hsRaw)
+	if err != nil || !strings.Contains(hsBlock, "EdgeJwtVerify hs256:file:/usr/local/lsws/conf/vhosts/api/lht_jwt.secret") {
+		t.Fatalf("unexpected hs256_file block: %q err=%v", hsBlock, err)
+	}
+
+	// Off mode renders empty string.
+	offCopy := hsRaw
+	offCopy.EdgeAuthMode = EdgeAuthModeOff
+	if offBlock, rerr := RenderEdgeAuthHtaccessBlock(offCopy); rerr != nil || offBlock != "" {
+		t.Fatalf("expected empty block for off mode, got %q err=%v", offBlock, rerr)
+	}
+
+	// Invalid Ed25519 keys, inline HS256 secrets, bad paths, bad headers, bad labels, bad rate limits must fail.
+	allZeroB64 := base64.RawURLEncoding.EncodeToString(make([]byte, ed25519.PublicKeySize))
+	// Non-canonical trailing bits in 43rd base64url char ('B' sets low bit).
+	nonCanon := pubB64[:42] + "B"
+	badJWTs := []*EdgeJWTConfig{
+		{Enabled: true, Mode: "hs256", EdDSAPubKey: "supersecret"},
+		{Enabled: true, Mode: "hs256:inline-secret"},
+		{Enabled: true, Mode: EdgeJWTModeEdDSA, EdDSAPubKey: "short"},
+		{Enabled: true, Mode: EdgeJWTModeEdDSA, EdDSAPubKey: allZeroB64},
+		{Enabled: true, Mode: EdgeJWTModeEdDSA, EdDSAPubKey: nonCanon},
+		{Enabled: true, Mode: EdgeJWTModeHS256File, HS256SecretFile: "relative/conf/jwt.secret"},
+		{Enabled: true, Mode: EdgeJWTModeHS256File, HS256SecretFile: "/etc/passwd"},
+		{Enabled: true, Mode: EdgeJWTModeHS256File, HS256SecretFile: "/usr/local/lsws/conf/../etc/passwd"},
+		{Enabled: true, Mode: EdgeJWTModeHS256File, HS256SecretFile: "/usr/local/lsws/conf/bad space/jwt.secret"},
+		{Enabled: true, Mode: EdgeJWTModeEdDSA, EdDSAPubKey: pubB64, LeewaySec: 301},
+		{Enabled: true, Mode: EdgeJWTModeEdDSA, EdDSAPubKey: pubB64, Header: "Bad Header"},
+	}
+	for i, bad := range badJWTs {
+		if verr := ValidateEdgeJWTConfig(bad); !errors.Is(verr, ErrValidation) {
+			t.Fatalf("case %d: expected ErrValidation for %+v, got %v", i, bad, verr)
+		}
+	}
+	for _, badRate := range []string{"0/60s", "10/0s", "1000001/60s", "10/86401s", "10/60m", "abc"} {
+		if _, rerr := ValidateEdgeAPIKeyRateLimit(badRate); !errors.Is(rerr, ErrValidation) {
+			t.Fatalf("expected ErrValidation for rate %q, got %v", badRate, rerr)
+		}
+	}
+	if _, herr := ValidateEdgeAPIKeyHeader("Bad Header!"); !errors.Is(herr, ErrValidation) {
+		t.Fatalf("expected ErrValidation for bad header, got %v", herr)
+	}
+	if lerr := ValidateEdgeAPIKeyLabel("bad label!"); !errors.Is(lerr, ErrValidation) {
+		t.Fatalf("expected ErrValidation for bad label, got %v", lerr)
+	}
+	if _, _, aerr := mgr.AddEdgeAPIKey(ctx, al.ID, "bad label!", ""); !errors.Is(aerr, ErrValidation) {
+		t.Fatalf("expected ErrValidation from AddEdgeAPIKey for bad label, got %v", aerr)
 	}
 }

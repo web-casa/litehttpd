@@ -1354,6 +1354,22 @@ const char *lsi_session_get_req_handler_type(lsi_session_t *session)
     return g_api->get_req_handler_type((const lsi_session_t *)session);
 }
 
+const char *lsi_session_get_req_file_path(lsi_session_t *session, int *len)
+{
+    if (len)
+        *len = 0;
+    if (!session)
+        return NULL;
+    GUARD_API_PTR();
+    if (!g_api->get_req_file_path)
+        return NULL;
+    int n = 0;
+    const char *p = g_api->get_req_file_path((const lsi_session_t *)session, &n);
+    if (len)
+        *len = n;
+    return p;
+}
+
 int lsi_session_set_www_authenticate(lsi_session_t *session, const char *realm, int realm_len)
 {
     GUARD_API_INT();

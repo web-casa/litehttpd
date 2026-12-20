@@ -211,7 +211,7 @@ func TestMarshalJSONAndValidateParity(t *testing.T) {
 		}
 	}
 	dnsInProps := schemas["DNSProviderInput"].(map[string]any)["properties"].(map[string]any)
-	for _, nested := range []string{"cloudflare", "aliyun", "webhook", "dnspod", "route53"} {
+	for _, nested := range []string{"cloudflare", "aliyun", "webhook", "dnspod", "route53", "hetzner", "porkbun", "digitalocean"} {
 		if _, ok := dnsInProps[nested]; !ok {
 			t.Errorf("DNSProviderInput missing nested field %q", nested)
 		}
@@ -221,10 +221,13 @@ func TestMarshalJSONAndValidateParity(t *testing.T) {
 	for _, v := range dnsViewTypeEnum {
 		dnsTypeSet[v.(string)] = true
 	}
-	for _, want := range []string{"cloudflare", "aliyun", "webhook", "dnspod", "route53"} {
+	for _, want := range []string{"cloudflare", "aliyun", "webhook", "dnspod", "route53", "hetzner", "porkbun", "digitalocean"} {
 		if !dnsTypeSet[want] {
 			t.Errorf("DNSProviderView.type enum missing %q", want)
 		}
+	}
+	if len(dnsViewTypeEnum) != 8 {
+		t.Errorf("DNSProviderView.type enum len = %d, want 8", len(dnsViewTypeEnum))
 	}
 	dnsViewProps := schemas["DNSProviderView"].(map[string]any)["properties"].(map[string]any)
 	for _, f := range []string{"id", "name", "type", "zone_hint", "masked_summary", "allow_loopback", "created_at", "updated_at"} {
@@ -274,6 +277,29 @@ func TestMarshalJSONAndValidateParity(t *testing.T) {
 		"PHPInventory",
 		"PHPPoolRequest",
 		"SitePHPUpdateRequest",
+		"EdgeJWTConfig",
+		"AccessListEdgeKeyCreateRequest",
+		"AccessListEdgeKeyCreatedResponse",
+		"LoginRequest",
+		"MFAVerifyRequest",
+		"AuthMeResponse",
+		"TOTPSetupResponse",
+		"TOTPEnableRequest",
+		"TOTPEnableResponse",
+		"TOTPDisableRequest",
+		"TOTPRecoveryRegenRequest",
+		"TOTPRecoveryRegenResponse",
+		"HtaccessPutRequest",
+		"SessionView",
+		"SessionListResponse",
+		"SessionRevokeResponse",
+		"SessionRevokeOthersResponse",
+		"UserView",
+		"UserListResponse",
+		"UserItemResponse",
+		"UserCreateRequest",
+		"UserUpdateRequest",
+		"UserResetPasswordRequest",
 	} {
 		if _, ok := schemas[v33Schema]; !ok {
 			t.Errorf("missing v3.3.0 schema %q", v33Schema)
@@ -600,6 +626,42 @@ func TestValidateParityNegativeCases(t *testing.T) {
 		raw, _ = json.Marshal(doc)
 		if err := ValidateParity(raw, routes); err == nil || !strings.Contains(err.Error(), "unsupported $ref prefix") {
 			t.Fatalf("expected external $ref rejection error, got: %v", err)
+		}
+	})
+
+	t.Run("access policy validation", func(t *testing.T) {
+		badPolicyRoutes := []RouteDescriptor{
+			{
+				Method:       "GET",
+				Path:         "/api/v1/bad-policy",
+				AuthMode:     AuthAny,
+				AccessPolicy: "bogus_policy",
+				Scope:        "read",
+			},
+		}
+		rawBad, err := MarshalJSON("3.4.0", badPolicyRoutes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perr := ValidateParity(rawBad, badPolicyRoutes); perr == nil || !strings.Contains(perr.Error(), "invalid x-litehttpd-access-policy") {
+			t.Fatalf("expected invalid access policy error, got: %v", perr)
+		}
+
+		mismatchRoutes := []RouteDescriptor{
+			{
+				Method:       "GET",
+				Path:         "/api/v1/admin-mismatch",
+				AuthMode:     AuthAny,
+				AccessPolicy: PolicyAdminOnly,
+				Scope:        "read",
+			},
+		}
+		rawMismatch, err := MarshalJSON("3.4.0", mismatchRoutes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perr := ValidateParity(rawMismatch, mismatchRoutes); perr == nil || !strings.Contains(perr.Error(), "requires scope") {
+			t.Fatalf("expected admin_only scope invariant error, got: %v", perr)
 		}
 	})
 }

@@ -23,8 +23,8 @@ import (
 	"github.com/web-casa/litehttpd/admin/internal/webui"
 )
 
-// version is injected at build time via -ldflags "-X main.version=3.3.0".
-var version = "3.3.0-dev"
+// version is injected at build time via -ldflags "-X main.version=3.4.0".
+var version = "3.4.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -44,6 +44,8 @@ func main() {
 		err = cmdResetSetup(args)
 	case "reset-password":
 		err = cmdResetPassword(args)
+	case "reset-totp":
+		err = cmdResetTOTP(args)
 	case "takeover-7080":
 		err = cmdTakeover7080(args)
 	case "status":
@@ -96,6 +98,7 @@ Usage:
   litehttpd-admin setup-token [--config ...]
   litehttpd-admin reset-setup [--config ...]
   litehttpd-admin reset-password [--config ...] [--user admin]
+  litehttpd-admin reset-totp --user <username> [--config ...]
   litehttpd-admin takeover-7080 [--config ...] [--revert]
   litehttpd-admin status [--config ...]
   litehttpd-admin proxy add <domain> <target> [--config ...] [--profile ...] [--https auto|off] [--streaming] [--dry-run] [--json]
@@ -216,7 +219,7 @@ func cmdResetSetup(args []string) error {
 func cmdResetPassword(args []string) error {
 	fs := flag.NewFlagSet("reset-password", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "path to admin.json")
-	user := fs.String("user", "admin", "username to create or reset")
+	user := fs.String("user", "admin", "existing username whose password to reset")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -239,7 +242,36 @@ func cmdResetPassword(args []string) error {
 	if err := authMgr.SetPassword(*user, pw); err != nil {
 		return err
 	}
-	fmt.Printf("Password updated for user %q and existing sessions revoked.\n", *user)
+	fmt.Printf("Password updated for user %q (RBAC and MFA settings preserved) and existing sessions revoked.\n", *user)
+	return nil
+}
+
+func cmdResetTOTP(args []string) error {
+	fs := flag.NewFlagSet("reset-totp", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to admin.json")
+	user := fs.String("user", "", "username whose TOTP 2FA and recovery codes to reset")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *user == "" {
+		return errors.New("--user is required")
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	st, err := store.New(cfg.StateDir)
+	if err != nil {
+		return err
+	}
+	authMgr, err := auth.NewManager(st, nil, cfg.SecretPathPrefix)
+	if err != nil {
+		return err
+	}
+	if err := authMgr.AdminResetTOTP(*user); err != nil {
+		return err
+	}
+	fmt.Printf("TOTP 2FA and recovery codes reset for user %q; existing sessions revoked.\n", *user)
 	return nil
 }
 

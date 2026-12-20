@@ -452,8 +452,7 @@ static int mod_htaccess_init(lsi_module_t *module)
     }
 
     lsi_log(NULL, LSI_LOG_INFO,
-            "mod_htaccess: module initialized successfully (%d directive types)",
-            (int)DIR_LITEMAGE + 1);
+            "mod_htaccess: module initialized successfully (%d directive types)", LHT_DIR_COUNT);
     return LSI_OK;
 }
 
@@ -509,8 +508,21 @@ static int on_uri_map_early(lsi_session_t *session)
         return LSI_OK;
 
     htaccess_req_ctx_t *rctx = htaccess_req_ctx_get(session, 1);
-    if (rctx)
+    if (rctx) {
         htaccess_req_ctx_reset_for_early_uri_map(rctx);
+        /* Detect OLS 1.9.6 HttpSession::preUriMap() warm StaticUrlFileCache HIT:
+         * preUriMap() runs right before LSI_HKPT_URI_MAP (-20) and sets env
+         * modcache=0 (without setting cache-control=no-cache) when the URI is
+         * already mapped in HttpVHost::m_pUrlStaticFileCache. */
+        int pre_mc_len = 0;
+        const char *pre_mc = lsi_session_get_env(session, "modcache", 8, &pre_mc_len);
+        int pre_mc_is_zero = (pre_mc && pre_mc_len == 1 && pre_mc[0] == '0');
+        int pre_cc_len = 0;
+        const char *pre_cc =
+            pre_mc_is_zero ? lsi_session_get_env(session, "cache-control", 13, &pre_cc_len) : NULL;
+        if (pre_mc_is_zero && (!pre_cc || pre_cc_len == 0))
+            rctx->ols_static_url_cache_pre_hit = 1;
+    }
 
     lht_worker_scratch_t *sc = lht_scratch_acquire();
     if (!sc) {
@@ -599,6 +611,61 @@ static int on_uri_map_early(lsi_session_t *session)
     int esi_bypass = cache_bridge_state_has_esi(&st);
     int lookup_off = cache_bridge_state_should_disable_lookup(&st);
     int vb_or_ai = (fm & LHT_FEAT_VERIFIED_BOT) ? verified_bot_is_active(directives) : 0;
+    int ea_early_veto = 0;
+
+    if (fm & LHT_FEAT_EDGE_AUTH) {
+        ea_early_veto = 1;
+        if (rctx)
+            rctx->edge_auth_cache_lock = 1;
+        if (edge_auth_strip_spoofed_headers(session) != 0) {
+            lsi_session_set_status(session, 500);
+            (void)edge_auth_apply_resp_isolation(session, rctx);
+            (void)cache_bridge_apply_veto_env(session, 1);
+            lsi_session_set_resp_header(session, "X-LiteHTTPD-EdgeAuth", 20, "strip-failed", 12);
+            LHT_METRICS_INC(edge_auth_deny);
+            lsi_session_end_resp(session);
+            htaccess_active_plan_pop(prev_re_ctx, prev_re_fn);
+            htaccess_dir_plan_release(plan);
+            lht_scratch_release(sc);
+            return LSI_DENY;
+        }
+        if (!edge_auth_tree_has_if_block(directives)) {
+            int ea_di = 0;
+            for (int i = 0; i < uri_len && ea_di < (int)sizeof(sc->decoded) - 1; i++) {
+                if (uri[i] == '%' && i + 2 < uri_len) {
+                    int hi = uri[i + 1];
+                    int lo = uri[i + 2];
+                    int h = (hi >= '0' && hi <= '9')   ? hi - '0'
+                            : (hi >= 'a' && hi <= 'f') ? hi - 'a' + 10
+                            : (hi >= 'A' && hi <= 'F') ? hi - 'A' + 10
+                                                       : -1;
+                    int l = (lo >= '0' && lo <= '9')   ? lo - '0'
+                            : (lo >= 'a' && lo <= 'f') ? lo - 'a' + 10
+                            : (lo >= 'A' && lo <= 'F') ? lo - 'A' + 10
+                                                       : -1;
+                    if (h >= 0 && l >= 0) {
+                        char ch = (char)((h << 4) | l);
+                        sc->decoded[ea_di++] = (ch == '\\') ? '/' : ch;
+                        i += 2;
+                        continue;
+                    }
+                }
+                sc->decoded[ea_di++] = (uri[i] == '\\') ? '/' : uri[i];
+            }
+            sc->decoded[ea_di] = '\0';
+            int ea_mlen = 0;
+            const char *ea_method = lsi_session_get_method(session, &ea_mlen);
+            if (exec_edge_auth(session, rctx, directives, uri, uri_len, sc->decoded, ea_di,
+                               ea_method, orig_tdir, 0) != LSI_OK) {
+                (void)cache_bridge_apply_veto_env(session, 1);
+                lsi_session_end_resp(session);
+                htaccess_active_plan_pop(prev_re_ctx, prev_re_fn);
+                htaccess_dir_plan_release(plan);
+                lht_scratch_release(sc);
+                return LSI_DENY;
+            }
+        }
+    }
 
     early_hop_scratch_t *hb = &sc->hop;
     if (early_uri_has_pct_dir_mismatch(doc_root, doc_root_len, uri, uri_len, orig_tdir, hb)) {
@@ -771,6 +838,11 @@ static int on_uri_map_early(lsi_session_t *session)
                 verified_bot_is_active(dest_dirs)) {
                 vb_or_ai = 1;
             }
+            if (dest_plan->feature_mask & LHT_FEAT_EDGE_AUTH) {
+                ea_early_veto = 1;
+                if (rctx)
+                    rctx->edge_auth_cache_lock = 1;
+            }
 
             int dest_new_rw_scope = rewrite_scope_changed(cur_dirs, dest_dirs);
             int dest_has_rw_or_if =
@@ -873,7 +945,7 @@ static int on_uri_map_early(lsi_session_t *session)
     if (env_esi)
         esi_bypass = 1;
 
-    if (esi_bypass || lookup_off || rw_optout || env_optout || vb_or_ai || !rctx) {
+    if (esi_bypass || lookup_off || rw_optout || env_optout || vb_or_ai || ea_early_veto || !rctx) {
         int veto_err = (cache_bridge_apply_veto_env(session, 1) != 0);
         if (rctx) {
             if (esi_bypass)
@@ -1223,6 +1295,19 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
                 }
                 auth_cfg_t same_auth_cfg;
                 auth_collect_config(cur_dirs, NULL, &same_auth_cfg);
+                if (cur_plan && (cur_plan->feature_mask & LHT_FEAT_EDGE_AUTH)) {
+                    if (exec_edge_auth(session, rctx, cur_dirs, new_uri, new_len, dec, new_di,
+                                       http_method, *target_dir_io, 1) != LSI_OK) {
+                        HOP_POP_PLAN();
+                        lsi_session_end_resp(session);
+                        free(dec);
+                        free(*target_dir_io);
+                        *target_dir_io = NULL;
+                        htaccess_dir_plan_release(*plan_io);
+                        *plan_io = NULL;
+                        return LSI_DENY;
+                    }
+                }
                 int auth_failed = 0;
                 if (eval_scope_acl_and_auth(session, cur_dirs, client_ip, &same_auth_cfg,
                                             &auth_failed)) {
@@ -1646,7 +1731,25 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
             return LSI_DENY;
         }
 
-        /* (4) Destination ACLs, Auth, <Files>/<FilesMatch>, <Limit>, <If> ACL, disabled-PHP */
+        /* (4) Destination Edge Auth, ACLs, Auth, <Files>/<FilesMatch>, <Limit>, <If> ACL,
+         * disabled-PHP */
+        if (new_plan->feature_mask & LHT_FEAT_EDGE_AUTH) {
+            if (exec_edge_auth(session, rctx, new_dirs, new_uri, new_len, dec, new_di, http_method,
+                               *target_dir_io, 1) != LSI_OK) {
+                HOP_POP_PLAN();
+                htaccess_dir_plan_release(prev_plan);
+                free(prev_tdir);
+                lsi_session_end_resp(session);
+                free(dec);
+                free(*target_dir_io);
+                *target_dir_io = NULL;
+                if (rctx && rctx->if_latched_plan == *plan_io)
+                    (void)htaccess_req_ctx_if_latch_reset(rctx, NULL);
+                htaccess_dir_plan_release(*plan_io);
+                *plan_io = NULL;
+                return LSI_DENY;
+            }
+        }
         auth_cfg_t top_auth_cfg;
         auth_collect_config(new_dirs, NULL, &top_auth_cfg);
         {
@@ -2577,6 +2680,18 @@ static int on_uri_map(lsi_session_t *session)
 
     auth_cfg_t top_auth_cfg;
     auth_collect_config(directives, NULL, &top_auth_cfg);
+
+    /* (a-edge) Native Edge Auth (API Key SHA-256 + JWT EdDSA/HS256) */
+    if (fm & LHT_FEAT_EDGE_AUTH) {
+        int ea_mlen = 0;
+        const char *ea_method = lsi_session_get_method(session, &ea_mlen);
+        if (exec_edge_auth(session, rctx, directives, uri, uri_len, decoded, di, ea_method,
+                           target_dir, 1) != LSI_OK) {
+            lsi_session_end_resp(session);
+            MAIN_CLEANUP();
+            return LSI_DENY;
+        }
+    }
 
     /* (a) Top-level Access Control + Auth + Satisfy */
     if (fm & (LHT_FEAT_ACL | LHT_FEAT_REQUIRE | LHT_FEAT_AUTH)) {

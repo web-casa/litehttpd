@@ -59,10 +59,12 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef LITEHTTPD_VERSION_STR
-#define LITEHTTPD_VERSION_STR "2.13.0"
+#define LITEHTTPD_VERSION_STR "3.4.0"
 #endif
 
 #define EXPLAIN_MAX_STAGE_EVENTS 512
@@ -70,14 +72,19 @@
 #define EXPLAIN_MAX_ENVS 64
 #define EXPLAIN_MAX_EXPECT_HEADERS 32
 #define EXPLAIN_MAX_ASSERT_RESULTS 64
+#define EXPLAIN_MAX_SENSITIVE_HDRS 64
+#define EXPLAIN_MAX_REDACT_SECRETS 64
 
 typedef struct {
     char stage[24];
     int line_number;
     char directive[64];
     char outcome[16];  /* HIT, MISS, SKIPPED, DENIED, SIMULATED, ERROR */
-    char fidelity[16]; /* exact, simulated */
+    char fidelity[16]; /* exact, simulated, enterprise-only */
     char detail[256];
+    char parity_case[24];
+    char apache_equiv[96];
+    char parity_note[192];
 } explain_stage_event_t;
 
 typedef struct {
@@ -142,9 +149,16 @@ typedef struct {
     int assertion_count;
     int has_simulated_hit;
     int indexes_state;
+    int rewrite_esi_annotated;
     vb_eval_t vb_eval;
     ai_policy_eval_t ai_eval;
     int ai_self_responded;
+    char sensitive_hdrs[EXPLAIN_MAX_SENSITIVE_HDRS][65];
+    int sensitive_hdr_count;
+    char *redact_secrets[EXPLAIN_MAX_REDACT_SECRETS];
+    int redact_secret_count;
+    char edge_auth_vary_hdr[65];
+    char edge_auth_jwt_hdr[65];
     char real_root[PATH_MAX];
     char target_dir[PATH_MAX];
     char scratch_path[PATH_MAX];
@@ -152,6 +166,187 @@ typedef struct {
     char initial_uri[2048];
     char initial_qs[2048];
 } explain_report_t;
+
+static void secure_zero(void *p, size_t n);
+
+static void add_sensitive_header(explain_report_t *rep, const char *name)
+{
+    if (!rep || !name || !name[0])
+        return;
+    size_t len = strlen(name);
+    if (len == 0 || len > 64u)
+        return;
+    for (int i = 0; i < rep->sensitive_hdr_count; i++) {
+        if (strcasecmp(rep->sensitive_hdrs[i], name) == 0)
+            return;
+    }
+    if (rep->sensitive_hdr_count >= EXPLAIN_MAX_SENSITIVE_HDRS)
+        return;
+    memcpy(rep->sensitive_hdrs[rep->sensitive_hdr_count], name, len + 1u);
+    rep->sensitive_hdr_count++;
+}
+
+static int is_sensitive_header(const explain_report_t *rep, const char *name)
+{
+    if (!name || !name[0])
+        return 0;
+    if (strcasecmp(name, "Authorization") == 0 || strcasecmp(name, "Proxy-Authorization") == 0 ||
+        strcasecmp(name, "X-API-Key") == 0 || strcasecmp(name, "Cookie") == 0 ||
+        strcasecmp(name, "Set-Cookie") == 0)
+        return 1;
+    if (!rep)
+        return 0;
+    for (int i = 0; i < rep->sensitive_hdr_count; i++) {
+        if (strcasecmp(rep->sensitive_hdrs[i], name) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int is_sensitive_env_name(const explain_report_t *rep, const char *env_name)
+{
+    if (!env_name || strncasecmp(env_name, "HTTP_", 5) != 0)
+        return 0;
+    const char *rest = env_name + 5;
+    size_t rlen = strlen(rest);
+    if (rlen == 0 || rlen > 64u)
+        return 0;
+    char hdr[65];
+    for (size_t i = 0; i < rlen; i++)
+        hdr[i] = (rest[i] == '_') ? '-' : rest[i];
+    hdr[rlen] = '\0';
+    return is_sensitive_header(rep, hdr);
+}
+
+static void add_redact_secret(explain_report_t *rep, const char *val)
+{
+    if (!rep || !val)
+        return;
+    size_t len = strlen(val);
+    if (len < 4u)
+        return;
+    for (int i = 0; i < rep->redact_secret_count; i++) {
+        if (rep->redact_secrets[i] && strcmp(rep->redact_secrets[i], val) == 0)
+            return;
+    }
+    if (rep->redact_secret_count >= EXPLAIN_MAX_REDACT_SECRETS)
+        return;
+    char *dup = (char *)malloc(len + 1u);
+    if (!dup)
+        return;
+    memcpy(dup, val, len + 1u);
+    rep->redact_secrets[rep->redact_secret_count++] = dup;
+}
+
+static void free_redact_secrets(explain_report_t *rep)
+{
+    if (!rep)
+        return;
+    for (int i = 0; i < rep->redact_secret_count; i++) {
+        if (rep->redact_secrets[i]) {
+            secure_zero(rep->redact_secrets[i], strlen(rep->redact_secrets[i]));
+            free(rep->redact_secrets[i]);
+            rep->redact_secrets[i] = NULL;
+        }
+    }
+    rep->redact_secret_count = 0;
+}
+
+static void snapshot_redact_secrets(explain_report_t *rep, const explain_session_t *es)
+{
+    if (!rep || !es)
+        return;
+    for (const explain_kv_t *kv = explain_session_req_headers(es); kv; kv = kv->next) {
+        if (!kv->name || !kv->value || !is_sensitive_header(rep, kv->name))
+            continue;
+        add_redact_secret(rep, kv->value);
+        const char *v = kv->value;
+        while (*v == ' ' || *v == '\t')
+            v++;
+        if (strncasecmp(v, "Basic ", 6) == 0) {
+            v += 6;
+            while (*v == ' ' || *v == '\t')
+                v++;
+            add_redact_secret(rep, v);
+        } else if (strncasecmp(v, "Bearer ", 7) == 0) {
+            v += 7;
+            while (*v == ' ' || *v == '\t')
+                v++;
+            add_redact_secret(rep, v);
+        } else if (strncasecmp(v, "ApiKey ", 7) == 0) {
+            v += 7;
+            while (*v == ' ' || *v == '\t')
+                v++;
+            add_redact_secret(rep, v);
+        }
+    }
+}
+
+static void collect_sensitive_headers_rec(explain_report_t *rep, const htaccess_directive_t *list,
+                                          int depth)
+{
+    if (!rep || !list || depth > 32)
+        return;
+    for (const htaccess_directive_t *d = list; d; d = d->next) {
+        if (d->type == DIR_EDGE_API_KEY_HEADER && d->value &&
+            strcmp(d->value, "__invalid__") != 0 && strcasecmp(d->value, "default") != 0) {
+            add_sensitive_header(rep, d->value);
+        } else if (d->type == DIR_EDGE_JWT_VERIFY && d->value &&
+                   strcmp(d->value, "__invalid__") != 0) {
+            const char *p = d->value;
+            while ((p = strstr(p, "header=")) != NULL) {
+                if (p != d->value && p[-1] != ' ' && p[-1] != '\t') {
+                    p += 7;
+                    continue;
+                }
+                const char *s = p + 7;
+                const char *e = s;
+                while (*e && *e != ' ' && *e != '\t')
+                    e++;
+                size_t hlen = (size_t)(e - s);
+                if (hlen > 0 && hlen <= 64u) {
+                    char hbuf[65];
+                    memcpy(hbuf, s, hlen);
+                    hbuf[hlen] = '\0';
+                    add_sensitive_header(rep, hbuf);
+                }
+                p = e;
+            }
+        }
+        switch (d->type) {
+        case DIR_IFMODULE:
+            collect_sensitive_headers_rec(rep, d->data.ifmodule.children, depth + 1);
+            break;
+        case DIR_FILES:
+            collect_sensitive_headers_rec(rep, d->data.files.children, depth + 1);
+            break;
+        case DIR_FILES_MATCH:
+            collect_sensitive_headers_rec(rep, d->data.files_match.children, depth + 1);
+            break;
+        case DIR_LIMIT:
+        case DIR_LIMIT_EXCEPT:
+            collect_sensitive_headers_rec(rep, d->data.limit.children, depth + 1);
+            break;
+        case DIR_IF:
+        case DIR_ELSEIF:
+        case DIR_ELSE:
+            collect_sensitive_headers_rec(rep, d->data.if_block.children, depth + 1);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+static void set_event_parity(explain_stage_event_t *ev, const char *pcase, const char *apache_eq,
+                             const char *pnote)
+{
+    if (!ev || !pcase || !pcase[0])
+        return;
+    snprintf(ev->parity_case, sizeof(ev->parity_case), "%s", pcase);
+    snprintf(ev->apache_equiv, sizeof(ev->apache_equiv), "%s", apache_eq ? apache_eq : "");
+    snprintf(ev->parity_note, sizeof(ev->parity_note), "%s", pnote ? pnote : "");
+}
 
 static void record_event(explain_report_t *rep, const char *stage, int line_number,
                          const char *directive, const char *outcome, const char *fidelity,
@@ -170,6 +365,76 @@ static void record_event(explain_report_t *rep, const char *stage, int line_numb
     if (fidelity && strcmp(fidelity, "simulated") == 0 && outcome &&
         strcmp(outcome, "SIMULATED") == 0)
         rep->has_simulated_hit = 1;
+}
+
+static void record_event_parity(explain_report_t *rep, const char *stage, int line_number,
+                                const char *directive, const char *outcome, const char *fidelity,
+                                const char *detail, const char *pcase, const char *apache_eq,
+                                const char *pnote)
+{
+    int before = rep ? rep->event_count : 0;
+    record_event(rep, stage, line_number, directive, outcome, fidelity, detail);
+    if (rep && rep->event_count > before)
+        set_event_parity(&rep->events[rep->event_count - 1], pcase, apache_eq, pnote);
+}
+
+static void maybe_annotate_authz_parity(explain_report_t *rep, int status,
+                                        lht_authz_reason_t reason)
+{
+    if (!rep || rep->event_count <= 0 || status != 403)
+        return;
+    explain_stage_event_t *ev = &rep->events[rep->event_count - 1];
+    if (reason == LHT_AUTHZ_REASON_GROUP_DENIED) {
+        set_event_parity(ev, "AUTH-08", "Apache 2.4 returns HTTP 401 (re-prompts credentials)",
+                         "Intentional divergence (RFC 9110 §15.5.4, 403 Forbidden): returns HTTP "
+                         "403 after valid Basic Auth when authorization fails, preventing "
+                         "credential re-prompt loops.");
+    } else if (reason == LHT_AUTHZ_REASON_NOT_EXPR_NEUTRAL) {
+        set_event_parity(ev, "AUTH-13",
+                         "Apache 2.4 returns HTTP 500 (invalid standalone Require not)",
+                         "Intentional divergence: 3-state AUTHZ_NEUTRAL evaluates to fail-closed "
+                         "HTTP 403.");
+    }
+}
+
+static void record_request_header_event(explain_report_t *rep, const htaccess_directive_t *d,
+                                        const char *scope_label)
+{
+    if (!rep || !d)
+        return;
+    const char *hname = d->name ? d->name : "";
+    char detail[256];
+    if (d->type == DIR_REQUEST_HEADER_UNSET) {
+        if (scope_label && scope_label[0])
+            snprintf(detail, sizeof(detail), "%s: RequestHeader unset %s", scope_label, hname);
+        else
+            snprintf(detail, sizeof(detail), "RequestHeader unset %s", hname);
+        record_event_parity(
+            rep, "env", d->line_number, "RequestHeader", "HIT", "exact", detail, "HDR-05",
+            "Apache 2.4 removes the request header key completely",
+            "Intentional divergence: stock OLS lsi_api_t lacks remove_req_header(); OLS clears "
+            "the header value to empty string so client input never leaks (offline simulator "
+            "removes key).");
+    } else {
+        if (scope_label && scope_label[0])
+            snprintf(detail, sizeof(detail), "%s: RequestHeader set %s", scope_label, hname);
+        else
+            snprintf(detail, sizeof(detail), "%s", hname);
+        record_event(rep, "env", d->line_number, "RequestHeader", "HIT", "exact", detail);
+    }
+}
+
+static void maybe_annotate_redirect_frag(explain_report_t *rep, const htaccess_directive_t *d,
+                                         int had_qs)
+{
+    if (!rep || rep->event_count <= 0 || !d || !had_qs || !d->value)
+        return;
+    if (strchr(d->value, '#') != NULL && strchr(d->value, '?') == NULL) {
+        set_event_parity(&rep->events[rep->event_count - 1], "REDIRECT-FRAG",
+                         "Apache 2.4 mod_alias appends ?query after #fragment",
+                         "Intentional RFC 3986 normalization: LiteHTTPD inserts ?query before "
+                         "#fragment.");
+    }
 }
 
 static void record_assertion(explain_report_t *rep, const char *check, int passed,
@@ -390,10 +655,12 @@ static int eval_scope_acl_and_auth(lsi_session_t *session, const htaccess_direct
         int auth_failed = 0;
         int rc =
             exec_require_with_auth(session, directives, client_ip, parent_auth_cfg, &auth_failed);
+        lht_authz_reason_t reason = exec_require_last_reason();
         if (rc == LSI_ERROR) {
             int st = lsi_session_get_status(session);
             snprintf(detail, sizeof(detail), "%s: Require/Auth denied (HTTP %d)", scope_label, st);
             record_event(rep, "authz", first_line, "Require", "DENIED", "exact", detail);
+            maybe_annotate_authz_parity(rep, st, reason);
             return 1;
         }
         snprintf(detail, sizeof(detail), "%s: Require/Auth granted", scope_label);
@@ -412,6 +679,7 @@ static int eval_scope_acl_and_auth(lsi_session_t *session, const htaccess_direct
             }
             int auth_rc =
                 exec_require_with_auth(session, directives, client_ip, parent_auth_cfg, NULL);
+            lht_authz_reason_t reason = exec_require_last_reason();
             if (auth_rc == LSI_OK) {
                 lsi_session_set_status(session, 200);
                 snprintf(detail, sizeof(detail), "%s: Satisfy Any granted via Basic Auth",
@@ -419,9 +687,10 @@ static int eval_scope_acl_and_auth(lsi_session_t *session, const htaccess_direct
                 record_event(rep, "authz", first_line, "Satisfy", "HIT", "exact", detail);
                 return 0;
             }
-            snprintf(detail, sizeof(detail), "%s: Satisfy Any denied (HTTP %d)", scope_label,
-                     lsi_session_get_status(session));
+            int st = lsi_session_get_status(session);
+            snprintf(detail, sizeof(detail), "%s: Satisfy Any denied (HTTP %d)", scope_label, st);
             record_event(rep, "authz", first_line, "Satisfy", "DENIED", "exact", detail);
+            maybe_annotate_authz_parity(rep, st, reason);
             return 1;
         }
         if (acl_rc == LSI_ERROR) {
@@ -431,10 +700,13 @@ static int eval_scope_acl_and_auth(lsi_session_t *session, const htaccess_direct
             return 1;
         }
         int auth_rc = exec_require_with_auth(session, directives, client_ip, parent_auth_cfg, NULL);
+        lht_authz_reason_t reason = exec_require_last_reason();
         if (auth_rc == LSI_ERROR) {
+            int st = lsi_session_get_status(session);
             snprintf(detail, sizeof(detail), "%s: Satisfy All denied by Auth (HTTP %d)",
-                     scope_label, lsi_session_get_status(session));
+                     scope_label, st);
             record_event(rep, "authz", first_line, "Require", "DENIED", "exact", detail);
+            maybe_annotate_authz_parity(rep, st, reason);
             return 1;
         }
         snprintf(detail, sizeof(detail), "%s: Satisfy All granted", scope_label);
@@ -503,6 +775,56 @@ static int container_acl_denies(const htaccess_directive_t *children, lsi_sessio
     return eval_scope_acl_and_auth(session, children, client_ip, &local_cfg, rep, scope_label);
 }
 
+static void record_skipped_container_request_headers(lsi_session_t *session,
+                                                     const htaccess_directive_t *children,
+                                                     explain_report_t *rep, const char *scope_label,
+                                                     int depth)
+{
+    if (!session || !children || depth > 32)
+        return;
+    for (const htaccess_directive_t *c = children; c;) {
+        if (c->type == DIR_REQUEST_HEADER_SET || c->type == DIR_REQUEST_HEADER_UNSET) {
+            char detail[256];
+            snprintf(detail, sizeof(detail),
+                     "%s: RequestHeader %s %s skipped at runtime (only top-level and <If> "
+                     "execute RequestHeader)",
+                     scope_label ? scope_label : "container",
+                     c->type == DIR_REQUEST_HEADER_UNSET ? "unset" : "set", c->name ? c->name : "");
+            record_event(rep, "scopes", c->line_number, "RequestHeader", "SKIPPED", "exact",
+                         detail);
+            c = c->next;
+        } else if (c->type == DIR_IF) {
+            int branch_taken = 0;
+            do {
+                if (!branch_taken) {
+                    int cond =
+                        (c->type == DIR_ELSE)
+                            ? 1
+                            : (eval_expr(session, (const expr_node_t *)c->data.if_block.condition) >
+                               0);
+                    if (cond) {
+                        branch_taken = 1;
+                        record_skipped_container_request_headers(session, c->data.if_block.children,
+                                                                 rep, "<If>", depth + 1);
+                    }
+                }
+                c = c->next;
+            } while (c && (c->type == DIR_ELSEIF || c->type == DIR_ELSE));
+        } else if (c->type == DIR_LIMIT || c->type == DIR_LIMIT_EXCEPT) {
+            int mlen = 0;
+            const char *meth = lsi_session_get_method(session, &mlen);
+            if (meth && limit_should_exec(c, meth)) {
+                record_skipped_container_request_headers(
+                    session, c->data.limit.children, rep,
+                    c->type == DIR_LIMIT ? "<Limit>" : "<LimitExcept>", depth + 1);
+            }
+            c = c->next;
+        } else {
+            c = c->next;
+        }
+    }
+}
+
 static int is_header_always_type(directive_type_t t)
 {
     return t == DIR_HEADER_ALWAYS_SET || t == DIR_HEADER_ALWAYS_UNSET ||
@@ -569,6 +891,7 @@ static int run_if_chain_request(lsi_session_t *session, const htaccess_directive
                     } else if (c->type == DIR_REQUEST_HEADER_SET ||
                                c->type == DIR_REQUEST_HEADER_UNSET) {
                         exec_request_header(session, c);
+                        record_request_header_event(rep, c, "<If>");
                     } else if (c->type == DIR_OPTIONS) {
                         exec_options(session, c);
                         if (c->data.options.indexes != 0)
@@ -586,12 +909,16 @@ static int run_if_chain_request(lsi_session_t *session, const htaccess_directive
                             break;
                         }
                     } else if (c->type == DIR_REDIRECT_MATCH) {
+                        int qlen_before = 0;
+                        const char *qs_before = lsi_session_get_query_string(session, &qlen_before);
+                        int had_qs = (qs_before && qlen_before > 0);
                         if (exec_redirect_match(session, c) > 0) {
                             char detail[256];
                             snprintf(detail, sizeof(detail), "RedirectMatch -> HTTP %d",
                                      lsi_session_get_status(session));
                             record_event(rep, "redirect", c->line_number, "RedirectMatch", "HIT",
                                          "exact", detail);
+                            maybe_annotate_redirect_frag(rep, c, had_qs);
                             redirected = 1;
                             break;
                         }
@@ -819,7 +1146,1195 @@ static void inspect_defense_stage(lsi_session_t *session, const htaccess_directi
 }
 
 /* ------------------------------------------------------------------ */
-/*  JSON & Text formatters (with Authorization redaction)              */
+/*  Offline Edge Auth evaluator (API Key + JWT EdDSA/HS256, no SHM)    */
+/* ------------------------------------------------------------------ */
+
+#define EXPLAIN_EA_MAX_DEPTH 32
+#define EXPLAIN_EA_MAX_REQ_HEADERS 256
+#define EXPLAIN_EA_MAX_API_KEYS 64u
+#define EXPLAIN_EA_MAX_JWT_RULES 8u
+#define EXPLAIN_EA_MAX_CRED_LEN 8192u
+#define EXPLAIN_EA_MAX_KEY_FILE_BYTES 4096u
+#define EXPLAIN_EA_DEFAULT_API_HDR "X-API-Key"
+#define EXPLAIN_EA_DEFAULT_JWT_HDR "Authorization"
+
+typedef struct {
+    uint8_t digest[32];
+    char hex_prefix[17];
+    char label[33];
+    int rate_limit;
+    int rate_window;
+} explain_ea_apikey_t;
+
+typedef struct {
+    uint32_t alg_mode;
+    uint8_t eddsa_pub[32];
+    char key_file[512];
+    char iss[257];
+    char aud[257];
+    char header[65];
+    int64_t leeway;
+} explain_ea_jwt_t;
+
+typedef struct {
+    int invalid_latch;
+    int overflow_latch;
+    char api_header[65];
+    explain_ea_apikey_t api_keys[EXPLAIN_EA_MAX_API_KEYS];
+    uint8_t api_hashes[EXPLAIN_EA_MAX_API_KEYS * 32u];
+    size_t api_count;
+    explain_ea_jwt_t jwt_rules[EXPLAIN_EA_MAX_JWT_RULES];
+    size_t jwt_count;
+} explain_ea_policy_t;
+
+static int explain_ea_hex_val(unsigned char c)
+{
+    if (c >= '0' && c <= '9')
+        return (int)(c - '0');
+    if (c >= 'a' && c <= 'f')
+        return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F')
+        return (int)(c - 'A' + 10);
+    return -1;
+}
+
+static int explain_ea_b64url_val(unsigned char c)
+{
+    if (c >= 'A' && c <= 'Z')
+        return (int)(c - 'A');
+    if (c >= 'a' && c <= 'z')
+        return (int)(c - 'a' + 26);
+    if (c >= '0' && c <= '9')
+        return (int)(c - '0' + 52);
+    if (c == '-')
+        return 62;
+    if (c == '_')
+        return 63;
+    return -1;
+}
+
+static int explain_ea_decode_b64url_strict(const char *src, size_t len, uint8_t *out,
+                                           size_t out_cap, size_t *out_len)
+{
+    if (!src || len == 0 || !out || !out_len)
+        return -1;
+    *out_len = 0;
+    size_t unpad = len;
+    while (unpad > 0 && src[unpad - 1] == '=')
+        unpad--;
+    size_t pad_len = len - unpad;
+    if (pad_len > 2 || (pad_len > 0 && (len & 3u) != 0))
+        return -1;
+    if (unpad == 0 || (unpad % 4u) == 1u)
+        return -1;
+
+    size_t full = unpad / 4u;
+    size_t w = 0;
+    for (size_t i = 0; i < full; i++) {
+        int c0 = explain_ea_b64url_val((unsigned char)src[i * 4u]);
+        int c1 = explain_ea_b64url_val((unsigned char)src[i * 4u + 1u]);
+        int c2 = explain_ea_b64url_val((unsigned char)src[i * 4u + 2u]);
+        int c3 = explain_ea_b64url_val((unsigned char)src[i * 4u + 3u]);
+        if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0 || w + 3u > out_cap)
+            return -1;
+        out[w++] = (uint8_t)((c0 << 2) | (c1 >> 4));
+        out[w++] = (uint8_t)(((c1 & 0x0f) << 4) | (c2 >> 2));
+        out[w++] = (uint8_t)(((c2 & 0x03) << 6) | c3);
+    }
+    size_t rem = unpad - full * 4u;
+    size_t off = full * 4u;
+    if (rem == 2u) {
+        int c0 = explain_ea_b64url_val((unsigned char)src[off]);
+        int c1 = explain_ea_b64url_val((unsigned char)src[off + 1u]);
+        if (c0 < 0 || c1 < 0 || (c1 & 0x0f) != 0 || w + 1u > out_cap)
+            return -1;
+        out[w++] = (uint8_t)((c0 << 2) | (c1 >> 4));
+    } else if (rem == 3u) {
+        int c0 = explain_ea_b64url_val((unsigned char)src[off]);
+        int c1 = explain_ea_b64url_val((unsigned char)src[off + 1u]);
+        int c2 = explain_ea_b64url_val((unsigned char)src[off + 2u]);
+        if (c0 < 0 || c1 < 0 || c2 < 0 || (c2 & 0x03) != 0 || w + 2u > out_cap)
+            return -1;
+        out[w++] = (uint8_t)((c0 << 2) | (c1 >> 4));
+        out[w++] = (uint8_t)(((c1 & 0x0f) << 4) | (c2 >> 2));
+    }
+    *out_len = w;
+    return 0;
+}
+
+static int explain_ea_decode_hex_strict(const char *src, size_t len, uint8_t *out, size_t out_cap,
+                                        size_t *out_len)
+{
+    if (!src || len == 0 || (len % 2u) != 0 || !out || !out_len)
+        return -1;
+    size_t need = len / 2u;
+    if (need > out_cap)
+        return -1;
+    for (size_t i = 0; i < need; i++) {
+        int hi = explain_ea_hex_val((unsigned char)src[i * 2u]);
+        int lo = explain_ea_hex_val((unsigned char)src[i * 2u + 1u]);
+        if (hi < 0 || lo < 0)
+            return -1;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    *out_len = need;
+    return 0;
+}
+
+static int explain_ea_is_type(directive_type_t t)
+{
+    return t == DIR_EDGE_API_KEY || t == DIR_EDGE_API_KEY_HEADER || t == DIR_EDGE_JWT_VERIFY;
+}
+
+static int explain_ea_tree_has_any(const htaccess_directive_t *list, int depth)
+{
+    if (!list || depth > EXPLAIN_EA_MAX_DEPTH)
+        return 0;
+    for (const htaccess_directive_t *d = list; d; d = d->next) {
+        if (explain_ea_is_type(d->type))
+            return 1;
+        switch (d->type) {
+        case DIR_IFMODULE:
+            if (explain_ea_tree_has_any(d->data.ifmodule.children, depth + 1))
+                return 1;
+            break;
+        case DIR_FILES:
+            if (explain_ea_tree_has_any(d->data.files.children, depth + 1))
+                return 1;
+            break;
+        case DIR_FILES_MATCH:
+            if (explain_ea_tree_has_any(d->data.files_match.children, depth + 1))
+                return 1;
+            break;
+        case DIR_LIMIT:
+        case DIR_LIMIT_EXCEPT:
+            if (explain_ea_tree_has_any(d->data.limit.children, depth + 1))
+                return 1;
+            break;
+        case DIR_IF:
+        case DIR_ELSEIF:
+        case DIR_ELSE:
+            if (explain_ea_tree_has_any(d->data.if_block.children, depth + 1))
+                return 1;
+            break;
+        default:
+            break;
+        }
+    }
+    return 0;
+}
+
+static int explain_ea_next_tok(const char **p_io, char *out, size_t out_cap)
+{
+    const char *p = *p_io;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p == '\0') {
+        *p_io = p;
+        return 0;
+    }
+    const char *start = p;
+    while (*p && *p != ' ' && *p != '\t')
+        p++;
+    size_t len = (size_t)(p - start);
+    if (len >= out_cap)
+        return -1;
+    memcpy(out, start, len);
+    out[len] = '\0';
+    *p_io = p;
+    return 1;
+}
+
+static int explain_ea_parse_uint_range(const char *s, long min_v, long max_v, long *out)
+{
+    if (!s || !s[0])
+        return -1;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9')
+            return -1;
+    }
+    char *ep = NULL;
+    errno = 0;
+    long v = strtol(s, &ep, 10);
+    if (errno != 0 || !ep || *ep != '\0' || v < min_v || v > max_v)
+        return -1;
+    *out = v;
+    return 0;
+}
+
+static void explain_ea_apply_apikey(explain_ea_policy_t *pol, const char *val)
+{
+    if (!val || !val[0] || strcmp(val, "__invalid__") == 0) {
+        pol->invalid_latch = 1;
+        return;
+    }
+    const char *p = val;
+    char tok[576];
+    if (explain_ea_next_tok(&p, tok, sizeof(tok)) <= 0) {
+        pol->invalid_latch = 1;
+        return;
+    }
+    if (strcasecmp(tok, "off") == 0) {
+        if (explain_ea_next_tok(&p, tok, sizeof(tok)) != 0) {
+            pol->invalid_latch = 1;
+            return;
+        }
+        pol->api_count = 0;
+        memset(pol->api_keys, 0, sizeof(pol->api_keys));
+        memset(pol->api_hashes, 0, sizeof(pol->api_hashes));
+        return;
+    }
+    if (strncasecmp(tok, "sha256:", 7) != 0 || strlen(tok + 7) != 64u) {
+        pol->invalid_latch = 1;
+        return;
+    }
+    if (pol->api_count >= EXPLAIN_EA_MAX_API_KEYS) {
+        pol->overflow_latch = 1;
+        return;
+    }
+
+    explain_ea_apikey_t *ent = &pol->api_keys[pol->api_count];
+    memset(ent, 0, sizeof(*ent));
+    size_t dlen = 0;
+    if (explain_ea_decode_hex_strict(tok + 7, 64u, ent->digest, 32u, &dlen) != 0 || dlen != 32u) {
+        pol->invalid_latch = 1;
+        return;
+    }
+    for (size_t i = 0; i < 16u; i++)
+        ent->hex_prefix[i] = (char)tolower((unsigned char)tok[7 + i]);
+    ent->hex_prefix[16] = '\0';
+
+    int seen_label = 0, seen_rate = 0;
+    int rc;
+    while ((rc = explain_ea_next_tok(&p, tok, sizeof(tok))) > 0) {
+        if (strncmp(tok, "label=", 6) == 0 && !seen_label) {
+            size_t llen = strlen(tok + 6);
+            if (llen == 0 || llen > 32u) {
+                pol->invalid_latch = 1;
+                return;
+            }
+            memcpy(ent->label, tok + 6, llen + 1u);
+            seen_label = 1;
+        } else if (strncmp(tok, "rate=", 5) == 0 && !seen_rate) {
+            const char *rs = tok + 5;
+            const char *slash = strchr(rs, '/');
+            size_t rlen = strlen(rs);
+            if (!slash || rlen < 4u || (rs[rlen - 1u] != 's' && rs[rlen - 1u] != 'S')) {
+                pol->invalid_latch = 1;
+                return;
+            }
+            size_t nlen = (size_t)(slash - rs);
+            size_t wlen = rlen - nlen - 2u;
+            if (nlen == 0 || nlen >= 16u || wlen == 0 || wlen >= 16u) {
+                pol->invalid_latch = 1;
+                return;
+            }
+            char nb[16], wb[16];
+            memcpy(nb, rs, nlen);
+            nb[nlen] = '\0';
+            memcpy(wb, slash + 1, wlen);
+            wb[wlen] = '\0';
+            long lim = 0, win = 0;
+            if (explain_ea_parse_uint_range(nb, 1, 1000000, &lim) != 0 ||
+                explain_ea_parse_uint_range(wb, 1, 86400, &win) != 0) {
+                pol->invalid_latch = 1;
+                return;
+            }
+            ent->rate_limit = (int)lim;
+            ent->rate_window = (int)win;
+            seen_rate = 1;
+        } else {
+            pol->invalid_latch = 1;
+            return;
+        }
+    }
+    if (rc < 0) {
+        pol->invalid_latch = 1;
+        return;
+    }
+
+    memcpy(&pol->api_hashes[pol->api_count * 32u], ent->digest, 32u);
+    pol->api_count++;
+}
+
+static void explain_ea_apply_apikey_header(explain_ea_policy_t *pol, const char *val)
+{
+    if (!val || !val[0] || strcmp(val, "__invalid__") == 0) {
+        pol->invalid_latch = 1;
+        return;
+    }
+    if (strcasecmp(val, "default") == 0) {
+        snprintf(pol->api_header, sizeof(pol->api_header), "%s", EXPLAIN_EA_DEFAULT_API_HDR);
+        return;
+    }
+    size_t len = strlen(val);
+    if (len > 64u) {
+        pol->invalid_latch = 1;
+        return;
+    }
+    memcpy(pol->api_header, val, len + 1u);
+}
+
+static void explain_ea_apply_jwt(explain_ea_policy_t *pol, const char *val)
+{
+    if (!val || !val[0] || strcmp(val, "__invalid__") == 0) {
+        pol->invalid_latch = 1;
+        return;
+    }
+    const char *p = val;
+    char tok[576];
+    if (explain_ea_next_tok(&p, tok, sizeof(tok)) <= 0) {
+        pol->invalid_latch = 1;
+        return;
+    }
+    if (strcasecmp(tok, "off") == 0) {
+        if (explain_ea_next_tok(&p, tok, sizeof(tok)) != 0) {
+            pol->invalid_latch = 1;
+            return;
+        }
+        pol->jwt_count = 0;
+        memset(pol->jwt_rules, 0, sizeof(pol->jwt_rules));
+        return;
+    }
+    if (pol->jwt_count >= EXPLAIN_EA_MAX_JWT_RULES) {
+        pol->overflow_latch = 1;
+        return;
+    }
+
+    explain_ea_jwt_t *ent = &pol->jwt_rules[pol->jwt_count];
+    memset(ent, 0, sizeof(*ent));
+    snprintf(ent->header, sizeof(ent->header), "%s", EXPLAIN_EA_DEFAULT_JWT_HDR);
+
+    if (strncmp(tok, "eddsa:pub:", 10) == 0) {
+        const char *pk_b64 = tok + 10;
+        size_t decoded_len = 0;
+        if (strlen(pk_b64) != 43u ||
+            explain_ea_decode_b64url_strict(pk_b64, 43u, ent->eddsa_pub, 32u, &decoded_len) != 0 ||
+            decoded_len != 32u) {
+            pol->invalid_latch = 1;
+            return;
+        }
+        ent->alg_mode = LHT_JWT_ALG_EDDSA;
+    } else if (strncmp(tok, "hs256:file:", 11) == 0) {
+        const char *fpath = tok + 11;
+        size_t flen = strlen(fpath);
+        if (flen < 2u || flen >= sizeof(ent->key_file) || fpath[0] != '/') {
+            pol->invalid_latch = 1;
+            return;
+        }
+        memcpy(ent->key_file, fpath, flen + 1u);
+        ent->alg_mode = LHT_JWT_ALG_HS256;
+    } else {
+        pol->invalid_latch = 1;
+        return;
+    }
+
+    int seen_iss = 0, seen_aud = 0, seen_leeway = 0, seen_hdr = 0;
+    int rc;
+    while ((rc = explain_ea_next_tok(&p, tok, sizeof(tok))) > 0) {
+        if (strncmp(tok, "iss=", 4) == 0 && !seen_iss) {
+            size_t l = strlen(tok + 4);
+            if (l == 0 || l >= sizeof(ent->iss)) {
+                pol->invalid_latch = 1;
+                return;
+            }
+            memcpy(ent->iss, tok + 4, l + 1u);
+            seen_iss = 1;
+        } else if (strncmp(tok, "aud=", 4) == 0 && !seen_aud) {
+            size_t l = strlen(tok + 4);
+            if (l == 0 || l >= sizeof(ent->aud)) {
+                pol->invalid_latch = 1;
+                return;
+            }
+            memcpy(ent->aud, tok + 4, l + 1u);
+            seen_aud = 1;
+        } else if (strncmp(tok, "leeway=", 7) == 0 && !seen_leeway) {
+            long lv = 0;
+            if (explain_ea_parse_uint_range(tok + 7, 0, LHT_EDGE_JWT_MAX_LEEWAY_SEC, &lv) != 0) {
+                pol->invalid_latch = 1;
+                return;
+            }
+            ent->leeway = (int64_t)lv;
+            seen_leeway = 1;
+        } else if (strncmp(tok, "header=", 7) == 0 && !seen_hdr) {
+            size_t l = strlen(tok + 7);
+            if (l == 0 || l >= sizeof(ent->header)) {
+                pol->invalid_latch = 1;
+                return;
+            }
+            memcpy(ent->header, tok + 7, l + 1u);
+            seen_hdr = 1;
+        } else {
+            pol->invalid_latch = 1;
+            return;
+        }
+    }
+    if (rc < 0) {
+        pol->invalid_latch = 1;
+        return;
+    }
+    pol->jwt_count++;
+}
+
+static void explain_ea_collect(lsi_session_t *session, const htaccess_directive_t *list,
+                               const char *uri, int uri_len, const char *filename,
+                               const char *http_method, explain_ea_policy_t *pol, int depth)
+{
+    if (!list || depth > EXPLAIN_EA_MAX_DEPTH)
+        return;
+    const htaccess_directive_t *d = list;
+    while (d) {
+        switch (d->type) {
+        case DIR_EDGE_API_KEY:
+            explain_ea_apply_apikey(pol, d->value);
+            d = d->next;
+            break;
+        case DIR_EDGE_API_KEY_HEADER:
+            explain_ea_apply_apikey_header(pol, d->value);
+            d = d->next;
+            break;
+        case DIR_EDGE_JWT_VERIFY:
+            explain_ea_apply_jwt(pol, d->value);
+            d = d->next;
+            break;
+        case DIR_IFMODULE: {
+            int present = htaccess_ifmodule_is_supported(d->name);
+            int active = d->data.ifmodule.negated ? !present : present;
+            if (active)
+                explain_ea_collect(session, d->data.ifmodule.children, uri, uri_len, filename,
+                                   http_method, pol, depth + 1);
+            d = d->next;
+            break;
+        }
+        case DIR_FILES:
+            if (explain_ea_tree_has_any(d->data.files.children, depth + 1) && d->name &&
+                (htaccess_uri_matches_files_pattern(d->name, uri, uri_len) ||
+                 (filename && fnmatch(d->name, filename, 0) == 0))) {
+                explain_ea_collect(session, d->data.files.children, uri, uri_len, filename,
+                                   http_method, pol, depth + 1);
+            }
+            d = d->next;
+            break;
+        case DIR_FILES_MATCH:
+            if (explain_ea_tree_has_any(d->data.files_match.children, depth + 1) &&
+                d->data.files_match.pattern) {
+                int m = fm_regex_matches(d->data.files_match.pattern, filename ? filename : "");
+                if (m < 0)
+                    pol->invalid_latch = 1;
+                else if (m == 1)
+                    explain_ea_collect(session, d->data.files_match.children, uri, uri_len,
+                                       filename, http_method, pol, depth + 1);
+            }
+            d = d->next;
+            break;
+        case DIR_LIMIT:
+        case DIR_LIMIT_EXCEPT:
+            if (explain_ea_tree_has_any(d->data.limit.children, depth + 1) && http_method &&
+                limit_should_exec(d, http_method)) {
+                explain_ea_collect(session, d->data.limit.children, uri, uri_len, filename,
+                                   http_method, pol, depth + 1);
+            }
+            d = d->next;
+            break;
+        case DIR_IF: {
+            const htaccess_directive_t *chosen = NULL;
+            const htaccess_directive_t *cur = d;
+            int has_ea = 0;
+            while (cur && (cur == d || cur->type == DIR_ELSEIF || cur->type == DIR_ELSE)) {
+                if (explain_ea_tree_has_any(cur->data.if_block.children, depth + 1))
+                    has_ea = 1;
+                if (!chosen) {
+                    if (cur->type == DIR_ELSE) {
+                        chosen = cur;
+                    } else if (cur->data.if_block.condition) {
+                        int ev =
+                            eval_expr(session, (const expr_node_t *)cur->data.if_block.condition);
+                        if (ev < 0)
+                            pol->invalid_latch = 1;
+                        else if (ev > 0)
+                            chosen = cur;
+                    } else {
+                        pol->invalid_latch = 1;
+                    }
+                }
+                cur = cur->next;
+            }
+            if (has_ea && chosen)
+                explain_ea_collect(session, chosen->data.if_block.children, uri, uri_len, filename,
+                                   http_method, pol, depth + 1);
+            d = cur;
+            break;
+        }
+        default:
+            d = d->next;
+            break;
+        }
+    }
+}
+
+static int explain_ea_vary_contains(const char *vary, size_t vlen, const char *tok)
+{
+    size_t tlen = strlen(tok);
+    size_t i = 0;
+    while (i < vlen) {
+        while (i < vlen && (vary[i] == ' ' || vary[i] == '\t' || vary[i] == ','))
+            i++;
+        size_t s = i;
+        while (i < vlen && vary[i] != ',')
+            i++;
+        size_t e = i;
+        while (e > s && (vary[e - 1] == ' ' || vary[e - 1] == '\t'))
+            e--;
+        if (e - s == tlen && strncasecmp(vary + s, tok, tlen) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static void explain_ea_append_vary(char *buf, size_t cap, const char *tok)
+{
+    if (!tok || !tok[0])
+        return;
+    size_t cur = strlen(buf);
+    if (explain_ea_vary_contains(buf, cur, tok))
+        return;
+    size_t tlen = strlen(tok);
+    size_t sep = (cur > 0) ? 2u : 0u;
+    if (cur + sep + tlen + 1u > cap)
+        return;
+    if (sep) {
+        buf[cur++] = ',';
+        buf[cur++] = ' ';
+    }
+    memcpy(buf + cur, tok, tlen + 1u);
+}
+
+static void explain_ea_apply_isolation(lsi_session_t *session, const explain_report_t *rep)
+{
+    lsi_session_set_resp_header(session, "Cache-Control", 13, "private, no-store", 17);
+    lsi_session_set_resp_header(session, "X-LiteSpeed-Cache-Control", 25, "no-cache", 8);
+    char vary_buf[512];
+    vary_buf[0] = '\0';
+    int cur_vlen = 0;
+    const char *cur_v = lsi_session_get_resp_header_by_name(session, "Vary", 4, &cur_vlen);
+    if (cur_v && cur_vlen > 0 && (size_t)cur_vlen < 300u) {
+        memcpy(vary_buf, cur_v, (size_t)cur_vlen);
+        vary_buf[cur_vlen] = '\0';
+    }
+    explain_ea_append_vary(vary_buf, sizeof(vary_buf), "Authorization");
+    explain_ea_append_vary(vary_buf, sizeof(vary_buf), "X-API-Key");
+    if (rep->edge_auth_vary_hdr[0])
+        explain_ea_append_vary(vary_buf, sizeof(vary_buf), rep->edge_auth_vary_hdr);
+    if (rep->edge_auth_jwt_hdr[0])
+        explain_ea_append_vary(vary_buf, sizeof(vary_buf), rep->edge_auth_jwt_hdr);
+    lsi_session_set_resp_header(session, "Vary", 4, vary_buf, (int)strlen(vary_buf));
+}
+
+static void explain_ea_strip_spoofed(lsi_session_t *session)
+{
+    struct iovec *names = (struct iovec *)calloc(EXPLAIN_EA_MAX_REQ_HEADERS, sizeof(struct iovec));
+    struct iovec *vals = (struct iovec *)calloc(EXPLAIN_EA_MAX_REQ_HEADERS, sizeof(struct iovec));
+    if (!names || !vals) {
+        free(names);
+        free(vals);
+        return;
+    }
+    int n = lsi_session_get_req_headers_all(session, names, vals, EXPLAIN_EA_MAX_REQ_HEADERS);
+    if (n > 0) {
+        static const char k_prefix[] = "X-LiteHTTPD-EdgeAuth-";
+        const size_t k_plen = sizeof(k_prefix) - 1u;
+        for (int i = 0; i < n; i++) {
+            const char *hn = (const char *)names[i].iov_base;
+            size_t hlen = names[i].iov_len;
+            if (hn && hlen >= k_plen && strncasecmp(hn, k_prefix, k_plen) == 0)
+                (void)lsi_session_remove_req_header(session, hn, (int)hlen);
+        }
+    }
+    free(names);
+    free(vals);
+}
+
+static int explain_ea_get_unique_header(const struct iovec *names, const struct iovec *vals,
+                                        int count, int truncated, const char *hdr_name,
+                                        const uint8_t **out_ptr, size_t *out_len)
+{
+    if (out_ptr)
+        *out_ptr = NULL;
+    if (out_len)
+        *out_len = 0;
+    if (truncated)
+        return -1;
+    size_t target_len = strlen(hdr_name);
+    int found = 0;
+    for (int i = 0; i < count; i++) {
+        const char *hn = (const char *)names[i].iov_base;
+        if (!hn || names[i].iov_len != target_len)
+            continue;
+        if (strncasecmp(hn, hdr_name, target_len) != 0)
+            continue;
+        if (found)
+            return -1;
+        found = 1;
+        size_t vlen = vals[i].iov_len;
+        if (vlen > EXPLAIN_EA_MAX_CRED_LEN)
+            return -1;
+        if (out_ptr)
+            *out_ptr = (const uint8_t *)vals[i].iov_base;
+        if (out_len)
+            *out_len = vlen;
+    }
+    return found;
+}
+
+static int explain_ea_extract_token(const char *hdr_name, const uint8_t *raw, size_t raw_len,
+                                    int require_bearer, const uint8_t **out_tok, size_t *out_len)
+{
+    *out_tok = NULL;
+    *out_len = 0;
+    if (!raw || raw_len == 0)
+        return -1;
+    while (raw_len > 0 && (raw[0] == ' ' || raw[0] == '\t')) {
+        raw++;
+        raw_len--;
+    }
+    while (raw_len > 0 && (raw[raw_len - 1] == ' ' || raw[raw_len - 1] == '\t'))
+        raw_len--;
+    if (raw_len == 0)
+        return -1;
+
+    int is_auth = (strcasecmp(hdr_name, "Authorization") == 0);
+    if (require_bearer ||
+        (is_auth && raw_len >= 7 && strncasecmp((const char *)raw, "Bearer ", 7) == 0)) {
+        if (raw_len < 8 || strncasecmp((const char *)raw, "Bearer ", 7) != 0)
+            return -1;
+        raw += 7;
+        raw_len -= 7;
+        while (raw_len > 0 && (raw[0] == ' ' || raw[0] == '\t')) {
+            raw++;
+            raw_len--;
+        }
+        if (raw_len == 0)
+            return -1;
+    } else if (is_auth && raw_len >= 7 && strncasecmp((const char *)raw, "ApiKey ", 7) == 0) {
+        raw += 7;
+        raw_len -= 7;
+        while (raw_len > 0 && (raw[0] == ' ' || raw[0] == '\t')) {
+            raw++;
+            raw_len--;
+        }
+        if (raw_len == 0)
+            return -1;
+    }
+    for (size_t i = 0; i < raw_len; i++) {
+        if (raw[i] <= 0x20 || raw[i] >= 0x7f || raw[i] == ',')
+            return -1;
+    }
+    *out_tok = raw;
+    *out_len = raw_len;
+    return 0;
+}
+
+static int explain_ea_load_hs256_secret(lsi_session_t *session, const char *path, uint8_t *out_buf,
+                                        size_t out_cap, size_t *out_len)
+{
+    *out_len = 0;
+    struct stat st;
+    int fd = auth_open_confined_secret_file(session, path, "EdgeJwtVerify",
+                                            EXPLAIN_EA_MAX_KEY_FILE_BYTES, &st);
+    if (fd < 0)
+        return -1;
+    uint8_t *raw = (uint8_t *)malloc(EXPLAIN_EA_MAX_KEY_FILE_BYTES + 1u);
+    if (!raw) {
+        close(fd);
+        return -1;
+    }
+    size_t got = 0;
+    while (got < EXPLAIN_EA_MAX_KEY_FILE_BYTES + 1u) {
+        ssize_t n = read(fd, raw + got, (EXPLAIN_EA_MAX_KEY_FILE_BYTES + 1u) - got);
+        if (n > 0) {
+            got += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0) {
+            secure_zero(raw, EXPLAIN_EA_MAX_KEY_FILE_BYTES + 1u);
+            free(raw);
+            close(fd);
+            return -1;
+        }
+        break;
+    }
+    close(fd);
+    if (got == 0 || got > EXPLAIN_EA_MAX_KEY_FILE_BYTES) {
+        secure_zero(raw, EXPLAIN_EA_MAX_KEY_FILE_BYTES + 1u);
+        free(raw);
+        return -1;
+    }
+    raw[got] = '\0';
+    while (got > 0 && (raw[got - 1u] == '\n' || raw[got - 1u] == '\r'))
+        raw[--got] = '\0';
+
+    int rc = -1;
+    size_t dlen = 0;
+    if (got > 4 && strncasecmp((const char *)raw, "hex:", 4) == 0) {
+        rc = explain_ea_decode_hex_strict((const char *)raw + 4, got - 4u, out_buf, out_cap, &dlen);
+    } else if (got > 10 && strncasecmp((const char *)raw, "base64url:", 10) == 0) {
+        rc = explain_ea_decode_b64url_strict((const char *)raw + 10, got - 10u, out_buf, out_cap,
+                                             &dlen);
+    } else if (got <= out_cap) {
+        memcpy(out_buf, raw, got);
+        dlen = got;
+        rc = 0;
+    }
+    secure_zero(raw, EXPLAIN_EA_MAX_KEY_FILE_BYTES + 1u);
+    free(raw);
+    if (rc != 0 || dlen < 32u) {
+        secure_zero(out_buf, out_cap);
+        return -1;
+    }
+    *out_len = dlen;
+    return 0;
+}
+
+static int eval_edge_auth_explain(lsi_session_t *session, const htaccess_directive_t *dirs,
+                                  const char *uri, const char *filename, const char *http_method,
+                                  int64_t now_override, explain_report_t *rep,
+                                  const char *scope_label)
+{
+    if (!session || !dirs || !explain_ea_tree_has_any(dirs, 0))
+        return 0;
+
+    explain_ea_strip_spoofed(session);
+
+    explain_ea_policy_t *pol = (explain_ea_policy_t *)calloc(1, sizeof(*pol));
+    if (!pol) {
+        lsi_session_set_status(session, 500);
+        explain_ea_apply_isolation(session, rep);
+        record_event(rep, "edge_auth", 0, "EdgeAuth", "ERROR", "exact", "out of memory -> 500");
+        return 1;
+    }
+    snprintf(pol->api_header, sizeof(pol->api_header), "%s", EXPLAIN_EA_DEFAULT_API_HDR);
+    explain_ea_collect(session, dirs, uri ? uri : "/", uri ? (int)strlen(uri) : 1, filename,
+                       http_method, pol, 0);
+
+    if (pol->invalid_latch || pol->overflow_latch) {
+        const char *reason = pol->overflow_latch ? "limit-exceeded" : "config-error";
+        lsi_session_set_status(session, 500);
+        explain_ea_apply_isolation(session, rep);
+        lsi_session_set_resp_header(session, "X-LiteHTTPD-EdgeAuth", 20, reason,
+                                    (int)strlen(reason));
+        char detail[256];
+        snprintf(detail, sizeof(detail), "%s: %s -> HTTP 500", scope_label, reason);
+        record_event(rep, "edge_auth", 0, "EdgeAuth", "ERROR", "exact", detail);
+        free(pol);
+        return 1;
+    }
+
+    if (pol->api_count == 0 && pol->jwt_count == 0) {
+        free(pol);
+        return 0;
+    }
+
+    if (pol->api_count > 0)
+        snprintf(rep->edge_auth_vary_hdr, sizeof(rep->edge_auth_vary_hdr), "%s", pol->api_header);
+    if (pol->jwt_count > 0)
+        snprintf(rep->edge_auth_jwt_hdr, sizeof(rep->edge_auth_jwt_hdr), "%s",
+                 pol->jwt_rules[0].header);
+
+    struct iovec *names = (struct iovec *)calloc(EXPLAIN_EA_MAX_REQ_HEADERS, sizeof(struct iovec));
+    struct iovec *vals = (struct iovec *)calloc(EXPLAIN_EA_MAX_REQ_HEADERS, sizeof(struct iovec));
+    if (!names || !vals) {
+        free(names);
+        free(vals);
+        free(pol);
+        lsi_session_set_status(session, 500);
+        explain_ea_apply_isolation(session, rep);
+        record_event(rep, "edge_auth", 0, "EdgeAuth", "ERROR", "exact", "out of memory -> 500");
+        return 1;
+    }
+
+    int hdr_count =
+        lsi_session_get_req_headers_all(session, names, vals, EXPLAIN_EA_MAX_REQ_HEADERS);
+    int truncated = 0;
+    if (hdr_count < 0 || hdr_count >= EXPLAIN_EA_MAX_REQ_HEADERS) {
+        hdr_count = (hdr_count < 0) ? 0 : hdr_count;
+        truncated = 1;
+    }
+
+    int api_present = 0, api_ok = 0, api_bad_hdr = 0;
+    size_t api_matched_idx = 0;
+    if (pol->api_count > 0) {
+        const uint8_t *raw_val = NULL;
+        size_t raw_len = 0;
+        int hrc = explain_ea_get_unique_header(names, vals, hdr_count, truncated, pol->api_header,
+                                               &raw_val, &raw_len);
+        if (hrc < 0) {
+            api_present = 1;
+            api_bad_hdr = 1;
+        } else if (hrc == 1) {
+            api_present = 1;
+            const uint8_t *tok_ptr = NULL;
+            size_t tok_len = 0;
+            if (explain_ea_extract_token(pol->api_header, raw_val, raw_len, 0, &tok_ptr,
+                                         &tok_len) != 0) {
+                api_bad_hdr = 1;
+            } else {
+                int vrc = lht_edge_apikey_verify(tok_ptr, tok_len, pol->api_hashes, pol->api_count,
+                                                 &api_matched_idx);
+                if (vrc == LHT_RS_OK && api_matched_idx < pol->api_count)
+                    api_ok = 1;
+            }
+        }
+    }
+
+    int jwt_present = 0, jwt_ok = 0, jwt_cfg_err = 0;
+    char jwt_sub[LHT_EDGE_JWT_SUB_CAP];
+    char jwt_fail_reason[LHT_EDGE_JWT_REASON_CAP];
+    jwt_sub[0] = '\0';
+    jwt_fail_reason[0] = '\0';
+
+    if (pol->jwt_count > 0) {
+        uint8_t *secret_buf = (uint8_t *)malloc(EXPLAIN_EA_MAX_KEY_FILE_BYTES);
+        if (!secret_buf) {
+            jwt_cfg_err = 1;
+        } else {
+            int64_t now_ts = (now_override > 0) ? now_override : (int64_t)time(NULL);
+            for (size_t i = 0; i < pol->jwt_count; i++) {
+                const explain_ea_jwt_t *rule = &pol->jwt_rules[i];
+                const uint8_t *raw_val = NULL;
+                size_t raw_len = 0;
+                int hrc = explain_ea_get_unique_header(names, vals, hdr_count, truncated,
+                                                       rule->header, &raw_val, &raw_len);
+                if (hrc < 0) {
+                    jwt_present = 1;
+                    snprintf(jwt_fail_reason, sizeof(jwt_fail_reason), "invalid-header");
+                    continue;
+                }
+                if (hrc == 0)
+                    continue;
+                jwt_present = 1;
+                const uint8_t *tok_ptr = NULL;
+                size_t tok_len = 0;
+                int req_bearer = (strcasecmp(rule->header, "Authorization") == 0);
+                if (explain_ea_extract_token(rule->header, raw_val, raw_len, req_bearer, &tok_ptr,
+                                             &tok_len) != 0) {
+                    snprintf(jwt_fail_reason, sizeof(jwt_fail_reason), "invalid-header");
+                    continue;
+                }
+                const uint8_t *key_ptr = rule->eddsa_pub;
+                size_t key_len = 32u;
+                if (rule->alg_mode == LHT_JWT_ALG_HS256) {
+                    size_t loaded_len = 0;
+                    if (explain_ea_load_hs256_secret(session, rule->key_file, secret_buf,
+                                                     EXPLAIN_EA_MAX_KEY_FILE_BYTES,
+                                                     &loaded_len) != 0) {
+                        jwt_cfg_err = 1;
+                        secure_zero(secret_buf, EXPLAIN_EA_MAX_KEY_FILE_BYTES);
+                        break;
+                    }
+                    key_ptr = secret_buf;
+                    key_len = loaded_len;
+                }
+                lht_edge_jwt_req_t req;
+                memset(&req, 0, sizeof(req));
+                req.token_ptr = tok_ptr;
+                req.token_len = tok_len;
+                req.key_ptr = key_ptr;
+                req.key_len = key_len;
+                req.iss_ptr = rule->iss[0] ? (const uint8_t *)rule->iss : NULL;
+                req.iss_len = strlen(rule->iss);
+                req.aud_ptr = rule->aud[0] ? (const uint8_t *)rule->aud : NULL;
+                req.aud_len = strlen(rule->aud);
+                req.now_unix = now_ts;
+                req.leeway_sec = rule->leeway;
+                req.alg_mode = rule->alg_mode;
+
+                lht_edge_jwt_res_t res;
+                memset(&res, 0, sizeof(res));
+                int vrc = lht_edge_jwt_verify(&req, &res);
+                if (rule->alg_mode == LHT_JWT_ALG_HS256)
+                    secure_zero(secret_buf, EXPLAIN_EA_MAX_KEY_FILE_BYTES);
+                if (vrc == LHT_RS_OK) {
+                    jwt_ok = 1;
+                    memcpy(jwt_sub, res.sub, LHT_EDGE_JWT_SUB_CAP);
+                    jwt_sub[LHT_EDGE_JWT_SUB_CAP - 1] = '\0';
+                    break;
+                }
+                snprintf(jwt_fail_reason, sizeof(jwt_fail_reason), "%s",
+                         res.reason[0] ? res.reason : "jwt-invalid");
+            }
+            secure_zero(secret_buf, EXPLAIN_EA_MAX_KEY_FILE_BYTES);
+            free(secret_buf);
+        }
+    }
+
+    free(names);
+    free(vals);
+
+    if (jwt_cfg_err) {
+        lsi_session_set_status(session, 500);
+        explain_ea_apply_isolation(session, rep);
+        lsi_session_set_resp_header(session, "X-LiteHTTPD-EdgeAuth", 20, "jwt-config-error", 16);
+        char detail[256];
+        snprintf(detail, sizeof(detail), "%s: jwt-config-error -> HTTP 500", scope_label);
+        record_event(rep, "edge_auth", 0, "EdgeJwtVerify", "ERROR", "exact", detail);
+        free(pol);
+        return 1;
+    }
+
+    int same_hdr = 0;
+    if (pol->api_count > 0 && pol->jwt_count > 0) {
+        for (size_t i = 0; i < pol->jwt_count; i++) {
+            if (strcasecmp(pol->api_header, pol->jwt_rules[i].header) == 0) {
+                same_hdr = 1;
+                break;
+            }
+        }
+    }
+
+    int allow = 0;
+    if (pol->api_count > 0 && pol->jwt_count == 0)
+        allow = api_ok && !api_bad_hdr;
+    else if (pol->api_count == 0 && pol->jwt_count > 0)
+        allow = jwt_ok;
+    else if (same_hdr)
+        allow = api_ok || jwt_ok;
+    else if (api_present && jwt_present)
+        allow = api_ok && jwt_ok && !api_bad_hdr;
+    else if (api_present)
+        allow = api_ok && !api_bad_hdr;
+    else if (jwt_present)
+        allow = jwt_ok;
+
+    if (!allow) {
+        const char *reason = (api_bad_hdr || truncated) ? "invalid-header" : "unauthorized";
+        lsi_session_set_status(session, 401);
+        explain_ea_apply_isolation(session, rep);
+        lsi_session_set_resp_header(session, "X-LiteHTTPD-EdgeAuth", 20, reason,
+                                    (int)strlen(reason));
+        if (pol->jwt_count > 0)
+            lsi_session_set_resp_header(session, "WWW-Authenticate", 16, "Bearer", 6);
+        char detail[256];
+        if (jwt_fail_reason[0])
+            snprintf(detail, sizeof(detail), "%s: denied (%s; jwt=%s) -> HTTP 401", scope_label,
+                     reason, jwt_fail_reason);
+        else
+            snprintf(detail, sizeof(detail), "%s: denied (%s) -> HTTP 401", scope_label, reason);
+        record_event(rep, "edge_auth", 0, pol->jwt_count > 0 ? "EdgeJwtVerify" : "EdgeApiKey",
+                     "DENIED", "exact", detail);
+        free(pol);
+        return 1;
+    }
+
+    char detail[256];
+    if (api_ok) {
+        const explain_ea_apikey_t *ent = &pol->api_keys[api_matched_idx];
+        const char *id = ent->label[0] ? ent->label : ent->hex_prefix;
+        lsi_session_set_env(session, "LITEHTTPD_EDGE_AUTH_KEY", 23, id, (int)strlen(id));
+        if (ent->rate_limit > 0 && ent->rate_window > 0) {
+            snprintf(detail, sizeof(detail),
+                     "%s: api_key matched (id=%s, header=%s, rate=%d/%ds SHM bucket simulated "
+                     "offline)",
+                     scope_label, id, pol->api_header, ent->rate_limit, ent->rate_window);
+        } else {
+            snprintf(detail, sizeof(detail), "%s: api_key matched (id=%s, header=%s)", scope_label,
+                     id, pol->api_header);
+        }
+        record_event(rep, "edge_auth", 0, "EdgeApiKey", "HIT", "exact", detail);
+    }
+    if (jwt_ok) {
+        if (jwt_sub[0])
+            lsi_session_set_env(session, "LITEHTTPD_EDGE_AUTH_SUB", 23, jwt_sub,
+                                (int)strlen(jwt_sub));
+        snprintf(detail, sizeof(detail), "%s: jwt verified (sub=%s)", scope_label,
+                 jwt_sub[0] ? jwt_sub : "<none>");
+        record_event(rep, "edge_auth", 0, "EdgeJwtVerify", "HIT", "exact", detail);
+    }
+
+    explain_ea_apply_isolation(session, rep);
+    free(pol);
+    return 0;
+}
+
+static int explain_rewrite_flags_has_esi_on(const char *flags_raw, int *out_nocase)
+{
+    if (out_nocase)
+        *out_nocase = 0;
+    if (!flags_raw || !flags_raw[0])
+        return 0;
+    const char *p = flags_raw;
+    while (*p == ' ' || *p == '\t' || *p == '[')
+        p++;
+    int found_esi = 0;
+    while (*p && *p != ']') {
+        char tok[512];
+        size_t w = 0;
+        char in_q = 0;
+        while (*p && *p != ']') {
+            if (*p == '\\' && p[1]) {
+                if (w + 1 < sizeof(tok))
+                    tok[w++] = p[1];
+                p += 2;
+                continue;
+            }
+            if (in_q) {
+                if (*p == in_q)
+                    in_q = 0;
+                if (w + 1 < sizeof(tok))
+                    tok[w++] = *p;
+            } else if (*p == '"' || *p == '\'') {
+                in_q = *p;
+                if (w + 1 < sizeof(tok))
+                    tok[w++] = *p;
+            } else if (*p == ',') {
+                p++;
+                break;
+            } else {
+                if (w + 1 < sizeof(tok))
+                    tok[w++] = *p;
+            }
+            p++;
+        }
+        tok[w] = '\0';
+        char *t = tok;
+        while (*t == ' ' || *t == '\t')
+            t++;
+        size_t tl = strlen(t);
+        while (tl > 0 && (t[tl - 1] == ' ' || t[tl - 1] == '\t'))
+            t[--tl] = '\0';
+        if (strcasecmp(t, "NC") == 0 || strcasecmp(t, "nocase") == 0) {
+            if (out_nocase)
+                *out_nocase = 1;
+            continue;
+        }
+        const char *spec = NULL;
+        if (strncasecmp(t, "E=", 2) == 0)
+            spec = t + 2;
+        else if (strncasecmp(t, "env=", 4) == 0)
+            spec = t + 4;
+        if (!spec)
+            continue;
+        while (*spec == ' ' || *spec == '\t')
+            spec++;
+        size_t sl = strlen(spec);
+        if (sl >= 2 && ((spec[0] == '"' && spec[sl - 1] == '"') ||
+                        (spec[0] == '\'' && spec[sl - 1] == '\''))) {
+            spec++;
+            sl -= 2;
+        }
+        const char *colon = (const char *)memchr(spec, ':', sl);
+        if (!colon)
+            continue;
+        size_t klen = (size_t)(colon - spec);
+        while (klen > 0 && (spec[klen - 1] == ' ' || spec[klen - 1] == '\t'))
+            klen--;
+        int is_cc = (klen == 13 && strncasecmp(spec, "cache-control", 13) == 0) ||
+                    (klen == 10 && strncasecmp(spec, "cache-ctrl", 10) == 0);
+        if (!is_cc)
+            continue;
+        const char *val = colon + 1;
+        size_t vlen = sl - (size_t)(val - spec);
+        if (cache_bridge_value_has_esi_on(val, vlen))
+            found_esi = 1;
+    }
+    return found_esi;
+}
+
+static const htaccess_directive_t *find_matching_rewrite_esi_rule(const htaccess_directive_t *list,
+                                                                  const char *uri, int depth)
+{
+    if (!list || !uri || depth > 16)
+        return NULL;
+    for (const htaccess_directive_t *d = list; d; d = d->next) {
+        if (d->type == DIR_IFMODULE) {
+            int present = htaccess_ifmodule_is_supported(d->name);
+            int active = d->data.ifmodule.negated ? !present : present;
+            if (active) {
+                const htaccess_directive_t *hit =
+                    find_matching_rewrite_esi_rule(d->data.ifmodule.children, uri, depth + 1);
+                if (hit)
+                    return hit;
+            }
+            continue;
+        }
+        if (d->type != DIR_REWRITE_RULE || !d->data.rewrite_rule.pattern ||
+            !d->data.rewrite_rule.flags_raw)
+            continue;
+        int nocase = 0;
+        if (!explain_rewrite_flags_has_esi_on(d->data.rewrite_rule.flags_raw, &nocase))
+            continue;
+        const char *pp =
+            d->data.rewrite_rule.perdir_prefix ? d->data.rewrite_rule.perdir_prefix : "/";
+        size_t pplen = strlen(pp);
+        const char *rel = uri;
+        if (pplen > 0 && strncmp(uri, pp, pplen) == 0)
+            rel = uri + pplen;
+        else if (rel[0] == '/')
+            rel++;
+        char re_err[128];
+        htre_regex_t *re = htre_get_cached(10, d->data.rewrite_rule.pattern,
+                                           nocase ? HTRE_ICASE : 0, re_err, sizeof(re_err));
+        if (re) {
+            htre_match_t m[1];
+            if (htre_exec(re, rel, 1, m) == HTRE_MATCH)
+                return d;
+        }
+    }
+    return NULL;
+}
+
+static void check_rewrite_esi_parity(const explain_session_t *es, const htaccess_directive_t *dirs,
+                                     const htaccess_req_ctx_t *rctx, explain_report_t *rep)
+{
+    if (!es || !rep || rep->rewrite_esi_annotated)
+        return;
+    for (const explain_kv_t *kv = explain_session_env_vars(es); kv; kv = kv->next) {
+        if (!kv->name || !kv->value)
+            continue;
+        if ((strcasecmp(kv->name, "cache-control") == 0 ||
+             strcasecmp(kv->name, "cache-ctrl") == 0) &&
+            cache_bridge_value_has_esi_on(kv->value, strlen(kv->value))) {
+            rep->rewrite_esi_annotated = 1;
+            record_event_parity(
+                rep, "rewrite", 0, "RewriteRule", "HIT", "exact",
+                "RewriteRule [E=Cache-Control:...esi=on...] downgraded to no-cache", "REWRITE-ESI",
+                "Apache/LSWS Enterprise honors esi=on with cached fragments",
+                "Open-source OLS mod_cache ignores esi=on; downgraded to no-cache to prevent "
+                "cross-user bleed.");
+            return;
+        }
+    }
+    int xcc_len = 0;
+    const char *xcc = lsi_session_get_resp_header_by_name(
+        explain_session_handle((explain_session_t *)es), "X-LiteSpeed-Cache-Control", 25, &xcc_len);
+    if (xcc && xcc_len > 0 && cache_bridge_value_has_esi_on(xcc, (size_t)xcc_len)) {
+        rep->rewrite_esi_annotated = 1;
+        record_event_parity(
+            rep, "rewrite", 0, "RewriteRule", "HIT", "exact",
+            "Cache-Control esi=on downgraded to no-cache", "REWRITE-ESI",
+            "Apache/LSWS Enterprise honors esi=on with cached fragments",
+            "Open-source OLS mod_cache ignores esi=on; downgraded to no-cache to prevent "
+            "cross-user bleed.");
+        return;
+    }
+    if (rctx && rctx->rewrite_cache_veto && dirs) {
+        const htaccess_directive_t *rule =
+            find_matching_rewrite_esi_rule(dirs, explain_session_get_uri(es), 0);
+        if (rule) {
+            rep->rewrite_esi_annotated = 1;
+            record_event_parity(
+                rep, "rewrite", rule->line_number, "RewriteRule", "HIT", "exact",
+                "RewriteRule [E=Cache-Control:...esi=on...] downgraded to no-cache", "REWRITE-ESI",
+                "Apache/LSWS Enterprise honors esi=on with cached fragments",
+                "Open-source OLS mod_cache ignores esi=on; downgraded to no-cache to prevent "
+                "cross-user bleed.");
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/*  JSON & Text formatters (with full credential redaction)            */
 /* ------------------------------------------------------------------ */
 
 static uint64_t explain_rewrite_ruleset_sig(const htaccess_directive_t *dirs)
@@ -890,14 +2405,119 @@ static void print_json_escaped(const char *s)
     putchar('"');
 }
 
-static const char *redact_header_value(const char *name, const char *value)
+static void print_json_escaped_len(const char *s, size_t len)
 {
-    if (name && strcasecmp(name, "Authorization") == 0) {
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        switch (ch) {
+        case '"':
+            fputs("\\\"", stdout);
+            break;
+        case '\\':
+            fputs("\\\\", stdout);
+            break;
+        case '\n':
+            fputs("\\n", stdout);
+            break;
+        case '\r':
+            fputs("\\r", stdout);
+            break;
+        case '\t':
+            fputs("\\t", stdout);
+            break;
+        default:
+            if (ch < 0x20)
+                printf("\\u%04x", (unsigned)ch);
+            else
+                putchar((int)ch);
+            break;
+        }
+    }
+}
+
+static size_t match_redact_secret_at(const explain_report_t *rep, const char *p)
+{
+    if (!rep || !p)
+        return 0;
+    size_t best = 0;
+    for (int i = 0; i < rep->redact_secret_count; i++) {
+        const char *sec = rep->redact_secrets[i];
+        if (!sec)
+            continue;
+        size_t slen = strlen(sec);
+        if (slen > best && strncmp(p, sec, slen) == 0)
+            best = slen;
+    }
+    return best;
+}
+
+static void print_redacted_json(const explain_report_t *rep, const char *s)
+{
+    putchar('"');
+    if (s) {
+        const char *p = s;
+        while (*p) {
+            size_t m = match_redact_secret_at(rep, p);
+            if (m > 0) {
+                fputs("<redacted>", stdout);
+                p += m;
+            } else {
+                print_json_escaped_len(p, 1);
+                p++;
+            }
+        }
+    }
+    putchar('"');
+}
+
+static void print_redacted_text(const explain_report_t *rep, const char *s)
+{
+    if (!s)
+        return;
+    const char *p = s;
+    while (*p) {
+        size_t m = match_redact_secret_at(rep, p);
+        if (m > 0) {
+            fputs("<redacted>", stdout);
+            p += m;
+        } else {
+            putchar((unsigned char)*p);
+            p++;
+        }
+    }
+}
+
+static const char *redact_header_value(const explain_report_t *rep, const char *name,
+                                       const char *value)
+{
+    if (name && is_sensitive_header(rep, name)) {
         if (value && strncasecmp(value, "Basic ", 6) == 0)
             return "Basic <redacted>";
+        if (value && strncasecmp(value, "Bearer ", 7) == 0)
+            return "Bearer <redacted>";
+        if (value && strncasecmp(value, "ApiKey ", 7) == 0)
+            return "ApiKey <redacted>";
         return "<redacted>";
     }
     return value ? value : "";
+}
+
+static void print_header_value_json(const explain_report_t *rep, const char *name,
+                                    const char *value)
+{
+    if (name && is_sensitive_header(rep, name))
+        print_json_escaped(redact_header_value(rep, name, value));
+    else
+        print_redacted_json(rep, value);
+}
+
+static void print_header_value_text(const explain_report_t *rep, const char *name,
+                                    const char *value)
+{
+    if (name && is_sensitive_header(rep, name))
+        fputs(redact_header_value(rep, name, value), stdout);
+    else
+        print_redacted_text(rep, value);
 }
 
 static void print_json_report(const explain_opts_t *opts, const explain_session_t *es,
@@ -912,9 +2532,9 @@ static void print_json_report(const explain_opts_t *opts, const explain_session_
     fputs(",\"request\":{\"root\":", stdout);
     print_json_escaped(rep->real_root);
     fputs(",\"uri\":", stdout);
-    print_json_escaped(rep->initial_uri);
+    print_redacted_json(rep, rep->initial_uri);
     fputs(",\"query_string\":", stdout);
-    print_json_escaped(rep->initial_qs);
+    print_redacted_json(rep, rep->initial_qs);
     fputs(",\"method\":", stdout);
     print_json_escaped(opts->method);
     fputs(",\"ip\":", stdout);
@@ -930,7 +2550,7 @@ static void print_json_report(const explain_opts_t *opts, const explain_session_
         fputs("{\"name\":", stdout);
         print_json_escaped(kv->name);
         fputs(",\"value\":", stdout);
-        print_json_escaped(redact_header_value(kv->name, kv->value));
+        print_header_value_json(rep, kv->name, kv->value);
         putchar('}');
     }
     fputs("]}", stdout);
@@ -1000,7 +2620,16 @@ static void print_json_report(const explain_opts_t *opts, const explain_session_
         fputs(",\"fidelity\":", stdout);
         print_json_escaped(ev->fidelity);
         fputs(",\"detail\":", stdout);
-        print_json_escaped(ev->detail);
+        print_redacted_json(rep, ev->detail);
+        if (ev->parity_case[0]) {
+            fputs(",\"parity\":{\"case\":", stdout);
+            print_json_escaped(ev->parity_case);
+            fputs(",\"apache_equivalent\":", stdout);
+            print_redacted_json(rep, ev->apache_equiv);
+            fputs(",\"note\":", stdout);
+            print_redacted_json(rep, ev->parity_note);
+            putchar('}');
+        }
         putchar('}');
     }
     fputs("]", stdout);
@@ -1031,22 +2660,22 @@ static void print_json_report(const explain_opts_t *opts, const explain_session_
     const char *www = explain_session_get_www_authenticate(es);
     const char *ct = explain_session_get_content_type(es);
     printf(",\"verdict\":{\"status\":%d,\"uri\":", explain_session_get_status(es));
-    print_json_escaped(explain_session_get_uri(es));
+    print_redacted_json(rep, explain_session_get_uri(es));
     fputs(",\"query_string\":", stdout);
-    print_json_escaped(explain_session_get_query_string(es));
+    print_redacted_json(rep, explain_session_get_query_string(es));
     printf(",\"rewritten\":%s,\"location\":", explain_session_get_rewritten(es) ? "true" : "false");
     if (loc)
-        print_json_escaped(loc);
+        print_redacted_json(rep, loc);
     else
         fputs("null", stdout);
     fputs(",\"www_authenticate\":", stdout);
     if (www)
-        print_json_escaped(www);
+        print_redacted_json(rep, www);
     else
         fputs("null", stdout);
     fputs(",\"content_type\":", stdout);
     if (ct)
-        print_json_escaped(ct);
+        print_redacted_json(rep, ct);
     else
         fputs("null", stdout);
     putchar('}');
@@ -1061,7 +2690,7 @@ static void print_json_report(const explain_opts_t *opts, const explain_session_
         fputs("{\"name\":", stdout);
         print_json_escaped(kv->name);
         fputs(",\"value\":", stdout);
-        print_json_escaped(kv->value);
+        print_header_value_json(rep, kv->name, kv->value);
         putchar('}');
     }
     fputs("]", stdout);
@@ -1076,7 +2705,10 @@ static void print_json_report(const explain_opts_t *opts, const explain_session_
         fputs("{\"name\":", stdout);
         print_json_escaped(kv->name);
         fputs(",\"value\":", stdout);
-        print_json_escaped(kv->value);
+        if (is_sensitive_env_name(rep, kv->name))
+            print_json_escaped("<redacted>");
+        else
+            print_redacted_json(rep, kv->value);
         putchar('}');
     }
     fputs("]", stdout);
@@ -1091,7 +2723,7 @@ static void print_json_report(const explain_opts_t *opts, const explain_session_
         fputs("{\"name\":", stdout);
         print_json_escaped(kv->name);
         fputs(",\"value\":", stdout);
-        print_json_escaped(kv->value);
+        print_redacted_json(rep, kv->value);
         printf(",\"type\":%d}", kv->meta);
     }
     fputs("]", stdout);
@@ -1104,7 +2736,7 @@ static void print_json_report(const explain_opts_t *opts, const explain_session_
             putchar(',');
         first = 0;
         printf("{\"level\":%d,\"message\":", lg->level);
-        print_json_escaped(lg->message);
+        print_redacted_json(rep, lg->message);
         putchar('}');
     }
     fputs("]", stdout);
@@ -1118,7 +2750,37 @@ static void print_json_report(const explain_opts_t *opts, const explain_session_
         fputs("{\"check\":", stdout);
         print_json_escaped(ar->check);
         printf(",\"passed\":%s,\"detail\":", ar->passed ? "true" : "false");
-        print_json_escaped(ar->detail);
+        print_redacted_json(rep, ar->detail);
+        putchar('}');
+    }
+    fputs("]", stdout);
+
+    /* Deduplicated top-level parity_divergences */
+    fputs(",\"parity_divergences\":[", stdout);
+    int first_pd = 1;
+    for (int i = 0; i < rep->event_count; i++) {
+        const explain_stage_event_t *ev = &rep->events[i];
+        if (!ev->parity_case[0])
+            continue;
+        int dup = 0;
+        for (int j = 0; j < i; j++) {
+            if (rep->events[j].parity_case[0] &&
+                strcmp(rep->events[j].parity_case, ev->parity_case) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup)
+            continue;
+        if (!first_pd)
+            putchar(',');
+        first_pd = 0;
+        fputs("{\"case\":", stdout);
+        print_json_escaped(ev->parity_case);
+        fputs(",\"apache_equivalent\":", stdout);
+        print_redacted_json(rep, ev->apache_equiv);
+        fputs(",\"note\":", stdout);
+        print_redacted_json(rep, ev->parity_note);
         putchar('}');
     }
     fputs("]}\n", stdout);
@@ -1127,9 +2789,13 @@ static void print_json_report(const explain_opts_t *opts, const explain_session_
 static void print_text_report(const explain_opts_t *opts, const explain_session_t *es,
                               const explain_report_t *rep)
 {
-    printf("request  %s %s%s%s (host=%s, ip=%s, https=%s)\n", opts->method, rep->initial_uri,
-           rep->initial_qs[0] ? "?" : "", rep->initial_qs, opts->host, opts->ip,
-           opts->https ? "on" : "off");
+    printf("request  %s ", opts->method);
+    print_redacted_text(rep, rep->initial_uri);
+    if (rep->initial_qs[0]) {
+        putchar('?');
+        print_redacted_text(rep, rep->initial_qs);
+    }
+    printf(" (host=%s, ip=%s, https=%s)\n", opts->host, opts->ip, opts->https ? "on" : "off");
     printf("fidelity %s\n", rep->has_simulated_hit ? "simulated" : "exact");
 
     for (int i = 0; i < rep->walk_trace.walked_count; i++) {
@@ -1155,8 +2821,17 @@ static void print_text_report(const explain_opts_t *opts, const explain_session_
     }
     for (int i = 0; i < rep->event_count; i++) {
         const explain_stage_event_t *ev = &rep->events[i];
-        printf("%-8s [%-12s] L%-4d %-20s %-9s (%s) %s\n", i == 0 ? "trace" : "", ev->stage,
-               ev->line_number, ev->directive, ev->outcome, ev->fidelity, ev->detail);
+        printf("%-8s [%-12s] L%-4d %-20s %-9s (%s) ", i == 0 ? "trace" : "", ev->stage,
+               ev->line_number, ev->directive, ev->outcome, ev->fidelity);
+        print_redacted_text(rep, ev->detail);
+        putchar('\n');
+        if (ev->parity_case[0]) {
+            printf("  parity [%s] Apache: ", ev->parity_case);
+            print_redacted_text(rep, ev->apache_equiv);
+            fputs(" | LiteHTTPD: ", stdout);
+            print_redacted_text(rep, ev->parity_note);
+            putchar('\n');
+        }
     }
 
     if (rep->vb_eval.active && !rep->vb_eval.eval_error) {
@@ -1176,33 +2851,49 @@ static void print_text_report(const explain_opts_t *opts, const explain_session_
 
     const char *loc = explain_session_get_location(es);
     printf("verdict  HTTP %d", explain_session_get_status(es));
-    if (loc)
-        printf(" -> Location: %s", loc);
-    else if (explain_session_get_rewritten(es))
-        printf(" -> URI: %s%s%s", explain_session_get_uri(es),
-               explain_session_get_query_string(es)[0] ? "?" : "",
-               explain_session_get_query_string(es));
+    if (loc) {
+        fputs(" -> Location: ", stdout);
+        print_redacted_text(rep, loc);
+    } else if (explain_session_get_rewritten(es)) {
+        fputs(" -> URI: ", stdout);
+        print_redacted_text(rep, explain_session_get_uri(es));
+        const char *fqs = explain_session_get_query_string(es);
+        if (fqs && fqs[0]) {
+            putchar('?');
+            print_redacted_text(rep, fqs);
+        }
+    }
     putchar('\n');
 
     int first = 1;
     for (const explain_kv_t *kv = explain_session_resp_headers(es); kv; kv = kv->next) {
-        printf("%-8s %s: %s\n", first ? "headers" : "", kv->name, kv->value);
+        printf("%-8s %s: ", first ? "headers" : "", kv->name);
+        print_header_value_text(rep, kv->name, kv->value);
+        putchar('\n');
         first = 0;
     }
     first = 1;
     for (const explain_kv_t *kv = explain_session_env_vars(es); kv; kv = kv->next) {
-        printf("%-8s %s=%s\n", first ? "env" : "", kv->name, kv->value);
+        printf("%-8s %s=", first ? "env" : "", kv->name);
+        if (is_sensitive_env_name(rep, kv->name))
+            fputs("<redacted>", stdout);
+        else
+            print_redacted_text(rep, kv->value);
+        putchar('\n');
         first = 0;
     }
     first = 1;
     for (const explain_kv_t *kv = explain_session_php_inis(es); kv; kv = kv->next) {
-        printf("%-8s %s = %s\n", first ? "php_ini" : "", kv->name, kv->value);
+        printf("%-8s %s = ", first ? "php_ini" : "", kv->name);
+        print_redacted_text(rep, kv->value);
+        putchar('\n');
         first = 0;
     }
     for (int i = 0; i < rep->assertion_count; i++) {
         const explain_assert_result_t *ar = &rep->assertions[i];
-        printf("%-8s [%s] %s (%s)\n", i == 0 ? "assert" : "", ar->passed ? "PASS" : "FAIL",
-               ar->check, ar->detail);
+        printf("%-8s [%s] %s (", i == 0 ? "assert" : "", ar->passed ? "PASS" : "FAIL", ar->check);
+        print_redacted_text(rep, ar->detail);
+        fputs(")\n", stdout);
     }
 }
 
@@ -1663,8 +3354,10 @@ int main(int argc, char **argv)
         const char *h = opts.headers[i];
         const char *colon = strchr(h, ':');
         if (!colon || colon == h) {
-            fprintf(stderr, "litehttpd-explain: invalid --header '%s' (expected 'Name: Value')\n",
-                    h);
+            size_t bad_nlen = colon ? (size_t)(colon - h) : strcspn(h, " \t");
+            fprintf(stderr, "litehttpd-explain: invalid --header '%.*s' (expected 'Name: Value')\n",
+                    (int)(bad_nlen > 64u ? 64u : bad_nlen), h);
+            free_redact_secrets(rep);
             explain_session_destroy(es);
             free(rep);
             return 1;
@@ -1709,7 +3402,8 @@ int main(int argc, char **argv)
         const char *e = opts.envs[i];
         const char *eq = strchr(e, '=');
         if (!eq || eq == e) {
-            fprintf(stderr, "litehttpd-explain: invalid --env '%s' (expected 'KEY=VALUE')\n", e);
+            fprintf(stderr, "litehttpd-explain: invalid --env entry (expected 'KEY=VALUE')\n");
+            free_redact_secrets(rep);
             explain_session_destroy(es);
             free(rep);
             return 1;
@@ -1727,6 +3421,10 @@ int main(int argc, char **argv)
         explain_session_set_env_var(es, "HTACCESS_ALLOW_OVERRIDE", opts.allow_override);
     if (opts.allow_override_list)
         explain_session_set_env_var(es, "HTACCESS_ALLOW_OVERRIDE_LIST", opts.allow_override_list);
+
+    add_sensitive_header(rep, "Authorization");
+    add_sensitive_header(rep, "X-API-Key");
+    snapshot_redact_secrets(rep, es);
 
     /* CLI simulation runs as an unprivileged developer/CI user: allow user-owned
      * trust-root files while still rejecting symlinks and group/world-writable paths. */
@@ -1749,6 +3447,9 @@ int main(int argc, char **argv)
                      "no active directives in scope");
         goto emit_output;
     }
+
+    collect_sensitive_headers_rec(rep, dirs, 0);
+    snapshot_redact_secrets(rep, es);
 
     /* Stage 2: options */
     for (const htaccess_directive_t *d = dirs; d; d = d->next) {
@@ -1802,32 +3503,8 @@ int main(int argc, char **argv)
         }
     }
 
-    /* Stage 3: env + RequestHeader + SecRuleEngine */
-    exec_modsec_bridge(session, dirs);
-    for (const htaccess_directive_t *d = dirs; d; d = d->next) {
-        if (d->type == DIR_SETENV) {
-            exec_setenv(session, d);
-            char detail[256];
-            snprintf(detail, sizeof(detail), "%s=%s", d->name ? d->name : "",
-                     d->value ? d->value : "1");
-            record_event(rep, "env", d->line_number, "SetEnv", "HIT", "exact", detail);
-        } else if (d->type == DIR_SETENVIF || d->type == DIR_SETENVIF_NOCASE) {
-            exec_setenvif(session, d);
-            record_event(rep, "env", d->line_number,
-                         d->type == DIR_SETENVIF_NOCASE ? "SetEnvIfNoCase" : "SetEnvIf", "HIT",
-                         "exact", d->name ? d->name : "");
-        } else if (d->type == DIR_BROWSER_MATCH) {
-            exec_browser_match(session, d);
-            record_event(rep, "env", d->line_number, "BrowserMatch", "HIT", "exact",
-                         d->name ? d->name : "");
-        } else if (d->type == DIR_REQUEST_HEADER_SET || d->type == DIR_REQUEST_HEADER_UNSET) {
-            exec_request_header(session, d);
-            record_event(rep, "env", d->line_number, "RequestHeader", "HIT", "exact",
-                         d->name ? d->name : "");
-        }
-    }
-
-    /* Stage 3b: AIPolicy Stage 1 (classification + AIPolicyVerify + AI_BOT_* env export) */
+    /* Stage 3a: AIPolicy Stage 1 (classification + AIPolicyVerify + AI_BOT_* env export,
+     * mirrors mod_htaccess.c (0a)) */
     if (exec_ai_policy_classify_ex(session, dirs, &rep->vb_eval, &rep->ai_eval) != 0) {
         lsi_session_set_status(session, 500);
         lsi_session_set_resp_header(session, "Cache-Control", 13, "private, no-store", 17);
@@ -1848,50 +3525,78 @@ int main(int argc, char **argv)
         record_event(rep, "aipolicy", 0, "AIPolicy", "HIT", "exact", detail);
     }
 
-    /* Stage 4: conditionals (<If>/<ElseIf>/<Else> request phase) */
-    for (const htaccess_directive_t *d = dirs; d;) {
-        if (d->type == DIR_IF) {
-            if (run_if_chain_request(session, &d, rep)) {
-                apply_error_and_always_headers(session, dirs, rep);
-                goto emit_output;
-            }
-        } else {
-            d = d->next;
+    /* Stage 3b: conditional env directives (SetEnvIf / SetEnvIfNoCase / BrowserMatch,
+     * mirrors mod_htaccess.c (0b) before Edge Auth and ACLs) */
+    for (const htaccess_directive_t *d = dirs; d; d = d->next) {
+        if (d->type == DIR_SETENVIF || d->type == DIR_SETENVIF_NOCASE) {
+            exec_setenvif(session, d);
+            record_event(rep, "env", d->line_number,
+                         d->type == DIR_SETENVIF_NOCASE ? "SetEnvIfNoCase" : "SetEnvIf", "HIT",
+                         "exact", d->name ? d->name : "");
+        } else if (d->type == DIR_BROWSER_MATCH) {
+            exec_browser_match(session, d);
+            record_event(rep, "env", d->line_number, "BrowserMatch", "HIT", "exact",
+                         d->name ? d->name : "");
         }
     }
 
-    /* Stage 5 & 6: scopes (<Files>, <FilesMatch>, <Limit>, <LimitExcept>, <If>) + authz */
+    /* Stage 3c: Native Edge Auth (EdgeApiKey / EdgeApiKeyHeader / EdgeJwtVerify,
+     * mirrors mod_htaccess.c (a-edge)) */
+    if (eval_edge_auth_explain(session, dirs, explain_session_get_uri(es),
+                               extract_filename(explain_session_get_uri(es)), opts.method,
+                               opts.bot_now, rep, "directory")) {
+        apply_error_and_always_headers(session, dirs, rep);
+        goto emit_output;
+    }
+
+    /* Stage 4: Top-level ACL/Auth then scoped containers (<Files>, <FilesMatch>, <Limit>,
+     * <LimitExcept>, <If> ACL/Auth — mirrors mod_htaccess.c (a), (a3), (a4), (a4b)) */
     auth_cfg_t top_auth_cfg;
     auth_collect_config(dirs, NULL, &top_auth_cfg);
     const char *filename = extract_filename(explain_session_get_uri(es));
     int denied = 0;
+
+    if (eval_scope_acl_and_auth(session, dirs, opts.ip, NULL, rep, "directory"))
+        denied = 1;
 
     for (const htaccess_directive_t *d = dirs; d && !denied;) {
         if (d->type == DIR_FILES) {
             int matched = (d->name && fnmatch(d->name, filename, 0) == 0);
             record_event(rep, "scopes", d->line_number, "<Files>", matched ? "HIT" : "MISS",
                          "exact", d->name ? d->name : "");
-            if (matched && container_acl_denies(d->data.files.children, session, opts.ip,
-                                                &top_auth_cfg, rep, "<Files>"))
-                denied = 1;
+            if (matched) {
+                record_skipped_container_request_headers(session, d->data.files.children, rep,
+                                                         "<Files>", 0);
+                if (container_acl_denies(d->data.files.children, session, opts.ip, &top_auth_cfg,
+                                         rep, "<Files>"))
+                    denied = 1;
+            }
             d = d->next;
         } else if (d->type == DIR_FILES_MATCH) {
             int matched = (d->data.files_match.pattern &&
                            fm_regex_matches(d->data.files_match.pattern, filename) == 1);
             record_event(rep, "scopes", d->line_number, "<FilesMatch>", matched ? "HIT" : "MISS",
                          "exact", d->data.files_match.pattern ? d->data.files_match.pattern : "");
-            if (matched && container_acl_denies(d->data.files_match.children, session, opts.ip,
-                                                &top_auth_cfg, rep, "<FilesMatch>"))
-                denied = 1;
+            if (matched) {
+                record_skipped_container_request_headers(session, d->data.files_match.children, rep,
+                                                         "<FilesMatch>", 0);
+                if (container_acl_denies(d->data.files_match.children, session, opts.ip,
+                                         &top_auth_cfg, rep, "<FilesMatch>"))
+                    denied = 1;
+            }
             d = d->next;
         } else if (d->type == DIR_LIMIT || d->type == DIR_LIMIT_EXCEPT) {
             int matched = limit_should_exec(d, opts.method);
             const char *tag = (d->type == DIR_LIMIT) ? "<Limit>" : "<LimitExcept>";
             record_event(rep, "scopes", d->line_number, tag, matched ? "HIT" : "MISS", "exact",
                          d->data.limit.methods ? d->data.limit.methods : "");
-            if (matched && container_acl_denies(d->data.limit.children, session, opts.ip,
-                                                &top_auth_cfg, rep, tag))
-                denied = 1;
+            if (matched) {
+                record_skipped_container_request_headers(session, d->data.limit.children, rep, tag,
+                                                         0);
+                if (container_acl_denies(d->data.limit.children, session, opts.ip, &top_auth_cfg,
+                                         rep, tag))
+                    denied = 1;
+            }
             d = d->next;
         } else if (d->type == DIR_IF) {
             int branch_taken = 0;
@@ -1916,15 +3621,13 @@ int main(int argc, char **argv)
         }
     }
 
-    if (!denied && eval_scope_acl_and_auth(session, dirs, opts.ip, NULL, rep, "directory"))
-        denied = 1;
-
     if (denied) {
         apply_error_and_always_headers(session, dirs, rep);
         goto emit_output;
     }
 
-    /* Stage 6b: AIPolicy Stage 2 (runtime enforcement: allow / 403 / 402 / challenge) */
+    /* Stage 5: AIPolicy Stage 2 (runtime enforcement: allow / 403 / 402 / challenge,
+     * mirrors mod_htaccess.c (a-1b)) */
     if (rep->ai_eval.active) {
         int ai_rc = exec_ai_policy_enforce(session, &rep->ai_eval);
         if (ai_rc == AI_POLICY_RC_DENY) {
@@ -1963,7 +3666,8 @@ int main(int argc, char **argv)
         }
     }
 
-    /* Stage 7: redirect (Redirect / RedirectPermanent / RedirectTemp / RedirectMatch) */
+    /* Stage 6: redirect (Redirect / RedirectPermanent / RedirectTemp / RedirectMatch,
+     * mirrors mod_htaccess.c (b)) */
     for (const htaccess_directive_t *d = dirs; d; d = d->next) {
         if (d->type == DIR_REDIRECT) {
             if (exec_redirect(session, d) > 0) {
@@ -1978,6 +3682,9 @@ int main(int argc, char **argv)
                 goto emit_output;
             }
         } else if (d->type == DIR_REDIRECT_MATCH) {
+            int qlen_before = 0;
+            const char *qs_before = lsi_session_get_query_string(session, &qlen_before);
+            int had_qs = (qs_before && qlen_before > 0);
             if (exec_redirect_match(session, d) > 0) {
                 char detail[256];
                 snprintf(detail, sizeof(detail), "%s -> HTTP %d %s",
@@ -1986,9 +3693,47 @@ int main(int argc, char **argv)
                          explain_session_get_location(es) ? explain_session_get_location(es) : "");
                 record_event(rep, "redirect", d->line_number, "RedirectMatch", "HIT", "exact",
                              detail);
+                maybe_annotate_redirect_frag(rep, d, had_qs);
                 apply_error_and_always_headers(session, dirs, rep);
                 goto emit_output;
             }
+        }
+    }
+
+    /* Stage 7: non-terminal request directives (SecRuleEngine, top-level SetEnv,
+     * top-level RequestHeader — mirrors mod_htaccess.c (b2)) */
+    exec_modsec_bridge(session, dirs);
+    {
+        const htaccess_directive_t *sec_eff = NULL;
+        for (const htaccess_directive_t *d = dirs; d; d = d->next) {
+            if (d->type == DIR_SEC_RULE_ENGINE && d->value)
+                sec_eff = d;
+        }
+        if (sec_eff && strcasecmp(sec_eff->value, "Off") == 0) {
+            record_event_parity(
+                rep, "env", sec_eff->line_number, "SecRuleEngine", "HIT", "exact",
+                "SecRuleEngine Off bridged via modsecurity=off env", "SECRULE",
+                "Apache 2.4 mod_security2 disables engine per directory",
+                "Bridged via modsecurity=off env on OLS 1.9.5+; ignored if vhost sets "
+                "'modsecurity always'.");
+        } else if (sec_eff && strcasecmp(sec_eff->value, "DetectionOnly") == 0) {
+            record_event_parity(rep, "env", sec_eff->line_number, "SecRuleEngine", "HIT", "exact",
+                                "SecRuleEngine DetectionOnly bridged as On", "SECRULE",
+                                "Apache 2.4 mod_security2 switches to audit-only DetectionOnly",
+                                "OLS modsecurity-ls bridge treats DetectionOnly as On; use vhost "
+                                "ctl:ruleEngine=DetectionOnly.");
+        }
+    }
+    for (const htaccess_directive_t *d = dirs; d; d = d->next) {
+        if (d->type == DIR_SETENV) {
+            exec_setenv(session, d);
+            char detail[256];
+            snprintf(detail, sizeof(detail), "%s=%s", d->name ? d->name : "",
+                     d->value ? d->value : "1");
+            record_event(rep, "env", d->line_number, "SetEnv", "HIT", "exact", detail);
+        } else if (d->type == DIR_REQUEST_HEADER_SET || d->type == DIR_REQUEST_HEADER_UNSET) {
+            exec_request_header(session, d);
+            record_request_header_event(rep, d, NULL);
         }
     }
 
@@ -2070,6 +3815,15 @@ int main(int argc, char **argv)
         snprintf(rep->target_dir, sizeof(rep->target_dir), "%s", new_target_dir);
         if (!dirs)
             goto emit_output;
+
+        collect_sensitive_headers_rec(rep, dirs, 0);
+        snapshot_redact_secrets(rep, es);
+
+        if (eval_edge_auth_explain(session, dirs, explain_session_get_uri(es), filename,
+                                   opts.method, opts.bot_now, rep, "rewritten-directory")) {
+            apply_error_and_always_headers(session, dirs, rep);
+            goto emit_output;
+        }
 
         for (const htaccess_directive_t *sd = dirs; sd; sd = sd->next) {
             if (sd->type == DIR_SETENVIF || sd->type == DIR_SETENVIF_NOCASE)
@@ -2174,6 +3928,19 @@ int main(int argc, char **argv)
         uint64_t new_rw_sig = explain_rewrite_ruleset_sig(dirs);
         if (new_rw_sig == 0 || new_rw_sig == prev_rw_sig) {
             break;
+        }
+    }
+
+    /* Stage 8b: conditionals (<If>/<ElseIf>/<Else> non-ACL request-phase children,
+     * mirrors mod_htaccess.c (h)) */
+    for (const htaccess_directive_t *d = dirs; d;) {
+        if (d->type == DIR_IF) {
+            if (run_if_chain_request(session, &d, rep)) {
+                apply_error_and_always_headers(session, dirs, rep);
+                goto emit_output;
+            }
+        } else {
+            d = d->next;
         }
     }
 
@@ -2377,8 +4144,15 @@ int main(int argc, char **argv)
                              d->value ? d->value : "");
                 break;
             case DIR_LITEMAGE:
-                record_event(rep, "response", d->line_number, "LiteMage", "SKIPPED",
-                             "enterprise-only", d->value ? d->value : "");
+                if (d->value && strcasecmp(d->value, "on") == 0) {
+                    record_event_parity(
+                        rep, "response", d->line_number, "LiteMage", "SKIPPED", "enterprise-only",
+                        d->value, "LITEMAGE", "LSWS Enterprise enables LiteMage ESI hole-punching",
+                        "LiteMage on is ignored as enterprise-only on open-source OLS.");
+                } else {
+                    record_event(rep, "response", d->line_number, "LiteMage", "SKIPPED", "exact",
+                                 d->value ? d->value : "");
+                }
                 break;
             default:
                 if (htaccess_is_header_directive(d->type)) {
@@ -2478,11 +4252,15 @@ int main(int argc, char **argv)
             int vb_lock = (rctx_cache && rctx_cache->vb_response_lock);
 
             if (optout_veto || esi_veto || esi_active || priv_invalid || vb_lock) {
+                check_rewrite_esi_parity(es, dirs, rctx_cache, rep);
                 lsi_session_set_resp_header(session, "X-LiteSpeed-Cache-Control", 25, "no-cache",
                                             8);
                 if (cache_bridge_apply_veto_env(session, 1) != 0)
                     lsi_session_set_status(session, 500);
             }
+        }
+        if (rep->edge_auth_vary_hdr[0] || rep->edge_auth_jwt_hdr[0]) {
+            explain_ea_apply_isolation(session, rep);
         }
         if (rep->vb_eval.active || rep->ai_eval.vary_sig_headers) {
             rep->vb_eval.active = 1;
@@ -2509,6 +4287,7 @@ emit_output:;
     auth_group_cache_clear();
     verified_bot_reset_cache_for_test();
     htaccess_cache_destroy();
+    free_redact_secrets(rep);
     explain_session_destroy(es);
     free(rep);
     return exit_code;

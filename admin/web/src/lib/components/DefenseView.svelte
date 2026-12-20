@@ -8,8 +8,12 @@
     AccessListIPMode,
     AccessListPreset,
     ApplyResult,
+    CreatedEdgeAPIKey,
     DefenseConfig,
     DefenseSiteSaveResponse,
+    EdgeAuthMode,
+    EdgeJWTConfig,
+    EdgeJWTMode,
     FirewalldStatus,
     FirewalldWhitelistEntry,
     FirewalldWhitelistStatus,
@@ -24,25 +28,23 @@
   type AIAction = 'allow' | 'deny' | 'challenge' | 'payment';
   type PresetId = 'monitor' | 'wp-login' | 'ai-strict' | 'api-protect' | 'high-defense';
 
-  interface GlobalDefenseExt extends DefenseConfig {
-    bot_challenge_mode?: string;
-    bot_challenge_provider?: string;
-    bot_challenge_difficulty?: string;
-    bot_challenge_ttl?: string;
-    bot_challenge_action?: string;
-    bot_challenge_escalate?: string;
-    bot_challenge_preset?: string;
-    altcha_max_number?: string;
-    altcha_invisible?: string;
-    brute_force_protection?: string;
-    brute_force_allowed_attempts?: string;
-    brute_force_window?: string;
-    brute_force_action?: string;
-    ai_policy_signal?: string;
-    ai_policy_verify?: string;
-    verified_bot_sig_policy?: string;
-    clear_keys?: string[];
-  }
+  const MANAGED_GLOBAL_CLEAR_PAIRS: Array<{ key: string; field: keyof DefenseConfig }> = [
+    { key: 'BotChallengeMode', field: 'bot_challenge_mode' },
+    { key: 'BotChallengeProvider', field: 'bot_challenge_provider' },
+    { key: 'BotChallengeDifficulty', field: 'bot_challenge_difficulty' },
+    { key: 'BotChallengeTTL', field: 'bot_challenge_ttl' },
+    { key: 'BotChallengeAction', field: 'bot_challenge_action' },
+    { key: 'BotChallengeEscalate', field: 'bot_challenge_escalate' },
+    { key: 'BotChallengePreset', field: 'bot_challenge_preset' },
+    { key: 'ALTCHAMaxNumber', field: 'altcha_max_number' },
+    { key: 'ALTCHAInvisible', field: 'altcha_invisible' },
+    { key: 'BruteForceAllowedAttempts', field: 'brute_force_allowed_attempts' },
+    { key: 'BruteForceWindow', field: 'brute_force_window' },
+    { key: 'BruteForceAction', field: 'brute_force_action' },
+    { key: 'AIPolicySignal', field: 'ai_policy_signal' },
+    { key: 'AIPolicyVerify', field: 'ai_policy_verify' },
+    { key: 'VerifiedBotSigPolicy', field: 'verified_bot_sig_policy' },
+  ];
 
   const PRESETS: Record<
     PresetId,
@@ -383,6 +385,23 @@
   let alNewKeyLabel = $state('');
   let alKeyBusy = $state(false);
   let alRevealedKey = $state.raw<AccessListCreatedAPIKey | null>(null);
+  // v3.4.0: Native Edge Auth state
+  let alEdgeMode = $state<EdgeAuthMode>('off');
+  let alEdgeHeader = $state('');
+  let alEdgeKeyLabel = $state('');
+  let alEdgeKeyRate = $state('');
+  let alEdgeKeyBusy = $state(false);
+  let alEdgeSaving = $state(false);
+  let alEdgeErr = $state('');
+  let alRevealedEdgeKey = $state.raw<CreatedEdgeAPIKey | null>(null);
+  let alJwtEnabled = $state(false);
+  let alJwtMode = $state<EdgeJWTMode>('eddsa');
+  let alJwtPubKey = $state('');
+  let alJwtSecretFile = $state('');
+  let alJwtIssuer = $state('');
+  let alJwtAudience = $state('');
+  let alJwtLeeway = $state('0');
+  let alJwtHeader = $state('');
   let banSourceFilter = $state<'all' | BanSource>('all');
   let banQuery = $state('');
   let flushModalScope = $state<string | null>(null);
@@ -527,9 +546,9 @@
     return ['# BEGIN LiteHTTPD 5D Defense', ...lines, '# END LiteHTTPD 5D Defense'].join('\n') + '\n';
   }
 
-  function buildGlobalPayload(includeClearKeys = true): GlobalDefenseExt {
+  function buildGlobalPayload(includeClearKeys = true): DefenseConfig {
     const isAltcha = policy.bot_provider === 'altcha';
-    const next: GlobalDefenseExt = {
+    const next: DefenseConfig = {
       enabled: moduleEnabled || '0',
       stat_cache_ttl_ms: String(statCacheTTL ?? '').trim(),
       bot_challenge: policy.bot_enabled ? 'On' : 'Off',
@@ -577,11 +596,14 @@
 
     if (includeClearKeys) {
       const clears: string[] = [];
-      if (initialGlobalSnapshot.BotChallengePreset && !next.bot_challenge_preset) {
-        clears.push('BotChallengePreset');
-      }
       if (initialGlobalSnapshot.HTAccessStatCacheTTL && !next.stat_cache_ttl_ms) {
         clears.push('HTAccessStatCacheTTL', 'HTACCESS_STAT_CACHE_TTL_MS');
+      }
+      for (const { key, field } of MANAGED_GLOBAL_CLEAR_PAIRS) {
+        const val = next[field];
+        if (initialGlobalSnapshot[key] && (!val || (typeof val === 'string' && val.trim() === ''))) {
+          clears.push(key);
+        }
       }
       if (clears.length > 0) {
         next.clear_keys = clears;
@@ -591,15 +613,29 @@
     return next;
   }
 
-  function hydrateFromGlobal(d: GlobalDefenseExt) {
+  function hydrateFromGlobal(d: DefenseConfig) {
     moduleEnabled = d.enabled ?? '0';
     policySignMode = (d.policy_sign_mode || 'off').toLowerCase();
     statCacheTTL = d.stat_cache_ttl_ms ?? '1000';
     extraParams = { ...(d.extra_params ?? {}) };
 
     initialGlobalSnapshot = {
-      BotChallengePreset: d.bot_challenge_preset ?? '',
       HTAccessStatCacheTTL: d.stat_cache_ttl_ms ?? '',
+      BotChallengeMode: d.bot_challenge_mode ?? '',
+      BotChallengeProvider: d.bot_challenge_provider ?? '',
+      BotChallengeDifficulty: d.bot_challenge_difficulty ?? '',
+      BotChallengeTTL: d.bot_challenge_ttl ?? '',
+      BotChallengeAction: d.bot_challenge_action ?? '',
+      BotChallengeEscalate: d.bot_challenge_escalate ?? '',
+      BotChallengePreset: d.bot_challenge_preset ?? '',
+      ALTCHAMaxNumber: d.altcha_max_number ?? '',
+      ALTCHAInvisible: d.altcha_invisible ?? '',
+      BruteForceAllowedAttempts: d.brute_force_allowed_attempts ?? '',
+      BruteForceWindow: d.brute_force_window ?? '',
+      BruteForceAction: d.brute_force_action ?? '',
+      AIPolicySignal: d.ai_policy_signal ?? '',
+      AIPolicyVerify: d.ai_policy_verify ?? '',
+      VerifiedBotSigPolicy: d.verified_bot_sig_policy ?? '',
     };
 
     const rl = parseRateLimit(d.rate_limit);
@@ -720,7 +756,7 @@
         policyStatus = res.policy_status;
         htaccessPath = '';
         hasSiteBlock = false;
-        hydrateFromGlobal(res.defense as GlobalDefenseExt);
+        hydrateFromGlobal(res.defense);
         if (res.policy_status.shm_available) {
           appState.updateEpoch(res.policy_status.policy_epoch, true);
         }
@@ -808,6 +844,7 @@
   }
 
   async function loadFirewalld() {
+    if (!appState.isAdmin) return;
     fwdLoading = true;
     fwdError = '';
     wlError = '';
@@ -871,6 +908,39 @@
     }
   }
 
+  function syncEdgeAuthForm(al: AccessList | null) {
+    alEdgeErr = '';
+    if (!al) {
+      alEdgeMode = 'off';
+      alEdgeHeader = '';
+      alJwtEnabled = false;
+      alJwtMode = 'eddsa';
+      alJwtPubKey = '';
+      alJwtSecretFile = '';
+      alJwtIssuer = '';
+      alJwtAudience = '';
+      alJwtLeeway = '0';
+      alJwtHeader = '';
+      return;
+    }
+    alEdgeMode = al.edge_auth_mode === 'native' ? 'native' : 'off';
+    alEdgeHeader = al.edge_api_key_header ?? '';
+    const jwt = al.edge_jwt;
+    alJwtEnabled = Boolean(jwt?.enabled);
+    alJwtMode = jwt?.mode === 'hs256_file' ? 'hs256_file' : 'eddsa';
+    alJwtPubKey = jwt?.eddsa_pub_key ?? '';
+    alJwtSecretFile = jwt?.hs256_secret_file ?? '';
+    alJwtIssuer = jwt?.issuer ?? '';
+    alJwtAudience = jwt?.audience ?? '';
+    alJwtLeeway = String(jwt?.leeway_sec ?? 0);
+    alJwtHeader = jwt?.header ?? '';
+  }
+
+  function selectAccessList(al: AccessList) {
+    alSelected = al;
+    syncEdgeAuthForm(al);
+  }
+
   async function loadAccessLists() {
     alLoading = true;
     alError = '';
@@ -879,7 +949,9 @@
       const list = res.items ?? [];
       accessLists = list;
       if (alSelected) {
-        alSelected = list.find((item) => item.id === alSelected?.id) ?? null;
+        const refreshed = list.find((item) => item.id === alSelected?.id) ?? null;
+        alSelected = refreshed;
+        syncEdgeAuthForm(refreshed);
       }
     } catch (err) {
       alError = err instanceof ApiError ? err.message : String(err);
@@ -962,7 +1034,7 @@
             auth_realm_title: alFormRealm.trim(),
           });
       alModalOpen = false;
-      alSelected = savedRes.item;
+      selectAccessList(savedRes.item);
       appState.toast('ok', isZh ? 'Access List 已保存' : 'Access List saved');
       await loadAccessLists();
     } catch (err) {
@@ -1060,6 +1132,97 @@
     }
   }
 
+  async function handleSaveEdgeAuth(e: SubmitEvent) {
+    e.preventDefault();
+    if (!alSelected || alEdgeSaving || !appState.isAdmin) return;
+    alEdgeErr = '';
+    const leewayNum = Math.min(300, Math.max(0, Number.parseInt(alJwtLeeway, 10) || 0));
+    let edge_jwt: EdgeJWTConfig | null = null;
+    if (alJwtEnabled) {
+      if (alJwtMode === 'eddsa' && !alJwtPubKey.trim()) {
+        alEdgeErr = isZh
+          ? '启用 EdDSA JWT 验签时必须填写 43 位 Base64URL 公钥。'
+          : 'EdDSA JWT mode requires a 43-character base64url Ed25519 public key.';
+        return;
+      }
+      if (alJwtMode === 'hs256_file' && !alJwtSecretFile.trim()) {
+        alEdgeErr = isZh
+          ? '启用 HS256 文件模式时必须填写位于 webroot 之外的密钥文件绝对路径。'
+          : 'HS256 file mode requires an absolute secret file path outside webroot.';
+        return;
+      }
+      edge_jwt = {
+        enabled: true,
+        mode: alJwtMode,
+        eddsa_pub_key: alJwtMode === 'eddsa' ? alJwtPubKey.trim() : undefined,
+        hs256_secret_file: alJwtMode === 'hs256_file' ? alJwtSecretFile.trim() : undefined,
+        issuer: alJwtIssuer.trim() || undefined,
+        audience: alJwtAudience.trim() || undefined,
+        leeway_sec: leewayNum,
+        header: alJwtHeader.trim() || undefined,
+      };
+    } else if (alSelected.edge_jwt) {
+      edge_jwt = { enabled: false };
+    }
+    alEdgeSaving = true;
+    try {
+      const updated = await api.accessListUpdate(alSelected.id, {
+        edge_auth_mode: alEdgeMode,
+        edge_api_key_header: alEdgeHeader.trim(),
+        edge_jwt,
+      });
+      selectAccessList(updated.item);
+      appState.toast(
+        'ok',
+        isZh
+          ? `Native Edge Auth 已更新（同步 ${updated.synced_sites?.length ?? 0} 个站点）`
+          : `Native Edge Auth updated (${updated.synced_sites?.length ?? 0} site(s) synced)`,
+      );
+      await loadAccessLists();
+    } catch (err) {
+      alEdgeErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      alEdgeSaving = false;
+    }
+  }
+
+  async function handleALCreateEdgeKey(e: SubmitEvent) {
+    e.preventDefault();
+    if (!alSelected || alEdgeKeyBusy || !appState.isAdmin) return;
+    alEdgeErr = '';
+    alEdgeKeyBusy = true;
+    try {
+      const res = await api.addAccessListEdgeKey(alSelected.id, {
+        label: alEdgeKeyLabel.trim() || undefined,
+        rate_limit: alEdgeKeyRate.trim() || undefined,
+      });
+      alRevealedEdgeKey = res.item;
+      alEdgeKeyLabel = '';
+      alEdgeKeyRate = '';
+      await loadAccessLists();
+    } catch (err) {
+      alEdgeErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      alEdgeKeyBusy = false;
+    }
+  }
+
+  async function handleALDeleteEdgeKey(keyId: string) {
+    if (!alSelected || alEdgeKeyBusy || !appState.isAdmin) return;
+    alEdgeKeyBusy = true;
+    alEdgeErr = '';
+    try {
+      const updated = await api.deleteAccessListEdgeKey(alSelected.id, keyId);
+      selectAccessList(updated.item);
+      appState.toast('ok', isZh ? `已吊销 Edge API Key ${keyId}` : `Revoked Edge API key ${keyId}`);
+      await loadAccessLists();
+    } catch (err) {
+      alEdgeErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      alEdgeKeyBusy = false;
+    }
+  }
+
   async function copyPlain(text: string) {
     try {
       await navigator.clipboard.writeText(text);
@@ -1075,13 +1238,20 @@
       if (!sitesLoaded) {
         await loadSites();
       }
-      let initial = 'global';
+      let initial = appState.isAdmin ? 'global' : (sites[0]?.name ?? '');
       if (appState.selectedSiteForDefense) {
         initial = appState.selectedSiteForDefense;
         appState.selectedSiteForDefense = null;
       }
       scope = initial;
-      await Promise.all([loadScope(initial), loadFirewalld()]);
+      if (initial) {
+        await Promise.all([
+          loadScope(initial),
+          appState.isAdmin ? loadFirewalld() : Promise.resolve(),
+        ]);
+      } else {
+        loading = false;
+      }
     })();
     return () => {
       if (previewTimer) clearTimeout(previewTimer);
@@ -1285,6 +1455,7 @@
     if (e.key === 'Escape') {
       if (alModalOpen) alModalOpen = false;
       else if (alDeleteTarget && !alDeleting) alDeleteTarget = null;
+      else if (alRevealedEdgeKey) alRevealedEdgeKey = null;
       else if (alRevealedKey) alRevealedKey = null;
       else if (wlConflict) wlConflict = null;
       else if (flushModalScope && !flushing) flushModalScope = null;
@@ -1339,7 +1510,7 @@
           } else {
             void loadSites();
             void loadScope(scope);
-            void loadFirewalld();
+            if (appState.isAdmin) void loadFirewalld();
           }
         }}
       >
@@ -1361,7 +1532,13 @@
                 : 'OLS-native Realm & accessControl templates with CIDR presets, Basic Auth, and hashed API keys ($6$ hashes only).'}
             </p>
           </div>
-          <button type="button" class="pg-btn primary sm" onclick={openALCreate}>
+          <button
+            type="button"
+            class="pg-btn primary sm"
+            disabled={!appState.isAdmin}
+            title={!appState.isAdmin ? appState.t.roles.accessDeniedDesc : undefined}
+            onclick={openALCreate}
+          >
             <Icon name="plus" size={13} />
             {isZh ? '新建门禁' : 'New Access List'}
           </button>
@@ -1398,7 +1575,7 @@
                       <button
                         type="button"
                         class="al-pick-btn"
-                        onclick={() => (alSelected = al)}
+                        onclick={() => selectAccessList(al)}
                       >
                         <strong style="color:var(--ink)">{al.name}</strong>
                         <span class="dim mono" style="font-size:11.5px">{al.id}</span>
@@ -1413,19 +1590,31 @@
                       </div>
                     </td>
                     <td class="mono tabular">
-                      {al.basic_users?.length ?? 0} user · {al.api_keys?.length ?? 0} key
+                      {al.basic_users?.length ?? 0} user · {(al.api_keys?.length ?? 0) + (al.edge_api_keys?.length ?? 0)} key
+                      {#if al.edge_auth_mode === 'native' || al.edge_jwt?.enabled}
+                        <div class="row" style="gap:4px; margin-top:4px">
+                          {#if al.edge_auth_mode === 'native'}
+                            <span class="pg-badge accent">native</span>
+                          {/if}
+                          {#if al.edge_jwt?.enabled}
+                            <span class="pg-badge neutral">JWT</span>
+                          {/if}
+                        </div>
+                      {/if}
                     </td>
                     <td class="col-right">
                       <div class="row" style="gap:4px; justify-content:flex-end">
-                        <button type="button" class="pg-btn ghost sm" onclick={() => (alSelected = al)}>
+                        <button type="button" class="pg-btn ghost sm" onclick={() => selectAccessList(al)}>
                           {isZh ? '凭据' : 'Keys'}
                         </button>
-                        <button type="button" class="pg-btn ghost sm" onclick={() => openALEdit(al)}>
-                          {appState.t.common.edit}
-                        </button>
-                        <button type="button" class="pg-btn danger sm" onclick={() => (alDeleteTarget = al)}>
-                          <Icon name="trash" size={12} />
-                        </button>
+                        {#if appState.isAdmin}
+                          <button type="button" class="pg-btn ghost sm" onclick={() => openALEdit(al)}>
+                            {appState.t.common.edit}
+                          </button>
+                          <button type="button" class="pg-btn danger sm" onclick={() => (alDeleteTarget = al)}>
+                            <Icon name="trash" size={12} />
+                          </button>
+                        {/if}
                       </div>
                     </td>
                   </tr>
@@ -1447,7 +1636,7 @@
               <h2 class="pg-section-title">{alSelected.name}</h2>
               <div class="dim mono" style="font-size:11.5px">{alSelected.id}</div>
             </div>
-            <button type="button" class="pg-btn subtle sm" onclick={() => alSelected && openALEdit(alSelected)}>
+            <button type="button" class="pg-btn subtle sm" disabled={!appState.isAdmin} onclick={() => alSelected && openALEdit(alSelected)}>
               {appState.t.common.edit}
             </button>
           </div>
@@ -1455,24 +1644,28 @@
           <!-- Basic Auth Users -->
           <div class="stack" style="gap:8px; padding-top:8px; border-top:1px solid var(--line)">
             <div class="pg-field-label">{isZh ? 'Basic Auth 用户（仅存储 $6$ 哈希）' : 'Basic Auth Users ($6$ hash only)'}</div>
-            <form class="al-inline-form" onsubmit={handleALAddUser}>
-              <input class="pg-input mono" bind:value={alNewUser} placeholder="username" required />
-              <input class="pg-input mono" type="password" bind:value={alNewPass} placeholder="password" required />
-              <input class="pg-input" bind:value={alNewUserNote} placeholder={isZh ? '备注' : 'note'} />
-              <button type="submit" class="pg-btn primary sm" disabled={alUserBusy}>
-                <Icon name="plus" size={12} />
-                {isZh ? '添加' : 'Add'}
-              </button>
-            </form>
+            {#if appState.isAdmin}
+              <form class="al-inline-form" onsubmit={handleALAddUser}>
+                <input class="pg-input mono" bind:value={alNewUser} placeholder="username" required />
+                <input class="pg-input mono" type="password" bind:value={alNewPass} placeholder="password" required />
+                <input class="pg-input" bind:value={alNewUserNote} placeholder={isZh ? '备注' : 'note'} />
+                <button type="submit" class="pg-btn primary sm" disabled={alUserBusy}>
+                  <Icon name="plus" size={12} />
+                  {isZh ? '添加' : 'Add'}
+                </button>
+              </form>
+            {/if}
             {#if alSelected.basic_users?.length}
               <div class="al-list">
                 {#each alSelected.basic_users as u (u.username)}
                   <div class="al-list-row mono">
                     <span>{u.username}</span>
                     <span class="dim" style="font-size:11.5px;flex:1">{u.note || ''}</span>
-                    <button type="button" class="pg-btn ghost sm" disabled={alUserBusy} onclick={() => void handleALDeleteUser(u.username)}>
-                      <Icon name="trash" size={12} />
-                    </button>
+                    {#if appState.isAdmin}
+                      <button type="button" class="pg-btn ghost sm" disabled={alUserBusy} onclick={() => void handleALDeleteUser(u.username)}>
+                        <Icon name="trash" size={12} />
+                      </button>
+                    {/if}
                   </div>
                 {/each}
               </div>
@@ -1482,22 +1675,185 @@
           <!-- Hashed API Keys -->
           <div class="stack" style="gap:8px; padding-top:12px; border-top:1px solid var(--line)">
             <div class="pg-field-label">{isZh ? 'Hashed API Keys（Basic Auth 机器凭据）' : 'Hashed API Keys'}</div>
-            <form class="row" style="gap:8px" onsubmit={handleALCreateKey}>
-              <input class="pg-input" style="flex:1" bind:value={alNewKeyLabel} placeholder={isZh ? 'Key 标签，如 ci-probe' : 'Key label (e.g. ci-probe)'} />
-              <button type="submit" class="pg-btn primary sm" disabled={alKeyBusy}>
-                <Icon name="key" size={12} />
-                {isZh ? '签发 Key' : 'Issue Key'}
-              </button>
-            </form>
+            {#if appState.isAdmin}
+              <form class="row" style="gap:8px" onsubmit={handleALCreateKey}>
+                <input class="pg-input" style="flex:1" bind:value={alNewKeyLabel} placeholder={isZh ? 'Key 标签，如 ci-probe' : 'Key label (e.g. ci-probe)'} />
+                <button type="submit" class="pg-btn primary sm" disabled={alKeyBusy}>
+                  <Icon name="key" size={12} />
+                  {isZh ? '签发 Key' : 'Issue Key'}
+                </button>
+              </form>
+            {/if}
             {#if alSelected.api_keys?.length}
               <div class="al-list">
                 {#each alSelected.api_keys as k (k.id)}
                   <div class="al-list-row mono">
                     <span class="pg-badge neutral">{k.id}</span>
                     <span style="flex:1;font-size:12px">{k.label || '—'}</span>
-                    <button type="button" class="pg-btn danger sm" disabled={alKeyBusy} onclick={() => void handleALDeleteKey(k.id)}>
-                      {isZh ? '吊销' : 'Revoke'}
-                    </button>
+                    {#if appState.isAdmin}
+                      <button type="button" class="pg-btn danger sm" disabled={alKeyBusy} onclick={() => void handleALDeleteKey(k.id)}>
+                        {isZh ? '吊销' : 'Revoke'}
+                      </button>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
+
+          <!-- v3.4.0: Native Edge Auth (X-API-Key / Bearer / JWT) -->
+          <div class="stack" style="gap:10px; padding-top:12px; border-top:1px solid var(--line)">
+            <div class="pg-section-head">
+              <div class="pg-field-label">
+                {isZh ? 'Native Edge Auth (X-API-Key / Bearer / JWT)' : 'Native Edge Auth (X-API-Key / Bearer / JWT)'}
+              </div>
+              <span class={['pg-badge mono', alEdgeMode === 'native' ? 'accent' : 'neutral']}>
+                {alEdgeMode}
+              </span>
+            </div>
+
+            {#if alEdgeErr}
+              <div class="pg-alert err" style="font-size:12px">
+                <Icon name="error" size={14} />
+                <span>{alEdgeErr}</span>
+              </div>
+            {/if}
+
+            <form class="stack" style="gap:8px" onsubmit={handleSaveEdgeAuth}>
+              <div class="grid-2" style="gap:8px">
+                <div class="pg-field">
+                  <label class="pg-field-label" for="edge-auth-mode">{isZh ? '模式' : 'Mode'}</label>
+                  <select id="edge-auth-mode" class="pg-select mono" bind:value={alEdgeMode} disabled={!appState.isAdmin}>
+                    <option value="off">off</option>
+                    <option value="native">native (.htaccess)</option>
+                  </select>
+                </div>
+                <div class="pg-field">
+                  <label class="pg-field-label" for="edge-key-header">{isZh ? '自定义请求头' : 'API Key Header'}</label>
+                  <input
+                    id="edge-key-header"
+                    class="pg-input mono"
+                    bind:value={alEdgeHeader}
+                    placeholder="X-API-Key"
+                    disabled={!appState.isAdmin}
+                  />
+                </div>
+              </div>
+              <span class="pg-field-hint">
+                {isZh
+                  ? '默认同时接受 X-API-Key 与 Authorization: Bearer；仅写入 SHA-256 哈希，不保存明文。'
+                  : 'Accepts X-API-Key and Authorization: Bearer by default; only SHA-256 verifiers are written.'}
+              </span>
+
+              <div class="edge-jwt-box stack" style="gap:8px">
+                <label class="pg-switch">
+                  <input type="checkbox" bind:checked={alJwtEnabled} disabled={!appState.isAdmin} />
+                  <span class="pg-switch-track"></span>
+                  <span class="mono" style="font-size:12px">{isZh ? '启用 EdgeJwtVerify 验签' : 'Enable EdgeJwtVerify'}</span>
+                </label>
+
+                {#if alJwtEnabled}
+                  <div class="pg-field">
+                    <label class="pg-field-label" for="edge-jwt-mode">{isZh ? 'JWT 算法与密钥源' : 'JWT Mode'}</label>
+                    <select id="edge-jwt-mode" class="pg-select mono" bind:value={alJwtMode} disabled={!appState.isAdmin}>
+                      <option value="eddsa">eddsa (Ed25519 public key)</option>
+                      <option value="hs256_file">hs256_file (external file outside webroot)</option>
+                    </select>
+                  </div>
+
+                  {#if alJwtMode === 'eddsa'}
+                    <div class="pg-field">
+                      <label class="pg-field-label" for="edge-jwt-pub">{isZh ? 'Ed25519 公钥 (43 位 Base64URL)' : 'Ed25519 Public Key (43-char base64url)'}</label>
+                      <input
+                        id="edge-jwt-pub"
+                        class="pg-input mono"
+                        bind:value={alJwtPubKey}
+                        placeholder="43-char unpadded base64url pubkey"
+                        disabled={!appState.isAdmin}
+                      />
+                    </div>
+                  {:else}
+                    <div class="pg-field">
+                      <label class="pg-field-label" for="edge-jwt-file">{isZh ? 'HS256 密钥文件路径' : 'HS256 Secret File Path'}</label>
+                      <input
+                        id="edge-jwt-file"
+                        class="pg-input mono"
+                        bind:value={alJwtSecretFile}
+                        placeholder="/usr/local/lsws/conf/vhosts/site/jwt.key"
+                        disabled={!appState.isAdmin}
+                      />
+                      <span class="pg-field-hint">
+                        {isZh
+                          ? '严禁内联对称密钥；文件必须位于 OLS conf/ 下且在 webroot 之外（0600，>=32B）。'
+                          : 'Inline HS256 secrets are forbidden; file must reside under OLS conf/ outside webroot (0600, >=32B).'}
+                      </span>
+                    </div>
+                  {/if}
+
+                  <div class="grid-2" style="gap:8px">
+                    <div class="pg-field">
+                      <label class="pg-field-label" for="edge-jwt-iss">Issuer (iss)</label>
+                      <input id="edge-jwt-iss" class="pg-input mono" bind:value={alJwtIssuer} placeholder="https://auth.example.com" disabled={!appState.isAdmin} />
+                    </div>
+                    <div class="pg-field">
+                      <label class="pg-field-label" for="edge-jwt-aud">Audience (aud)</label>
+                      <input id="edge-jwt-aud" class="pg-input mono" bind:value={alJwtAudience} placeholder="api.example.com" disabled={!appState.isAdmin} />
+                    </div>
+                  </div>
+                  <div class="grid-2" style="gap:8px">
+                    <div class="pg-field">
+                      <label class="pg-field-label" for="edge-jwt-leeway">Leeway (s)</label>
+                      <input id="edge-jwt-leeway" class="pg-input mono tabular" type="number" min="0" max="300" bind:value={alJwtLeeway} disabled={!appState.isAdmin} />
+                    </div>
+                    <div class="pg-field">
+                      <label class="pg-field-label" for="edge-jwt-hdr">{isZh ? 'JWT 请求头' : 'JWT Header'}</label>
+                      <input id="edge-jwt-hdr" class="pg-input mono" bind:value={alJwtHeader} placeholder="Authorization" disabled={!appState.isAdmin} />
+                    </div>
+                  </div>
+                {/if}
+              </div>
+
+              {#if appState.isAdmin}
+                <button type="submit" class="pg-btn subtle sm" disabled={alEdgeSaving}>
+                  <Icon name="check" size={12} />
+                  {alEdgeSaving ? appState.t.common.saving : isZh ? '保存 Edge Auth 配置' : 'Save Edge Auth Settings'}
+                </button>
+              {/if}
+            </form>
+
+            {#if appState.isAdmin}
+              <form class="edge-key-form" onsubmit={handleALCreateEdgeKey}>
+                <input
+                  class="pg-input mono"
+                  bind:value={alEdgeKeyLabel}
+                  placeholder={isZh ? 'label（如 mobile-app）' : 'label (e.g. mobile-app)'}
+                />
+                <input
+                  class="pg-input mono"
+                  bind:value={alEdgeKeyRate}
+                  placeholder={isZh ? '限速 100/60s' : 'rate 100/60s'}
+                />
+                <button type="submit" class="pg-btn primary sm" disabled={alEdgeKeyBusy}>
+                  <Icon name="key" size={12} />
+                  {isZh ? '签发' : 'Issue'}
+                </button>
+              </form>
+            {/if}
+
+            {#if alSelected.edge_api_keys?.length}
+              <div class="al-list">
+                {#each alSelected.edge_api_keys as ek (ek.id)}
+                  <div class="al-list-row mono" style="flex-wrap:wrap">
+                    <span class="pg-badge accent">{ek.id}</span>
+                    <span style="flex:1;font-size:12px">{ek.label || '—'}</span>
+                    {#if ek.rate_limit}
+                      <span class="pg-badge neutral tabular">{ek.rate_limit}</span>
+                    {/if}
+                    {#if appState.isAdmin}
+                      <button type="button" class="pg-btn danger sm" disabled={alEdgeKeyBusy} onclick={() => void handleALDeleteEdgeKey(ek.id)}>
+                        {isZh ? '吊销' : 'Revoke'}
+                      </button>
+                    {/if}
                   </div>
                 {/each}
               </div>
@@ -1521,9 +1877,11 @@
           value={scope}
           onchange={(e) => switchScope((e.currentTarget as HTMLSelectElement).value)}
         >
-          <option value="global">
-            {isZh ? '全局默认 (module litehttpd_htaccess param)' : 'Global Defaults (module litehttpd_htaccess)'}
-          </option>
+          {#if appState.isAdmin}
+            <option value="global">
+              {isZh ? '全局默认 (module litehttpd_htaccess param)' : 'Global Defaults (module litehttpd_htaccess)'}
+            </option>
+          {/if}
           {#each sites as s (s.name)}
             <option value={s.name}>
               {s.name} ({s.domain}) — {isZh ? '.htaccess 受控区块覆写' : '.htaccess managed override'}
@@ -1663,8 +2021,16 @@
                 <select id="bc-preset" class="pg-select" bind:value={policy.bot_preset} onchange={onPolicyEdited}>
                   <option value="">{isZh ? '无' : 'None'}</option>
                   <option value="wp-login">wp-login</option>
+                  <option value="wp-dynamic">wp-dynamic</option>
                   <option value="ai-bots">ai-bots</option>
                 </select>
+                {#if policy.bot_preset === 'wp-dynamic'}
+                  <span class="pg-field-hint">
+                    {isZh
+                      ? '保护高耗时 WordPress 动态入口（/wp-login.php、/xmlrpc.php、/wp-comments-post.php、/wp-json/wp/v2/、?s=、?wc-ajax=），不误伤 WooCommerce Webhook 且绝不信任可伪造 Cookie。'
+                      : 'Protects high-cost WordPress dynamic endpoints (/wp-login.php, /xmlrpc.php, /wp-comments-post.php, /wp-json/wp/v2/, ?s=, ?wc-ajax=) without breaking WooCommerce webhooks or trusting forgeable cookies.'}
+                  </span>
+                {/if}
               </div>
             </div>
 
@@ -2181,7 +2547,8 @@
         </section>
       {/if}
 
-      <!-- Panel 5: Firewalld Live Bans -->
+      <!-- Panel 5: Firewalld Live Bans (Admin Only) -->
+      {#if appState.isAdmin}
       <section class="pg-surface defense-panel">
         <div class="panel-top">
           <div>
@@ -2482,6 +2849,7 @@
           </div>
         </div>
       </section>
+      {/if}
     </div>
 
     <!-- Right Sticky Column: Live Generated Preview & Apply -->
@@ -2568,7 +2936,8 @@
         <button
           type="button"
           class="pg-btn primary apply-btn"
-          disabled={saving || loading || !scopeLoaded || (scope === 'global' && !etag)}
+          disabled={saving || loading || !scopeLoaded || (scope === 'global' && !etag) || !appState.hasScope('defense:write')}
+          title={!appState.hasScope('defense:write') ? appState.t.roles.viewerReadOnly : undefined}
           onclick={() => void saveDefense()}
         >
           <Icon name="check" size={15} />
@@ -2735,6 +3104,54 @@
       </div>
       <div class="pg-modal-foot">
         <button type="button" class="pg-btn primary" onclick={() => (alRevealedKey = null)}>
+          {isZh ? '我已妥善保存' : 'I have copied it'}
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+<!-- v3.4.0: One-Time Revealed Native Edge API Key Modal -->
+{#if alRevealedEdgeKey}
+  <div class="pg-modal-backdrop" role="presentation">
+    <div class="pg-modal" role="dialog" aria-modal="true" aria-labelledby="al-edge-key-title">
+      <div class="pg-modal-head">
+        <h3 id="al-edge-key-title" class="pg-modal-title">
+          {isZh ? 'Edge API Key 已签发（仅展示一次）' : 'Edge API Key Issued (Shown Once)'}
+        </h3>
+        <button type="button" class="pg-btn ghost sm" onclick={() => (alRevealedEdgeKey = null)}>
+          <Icon name="x" size={15} />
+        </button>
+      </div>
+      <div class="pg-modal-body stack" style="gap:10px">
+        <div class="pg-alert warn" style="font-size:12.5px">
+          <Icon name="warn" size={15} />
+          <span>
+            {isZh
+              ? '明文 lhtek_… 密钥仅此一次返回，.htaccess 与服务端只存储 SHA-256 校验哈希。关闭后无法找回！'
+              : 'Plaintext lhtek_… key is shown only once. Only the SHA-256 verifier hash is stored in .htaccess.'}
+          </span>
+        </div>
+        <div class="pg-field">
+          <span class="pg-field-label">Secret ({alRevealedEdgeKey.entry.id}{alRevealedEdgeKey.entry.label ? ` · ${alRevealedEdgeKey.entry.label}` : ''})</span>
+          <div class="row" style="gap:8px">
+            <code class="pg-code mono" style="flex:1;overflow-wrap:anywhere;user-select:all">{alRevealedEdgeKey.secret}</code>
+            <button type="button" class="pg-btn subtle sm" onclick={() => alRevealedEdgeKey && void copyPlain(alRevealedEdgeKey.secret)}>
+              <Icon name="copy" size={12} />
+            </button>
+          </div>
+        </div>
+        <div class="pg-field">
+          <span class="pg-field-label">X-API-Key {isZh ? '示例' : 'example'}</span>
+          <pre class="pg-code mono" style="font-size:12px">curl -H "{alEdgeHeader.trim() || 'X-API-Key'}: {alRevealedEdgeKey.secret}" https://example.com/</pre>
+        </div>
+        <div class="pg-field">
+          <span class="pg-field-label">Authorization: Bearer {isZh ? '示例' : 'example'}</span>
+          <pre class="pg-code mono" style="font-size:12px">curl -H "Authorization: Bearer {alRevealedEdgeKey.secret}" https://example.com/</pre>
+        </div>
+      </div>
+      <div class="pg-modal-foot">
+        <button type="button" class="pg-btn primary" onclick={() => (alRevealedEdgeKey = null)}>
           {isZh ? '我已妥善保存' : 'I have copied it'}
         </button>
       </div>
@@ -3257,6 +3674,25 @@
     border-radius: var(--radius-sm);
     background: var(--bg);
     font-size: 12px;
+  }
+
+  .edge-jwt-box {
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+  }
+
+  .edge-key-form {
+    display: grid;
+    grid-template-columns: 1fr 110px auto;
+    gap: 6px;
+  }
+
+  @media (max-width: 680px) {
+    .edge-key-form {
+      grid-template-columns: 1fr;
+    }
   }
 
   .wl-form {

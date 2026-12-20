@@ -15,13 +15,20 @@
     AuditEvent,
     BundlePreviewResult,
     CertificateInfo,
+    CreateUserRequest,
     CredentialPolicy,
     DNSProviderInput,
     DNSProviderTestResult,
     DNSProviderType,
     DNSProviderView,
     LogEntry,
+    SessionView,
+    SiteScopeMode,
     TLSAuditReport,
+    TOTPSetupResponse,
+    UpdateUserRequest,
+    UserRole,
+    UserView,
   } from '../types';
   import DiffViewerModal, { type DiffFileEntry } from './DiffViewerModal.svelte';
   import Icon from './Icon.svelte';
@@ -46,7 +53,11 @@
   let tTls = $derived(appState.t.tlsAudit);
   let tDns = $derived(appState.t.dns);
   let tTok = $derived(appState.t.tokens);
-  let activeTab = $state<SysTab>('logs');
+  let tTotp = $derived(appState.t.totp);
+  let tSess = $derived(appState.t.sessions);
+  let tUsers = $derived(appState.t.users);
+  let tRoles = $derived(appState.t.roles);
+  let activeTab = $state<SysTab>(appState.isAdmin ? 'logs' : 'panel');
 
   // Logs tab state
   let logFile = $state<(typeof LOG_FILES)[number]>('error.log');
@@ -65,6 +76,7 @@
   let certsLoading = $state(false);
   let certsErr = $state('');
   let certs = $state.raw<CertificateInfo[]>([]);
+  let certSiteNames = $state.raw<string[]>([]);
   let renewingScope = $state('');
 
   // 3-Way TLS Audit state
@@ -111,6 +123,13 @@
   let dnsR53Secret = $state('');
   let dnsR53Token = $state('');
   let dnsR53ZoneId = $state('');
+  let dnsHcToken = $state('');
+  let dnsHcZone = $state('');
+  let dnsPbApiKey = $state('');
+  let dnsPbSecretKey = $state('');
+  let dnsPbDomain = $state('');
+  let dnsDoToken = $state('');
+  let dnsDoDomain = $state('');
   let dnsWhEndpoint = $state('');
   let dnsWhAllowLoopback = $state(false);
   let dnsWhBearer = $state('');
@@ -212,6 +231,67 @@
   let auditQuery = $state('');
   let auditResultFilter = $state('all');
 
+  // v3.4.0: TOTP 2FA state
+  let totpSetupBusy = $state(false);
+  let totpSetupData = $state.raw<TOTPSetupResponse | null>(null);
+  let totpQrDataUrl = $derived(
+    totpSetupData?.qr_svg
+      ? `data:image/svg+xml;utf8,${encodeURIComponent(totpSetupData.qr_svg)}`
+      : '',
+  );
+  let totpEnableCode = $state('');
+  let totpEnableBusy = $state(false);
+  let totpErr = $state('');
+  let recoveryCodesModal = $state.raw<string[] | null>(null);
+  let totpRegenModalOpen = $state(false);
+  let totpRegenPassword = $state('');
+  let totpRegenCode = $state('');
+  let totpRegenBusy = $state(false);
+  let totpRegenErr = $state('');
+  let totpDisableModalOpen = $state(false);
+  let totpDisablePassword = $state('');
+  let totpDisableCode = $state('');
+  let totpDisableBusy = $state(false);
+  let totpDisableErr = $state('');
+
+  // v3.4.0: Active Sessions state
+  let sessions = $state.raw<SessionView[]>([]);
+  let sessionsLoading = $state(false);
+  let sessionsErr = $state('');
+  let revokingSessionId = $state('');
+  let revokingOthers = $state(false);
+
+  // v3.4.0: Multi-Admin Users & RBAC state (admin only)
+  let users = $state.raw<UserView[]>([]);
+  let usersLoading = $state(false);
+  let usersErr = $state('');
+  let rbacSites = $state.raw<string[]>([]);
+  let userModalOpen = $state(false);
+  let userEditingUsername = $state<string | null>(null);
+  let userFormUsername = $state('');
+  let userFormPassword = $state('');
+  let userFormRole = $state<UserRole>('operator');
+  let userFormEnabled = $state(true);
+  let userFormScopeMode = $state<SiteScopeMode>('restricted');
+  let userFormAllowedSites = $state('');
+  let userFormBusy = $state(false);
+  let userFormErr = $state('');
+  let resetPwTarget = $state.raw<UserView | null>(null);
+  let resetPwValue = $state('');
+  let resetPwBusy = $state(false);
+  let resetPwErr = $state('');
+  let resetTotpTarget = $state.raw<UserView | null>(null);
+  let resetTotpBusy = $state(false);
+  let deleteUserTarget = $state.raw<UserView | null>(null);
+  let deleteUserBusy = $state(false);
+
+  let parsedAllowedSites = $derived.by(() =>
+    userFormAllowedSites
+      .split(/[\s,]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
+
   async function loadLogs() {
     const seq = ++logSeq;
     logLoading = true;
@@ -248,6 +328,22 @@
     }
   }
 
+  async function loadCertSites() {
+    try {
+      const res = await api.sitesList();
+      certSiteNames = (res.sites ?? []).map((s) => s.name);
+    } catch {
+      certSiteNames = [];
+    }
+  }
+
+  function certTargetSite(cert: CertificateInfo): string {
+    const ref = cert.referenced_sites?.[0]?.trim();
+    if (ref) return ref;
+    if (cert.scope && certSiteNames.includes(cert.scope)) return cert.scope;
+    return '';
+  }
+
   async function loadDNSProviders() {
     dnsProvidersLoading = true;
     dnsProvidersErr = '';
@@ -279,6 +375,7 @@
   }
 
   async function runTLSAudit(opts: { key: string; domain: string; certPath?: string }) {
+    if (!appState.isAdmin) return;
     const dom = opts.domain.trim();
     if (!dom) return;
     const seq = ++tlsAuditSeq;
@@ -358,6 +455,13 @@
     dnsR53Secret = '';
     dnsR53Token = '';
     dnsR53ZoneId = '';
+    dnsHcToken = '';
+    dnsHcZone = '';
+    dnsPbApiKey = '';
+    dnsPbSecretKey = '';
+    dnsPbDomain = '';
+    dnsDoToken = '';
+    dnsDoDomain = '';
     dnsWhEndpoint = '';
     dnsWhAllowLoopback = false;
     dnsWhBearer = '';
@@ -386,6 +490,13 @@
     dnsR53Secret = '';
     dnsR53Token = '';
     dnsR53ZoneId = p.type === 'route53' ? (p.zone_hint ?? '') : '';
+    dnsHcToken = '';
+    dnsHcZone = p.type === 'hetzner' ? (p.zone_hint ?? '') : '';
+    dnsPbApiKey = '';
+    dnsPbSecretKey = '';
+    dnsPbDomain = p.type === 'porkbun' ? (p.zone_hint ?? '') : '';
+    dnsDoToken = '';
+    dnsDoDomain = p.type === 'digitalocean' ? (p.zone_hint ?? '') : '';
     dnsWhEndpoint = '';
     dnsWhAllowLoopback = Boolean(p.allow_loopback);
     dnsWhBearer = '';
@@ -446,6 +557,34 @@
         secret_access_key: dnsR53Secret.trim() || undefined,
         session_token: dnsR53Token.trim() || undefined,
         hosted_zone_id: dnsR53ZoneId.trim() || undefined,
+      };
+    } else if (dnsFormType === 'hetzner') {
+      if (!dnsEditingId && !dnsHcToken.trim()) {
+        dnsFormErr = tDns.formRequired;
+        return;
+      }
+      input.hetzner = {
+        api_token: dnsHcToken.trim() || undefined,
+        zone: dnsHcZone.trim() || undefined,
+      };
+    } else if (dnsFormType === 'porkbun') {
+      if (!dnsEditingId && (!dnsPbApiKey.trim() || !dnsPbSecretKey.trim())) {
+        dnsFormErr = tDns.formRequired;
+        return;
+      }
+      input.porkbun = {
+        api_key: dnsPbApiKey.trim() || undefined,
+        secret_api_key: dnsPbSecretKey.trim() || undefined,
+        domain: dnsPbDomain.trim() || undefined,
+      };
+    } else if (dnsFormType === 'digitalocean') {
+      if (!dnsEditingId && !dnsDoToken.trim()) {
+        dnsFormErr = tDns.formRequired;
+        return;
+      }
+      input.digitalocean = {
+        api_token: dnsDoToken.trim() || undefined,
+        domain: dnsDoDomain.trim() || undefined,
       };
     } else {
       if (!dnsEditingId && !dnsWhEndpoint.trim()) {
@@ -601,10 +740,312 @@
 
   function handleSysKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
-      if (chModalOpen) chModalOpen = false;
+      if (recoveryCodesModal) return;
+      if (totpRegenModalOpen) totpRegenModalOpen = false;
+      else if (totpDisableModalOpen) totpDisableModalOpen = false;
+      else if (userModalOpen) userModalOpen = false;
+      else if (resetPwTarget) resetPwTarget = null;
+      else if (resetTotpTarget && !resetTotpBusy) resetTotpTarget = null;
+      else if (deleteUserTarget && !deleteUserBusy) deleteUserTarget = null;
+      else if (chModalOpen) chModalOpen = false;
       else if (dnsModalOpen) dnsModalOpen = false;
       else if (dnsDeleteTarget) dnsDeleteTarget = null;
       else if (revokeTarget) revokeTarget = null;
+    }
+  }
+
+  /* ── v3.4.0: TOTP 2FA, Active Sessions & Multi-Admin RBAC handlers ── */
+  async function handleStartTOTPSetup() {
+    totpSetupBusy = true;
+    totpErr = '';
+    totpEnableCode = '';
+    try {
+      totpSetupData = await api.totpSetup();
+    } catch (err) {
+      totpErr = err instanceof ApiError ? err.message : tTotp.startSetupErr;
+    } finally {
+      totpSetupBusy = false;
+    }
+  }
+
+  async function handleConfirmTOTPEnable(e: SubmitEvent) {
+    e.preventDefault();
+    if (totpEnableBusy) return;
+    totpErr = '';
+    totpEnableBusy = true;
+    try {
+      const res = await api.totpEnable(totpEnableCode.trim());
+      setCSRFToken(res.csrf_token);
+      appState.totpEnabled = Boolean(res.enabled);
+      appState.recoveryCodesRemaining = res.recovery_codes?.length ?? 0;
+      if (res.session_id) appState.sessionId = res.session_id;
+      totpSetupData = null;
+      totpEnableCode = '';
+      recoveryCodesModal = res.recovery_codes ?? [];
+      appState.toast('ok', tTotp.enabledOk);
+      void loadSessions();
+      if (appState.isAdmin) void loadUsers();
+    } catch (err) {
+      totpErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      totpEnableBusy = false;
+    }
+  }
+
+  async function handleRegenRecovery(e: SubmitEvent) {
+    e.preventDefault();
+    if (totpRegenBusy) return;
+    totpRegenErr = '';
+    totpRegenBusy = true;
+    try {
+      const res = await api.totpRegenerateRecovery(totpRegenPassword, totpRegenCode.trim());
+      if (res.csrf_token) setCSRFToken(res.csrf_token);
+      if (res.session_id) appState.sessionId = res.session_id;
+      appState.recoveryCodesRemaining = res.recovery_codes?.length ?? 0;
+      totpRegenModalOpen = false;
+      totpRegenPassword = '';
+      totpRegenCode = '';
+      recoveryCodesModal = res.recovery_codes ?? [];
+      appState.toast('ok', tTotp.regenOk);
+      if (appState.isAdmin) void loadUsers();
+    } catch (err) {
+      totpRegenErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      totpRegenBusy = false;
+    }
+  }
+
+  async function handleDisableTOTP(e: SubmitEvent) {
+    e.preventDefault();
+    if (totpDisableBusy) return;
+    totpDisableErr = '';
+    totpDisableBusy = true;
+    try {
+      await api.totpDisable(totpDisablePassword, totpDisableCode.trim());
+      totpDisableModalOpen = false;
+      totpDisablePassword = '';
+      totpDisableCode = '';
+      appState.toast('ok', tTotp.disableReloginOk);
+      appState.forceRelogin();
+    } catch (err) {
+      totpDisableErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      totpDisableBusy = false;
+    }
+  }
+
+  function downloadRecoveryCodes(codes: string[]) {
+    const content = [
+      'LiteHTTPD Admin — One-Time 2FA Recovery Codes',
+      `User: ${appState.username || 'unknown'}`,
+      `Generated: ${new Date().toISOString()}`,
+      '',
+      ...codes,
+      '',
+      'Each code can be used only once. Store securely offline.',
+    ].join('\n');
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `litehttpd-recovery-codes-${appState.username || 'user'}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  async function loadSessions() {
+    sessionsLoading = true;
+    sessionsErr = '';
+    try {
+      const res = await api.listSessions();
+      sessions = res.items ?? [];
+    } catch (err) {
+      sessionsErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      sessionsLoading = false;
+    }
+  }
+
+  async function handleRevokeSession(id: string) {
+    if (revokingSessionId) return;
+    revokingSessionId = id;
+    try {
+      await api.revokeSession(id);
+      appState.toast('ok', tSess.revokedOk);
+      await loadSessions();
+    } catch (err) {
+      appState.toast('err', err instanceof ApiError ? err.message : String(err));
+    } finally {
+      revokingSessionId = '';
+    }
+  }
+
+  async function handleRevokeOtherSessions() {
+    if (revokingOthers) return;
+    revokingOthers = true;
+    try {
+      await api.revokeOtherSessions();
+      appState.toast('ok', tSess.revokedOthersOk);
+      await loadSessions();
+    } catch (err) {
+      appState.toast('err', err instanceof ApiError ? err.message : String(err));
+    } finally {
+      revokingOthers = false;
+    }
+  }
+
+  async function loadUsers() {
+    if (!appState.isAdmin) return;
+    usersLoading = true;
+    usersErr = '';
+    try {
+      const res = await api.listUsers();
+      users = res.items ?? [];
+    } catch (err) {
+      usersErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      usersLoading = false;
+    }
+  }
+
+  async function loadRBACSites() {
+    if (!appState.isAdmin) return;
+    try {
+      const res = await api.sitesList();
+      rbacSites = (res.sites ?? []).map((s) => s.name).sort();
+    } catch {
+      rbacSites = [];
+    }
+  }
+
+  function openUserCreate() {
+    userEditingUsername = null;
+    userFormUsername = '';
+    userFormPassword = '';
+    userFormRole = 'operator';
+    userFormEnabled = true;
+    userFormScopeMode = 'restricted';
+    userFormAllowedSites = '';
+    userFormErr = '';
+    userModalOpen = true;
+    if (rbacSites.length === 0) void loadRBACSites();
+  }
+
+  function openUserEdit(u: UserView) {
+    userEditingUsername = u.username;
+    userFormUsername = u.username;
+    userFormPassword = '';
+    userFormRole = u.role;
+    userFormEnabled = u.enabled;
+    userFormScopeMode = u.role === 'admin' ? 'all' : u.site_scope_mode;
+    userFormAllowedSites = (u.allowed_sites ?? []).join(', ');
+    userFormErr = '';
+    userModalOpen = true;
+    if (rbacSites.length === 0) void loadRBACSites();
+  }
+
+  function toggleAllowedSiteChip(siteName: string) {
+    const cur = new Set(parsedAllowedSites);
+    if (cur.has(siteName)) {
+      cur.delete(siteName);
+    } else {
+      cur.add(siteName);
+    }
+    userFormAllowedSites = Array.from(cur).sort().join(', ');
+  }
+
+  async function handleSaveUser(e: SubmitEvent) {
+    e.preventDefault();
+    if (userFormBusy) return;
+    userFormErr = '';
+    const effectiveScope: SiteScopeMode = userFormRole === 'admin' ? 'all' : userFormScopeMode;
+    const effectiveSites = effectiveScope === 'all' ? [] : parsedAllowedSites;
+    userFormBusy = true;
+    try {
+      if (userEditingUsername) {
+        const req: UpdateUserRequest = {
+          role: userFormRole,
+          enabled: userFormEnabled,
+          site_scope_mode: effectiveScope,
+          allowed_sites: effectiveSites,
+        };
+        await api.updateUser(userEditingUsername, req);
+        appState.toast('ok', tUsers.updatedOk);
+      } else {
+        const req: CreateUserRequest = {
+          username: userFormUsername.trim(),
+          password: userFormPassword,
+          role: userFormRole,
+          enabled: userFormEnabled,
+          site_scope_mode: effectiveScope,
+          allowed_sites: effectiveSites,
+        };
+        await api.createUser(req);
+        appState.toast('ok', tUsers.createdOk);
+      }
+      userModalOpen = false;
+      await loadUsers();
+      void loadSessions();
+    } catch (err) {
+      userFormErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      userFormBusy = false;
+    }
+  }
+
+  async function handleResetUserPassword(e: SubmitEvent) {
+    e.preventDefault();
+    if (!resetPwTarget || resetPwBusy) return;
+    resetPwErr = '';
+    resetPwBusy = true;
+    try {
+      await api.resetUserPassword(resetPwTarget.username, resetPwValue);
+      resetPwTarget = null;
+      resetPwValue = '';
+      appState.toast('ok', tUsers.resetPwOk);
+      void loadSessions();
+    } catch (err) {
+      resetPwErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      resetPwBusy = false;
+    }
+  }
+
+  async function handleConfirmResetUserTOTP() {
+    if (!resetTotpTarget || resetTotpBusy) return;
+    resetTotpBusy = true;
+    try {
+      await api.resetUserTOTP(resetTotpTarget.username);
+      if (resetTotpTarget.username === appState.username) {
+        appState.totpEnabled = false;
+        appState.recoveryCodesRemaining = 0;
+      }
+      resetTotpTarget = null;
+      appState.toast('ok', tUsers.resetTotpOk);
+      await loadUsers();
+      void loadSessions();
+    } catch (err) {
+      appState.toast('err', err instanceof ApiError ? err.message : String(err));
+    } finally {
+      resetTotpBusy = false;
+    }
+  }
+
+  async function handleConfirmDeleteUser() {
+    if (!deleteUserTarget || deleteUserBusy) return;
+    deleteUserBusy = true;
+    try {
+      await api.deleteUser(deleteUserTarget.username);
+      deleteUserTarget = null;
+      appState.toast('ok', tUsers.deletedOk);
+      await loadUsers();
+      void loadSessions();
+    } catch (err) {
+      appState.toast('err', err instanceof ApiError ? err.message : String(err));
+    } finally {
+      deleteUserBusy = false;
     }
   }
 
@@ -908,6 +1349,7 @@
   }
 
   async function refreshAudit() {
+    if (!appState.isAdmin) return;
     auditErr = '';
     try {
       const res = await api.auditLog(200);
@@ -932,7 +1374,11 @@
     if (requested) {
       untrack(() => {
         appState.selectedSystemTab = null;
-        activeTab = requested === 'audit' ? 'panel' : requested;
+        if (!appState.isAdmin && (requested === 'logs' || requested === 'audit')) {
+          activeTab = 'panel';
+        } else {
+          activeTab = requested === 'audit' ? 'panel' : requested;
+        }
       });
     }
   });
@@ -940,19 +1386,28 @@
   // Initial load for active tab + reload ONLY when switching tabs
   $effect(() => {
     const tab = activeTab;
+    const isAdmin = appState.isAdmin;
     untrack(() => {
+      if (!isAdmin && (tab === 'logs' || tab === 'alerts' || tab === 'migrate')) {
+        activeTab = 'panel';
+        return;
+      }
       if (tab === 'logs') {
         void loadLogs();
       } else if (tab === 'certs') {
         void loadCerts();
-        void loadDNSProviders();
+        void loadCertSites();
+        if (isAdmin) void loadDNSProviders();
       } else if (tab === 'alerts') {
         void loadAlerts();
-      } else if (tab === 'panel' && !settingsLoaded) {
-        void loadPanelSettings();
-        void loadTokens();
       } else if (tab === 'panel') {
-        void loadTokens();
+        void loadSessions();
+        if (isAdmin) {
+          if (!settingsLoaded) void loadPanelSettings();
+          void loadTokens();
+          void loadUsers();
+          void loadRBACSites();
+        }
       }
     });
   });
@@ -979,15 +1434,48 @@
   async function renewCert(cert: CertificateInfo) {
     renewingScope = cert.cert_id || cert.scope;
     try {
-      if (cert.challenge === 'dns-01' && cert.dns_provider_id) {
+      if (cert.cert_id) {
+        const challenge = cert.challenge === 'dns-01' ? 'dns-01' : 'http-01';
+        if (challenge === 'dns-01' && !cert.dns_provider_id) {
+          appState.toast(
+            'err',
+            isZh
+              ? '该 DNS-01 托管证书未绑定有效的 DNS 服务商（可能已被删除），请使用「签发」表单重新指定服务商后再续期。'
+              : 'This DNS-01 managed certificate has no DNS provider configured (it may have been deleted). Re-issue it via the issuance form with a valid DNS provider.',
+            6000,
+          );
+          return;
+        }
+        const domains = cert.sans?.length ? cert.sans : cert.domain ? [cert.domain] : [];
+        if (domains.length === 0) {
+          appState.toast(
+            'err',
+            isZh
+              ? '该托管证书缺少域名信息，无法续期。'
+              : 'This managed certificate has no domain names and cannot be renewed.',
+            6000,
+          );
+          return;
+        }
         await api.certIssue({
-          domains: cert.sans?.length ? cert.sans : [cert.domain],
-          challenge: 'dns-01',
-          dns_provider_id: cert.dns_provider_id,
+          domains,
+          challenge,
+          dns_provider_id: challenge === 'dns-01' ? cert.dns_provider_id : undefined,
           force: true,
         });
       } else {
-        await api.siteIssueSSL(cert.scope, { force: true });
+        const targetSite = certTargetSite(cert);
+        if (!targetSite) {
+          appState.toast(
+            'err',
+            isZh
+              ? '无法确定该证书对应的站点，请通过「签发」表单重新签发。'
+              : 'Unable to determine a site for this certificate. Re-issue it via the issuance form.',
+            6000,
+          );
+          return;
+        }
+        await api.siteIssueSSL(targetSite, { force: true });
       }
       appState.toast('ok', `${appState.t.sites.sslOk} (${cert.domain})`);
       await loadCerts();
@@ -1044,11 +1532,12 @@
     try {
       const res = await api.changePassword(currentPassword, newPassword);
       setCSRFToken(res.csrf_token);
+      if (res.session_id) appState.sessionId = res.session_id;
       currentPassword = '';
       newPassword = '';
       confirmPassword = '';
       appState.toast('ok', appState.t.settings.passwordUpdated);
-      void refreshAudit();
+      if (appState.isAdmin) void refreshAudit();
     } catch (err) {
       pwErr = err instanceof ApiError ? err.message : String(err);
     } finally {
@@ -1091,7 +1580,22 @@
     if (typ === 'aliyun') return tDns.typeAliyun;
     if (typ === 'dnspod') return tDns.typeDnspod;
     if (typ === 'route53') return tDns.typeRoute53;
+    if (typ === 'hetzner') return tDns.typeHetzner;
+    if (typ === 'porkbun') return tDns.typePorkbun;
+    if (typ === 'digitalocean') return tDns.typeDigitalOcean;
     return tDns.typeWebhook;
+  }
+
+  function authMethodLabel(method: string): string {
+    if (method === 'totp') return tSess.methodTotp;
+    if (method === 'recovery_code') return tSess.methodRecovery;
+    return tSess.methodPassword;
+  }
+
+  function roleBadgeTone(role: UserRole): string {
+    if (role === 'admin') return 'accent';
+    if (role === 'operator') return 'warn';
+    return 'neutral';
   }
 
   let openApiUrl = $derived.by(() => {
@@ -1153,16 +1657,18 @@
     </div>
     <div class="pg-actions">
       <div class="pg-tabs" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'logs'}
-          class={['pg-tab', { active: activeTab === 'logs' }]}
-          onclick={() => (activeTab = 'logs')}
-        >
-          <Icon name="terminal" size={14} />
-          {isZh ? '实时日志' : 'Live Logs'}
-        </button>
+        {#if appState.isAdmin}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'logs'}
+            class={['pg-tab', { active: activeTab === 'logs' }]}
+            onclick={() => (activeTab = 'logs')}
+          >
+            <Icon name="terminal" size={14} />
+            {isZh ? '实时日志' : 'Live Logs'}
+          </button>
+        {/if}
         <button
           type="button"
           role="tab"
@@ -1173,26 +1679,28 @@
           <Icon name="lock" size={14} />
           {isZh ? '证书中心' : 'Certificates'}
         </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'alerts'}
-          class={['pg-tab', { active: activeTab === 'alerts' }]}
-          onclick={() => (activeTab = 'alerts')}
-        >
-          <Icon name="alert" size={14} />
-          {isZh ? '告警中心' : 'Alerts'}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'migrate'}
-          class={['pg-tab', { active: activeTab === 'migrate' }]}
-          onclick={() => (activeTab = 'migrate')}
-        >
-          <Icon name="layers" size={14} />
-          {isZh ? '配置迁移' : 'Migrate'}
-        </button>
+        {#if appState.isAdmin}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'alerts'}
+            class={['pg-tab', { active: activeTab === 'alerts' }]}
+            onclick={() => (activeTab = 'alerts')}
+          >
+            <Icon name="alert" size={14} />
+            {isZh ? '告警中心' : 'Alerts'}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'migrate'}
+            class={['pg-tab', { active: activeTab === 'migrate' }]}
+            onclick={() => (activeTab = 'migrate')}
+          >
+            <Icon name="layers" size={14} />
+            {isZh ? '配置迁移' : 'Migrate'}
+          </button>
+        {/if}
         <button
           type="button"
           role="tab"
@@ -1330,24 +1838,27 @@
             <p class="panel-lead">{tTls.certsTableDesc}</p>
           </div>
           <div class="row" style="gap:8px">
-            <button
-              type="button"
-              class={['pg-btn sm', showIssueForm ? 'subtle' : 'primary']}
-              onclick={() => {
-                issueErr = '';
-                showIssueForm = !showIssueForm;
-              }}
-            >
-              <Icon name={showIssueForm ? 'x' : 'plus'} size={13} />
-              <span>{showIssueForm ? tDns.issueToggleHide : tDns.issueBtn}</span>
-            </button>
+            {#if appState.hasScope('cert:write')}
+              <button
+                type="button"
+                class={['pg-btn sm', showIssueForm ? 'subtle' : 'primary']}
+                onclick={() => {
+                  issueErr = '';
+                  showIssueForm = !showIssueForm;
+                }}
+              >
+                <Icon name={showIssueForm ? 'x' : 'plus'} size={13} />
+                <span>{showIssueForm ? tDns.issueToggleHide : tDns.issueBtn}</span>
+              </button>
+            {/if}
             <button
               type="button"
               class="pg-btn subtle sm"
               disabled={certsLoading}
               onclick={() => {
                 void loadCerts();
-                void loadDNSProviders();
+                void loadCertSites();
+                if (appState.isAdmin) void loadDNSProviders();
               }}
             >
               <Icon name="refresh" size={13} />
@@ -1356,35 +1867,37 @@
           </div>
         </div>
 
-        <!-- Quick 3-Way TLS Audit Bar -->
-        <form
-          class="quick-audit-bar"
-          onsubmit={(e) => {
-            e.preventDefault();
-            void runTLSAudit({ key: '__quick__', domain: quickAuditDomain });
-          }}
-        >
-          <span class="dim quick-audit-label">{tTls.quickLabel}</span>
-          <input
-            type="text"
-            class="pg-input mono quick-audit-input"
-            bind:value={quickAuditDomain}
-            placeholder={tTls.quickPlaceholder}
-          />
-          <label class="pg-switch" style="font-size:12px; white-space:nowrap">
-            <input type="checkbox" bind:checked={checkOcsp} />
-            <span class="pg-switch-track"></span>
-            <span>{tTls.checkOcspLabel}</span>
-          </label>
-          <button
-            type="submit"
-            class="pg-btn subtle sm"
-            disabled={tlsAuditBusyKey === '__quick__' || !quickAuditDomain.trim()}
+        <!-- Quick 3-Way TLS Audit Bar (Admin Only) -->
+        {#if appState.isAdmin}
+          <form
+            class="quick-audit-bar"
+            onsubmit={(e) => {
+              e.preventDefault();
+              void runTLSAudit({ key: '__quick__', domain: quickAuditDomain });
+            }}
           >
-            <Icon name="shield" size={13} />
-            <span>{tlsAuditBusyKey === '__quick__' ? tTls.running : tTls.runBtn}</span>
-          </button>
-        </form>
+            <span class="dim quick-audit-label">{tTls.quickLabel}</span>
+            <input
+              type="text"
+              class="pg-input mono quick-audit-input"
+              bind:value={quickAuditDomain}
+              placeholder={tTls.quickPlaceholder}
+            />
+            <label class="pg-switch" style="font-size:12px; white-space:nowrap">
+              <input type="checkbox" bind:checked={checkOcsp} />
+              <span class="pg-switch-track"></span>
+              <span>{tTls.checkOcspLabel}</span>
+            </label>
+            <button
+              type="submit"
+              class="pg-btn subtle sm"
+              disabled={tlsAuditBusyKey === '__quick__' || !quickAuditDomain.trim()}
+            >
+              <Icon name="shield" size={13} />
+              <span>{tlsAuditBusyKey === '__quick__' ? tTls.running : tTls.runBtn}</span>
+            </button>
+          </form>
+        {/if}
 
         <!-- Collapsible Wildcard / Multi-SAN Issuance Panel -->
         {#if showIssueForm}
@@ -1459,14 +1972,14 @@
           </form>
         {/if}
 
-        {#if tlsAuditErr}
+        {#if appState.isAdmin && tlsAuditErr}
           <div class="pg-alert err">
             <Icon name="error" size={15} />
             <span class="mono">{tlsAuditErr}</span>
           </div>
         {/if}
 
-        {#if tlsAuditReport}
+        {#if appState.isAdmin && tlsAuditReport}
           <TLSAuditPanel report={tlsAuditReport} onClose={() => (tlsAuditReport = null)} />
         {/if}
 
@@ -1550,7 +2063,7 @@
                     </td>
                     <td class="col-right">
                       <div class="cert-actions">
-                        {#if c.domain}
+                        {#if appState.isAdmin && c.domain}
                           <button
                             type="button"
                             class="pg-btn subtle sm"
@@ -1566,16 +2079,16 @@
                             {tlsAuditBusyKey === (c.cert_id || `${c.scope}:${c.cert_path}`) ? tTls.running : tTls.btnLabel}
                           </button>
                         {/if}
-                        {#if c.source !== 'listener' && c.scope}
+                        {#if c.source !== 'listener' && certTargetSite(c)}
                           <button
                             type="button"
                             class="pg-btn subtle sm"
-                            onclick={() => appState.openSiteDetail(c.scope)}
+                            onclick={() => appState.openSiteDetail(certTargetSite(c))}
                           >
                             {tTls.sslSettingsBtn}
                           </button>
                         {/if}
-                        {#if c.source === 'acme'}
+                        {#if c.source === 'acme' && appState.hasScope('cert:write')}
                           <button
                             type="button"
                             class="pg-btn primary sm"
@@ -1597,7 +2110,8 @@
         </div>
       </section>
 
-      <!-- DNS-01 Providers Vault -->
+      <!-- DNS-01 Providers Vault (Admin Only) -->
+      {#if appState.isAdmin}
       <section class="pg-surface sys-section">
         <div class="pg-section-head">
           <div>
@@ -1705,11 +2219,13 @@
           </table>
         </div>
       </section>
+      {/if}
     </div>
   {:else if activeTab === 'panel'}
-    <!-- Panel & Security Settings (100% parity with SettingsView.svelte) -->
+    <!-- Panel & Security Settings -->
     <div class="stack">
-      <div class="grid-2" style="align-items:start">
+      <div class={appState.isAdmin ? 'grid-2' : 'stack'} style="align-items:start">
+        {#if appState.isAdmin}
         <section class="pg-surface sys-section">
           <div class="pg-section-head">
             <h2 class="pg-section-title">
@@ -1813,8 +2329,134 @@
             </form>
           {/if}
         </section>
+        {/if}
 
         <div class="stack">
+          <!-- v3.4.0: TOTP 2FA Security Card (All authenticated users) -->
+          <section class="pg-surface sys-section">
+            <div class="pg-section-head">
+              <div>
+                <h2 class="pg-section-title">
+                  <Icon name="shield" size={15} />
+                  {tTotp.title}
+                </h2>
+                <p class="panel-lead">{tTotp.subtitle}</p>
+              </div>
+              <span class={['pg-badge', appState.totpEnabled ? 'ok' : 'neutral']}>
+                {appState.totpEnabled ? tTotp.statusEnabled : tTotp.statusDisabled}
+              </span>
+            </div>
+
+            {#if totpErr}
+              <div class="pg-alert err">
+                <Icon name="error" size={15} />
+                <span>{totpErr}</span>
+              </div>
+            {/if}
+
+            {#if appState.totpEnabled}
+              <div class="totp-enabled-bar">
+                <div class="mono" style="font-size:12.5px">
+                  {#if appState.recoveryCodesRemaining !== null}
+                    <span class={['pg-badge mono tabular', appState.recoveryCodesRemaining <= 2 ? 'warn' : 'neutral']}>
+                      {appState.recoveryCodesRemaining} {tTotp.recoveryLeft}
+                    </span>
+                  {/if}
+                </div>
+                <div class="row" style="gap:8px;flex-wrap:wrap">
+                  <button
+                    type="button"
+                    class="pg-btn subtle sm"
+                    onclick={() => {
+                      totpRegenErr = '';
+                      totpRegenPassword = '';
+                      totpRegenCode = '';
+                      totpRegenModalOpen = true;
+                    }}
+                  >
+                    <Icon name="refresh" size={13} />
+                    {tTotp.regenBtn}
+                  </button>
+                  <button
+                    type="button"
+                    class="pg-btn danger sm"
+                    onclick={() => {
+                      totpDisableErr = '';
+                      totpDisablePassword = '';
+                      totpDisableCode = '';
+                      totpDisableModalOpen = true;
+                    }}
+                  >
+                    <Icon name="unlock" size={13} />
+                    {tTotp.disableBtn}
+                  </button>
+                </div>
+              </div>
+            {:else if totpSetupData}
+              <div class="totp-setup-box">
+                <p class="dim" style="margin:0;font-size:12.5px">{tTotp.scanHint}</p>
+                <div class="totp-setup-grid">
+                  {#if totpQrDataUrl}
+                    <div class="totp-qr-frame">
+                      <img src={totpQrDataUrl} alt={tTotp.qrAlt} width="168" height="168" />
+                    </div>
+                  {/if}
+                  <form class="stack" style="gap:10px;flex:1;min-width:200px" onsubmit={handleConfirmTOTPEnable}>
+                    <div class="pg-field">
+                      <span class="pg-field-label">{tTotp.manualSecretLabel}</span>
+                      <div class="cli-box">
+                        <code class="mono" style="overflow-wrap:anywhere;user-select:all">{totpSetupData.secret_base32}</code>
+                        <button type="button" class="pg-btn ghost sm" onclick={() => totpSetupData && void copyText(totpSetupData.secret_base32)}>
+                          <Icon name="copy" size={12} />
+                        </button>
+                      </div>
+                    </div>
+                    <div class="pg-field">
+                      <label class="pg-field-label" for="totp-verify-code">{tTotp.verifyCodeLabel}</label>
+                      <input
+                        id="totp-verify-code"
+                        class="pg-input mono"
+                        type="text"
+                        inputmode="numeric"
+                        autocomplete="one-time-code"
+                        placeholder={tTotp.verifyCodePlaceholder}
+                        bind:value={totpEnableCode}
+                        required
+                      />
+                    </div>
+                    {#if totpSetupData.expires_at}
+                      <span class="pg-field-hint mono">{tTotp.expiresPrefix}: {fmtTime(totpSetupData.expires_at)}</span>
+                    {/if}
+                    <div class="row" style="gap:8px;flex-wrap:wrap">
+                      <button type="submit" class="pg-btn primary sm" disabled={totpEnableBusy}>
+                        <Icon name="check" size={13} />
+                        {totpEnableBusy ? appState.t.common.saving : tTotp.confirmEnableBtn}
+                      </button>
+                      <button
+                        type="button"
+                        class="pg-btn ghost sm"
+                        onclick={() => {
+                          totpSetupData = null;
+                          totpEnableCode = '';
+                          totpErr = '';
+                        }}
+                      >
+                        {appState.t.common.cancel}
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            {:else}
+              <div>
+                <button type="button" class="pg-btn primary sm" disabled={totpSetupBusy} onclick={() => void handleStartTOTPSetup()}>
+                  <Icon name="lock" size={13} />
+                  {totpSetupBusy ? appState.t.common.loading : tTotp.enableBtn}
+                </button>
+              </div>
+            {/if}
+          </section>
+
           <!-- Change Password -->
           <section class="pg-surface sys-section">
             <h2 class="pg-section-title">
@@ -1848,7 +2490,8 @@
             </form>
           </section>
 
-          <!-- :7080 Takeover Guidance -->
+          <!-- :7080 Takeover Guidance (Admin Only) -->
+          {#if appState.isAdmin}
           <section class="pg-surface sys-section">
             <h2 class="pg-section-title">
               <Icon name="terminal" size={15} />
@@ -1872,10 +2515,231 @@
               </button>
             </div>
           </section>
+          {/if}
         </div>
       </div>
 
-      <!-- API Tokens & AI Agent Ecosystem -->
+      <!-- v3.4.0: Active Sessions Card (All authenticated users; admins see all) -->
+      <section class="pg-surface sys-section">
+        <div class="pg-section-head">
+          <div>
+            <h2 class="pg-section-title">
+              <Icon name="monitor" size={15} />
+              {tSess.title}
+              <span class="pg-badge neutral tabular">{sessions.length}</span>
+            </h2>
+            <p class="panel-lead">{tSess.subtitle}</p>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <button type="button" class="pg-btn subtle sm" disabled={sessionsLoading} onclick={() => void loadSessions()}>
+              <Icon name="refresh" size={13} />
+              {appState.t.common.refresh}
+            </button>
+            <button
+              type="button"
+              class="pg-btn danger sm"
+              disabled={revokingOthers || sessions.filter((s) => !s.is_current).length === 0}
+              onclick={() => void handleRevokeOtherSessions()}
+            >
+              {revokingOthers ? appState.t.common.saving : tSess.revokeOthersBtn}
+            </button>
+          </div>
+        </div>
+
+        {#if sessionsErr}
+          <div class="pg-alert err">
+            <Icon name="error" size={14} />
+            <span class="mono">{sessionsErr}</span>
+          </div>
+        {/if}
+
+        <div class="pg-table-wrap">
+          <table class="pg-table">
+            <thead>
+              <tr>
+                <th>{tSess.colId}</th>
+                <th>{tSess.colUser}</th>
+                <th>{tSess.colIp}</th>
+                <th>{tSess.colMethod}</th>
+                <th>{tSess.colClient}</th>
+                <th>{tSess.colLastSeen}</th>
+                <th class="col-right">{appState.t.common.actions}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#if sessionsLoading && sessions.length === 0}
+                <tr>
+                  <td colspan="7" class="dim" style="text-align:center;padding:20px">{appState.t.common.loading}</td>
+                </tr>
+              {:else if sessions.length === 0}
+                <tr>
+                  <td colspan="7" class="dim" style="text-align:center;padding:20px">{tSess.empty}</td>
+                </tr>
+              {:else}
+                {#each sessions as s (s.id)}
+                  <tr>
+                    <td class="mono">
+                      <div class="row" style="gap:6px;flex-wrap:nowrap">
+                        <span>{s.id}</span>
+                        {#if s.is_current}
+                          <span class="pg-badge ok">{tSess.currentBadge}</span>
+                        {/if}
+                      </div>
+                    </td>
+                    <td class="mono" style="font-weight:560">
+                      <div class="row" style="gap:6px;flex-wrap:nowrap">
+                        <span>{s.username}</span>
+                        {#if s.role}
+                          <span class={['pg-badge mono', roleBadgeTone(s.role as UserRole)]}>{s.role}</span>
+                        {/if}
+                      </div>
+                    </td>
+                    <td class="mono dim">{s.remote_ip || '—'}</td>
+                    <td>
+                      <span class={['pg-badge mono', s.auth_method === 'totp' ? 'accent' : s.auth_method === 'recovery_code' ? 'warn' : 'neutral']}>
+                        {authMethodLabel(s.auth_method)}
+                      </span>
+                    </td>
+                    <td class="dim mono" style="font-size:11.5px;max-width:240px;overflow-wrap:anywhere">{s.user_agent || '—'}</td>
+                    <td class="mono tabular dim" style="white-space:nowrap">{fmtTime(s.last_seen)}</td>
+                    <td class="col-right">
+                      <button
+                        type="button"
+                        class="pg-btn danger sm"
+                        disabled={s.is_current || revokingSessionId === s.id}
+                        onclick={() => void handleRevokeSession(s.id)}
+                      >
+                        {tSess.revokeBtn}
+                      </button>
+                    </td>
+                  </tr>
+                {/each}
+              {/if}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- v3.4.0: Multi-Admin Users & RBAC Card (Admin Only) -->
+      {#if appState.isAdmin}
+      <section class="pg-surface sys-section">
+        <div class="pg-section-head">
+          <div>
+            <h2 class="pg-section-title">
+              <Icon name="shield" size={15} />
+              {tUsers.title}
+              <span class="pg-badge neutral tabular">{users.length}</span>
+            </h2>
+            <p class="panel-lead">{tUsers.subtitle}</p>
+          </div>
+          <div class="row" style="gap:8px;flex-wrap:wrap">
+            <button type="button" class="pg-btn subtle sm" disabled={usersLoading} onclick={() => void loadUsers()}>
+              <Icon name="refresh" size={13} />
+              {appState.t.common.refresh}
+            </button>
+            <button type="button" class="pg-btn primary sm" onclick={openUserCreate}>
+              <Icon name="plus" size={13} />
+              {tUsers.createBtn}
+            </button>
+          </div>
+        </div>
+
+        {#if usersErr}
+          <div class="pg-alert err">
+            <Icon name="error" size={14} />
+            <span class="mono">{usersErr}</span>
+          </div>
+        {/if}
+
+        <div class="pg-table-wrap">
+          <table class="pg-table">
+            <thead>
+              <tr>
+                <th>{tUsers.colUsername}</th>
+                <th>{tUsers.colRole}</th>
+                <th>{tUsers.colScope}</th>
+                <th>{tUsers.colTwoFactor}</th>
+                <th>{tUsers.colStatus}</th>
+                <th>{tUsers.colLastLogin}</th>
+                <th class="col-right">{appState.t.common.actions}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#if usersLoading && users.length === 0}
+                <tr>
+                  <td colspan="7" class="dim" style="text-align:center;padding:20px">{appState.t.common.loading}</td>
+                </tr>
+              {:else if users.length === 0}
+                <tr>
+                  <td colspan="7" class="dim" style="text-align:center;padding:20px">{tUsers.empty}</td>
+                </tr>
+              {:else}
+                {#each users as u (u.username)}
+                  <tr>
+                    <td class="mono" style="font-weight:580">{u.username}</td>
+                    <td><span class={['pg-badge mono', roleBadgeTone(u.role)]}>{u.role}</span></td>
+                    <td>
+                      {#if u.site_scope_mode === 'all'}
+                        <span class="pg-badge neutral">{tRoles.allSites}</span>
+                      {:else}
+                        <span
+                          class={['pg-badge mono tabular', (u.allowed_sites?.length ?? 0) === 0 ? 'warn' : 'neutral']}
+                          title={(u.allowed_sites ?? []).join(', ') || tRoles.restrictedZeroWarn}
+                        >
+                          {tRoles.restrictedSites} ({u.allowed_sites?.length ?? 0})
+                        </span>
+                      {/if}
+                    </td>
+                    <td>
+                      {#if u.totp_enabled}
+                        <span class="pg-badge ok mono tabular">2FA ({u.recovery_codes_remaining})</span>
+                      {:else}
+                        <span class="pg-badge neutral">{tTotp.statusDisabled}</span>
+                      {/if}
+                    </td>
+                    <td>
+                      <span class={['pg-badge', u.enabled ? 'ok' : 'err']}>
+                        {u.enabled ? appState.t.common.enabled : appState.t.common.disabled}
+                      </span>
+                    </td>
+                    <td class="mono tabular dim" style="white-space:nowrap">{u.last_login_at ? fmtTime(u.last_login_at) : '—'}</td>
+                    <td class="col-right">
+                      <div class="cert-actions">
+                        <button type="button" class="pg-btn ghost sm" onclick={() => openUserEdit(u)}>
+                          {appState.t.common.edit}
+                        </button>
+                        <button
+                          type="button"
+                          class="pg-btn subtle sm"
+                          onclick={() => {
+                            resetPwTarget = u;
+                            resetPwValue = '';
+                            resetPwErr = '';
+                          }}
+                        >
+                          {tUsers.resetPwBtn}
+                        </button>
+                        {#if u.totp_enabled}
+                          <button type="button" class="pg-btn amber sm" onclick={() => (resetTotpTarget = u)}>
+                            {tUsers.resetTotpBtn}
+                          </button>
+                        {/if}
+                        <button type="button" class="pg-btn danger sm" onclick={() => (deleteUserTarget = u)}>
+                          <Icon name="trash" size={13} />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                {/each}
+              {/if}
+            </tbody>
+          </table>
+        </div>
+      </section>
+      {/if}
+
+      <!-- API Tokens & AI Agent Ecosystem (Admin Only) -->
+      {#if appState.isAdmin}
       <section class="pg-surface sys-section">
         <div class="pg-section-head">
           <div>
@@ -2165,6 +3029,7 @@
           </table>
         </div>
       </section>
+      {/if}
     </div>
   {:else if activeTab === 'alerts'}
     <!-- v3.3.0: Alerts Center -->
@@ -2629,6 +3494,9 @@
                 <option value="aliyun">{tDns.typeAliyun}</option>
                 <option value="dnspod">{tDns.typeDnspod}</option>
                 <option value="route53">{tDns.typeRoute53}</option>
+                <option value="hetzner">{tDns.typeHetzner}</option>
+                <option value="porkbun">{tDns.typePorkbun}</option>
+                <option value="digitalocean">{tDns.typeDigitalOcean}</option>
                 <option value="webhook">{tDns.typeWebhook}</option>
               </select>
             </div>
@@ -2736,6 +3604,85 @@
               <label class="pg-field-label" for="dns-r53-zone">{tDns.r53ZoneIdLabel}</label>
               <input id="dns-r53-zone" class="pg-input mono" bind:value={dnsR53ZoneId} placeholder={tDns.r53ZonePlaceholder} />
             </div>
+          {:else if dnsFormType === 'hetzner'}
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-hc-token">{tDns.hcTokenLabel}</label>
+              <input
+                id="dns-hc-token"
+                class="pg-input mono"
+                type="password"
+                autocomplete="off"
+                bind:value={dnsHcToken}
+                placeholder={tDns.hcTokenPlaceholder}
+                required={!dnsEditingId}
+              />
+            </div>
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-hc-zone">{tDns.hcZoneLabel}</label>
+              <input
+                id="dns-hc-zone"
+                class="pg-input mono"
+                bind:value={dnsHcZone}
+                placeholder={tDns.hcZonePlaceholder}
+              />
+              <span class="pg-field-hint">{tDns.hcHint}</span>
+            </div>
+          {:else if dnsFormType === 'porkbun'}
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-pb-key">{tDns.pbApiKeyLabel}</label>
+              <input
+                id="dns-pb-key"
+                class="pg-input mono"
+                type="password"
+                autocomplete="off"
+                bind:value={dnsPbApiKey}
+                required={!dnsEditingId}
+              />
+            </div>
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-pb-secret">{tDns.pbSecretKeyLabel}</label>
+              <input
+                id="dns-pb-secret"
+                class="pg-input mono"
+                type="password"
+                autocomplete="off"
+                bind:value={dnsPbSecretKey}
+                required={!dnsEditingId}
+              />
+            </div>
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-pb-domain">{tDns.pbDomainLabel}</label>
+              <input
+                id="dns-pb-domain"
+                class="pg-input mono"
+                bind:value={dnsPbDomain}
+                placeholder={tDns.pbDomainPlaceholder}
+              />
+              <span class="pg-field-hint">{tDns.pbHint}</span>
+            </div>
+          {:else if dnsFormType === 'digitalocean'}
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-do-token">{tDns.doTokenLabel}</label>
+              <input
+                id="dns-do-token"
+                class="pg-input mono"
+                type="password"
+                autocomplete="off"
+                bind:value={dnsDoToken}
+                placeholder={tDns.doTokenPlaceholder}
+                required={!dnsEditingId}
+              />
+            </div>
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-do-domain">{tDns.doDomainLabel}</label>
+              <input
+                id="dns-do-domain"
+                class="pg-input mono"
+                bind:value={dnsDoDomain}
+                placeholder={tDns.doDomainPlaceholder}
+              />
+              <span class="pg-field-hint">{tDns.doHint}</span>
+            </div>
           {:else}
             <div class="pg-field">
               <label class="pg-field-label" for="dns-wh-url">{tDns.whEndpointLabel}</label>
@@ -2838,6 +3785,336 @@
             {appState.t.common.delete}
           </button>
         {/if}
+      </div>
+    </div>
+  </div>
+{/if}
+
+<!-- v3.4.0: One-Time TOTP Recovery Codes Modal -->
+{#if recoveryCodesModal}
+  <div class="pg-modal-backdrop" role="presentation">
+    <div class="pg-modal" role="dialog" aria-modal="true" aria-labelledby="totp-recovery-title">
+      <div class="pg-modal-head">
+        <h3 id="totp-recovery-title" class="pg-modal-title">{tTotp.recoveryTitle}</h3>
+      </div>
+      <div class="pg-modal-body stack" style="gap:12px">
+        <div class="pg-alert warn" style="font-size:12.5px">
+          <Icon name="warn" size={15} />
+          <span>{tTotp.recoveryWarn}</span>
+        </div>
+        <div class="recovery-grid mono">
+          {#each recoveryCodesModal as code (code)}
+            <div class="recovery-code-item">{code}</div>
+          {/each}
+        </div>
+        <div class="row" style="gap:8px;flex-wrap:wrap">
+          <button type="button" class="pg-btn subtle sm" onclick={() => recoveryCodesModal && void copyText(recoveryCodesModal.join('\n'))}>
+            <Icon name="copy" size={13} />
+            {tTotp.copyAllBtn}
+          </button>
+          <button type="button" class="pg-btn subtle sm" onclick={() => recoveryCodesModal && downloadRecoveryCodes(recoveryCodesModal)}>
+            <Icon name="file" size={13} />
+            {tTotp.downloadBtn}
+          </button>
+        </div>
+      </div>
+      <div class="pg-modal-foot">
+        <button type="button" class="pg-btn primary" onclick={() => (recoveryCodesModal = null)}>
+          {tTotp.recoverySavedBtn}
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+<!-- v3.4.0: Regenerate Recovery Codes Modal -->
+{#if totpRegenModalOpen}
+  <div class="pg-modal-backdrop" role="presentation">
+    <div class="pg-modal" role="dialog" aria-modal="true" aria-labelledby="totp-regen-title">
+      <div class="pg-modal-head">
+        <h3 id="totp-regen-title" class="pg-modal-title">{tTotp.regenTitle}</h3>
+        <button type="button" class="pg-btn ghost sm" onclick={() => (totpRegenModalOpen = false)}>
+          <Icon name="x" size={14} />
+        </button>
+      </div>
+      <form onsubmit={handleRegenRecovery}>
+        <div class="pg-modal-body stack" style="gap:12px">
+          <p class="dim" style="margin:0;font-size:12.5px">{tTotp.regenHint}</p>
+          {#if totpRegenErr}
+            <div class="pg-alert err">
+              <Icon name="error" size={14} />
+              <span>{totpRegenErr}</span>
+            </div>
+          {/if}
+          <div class="pg-field">
+            <label class="pg-field-label" for="totp-regen-pw">{tTotp.passwordLabel}</label>
+            <input id="totp-regen-pw" class="pg-input" type="password" autocomplete="current-password" bind:value={totpRegenPassword} required />
+          </div>
+          <div class="pg-field">
+            <label class="pg-field-label" for="totp-regen-code">{tTotp.verifyCodeLabel}</label>
+            <input id="totp-regen-code" class="pg-input mono" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="000000" bind:value={totpRegenCode} required />
+          </div>
+        </div>
+        <div class="pg-modal-foot">
+          <button type="button" class="pg-btn subtle" onclick={() => (totpRegenModalOpen = false)}>{appState.t.common.cancel}</button>
+          <button type="submit" class="pg-btn primary" disabled={totpRegenBusy}>
+            {totpRegenBusy ? appState.t.common.saving : tTotp.regenBtn}
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+{/if}
+
+<!-- v3.4.0: Disable 2FA Modal -->
+{#if totpDisableModalOpen}
+  <div class="pg-modal-backdrop" role="presentation">
+    <div class="pg-modal" role="dialog" aria-modal="true" aria-labelledby="totp-dis-title">
+      <div class="pg-modal-head">
+        <h3 id="totp-dis-title" class="pg-modal-title">{tTotp.disableTitle}</h3>
+        <button type="button" class="pg-btn ghost sm" onclick={() => (totpDisableModalOpen = false)}>
+          <Icon name="x" size={14} />
+        </button>
+      </div>
+      <form onsubmit={handleDisableTOTP}>
+        <div class="pg-modal-body stack" style="gap:12px">
+          <div class="pg-alert warn" style="font-size:12.5px">
+            <Icon name="warn" size={15} />
+            <span>{tTotp.disableHint}</span>
+          </div>
+          {#if totpDisableErr}
+            <div class="pg-alert err">
+              <Icon name="error" size={14} />
+              <span>{totpDisableErr}</span>
+            </div>
+          {/if}
+          <div class="pg-field">
+            <label class="pg-field-label" for="totp-dis-pw">{tTotp.passwordLabel}</label>
+            <input id="totp-dis-pw" class="pg-input" type="password" autocomplete="current-password" bind:value={totpDisablePassword} required />
+          </div>
+          <div class="pg-field">
+            <label class="pg-field-label" for="totp-dis-code">{tTotp.codeLabel}</label>
+            <input id="totp-dis-code" class="pg-input mono" type="text" autocomplete="one-time-code" placeholder="123456 or XXXX-XXXX-XXXX-XXXX" bind:value={totpDisableCode} required />
+            <span class="pg-field-hint">{tTotp.disableCodeHint}</span>
+          </div>
+        </div>
+        <div class="pg-modal-foot">
+          <button type="button" class="pg-btn subtle" onclick={() => (totpDisableModalOpen = false)}>{appState.t.common.cancel}</button>
+          <button type="submit" class="pg-btn danger" disabled={totpDisableBusy}>
+            {totpDisableBusy ? appState.t.common.saving : tTotp.disableBtn}
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+{/if}
+
+<!-- v3.4.0: Create / Edit User Modal -->
+{#if userModalOpen}
+  <div class="pg-modal-backdrop" role="presentation">
+    <div class="pg-modal" role="dialog" aria-modal="true" aria-labelledby="user-modal-title">
+      <div class="pg-modal-head">
+        <h3 id="user-modal-title" class="pg-modal-title">
+          {userEditingUsername ? `${tUsers.editTitle}: ${userEditingUsername}` : tUsers.createTitle}
+        </h3>
+        <button type="button" class="pg-btn ghost sm" onclick={() => (userModalOpen = false)}>
+          <Icon name="x" size={14} />
+        </button>
+      </div>
+      <form onsubmit={handleSaveUser}>
+        <div class="pg-modal-body stack" style="gap:12px">
+          {#if userFormErr}
+            <div class="pg-alert err">
+              <Icon name="error" size={14} />
+              <span>{userFormErr}</span>
+            </div>
+          {/if}
+
+          {#if !userEditingUsername}
+            <div class="grid-2">
+              <div class="pg-field">
+                <label class="pg-field-label" for="u-name">{tUsers.usernameLabel}</label>
+                <input id="u-name" class="pg-input mono" bind:value={userFormUsername} placeholder="ops-alice" required />
+                <span class="pg-field-hint">{tUsers.usernameHint}</span>
+              </div>
+              <div class="pg-field">
+                <label class="pg-field-label" for="u-pass">{tUsers.passwordLabel}</label>
+                <input id="u-pass" class="pg-input" type="password" autocomplete="new-password" bind:value={userFormPassword} required />
+              </div>
+            </div>
+          {/if}
+
+          <div class="grid-2">
+            <div class="pg-field">
+              <label class="pg-field-label" for="u-role">{tUsers.roleLabel}</label>
+              <select
+                id="u-role"
+                class="pg-select mono"
+                bind:value={userFormRole}
+                onchange={() => {
+                  if (userFormRole === 'admin') {
+                    userFormScopeMode = 'all';
+                    userFormAllowedSites = '';
+                  }
+                }}
+              >
+                <option value="admin">admin</option>
+                <option value="operator">operator</option>
+                <option value="viewer">viewer</option>
+              </select>
+              <span class="pg-field-hint">
+                {userFormRole === 'admin'
+                  ? tUsers.roleAdminDesc
+                  : userFormRole === 'operator'
+                    ? tUsers.roleOperatorDesc
+                    : tUsers.roleViewerDesc}
+              </span>
+            </div>
+            <div class="pg-field">
+              <span class="pg-field-label">{tUsers.colStatus}</span>
+              <label class="pg-switch" style="min-height:36px">
+                <input type="checkbox" bind:checked={userFormEnabled} />
+                <span class="pg-switch-track"></span>
+                <span class="switch-text">{tUsers.enabledLabel}</span>
+              </label>
+            </div>
+          </div>
+
+          {#if userFormRole === 'admin'}
+            <div class="pg-alert info" style="font-size:12px">
+              <Icon name="info" size={14} />
+              <span>{tUsers.adminScopeNote}</span>
+            </div>
+          {:else}
+            <div class="pg-field">
+              <label class="pg-field-label" for="u-scope">{tUsers.scopeModeLabel}</label>
+              <select id="u-scope" class="pg-select mono" bind:value={userFormScopeMode}>
+                <option value="all">{tUsers.scopeAllOption}</option>
+                <option value="restricted">{tUsers.scopeRestrictedOption}</option>
+              </select>
+            </div>
+
+            {#if userFormScopeMode === 'restricted'}
+              <div class="pg-field">
+                <label class="pg-field-label" for="u-sites">{tUsers.allowedSitesLabel}</label>
+                <input
+                  id="u-sites"
+                  class="pg-input mono"
+                  bind:value={userFormAllowedSites}
+                  placeholder={tUsers.allowedSitesPlaceholder}
+                />
+                <span class="pg-field-hint">{tUsers.allowedSitesHint}</span>
+                {#if rbacSites.length > 0}
+                  <div class="row" style="gap:6px;flex-wrap:wrap;margin-top:4px">
+                    {#each rbacSites as siteName (siteName)}
+                      <button
+                        type="button"
+                        class={['pg-chip mono', { active: parsedAllowedSites.includes(siteName.toLowerCase()) }]}
+                        aria-pressed={parsedAllowedSites.includes(siteName.toLowerCase())}
+                        onclick={() => toggleAllowedSiteChip(siteName)}
+                      >
+                        {siteName}
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+                {#if parsedAllowedSites.length === 0}
+                  <div class="pg-alert warn" style="font-size:12px;margin-top:4px">
+                    <Icon name="warn" size={14} />
+                    <span>{tRoles.restrictedZeroWarn}</span>
+                  </div>
+                {/if}
+              </div>
+            {/if}
+          {/if}
+        </div>
+        <div class="pg-modal-foot">
+          <button type="button" class="pg-btn subtle" onclick={() => (userModalOpen = false)}>{appState.t.common.cancel}</button>
+          <button type="submit" class="pg-btn primary" disabled={userFormBusy}>
+            {userFormBusy ? appState.t.common.saving : appState.t.common.save}
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+{/if}
+
+<!-- v3.4.0: Reset User Password Modal -->
+{#if resetPwTarget}
+  <div class="pg-modal-backdrop" role="presentation">
+    <div class="pg-modal" role="dialog" aria-modal="true" aria-labelledby="u-pw-title">
+      <div class="pg-modal-head">
+        <h3 id="u-pw-title" class="pg-modal-title">{tUsers.resetPwTitle}: {resetPwTarget.username}</h3>
+        <button type="button" class="pg-btn ghost sm" onclick={() => (resetPwTarget = null)}>
+          <Icon name="x" size={14} />
+        </button>
+      </div>
+      <form onsubmit={handleResetUserPassword}>
+        <div class="pg-modal-body stack" style="gap:12px">
+          <p class="dim" style="margin:0;font-size:12.5px">{tUsers.resetPwHint}</p>
+          {#if resetPwErr}
+            <div class="pg-alert err">
+              <Icon name="error" size={14} />
+              <span>{resetPwErr}</span>
+            </div>
+          {/if}
+          <div class="pg-field">
+            <label class="pg-field-label" for="u-reset-pw">{tUsers.passwordLabel}</label>
+            <input id="u-reset-pw" class="pg-input" type="password" autocomplete="new-password" bind:value={resetPwValue} required />
+          </div>
+        </div>
+        <div class="pg-modal-foot">
+          <button type="button" class="pg-btn subtle" onclick={() => (resetPwTarget = null)}>{appState.t.common.cancel}</button>
+          <button type="submit" class="pg-btn primary" disabled={resetPwBusy}>
+            {resetPwBusy ? appState.t.common.saving : tUsers.resetPwBtn}
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+{/if}
+
+<!-- v3.4.0: Reset User 2FA Confirm Modal -->
+{#if resetTotpTarget}
+  <div class="pg-modal-backdrop" role="presentation">
+    <div class="pg-modal" role="dialog" aria-modal="true" aria-labelledby="u-totp-title">
+      <div class="pg-modal-head">
+        <h3 id="u-totp-title" class="pg-modal-title">{tUsers.resetTotpTitle}: {resetTotpTarget.username}</h3>
+        <button type="button" class="pg-btn ghost sm" onclick={() => (resetTotpTarget = null)}>
+          <Icon name="x" size={14} />
+        </button>
+      </div>
+      <div class="pg-modal-body">
+        <p style="margin:0">{tUsers.resetTotpDesc}</p>
+      </div>
+      <div class="pg-modal-foot">
+        <button type="button" class="pg-btn subtle" onclick={() => (resetTotpTarget = null)}>{appState.t.common.cancel}</button>
+        <button type="button" class="pg-btn amber" disabled={resetTotpBusy} onclick={() => void handleConfirmResetUserTOTP()}>
+          {resetTotpBusy ? appState.t.common.saving : tUsers.resetTotpBtn}
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+<!-- v3.4.0: Delete User Confirm Modal -->
+{#if deleteUserTarget}
+  <div class="pg-modal-backdrop" role="presentation">
+    <div class="pg-modal" role="dialog" aria-modal="true" aria-labelledby="u-del-title">
+      <div class="pg-modal-head">
+        <h3 id="u-del-title" class="pg-modal-title">{tUsers.deleteTitle}: {deleteUserTarget.username}</h3>
+        <button type="button" class="pg-btn ghost sm" onclick={() => (deleteUserTarget = null)}>
+          <Icon name="x" size={14} />
+        </button>
+      </div>
+      <div class="pg-modal-body">
+        <p style="margin:0">{tUsers.deleteDesc}</p>
+      </div>
+      <div class="pg-modal-foot">
+        <button type="button" class="pg-btn subtle" onclick={() => (deleteUserTarget = null)}>{appState.t.common.cancel}</button>
+        <button type="button" class="pg-btn danger" disabled={deleteUserBusy} onclick={() => void handleConfirmDeleteUser()}>
+          {deleteUserBusy ? appState.t.common.saving : appState.t.common.delete}
+        </button>
       </div>
     </div>
   </div>
@@ -3146,6 +4423,73 @@
   .scope-desc {
     font-size: 11.5px;
     line-height: 1.35;
+  }
+
+  .totp-enabled-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    border: 1px solid var(--line);
+  }
+
+  .totp-setup-box {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg);
+    border: 1px solid var(--line);
+  }
+
+  .totp-setup-grid {
+    display: flex;
+    align-items: flex-start;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .totp-qr-frame {
+    padding: 8px;
+    border-radius: var(--radius-sm);
+    background: #ffffff;
+    border: 1px solid var(--line-strong);
+    flex-shrink: 0;
+  }
+
+  .totp-qr-frame img {
+    display: block;
+    width: 168px;
+    height: 168px;
+  }
+
+  .recovery-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .recovery-code-item {
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--line-strong);
+    background: var(--code-bg);
+    text-align: center;
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    user-select: all;
+  }
+
+  @media (max-width: 480px) {
+    .recovery-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 
   @media (max-width: 640px) {

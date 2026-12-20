@@ -266,7 +266,7 @@ func buildTools() []toolDef {
 			InputSchema: objectSchema(map[string]any{
 				"domains":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "minItems": 1, "description": "Domains to cover (supports wildcard + apex via dns-01)."},
 				"challenge":       map[string]any{"type": "string", "enum": []string{"http-01", "dns-01"}, "description": "ACME challenge type."},
-				"dns_provider_id": map[string]any{"type": "string", "description": "Configured DNS provider ID (required for dns-01)."},
+				"dns_provider_id": map[string]any{"type": "string", "description": "Configured DNS-01 provider ID (required for dns-01; supports cloudflare, aliyun, webhook, dnspod, route53, hetzner, porkbun, digitalocean)."},
 				"site":            map[string]any{"type": "string", "description": "Optional site name to bind after issuance."},
 				"staging":         map[string]any{"type": "boolean", "description": "Optional override to use the ACME staging directory."},
 				"email":           map[string]any{"type": "string", "description": "Optional ACME account contact email override."},

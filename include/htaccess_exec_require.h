@@ -49,6 +49,26 @@ int exec_require_with_auth(lsi_session_t *session, const htaccess_directive_t *d
  * @param auth_ok     1 if Basic auth credentials are pre-validated, 0 otherwise.
  * @return LSI_OK (0) if access allowed (or deferred to auth), LSI_ERROR (-1) if denied (403 set).
  */
+/**
+ * Structured authorization outcome reason for diagnostics & litehttpd-explain
+ * parity annotations (e.g., AUTH-08 group denied, AUTH-13 Require not neutral).
+ */
+typedef enum {
+    LHT_AUTHZ_REASON_NONE = 0,
+    LHT_AUTHZ_REASON_GRANTED = 1,
+    LHT_AUTHZ_REASON_NO_USER = 2,
+    LHT_AUTHZ_REASON_DENIED = 3,
+    LHT_AUTHZ_REASON_GROUP_DENIED = 4, /* AUTH-08: authenticated user failed Require group */
+    LHT_AUTHZ_REASON_NOT_EXPR_NEUTRAL =
+        5, /* AUTH-13: standalone Require not / RequireNone -> 403 */
+    LHT_AUTHZ_REASON_CONFIG_ERR = 6,
+    LHT_AUTHZ_REASON_NO_AUTH_TYPE = 7,
+    LHT_AUTHZ_REASON_INVALID_REQUIRE = 8,
+} lht_authz_reason_t;
+
+lht_authz_reason_t exec_require_last_reason(void);
+const char *exec_require_reason_str(lht_authz_reason_t reason);
+
 int exec_require(lsi_session_t *session, const htaccess_directive_t *directives,
                  const char *client_ip, int auth_ok);
 

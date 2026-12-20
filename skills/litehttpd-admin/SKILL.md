@@ -114,7 +114,7 @@ Tokens have the format `lht_<8hex_id>_<43char_base64url>` (256-bit random body, 
 
 - `POST /api/v1/auth/password` and `POST /api/v1/auth/logout` strictly require an interactive browser session cookie (`litehttpd_admin_session`) plus `X-CSRF-Token` and reject every Bearer token (including `admin`).
 - Whenever an `Authorization` header is present on a request, authentication **never** falls back to the session cookie; invalid, expired, or revoked Bearer tokens always fail closed with `401 Unauthorized`.
-- All scopes are **instance-wide** in LiteHTTPD Admin v3.3.0 (per-site ACLs are not yet included). Issue separate, short-lived tokens with the narrowest scope each agent needs.
+- All scopes are **instance-wide** for Bearer API tokens in LiteHTTPD Admin `v3.4.0`. Interactive browser users now support **Schema v2 Multi-Admin RBAC** (`admin`, `operator`, `viewer`) with explicit `site_scope_mode: all | restricted` and `allowed_sites`. Issue separate, short-lived Bearer tokens with the narrowest scope each agent needs.
 
 ## 4. End-to-End Recipes
 
@@ -144,7 +144,7 @@ Tokens have the format `lht_<8hex_id>_<43char_base64url>` (256-bit random body, 
 
 ### C. Issue a DNS-01 Wildcard Certificate (`*.example.com` + `example.com`)
 
-1. Ensure an administrator (browser session or `admin` token) has already created the DNS provider (`cloudflare`, `aliyun`, or `webhook`).
+1. Ensure an administrator (browser session or `admin` token) has already created the DNS provider (`cloudflare`, `aliyun`, `dnspod`, `route53`, `hetzner`, `porkbun`, `digitalocean`, or `webhook`).
 2. Run preflight validation first with `litehttpd_issue_cert`:
 
 ```json
@@ -184,7 +184,17 @@ For wildcard certificates, pass an explicit concrete `"sni"` hostname (e.g., `"a
 - **MCP audit trail**: In `--uds` / `--url` API mode, MCP emits structured JSON audit events (without secrets) to `stderr` (`actor: "mcp-api"`), complementing server-side HTTP API audit entries in `audit.ndjson`. In `--direct` mode, MCP writes audit events directly to `audit.ndjson` (`actor: "mcp-local-uid:<uid>"`).
 - **Outbound SSRF protections**: DNS provider APIs, public webhooks, alert channels (`webhook`/`slack`/`discord`/`telegram`/`smtp`), and public TLS/OCSP audits enforce global-unicast public-only IP dialing (`PolicyPublicOnly`), disable environment proxies, and forbid redirects. Internal webhooks require explicit `allow_loopback: true` and are restricted to `127.0.0.1` / `::1`.
 
-## 6. v3.3.0 CLI Subcommands & Security Contracts
+## 6. v3.4.0 CLI Subcommands & Security Contracts
+
+### v3.4.0 Governance, Edge Auth & Ecosystem
+- **`litehttpd-admin reset-totp --user <name> [--config ...]`** — Local root recovery command to disable TOTP 2FA, clear recovery codes, and immediately revoke all active sessions for `<name>` across processes (`sessions.lock`).
+- **RFC 6238/4226 TOTP 2FA & Active Sessions**: Pure-stdlib SVG QR enrollment (ISO/IEC 18004), 8×80-bit single-use recovery codes, isolated `auth_totp.key` AES-256-GCM vault, two-stage MFA login with anti-replay step tracking, active session inspection, per-session revoke, and `POST /api/v1/auth/sessions/revoke-others`.
+- **Schema v2 Multi-Admin RBAC**: Supports `admin`, `operator`, and `viewer` roles with explicit `site_scope_mode: all | restricted` and `allowed_sites`, fail-closed last-admin deletion/demotion protection, and mandatory **135-route** `AccessPolicy` enforcement. Non-admin operator views never call admin-only `/api/v1/ols/listeners`.
+- **Native Edge Auth Access Lists (`EdgeApiKey` / `EdgeApiKeyHeader` / `EdgeJwtVerify`)**: Generates managed `# BEGIN LITEHTTPD-EDGE-AUTH` `.htaccess` blocks executed by `litehttpd_htaccess.so` + Rust `litehttpd-core` ABI v7 (Ed25519 `eddsa:pub:`, outside-webroot `hs256:file:` confined to `<olsRoot>/conf` and `/etc/litehttpd`, constant-time SHA-256 key verification, LSCache isolation, SHM v4 `LHTak4` per-key rate limiting, and Metrics SHM `CL10`).
+- **8 Built-In DNS-01 Providers**: Adds **Hetzner Cloud DNS** (`api.hetzner.cloud/v1` RRSet API), **Porkbun v3**, and **DigitalOcean v2** alongside Cloudflare, Aliyun, DNSPod, Route53, and Generic Signed Webhook.
+- **135 OpenAPI 3.1.0 Routes**: Expanded from 119 to **135** routes (preserving **19** MCP tools: 16 read-only default + 3 opt-in write).
+
+## 7. v3.3.0 CLI Subcommands & Security Contracts
 
 ### New CLI Commands
 - `litehttpd-admin config export [--config ...] [--out <path>]` — Export a sanitized, typed `BundleV1` JSON file (no raw OLS configs, executable paths, includes, or secrets).

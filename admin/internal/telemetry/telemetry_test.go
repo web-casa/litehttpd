@@ -237,13 +237,17 @@ func TestRenderPrometheusEscapingAndLimits(t *testing.T) {
 
 	out := string(RenderPrometheus(PromInput{
 		SHM: &shm.Metrics{
-			Available:     true,
-			RequestsTotal: 42,
-			HasCL6:        true,
-			HasCL7:        true,
-			HasCL8:        true,
-			HasCL9:        true,
-			PolicyEpoch:   9,
+			Available:         true,
+			RequestsTotal:     42,
+			HasCL6:            true,
+			HasCL7:            true,
+			HasCL8:            true,
+			HasCL9:            true,
+			PolicyEpoch:       9,
+			HasCL10:           true,
+			EdgeAuthPass:      88,
+			EdgeAuthDeny:      14,
+			EdgeAuthRateLimit: 3,
 		},
 		System: &shm.SystemStats{OLSRunning: true, OLSWorkers: 2},
 		RTReport: &shm.RTReportSnapshot{
@@ -263,6 +267,9 @@ func TestRenderPrometheusEscapingAndLimits(t *testing.T) {
 	for _, want := range []string{
 		"litehttpd_shm_requests_total 42",
 		"litehttpd_shm_policy_epoch 9",
+		"litehttpd_edge_auth_pass_total 88",
+		"litehttpd_edge_auth_deny_total 14",
+		"litehttpd_edge_auth_ratelimit_total 3",
 		"litehttpd_ols_running 1",
 		"litehttpd_ols_workers 2",
 		"litehttpd_ols_req_per_sec 12.5",
@@ -272,6 +279,24 @@ func TestRenderPrometheusEscapingAndLimits(t *testing.T) {
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing metric line %q", want)
+		}
+	}
+
+	// Pre-CL10 snapshot must NOT emit Edge Auth metrics.
+	preCL10Out := string(RenderPrometheus(PromInput{
+		SHM: &shm.Metrics{
+			Available:    true,
+			HasCL10:      false,
+			EdgeAuthPass: 99,
+		},
+	}))
+	for _, unwanted := range []string{
+		"litehttpd_edge_auth_pass_total",
+		"litehttpd_edge_auth_deny_total",
+		"litehttpd_edge_auth_ratelimit_total",
+	} {
+		if strings.Contains(preCL10Out, unwanted) {
+			t.Fatalf("pre-CL10 Prometheus output must not emit %q", unwanted)
 		}
 	}
 	if got := strings.Count(out, "litehttpd_vhost_req_per_sec{"); got != MaxPromVHosts {
@@ -362,5 +387,34 @@ func TestCollectorPersistenceNoDuplicateBucketsSHMResetAndFiniteFloats(t *testin
 	}
 	if len(reloaded.Series(Tier7d)) != 1 {
 		t.Fatalf("expected 1 merged 7d bucket preserved across restart, got %+v", reloaded.Series(Tier7d))
+	}
+}
+
+func TestEscapePromLabelStripsAllControlBytes(t *testing.T) {
+	raw := "a\x00b\tc\rd\x1be\x7ff\ng\\h\"i"
+	esc, trunc := EscapePromLabel(raw)
+	if trunc {
+		t.Fatalf("unexpected truncation for short label: %q", esc)
+	}
+	want := `a b c d e f\ng\\h\"i`
+	if esc != want {
+		t.Fatalf("unexpected escaped label:\ngot:  %q\nwant: %q", esc, want)
+	}
+	for i := 0; i < len(esc); i++ {
+		if esc[i] < 0x20 || esc[i] == 0x7f {
+			t.Fatalf("raw control byte 0x%02x remained in escaped label %q", esc[i], esc)
+		}
+	}
+
+	// Verify rendered Prometheus exposition output contains no raw control bytes inside labels.
+	rendered := string(RenderPrometheus(PromInput{
+		RTReport: &shm.RTReportSnapshot{
+			VHostRates: []shm.RTReqRate{{VHost: "vh\x00\t\x1b\x7f.test", ReqPerSec: 1}},
+		},
+	}))
+	for _, bad := range []string{"\x00", "\t", "\r", "\x1b", "\x7f"} {
+		if strings.Contains(rendered, bad) {
+			t.Fatalf("raw control character %q leaked into Prometheus output: %q", bad, rendered)
+		}
 	}
 }

@@ -87,11 +87,47 @@ func (e *TokenRateLimitError) Unwrap() error {
 
 // Principal identifies an authenticated caller (browser session or API token).
 type Principal struct {
-	Kind      string   `json:"kind"`
-	ID        string   `json:"id"`
-	Name      string   `json:"name"`
-	Scopes    []string `json:"scopes"`
-	CSRFToken string   `json:"-"`
+	Kind          string   `json:"kind"`
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	Scopes        []string `json:"scopes"`
+	Role          string   `json:"role,omitempty"`
+	SiteScopeMode string   `json:"site_scope_mode,omitempty"`
+	AllowedSites  []string `json:"allowed_sites,omitempty"`
+	TOTPEnabled   bool     `json:"totp_enabled,omitempty"`
+	SessionID     string   `json:"session_id,omitempty"`
+	UserGen       uint64   `json:"user_gen,omitempty"`
+	CSRFToken     string   `json:"-"`
+}
+
+// IsSiteRestricted reports whether the principal is restricted to a site subset.
+func (p Principal) IsSiteRestricted() bool {
+	return p.SiteScopeMode == SiteScopeRestricted && !p.HasScope(ScopeAdmin)
+}
+
+// CanAccessSite reports whether the principal may access siteName.
+// Empty AllowedSites with SiteScopeRestricted grants access to zero sites.
+func (p Principal) CanAccessSite(siteName string) bool {
+	if p.HasScope(ScopeAdmin) {
+		return true
+	}
+	switch p.SiteScopeMode {
+	case SiteScopeAll:
+		return true
+	case SiteScopeRestricted:
+		target := strings.ToLower(strings.TrimSpace(siteName))
+		if target == "" {
+			return false
+		}
+		for _, allowed := range p.AllowedSites {
+			if strings.ToLower(strings.TrimSpace(allowed)) == target {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 // IsSession reports whether the principal represents a cookie session.
@@ -125,14 +161,22 @@ func (p Principal) AuditActor() string {
 	return fmt.Sprintf("token:%s:%s", p.ID, p.Name)
 }
 
-// SessionPrincipal converts a validated browser Session into an admin Principal.
+// SessionPrincipal converts a validated browser Session into an authoritative
+// Principal using the live RBAC fields hydrated from users.json.
+// Empty or unknown roles fail closed with zero scopes.
 func SessionPrincipal(s Session) Principal {
 	return Principal{
-		Kind:      PrincipalKindSession,
-		ID:        s.Username,
-		Name:      s.Username,
-		Scopes:    []string{ScopeAdmin},
-		CSRFToken: s.CSRFToken,
+		Kind:          PrincipalKindSession,
+		ID:            s.Username,
+		Name:          s.Username,
+		Scopes:        RoleScopes(s.Role),
+		Role:          s.Role,
+		SiteScopeMode: s.SiteScopeMode,
+		AllowedSites:  copyStringSlice(s.AllowedSites),
+		TOTPEnabled:   s.TOTPEnabled,
+		SessionID:     s.ID,
+		UserGen:       s.UserGen,
+		CSRFToken:     s.CSRFToken,
 	}
 }
 
@@ -456,10 +500,11 @@ func (m *Manager) validateBearerToken(bearerValue string, now time.Time) (Princi
 	scopes := make([]string, len(rec.Scopes))
 	copy(scopes, rec.Scopes)
 	return Principal{
-		Kind:   PrincipalKindToken,
-		ID:     rec.ID,
-		Name:   rec.Name,
-		Scopes: scopes,
+		Kind:          PrincipalKindToken,
+		ID:            rec.ID,
+		Name:          rec.Name,
+		Scopes:        scopes,
+		SiteScopeMode: SiteScopeAll,
 	}, nil
 }
 

@@ -35,11 +35,13 @@ extern "C" {
  * after zero-initializing Cacheline 6 (bytes 384..448); v2.11.0+ advertises
  * LHT_METRICS_FEAT_CL7 after zero-initializing Cacheline 7 (bytes 448..512);
  * v3.0.0+ advertises LHT_METRICS_FEAT_CL9 after zero-initializing Cacheline 9
- * (bytes 576..640). */
+ * (bytes 576..640); v3.4.0+ advertises LHT_METRICS_FEAT_CL10 after
+ * zero-initializing Cacheline 10 (bytes 640..704). */
 #define LHT_METRICS_FEAT_CL6 (1u << 0)
 #define LHT_METRICS_FEAT_CL7 (1u << 1)
 #define LHT_METRICS_FEAT_CL8 (1u << 2)
 #define LHT_METRICS_FEAT_CL9 (1u << 3)
+#define LHT_METRICS_FEAT_CL10 (1u << 4)
 
 typedef struct {
     /* Cacheline 0 (0..64): Header (written only in master init_module before fork) */
@@ -134,8 +136,15 @@ typedef struct {
     uint64_t stat_cache_neg_hits_total;
     uint64_t _pad9[4];
 
-    /* Reserved tail (640..4096) for backward-compatible v1 extensions */
-    uint8_t _reserved[LHT_METRICS_STRUCT_SIZE - 640u];
+    /* Cacheline 10 (640..704): v3.4.0 Edge Auth (API Key + JWT) counters
+     * (valid when feature_flags & LHT_METRICS_FEAT_CL10 is set). */
+    LHT_METRICS_ALIGNAS(64) uint64_t edge_auth_pass;
+    uint64_t edge_auth_deny;
+    uint64_t edge_auth_ratelimit;
+    uint64_t _pad10[5];
+
+    /* Reserved tail (704..4096) for backward-compatible v1 extensions */
+    uint8_t _reserved[LHT_METRICS_STRUCT_SIZE - 704u];
 } lht_metrics_shm_t;
 
 /* Always non-NULL (defaults to process-local atomic page until master init_module()

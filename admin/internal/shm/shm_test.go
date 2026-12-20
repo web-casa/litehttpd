@@ -34,8 +34,49 @@ func writeFakeSHM(t *testing.T, path string, flags uint32) {
 		binary.LittleEndian.PutUint64(buf[OffsetCL9StatCacheHits:OffsetCL9StatCacheHits+8], 333)
 		binary.LittleEndian.PutUint64(buf[OffsetCL9StatCacheNeg:OffsetCL9StatCacheNeg+8], 11)
 	}
+	// CL10 (always populate non-zero bytes to prove pre-CL10 pages ignore them)
+	binary.LittleEndian.PutUint64(buf[OffsetCL10EdgeAuthPass:OffsetCL10EdgeAuthPass+8], 123)
+	binary.LittleEndian.PutUint64(buf[OffsetCL10EdgeAuthDeny:OffsetCL10EdgeAuthDeny+8], 45)
+	binary.LittleEndian.PutUint64(buf[OffsetCL10EdgeAuthRateLimit:OffsetCL10EdgeAuthRateLimit+8], 6)
 	if err := os.WriteFile(path, buf[:], 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestReadMetricsCL10CompatAndRegression(t *testing.T) {
+	if FeatCL10 != (1 << 4) {
+		t.Fatalf("expected FeatCL10 == 1<<4 to match include/htaccess_metrics.h, got %d", FeatCL10)
+	}
+	dir := t.TempDir()
+
+	// Old page without FeatCL10 must report HasCL10=false and zeros.
+	oldPath := filepath.Join(dir, "pre_cl10.shm")
+	writeFakeSHM(t, oldPath, FeatCL6|FeatCL7|FeatCL8|FeatCL9)
+	oldM, err := ReadMetrics(oldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oldM.HasCL10 || oldM.EdgeAuthPass != 0 || oldM.EdgeAuthDeny != 0 || oldM.EdgeAuthRateLimit != 0 {
+		t.Fatalf("expected pre-CL10 page to ignore CL10 tail bytes, got %+v", oldM)
+	}
+
+	// New page with FeatCL10 must report exact CL10 counter values.
+	newPath := filepath.Join(dir, "cl10.shm")
+	writeFakeSHM(t, newPath, FeatCL6|FeatCL7|FeatCL8|FeatCL9|FeatCL10)
+	newM, err := ReadMetrics(newPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !newM.HasCL10 || newM.EdgeAuthPass != 123 || newM.EdgeAuthDeny != 45 || newM.EdgeAuthRateLimit != 6 {
+		t.Fatalf("unexpected CL10 metrics: %+v", newM)
+	}
+
+	// consistentSnapshot must detect CL10 counter regression.
+	a, b := newM, newM
+	a.EdgeAuthDeny = 50
+	b.EdgeAuthDeny = 49
+	if consistentSnapshot(a, b) {
+		t.Fatal("expected consistentSnapshot to detect CL10 counter regression")
 	}
 }
 

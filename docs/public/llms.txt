@@ -1,13 +1,13 @@
 # LiteHTTPD
 
-> Native Apache `.htaccess` compatibility engine (132 directives) and pure-`std` Rust 5D edge defense for OpenLiteSpeed 1.9.6. 100% open source under GPLv3.
+> Native Apache `.htaccess` compatibility engine (135 directives) and pure-`std` Rust 5D edge defense for OpenLiteSpeed 1.9.6. 100% open source under GPLv3.
 
-## Canonical Facts (v2.14.0)
+## Canonical Facts (v3.4.0)
 
 - **Project**: LiteHTTPD (`https://litehttpd.com`, `https://github.com/web-casa/litehttpd`)
-- **Latest Stable**: `v2.14.0` built on OpenLiteSpeed `1.9.6` (`lsquic v4.12.1`, `BoringSSL 0.20260713.0` default PQC `X25519MLKEM768`, `workerUser lswrkr`, opt-in `workerVault`, 3 minimal zero-offset patches)
+- **Latest Stable**: `v3.4.0` built on OpenLiteSpeed `1.9.6` (`lsquic v4.12.1`, `BoringSSL 0.20260713.0` default PQC `X25519MLKEM768`, `workerUser lswrkr`, opt-in `workerVault`, 3 minimal zero-offset patches)
 - **License**: GPLv3 — both `LiteHTTPD-Thin` (`litehttpd`) and `LiteHTTPD-Full` (`openlitespeed-litehttpd`) are 100% free and open source
-- **Directive Parity**: `132` registered `DIR_*` Apache `.htaccess` directives, **76/76** live Apache 2.4 differential & extension cases passing (`67/70` exact + `3` documented intentional divergences + `6/6` native extensions across 9 directive families)
+- **Directive Parity**: `135` registered `DIR_*` Apache `.htaccess` directives (incl. Native Edge Auth `EdgeApiKey`/`EdgeApiKeyHeader`/`EdgeJwtVerify`), **76/76** live Apache 2.4 differential & extension cases passing (`67/70` exact + `3` documented intentional divergences + `6/6` native extensions across 9 directive families)
 - **Benchmarks (v2.14.0 / OLS 1.9.6 CPU-pinned 4C server / 4C client, 5×20s median, 0 errors)**: `61,353 RPS` static 4 KB (`49.3 MB` peak RSS, `-26.5%` vs Apache `67.1 MB`), `87,579 RPS` `RewriteRule [R=301]` (`+30.5%` vs Apache `67,097`), `4.43 ms` P99 under 200-line WP `.htaccess` (`30.1×` lower than Apache `133.24 ms`, `55.5 MB` peak RSS vs `87.1 MB`), `60,378 RPS` static Zstd `1.6.0` (`.lzs`, `-83.8%` wire bytes), `52,748 RPS` `RateLimit` 429 / `50,307 RPS` `BotChallenge`, and `+0.225 ms` P50 overhead for TLS 1.3 PQC `X25519MLKEM768` vs `X25519`
 - **Edge Security (5D + PQC)**: Default TLS 1.3 & HTTP/3 `X25519MLKEM768` hybrid key exchange (build-time + dual-`SslContext` runtime gates), static `ModSecurity 3.0.18` (18 security advisories + `libinjection v4.0.3`) + OWASP CRS, static `zstd 1.6.0` (`CVE-2026-124851`), `PCRE2 10.50`, `zlib 1.4` (`CVE-2026-85091`), `libxml2 2.15.4`, local `ALTCHA v1` Proof-of-Work, RFC 9421 `Web Bot Auth` (Ed25519), per-directory AI crawler `Content-Signal` policy, Ed25519 Policy Integrity, SHM v4 rate/brute-force tables, and `litehttpd-firewalld` kernel banning
 - **Rust Core & Ecosystem**: Pure-`std` Rust (`litehttpd-core`, zero external crates, MSRV 1.75, `catch_unwind` FFI isolation, EL8 GLIBC 2.28 floor) plus turnkey HTTP/3 + Zstd + 5D edge reverse proxy for Axum, Actix-web, Rocket, and Loco
@@ -18,7 +18,7 @@
 
 - [Home (English)](https://litehttpd.com/): 18-slide interactive overview of LiteHTTPD
 - [Home (Chinese)](https://litehttpd.com/zh/): LiteHTTPD 中文官网首页
-- [.htaccess Engine](https://litehttpd.com/htaccess/): 132 native Apache directives with zero rule rewrites
+- [.htaccess Engine](https://litehttpd.com/htaccess/): 135 native Apache directives with zero rule rewrites
 - [Benchmarks](https://litehttpd.com/benchmarks/): 22,104 RPS, -0.7% overhead, SHM v4, and static zstd 1.6.0 stack
 - [5D Edge Defense](https://litehttpd.com/defense/): ModSecurity, ALTCHA, RFC 9421, AI policy, and firewalld
 - [Rust Ecosystem](https://litehttpd.com/rust/): Pure-std Rust core and HTTP/3 front-door for Rust web frameworks
@@ -32,7 +32,7 @@
 - [Installation Guide](https://litehttpd.com/getting-started/installation/): Unified RPM & APT repository setup
 - [FAQ](https://litehttpd.com/getting-started/faq/): Hot reload, WordPress permalinks, version rollback, and Rust/Node/Python proxying
 - [Engine Comparison](https://litehttpd.com/compare/): LiteHTTPD vs Apache 2.4 vs Stock OLS vs LSWS Enterprise
-- [132 Directives Overview](https://litehttpd.com/directives/overview/): Complete Apache `.htaccess` directive reference
+- [135 Directives Overview](https://litehttpd.com/directives/overview/): Complete Apache `.htaccess` directive reference
 - [Rust Applications Guide](https://litehttpd.com/ols/app-rust/): Deploying Axum, Actix-web, Rocket, and Loco behind LiteHTTPD
 - [CLI Tools Reference](https://litehttpd.com/ols/cli-tools/): Offline auditing, dry-run tracing, and firewall automation
 - [Migration from Apache](https://litehttpd.com/migration/apache-to-ols/): Zero-rewrite migration checklist

@@ -439,6 +439,7 @@ static int directives_match_for_override(const htaccess_directive_t *a,
     case DIR_AI_POLICY_VERIFY:
     case DIR_VERIFIED_BOT:
     case DIR_VERIFIED_BOT_SIG_POLICY:
+    case DIR_EDGE_API_KEY_HEADER:
         return 1;
 
     /* Allow/Deny: match by value (CIDR or "all") */

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(litehttpd C CXX)
+project(litehttpd VERSION 3.4.0 LANGUAGES C CXX)
 
 # C11 for module source, C++17 for tests
 set(CMAKE_C_STANDARD 11)
@@ -193,6 +193,7 @@ set(OLS_ONLY_MODULE_SOURCES
     src/htaccess_exec_altcha.c
     src/htaccess_exec_botchallenge.c
     src/htaccess_exec_brute_force.c
+    src/htaccess_exec_edge_auth.c
     src/htaccess_exec_ratelimit.c
     src/htaccess_exec_rewrite.c
     src/htaccess_firewall_client.c
@@ -261,6 +262,7 @@ add_executable(litehttpd-explain
     tools/litehttpd-explain.c
 )
 target_include_directories(litehttpd-explain PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_definitions(litehttpd-explain PRIVATE LITEHTTPD_VERSION_STR="${PROJECT_VERSION}")
 target_compile_options(litehttpd-explain PRIVATE ${LITEHTTPD_WARN_FLAGS})
 litehttpd_link_pcre2(litehttpd-explain)
 litehttpd_link_rust_core(litehttpd-explain)

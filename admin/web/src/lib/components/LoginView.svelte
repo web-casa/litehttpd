@@ -9,6 +9,10 @@
 
   let username = $state('admin');
   let password = $state('');
+  let stage = $state<'password' | 'mfa'>('password');
+  let challengeToken = $state('');
+  let mfaCode = $state('');
+  let mfaInputEl: HTMLInputElement | undefined = $state();
   let busy = $state(false);
   let errorMsg = $state('');
 
@@ -24,20 +28,46 @@
     return appState.t.topbar.themeDark;
   }
 
+  function backToPassword() {
+    stage = 'password';
+    challengeToken = '';
+    mfaCode = '';
+    errorMsg = '';
+  }
+
   async function handleSubmit(e: SubmitEvent) {
     e.preventDefault();
     errorMsg = '';
     busy = true;
     try {
-      const auth = await api.login(username.trim(), password);
-      password = '';
-      onLogin(auth);
+      if (stage === 'password') {
+        const auth = await api.login(username.trim(), password);
+        password = '';
+        if (auth.mfa_required && auth.challenge_token) {
+          challengeToken = auth.challenge_token;
+          mfaCode = '';
+          stage = 'mfa';
+          queueMicrotask(() => mfaInputEl?.focus());
+          return;
+        }
+        onLogin(auth);
+      } else {
+        const cleaned = mfaCode.trim();
+        if (!cleaned) {
+          errorMsg = appState.t.login.mfaInvalid;
+          return;
+        }
+        const auth = await api.mfaVerify(challengeToken, cleaned);
+        challengeToken = '';
+        mfaCode = '';
+        onLogin(auth);
+      }
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.status === 429) {
-          errorMsg = appState.t.login.rateLimited;
+          errorMsg = stage === 'mfa' ? appState.t.login.mfaRateLimited : appState.t.login.rateLimited;
         } else if (err.status === 401) {
-          errorMsg = appState.t.login.invalidCreds;
+          errorMsg = stage === 'mfa' ? appState.t.login.mfaInvalid : appState.t.login.invalidCreds;
         } else if (err.status === 503) {
           errorMsg = appState.t.login.busy;
         } else {
@@ -77,8 +107,12 @@
     <div class="brand-row">
       <Logo size={42} />
       <div class="brand-copy">
-        <h1 class="auth-title">{appState.t.login.title}</h1>
-        <p class="auth-sub">{appState.t.login.subtitle}</p>
+        <h1 class="auth-title">
+          {stage === 'mfa' ? appState.t.login.mfaTitle : appState.t.login.title}
+        </h1>
+        <p class="auth-sub">
+          {stage === 'mfa' ? appState.t.login.mfaSubtitle : appState.t.login.subtitle}
+        </p>
       </div>
     </div>
 
@@ -90,35 +124,73 @@
     {/if}
 
     <form class="stack" onsubmit={handleSubmit}>
-      <div class="pg-field">
-        <label class="pg-field-label" for="login-user">{appState.t.login.usernameLabel}</label>
-        <input
-          id="login-user"
-          class="pg-input"
-          type="text"
-          autocomplete="username"
-          bind:value={username}
-          disabled={busy}
-          required
-        />
-      </div>
+      {#if stage === 'password'}
+        <div class="pg-field">
+          <label class="pg-field-label" for="login-user">{appState.t.login.usernameLabel}</label>
+          <input
+            id="login-user"
+            class="pg-input"
+            type="text"
+            autocomplete="username"
+            bind:value={username}
+            disabled={busy}
+            required
+          />
+        </div>
 
-      <div class="pg-field">
-        <label class="pg-field-label" for="login-pass">{appState.t.login.passwordLabel}</label>
-        <input
-          id="login-pass"
-          class="pg-input"
-          type="password"
-          autocomplete="current-password"
-          bind:value={password}
-          disabled={busy}
-          required
-        />
-      </div>
+        <div class="pg-field">
+          <label class="pg-field-label" for="login-pass">{appState.t.login.passwordLabel}</label>
+          <input
+            id="login-pass"
+            class="pg-input"
+            type="password"
+            autocomplete="current-password"
+            bind:value={password}
+            disabled={busy}
+            required
+          />
+        </div>
 
-      <button type="submit" class="pg-btn primary auth-submit" disabled={busy}>
-        {busy ? appState.t.login.submitting : appState.t.login.submit}
-      </button>
+        <button type="submit" class="pg-btn primary auth-submit" disabled={busy}>
+          {busy ? appState.t.login.submitting : appState.t.login.submit}
+        </button>
+      {:else}
+        <div class="mfa-user-pill mono">
+          <Icon name="lock" size={13} />
+          <span>{username.trim()}</span>
+        </div>
+
+        <div class="pg-field">
+          <label class="pg-field-label" for="login-mfa">{appState.t.login.mfaCodeLabel}</label>
+          <input
+            bind:this={mfaInputEl}
+            id="login-mfa"
+            class="pg-input mono mfa-input"
+            type="text"
+            inputmode="text"
+            autocomplete="one-time-code"
+            placeholder={appState.t.login.mfaCodePlaceholder}
+            bind:value={mfaCode}
+            disabled={busy}
+            required
+          />
+          <span class="pg-field-hint">{appState.t.login.mfaCodeHint}</span>
+        </div>
+
+        <button type="submit" class="pg-btn primary auth-submit" disabled={busy}>
+          {busy ? appState.t.login.mfaVerifying : appState.t.login.mfaSubmit}
+        </button>
+
+        <button
+          type="button"
+          class="pg-btn ghost sm mfa-back-btn"
+          disabled={busy}
+          onclick={backToPassword}
+        >
+          <Icon name="undo" size={13} />
+          <span>{appState.t.login.mfaBack}</span>
+        </button>
+      {/if}
     </form>
 
     {#if appState.version}
@@ -234,6 +306,29 @@
     min-height: 40px;
     width: 100%;
     font-size: 14px;
+  }
+
+  .mfa-user-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    align-self: flex-start;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    color: var(--ink-2);
+    font-size: 12px;
+  }
+
+  .mfa-input {
+    text-align: center;
+    font-size: 15px;
+    letter-spacing: 0.08em;
+  }
+
+  .mfa-back-btn {
+    align-self: center;
   }
 
   .auth-foot {

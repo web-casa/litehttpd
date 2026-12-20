@@ -80,8 +80,19 @@ fn rule_short_description(rule_id: &str) -> &'static str {
         "LHT-OLS-005" => {
             "Missing explicit configFile or literal include referenced by OLS configuration"
         }
+        "LHT-OLS-006" => "OpenLiteSpeed compression tiering or CPU-cost optimization finding",
         "LHT-WP-001" => "WordPress qsCache=1 enabled without excluding search query (?s=)",
         "LHT-WP-002" => "WordPress wp-content/uploads/ PHP execution guard status",
+        "LHT-CACHE-002" => "LiteMage directive caveat or invalid syntax",
+        "LHT-DIR-001" => "Unsupported or unknown .htaccess directive",
+        "LHT-REWRITE-003" => {
+            "RewriteRule [E=Cache-Control:...esi=on...] downgraded to no-cache on open-source OLS"
+        }
+        "LHT-REWRITE-004" => "Malformed or unclosed RewriteRule [flags] bracket",
+        "LHT-EDGE-001" => {
+            "Invalid or insecure EdgeApiKey / EdgeApiKeyHeader configuration in .htaccess"
+        }
+        "LHT-EDGE-002" => "Invalid or insecure EdgeJwtVerify configuration in .htaccess",
         _ => "Unsupported or unknown .htaccess directive",
     }
 }
@@ -214,12 +225,13 @@ fn extract_rest_of_line_expr(args: &str) -> Option<&str> {
 /// `src/htaccess_parser.c` (requires whitespace after keyword, locates last
 /// `>`, trims trailing whitespace, strips outer `"..."` pair when present).
 fn extract_if_tag_expr<'a>(trimmed: &'a str, keyword: &str) -> Option<&'a str> {
-    let rest = trimmed.strip_prefix('<')?;
+    let rest = trimmed.strip_prefix('<')?.trim_start();
     let kw_len = keyword.len();
-    if rest.len() < kw_len || !rest[..kw_len].eq_ignore_ascii_case(keyword) {
+    let prefix = rest.get(..kw_len)?;
+    if !prefix.eq_ignore_ascii_case(keyword) {
         return None;
     }
-    let after = &rest[kw_len..];
+    let after = rest.get(kw_len..)?;
     if let Some(first_byte) = after.as_bytes().first() {
         if !first_byte.is_ascii_whitespace() {
             return None;
@@ -230,10 +242,12 @@ fn extract_if_tag_expr<'a>(trimmed: &'a str, keyword: &str) -> Option<&'a str> {
     if end == 0 {
         return None;
     }
-    let expr = p[..end].trim_end_matches(|c: char| c.is_ascii_whitespace());
+    let expr = p
+        .get(..end)?
+        .trim_end_matches(|c: char| c.is_ascii_whitespace());
     let b = expr.as_bytes();
     if b.len() >= 2 && b[0] == b'"' && b[b.len() - 1] == b'"' {
-        Some(&expr[1..expr.len() - 1])
+        expr.get(1..expr.len() - 1)
     } else {
         Some(expr)
     }
@@ -346,10 +360,11 @@ fn parse_ifversion_triplet_rs(s: &str) -> Option<(u32, u32, u32)> {
 fn eval_ifversion_tag(trimmed: &str) -> Result<bool, &'static str> {
     let s = trimmed.trim();
     let after_lt = s.strip_prefix('<').ok_or("missing '<'")?.trim_start();
-    if after_lt.len() < 9 || !after_lt[..9].eq_ignore_ascii_case("ifversion") {
+    let prefix = after_lt.get(..9).ok_or("not IfVersion")?;
+    if !prefix.eq_ignore_ascii_case("ifversion") {
         return Err("not IfVersion");
     }
-    let rest = &after_lt[9..];
+    let rest = after_lt.get(9..).ok_or("not IfVersion")?;
     if !rest.is_empty() && !rest.as_bytes()[0].is_ascii_whitespace() {
         return Err("invalid IfVersion tag");
     }
@@ -462,10 +477,17 @@ fn is_valid_litespeed_tag_rs(trimmed: &str, expect_close: bool) -> bool {
             None => return false,
         }
     };
-    if s.len() < 9 || !s[..9].eq_ignore_ascii_case("litespeed") {
+    let prefix = match s.get(..9) {
+        Some(p) => p,
+        None => return false,
+    };
+    if !prefix.eq_ignore_ascii_case("litespeed") {
         return false;
     }
-    s = s[9..].trim_start();
+    s = match s.get(9..) {
+        Some(r) => r.trim_start(),
+        None => return false,
+    };
     let rest = match s.strip_prefix('>') {
         Some(r) => r.trim_start(),
         None => return false,
@@ -576,7 +598,6 @@ fn is_supported_simple_directive(name_lower: &str) -> bool {
             | "botchallengeverifycaptcha"
             | "botchallengeaction"
             | "botchallengeescalate"
-            | "botchallengepreset"
             | "botchallengedebugheader"
             | "botchallengeprovider"
             | "altchamaxnumber"
@@ -728,10 +749,10 @@ fn cache_value_has_esi_on(val: &str) -> bool {
 fn rewrite_flags_has_cache_control_esi_on(flags: &str) -> bool {
     for raw_flag in split_rewrite_flags(flags) {
         let trimmed = raw_flag.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        let spec_raw = if lower.starts_with("e=") {
+        let spec_raw = if trimmed.len() >= 2 && trimmed.as_bytes()[..2].eq_ignore_ascii_case(b"e=")
+        {
             &trimmed[2..]
-        } else if lower.starts_with("env=") {
+        } else if trimmed.len() >= 4 && trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"env=") {
             &trimmed[4..]
         } else {
             continue;
@@ -823,6 +844,68 @@ fn normalize_posix_abs_path(path: &str) -> String {
         "/".to_string()
     } else {
         format!("/{}", parts.join("/"))
+    }
+}
+
+fn edge_is_valid_header_name(s: &str) -> bool {
+    // RFC 9110 §5.6.2 tchar token, bounded to 1..=64 bytes to match C runtime.
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn edge_is_valid_label(s: &str) -> bool {
+    // Align with C runtime: 1..=32 printable non-whitespace ASCII, rejecting quotes.
+    edge_is_printable_nospace(s, 32) && !s.bytes().any(|b| b == b'"' || b == b'\'')
+}
+
+fn edge_is_printable_nospace(s: &str, max_len: usize) -> bool {
+    !s.is_empty() && s.len() <= max_len && s.bytes().all(|b| (0x21..0x7f).contains(&b))
+}
+
+fn edge_b64url_char_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn edge_path_has_dotdot(p: &str) -> bool {
+    p.split('/').any(|seg| seg == "..")
+}
+
+fn edge_parse_uint_bound(s: &str, min_v: u64, max_v: u64) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let v = s.parse::<u64>().ok()?;
+    if (min_v..=max_v).contains(&v) {
+        Some(v)
+    } else {
+        None
     }
 }
 
@@ -2365,6 +2448,276 @@ fn audit_content_with_inherited(
                     }
                 }
             }
+            "botchallengepreset" => {
+                let eff_tokens: Vec<&str> = tokens
+                    .iter()
+                    .skip(1)
+                    .map(String::as_str)
+                    .take_while(|t| !t.starts_with('#'))
+                    .collect();
+                if eff_tokens.len() == 1
+                    && (eff_tokens[0].eq_ignore_ascii_case("wp-login")
+                        || eff_tokens[0].eq_ignore_ascii_case("ai-bots")
+                        || eff_tokens[0].eq_ignore_ascii_case("wp-dynamic"))
+                {
+                    report.supported += 1;
+                } else {
+                    report.unsupported += 1;
+                    report.findings.push(Finding {
+                        line: l.line_no,
+                        status: FindingStatus::Unsupported,
+                        rule_id: "LHT-CFG-001",
+                        directive: "BotChallengePreset".to_string(),
+                        raw: trimmed.to_string(),
+                        message: format!(
+                            "Invalid BotChallengePreset '{}'; expected wp-login, ai-bots, or wp-dynamic.",
+                            eff_tokens.first().copied().unwrap_or("")
+                        ),
+                        suggestion:
+                            "Use 'BotChallengePreset wp-login', 'ai-bots', or 'wp-dynamic'."
+                                .to_string(),
+                    });
+                }
+            }
+            "edgeapikey" => {
+                let eff_tokens: Vec<&str> = tokens
+                    .iter()
+                    .skip(1)
+                    .map(String::as_str)
+                    .take_while(|t| !t.starts_with('#'))
+                    .collect();
+                let mut err_msg: Option<String> = None;
+                if eff_tokens.is_empty() {
+                    err_msg = Some(
+                        "EdgeApiKey requires 'Off' or 'sha256:<64hex> [label=<id>] [rate=<N>/<W>s]'."
+                            .to_string(),
+                    );
+                } else if eff_tokens[0].eq_ignore_ascii_case("off") {
+                    if eff_tokens.len() != 1 {
+                        err_msg =
+                            Some("EdgeApiKey Off must not include extra arguments.".to_string());
+                    }
+                } else {
+                    let spec = eff_tokens[0];
+                    let hex_ok = spec.is_ascii()
+                        && spec.len() == 71
+                        && spec.as_bytes()[..7].eq_ignore_ascii_case(b"sha256:")
+                        && spec.as_bytes()[7..].iter().all(|b| b.is_ascii_hexdigit());
+                    if !hex_ok {
+                        err_msg = Some(
+                            "EdgeApiKey forbids plaintext keys and requires 'sha256:<64hex>'."
+                                .to_string(),
+                        );
+                    } else {
+                        let mut seen_label = false;
+                        let mut seen_rate = false;
+                        for opt in &eff_tokens[1..] {
+                            if let Some(lbl) = opt.strip_prefix("label=") {
+                                if seen_label || !edge_is_valid_label(lbl) {
+                                    err_msg = Some(format!(
+                                        "Invalid or duplicate EdgeApiKey label '{}' (expected 1..=32 printable non-space ASCII without quotes).",
+                                        lbl
+                                    ));
+                                    break;
+                                }
+                                seen_label = true;
+                            } else if let Some(rs) = opt.strip_prefix("rate=") {
+                                if seen_rate {
+                                    err_msg =
+                                        Some("Duplicate EdgeApiKey rate= option.".to_string());
+                                    break;
+                                }
+                                let rate_ok = rs
+                                    .strip_suffix('s')
+                                    .or_else(|| rs.strip_suffix('S'))
+                                    .and_then(|body| body.split_once('/'))
+                                    .map(|(n_s, w_s)| {
+                                        edge_parse_uint_bound(n_s, 1, 1_000_000).is_some()
+                                            && edge_parse_uint_bound(w_s, 1, 86_400).is_some()
+                                    })
+                                    .unwrap_or(false);
+                                if !rate_ok {
+                                    err_msg = Some(format!(
+                                        "Invalid EdgeApiKey rate='{}' (expected <1..1000000>/<1..86400>s).",
+                                        rs
+                                    ));
+                                    break;
+                                }
+                                seen_rate = true;
+                            } else {
+                                err_msg = Some(format!(
+                                    "Unrecognized EdgeApiKey option '{}' (allowed: label=, rate=).",
+                                    opt
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(msg) = err_msg {
+                    report.unsupported += 1;
+                    report.findings.push(Finding {
+                        line: l.line_no,
+                        status: FindingStatus::Unsupported,
+                        rule_id: "LHT-EDGE-001",
+                        directive: "EdgeApiKey".to_string(),
+                        raw: trimmed.to_string(),
+                        message: msg,
+                        suggestion:
+                            "Use 'EdgeApiKey Off' or 'EdgeApiKey sha256:<64hex> [label=<id>] [rate=<N>/<W>s]' (never commit plaintext keys)."
+                                .to_string(),
+                    });
+                } else {
+                    report.supported += 1;
+                }
+            }
+            "edgeapikeyheader" => {
+                let eff_tokens: Vec<&str> = tokens
+                    .iter()
+                    .skip(1)
+                    .map(String::as_str)
+                    .take_while(|t| !t.starts_with('#'))
+                    .collect();
+                let valid = eff_tokens.len() == 1
+                    && (eff_tokens[0].eq_ignore_ascii_case("default")
+                        || edge_is_valid_header_name(eff_tokens[0]));
+                if valid {
+                    report.supported += 1;
+                } else {
+                    report.unsupported += 1;
+                    report.findings.push(Finding {
+                        line: l.line_no,
+                        status: FindingStatus::Unsupported,
+                        rule_id: "LHT-EDGE-001",
+                        directive: "EdgeApiKeyHeader".to_string(),
+                        raw: trimmed.to_string(),
+                        message: "Invalid EdgeApiKeyHeader value (expected 'default' or RFC 9110 HTTP header token, 1..=64 chars).".to_string(),
+                        suggestion: "Use 'EdgeApiKeyHeader X-API-Key' or 'EdgeApiKeyHeader default'.".to_string(),
+                    });
+                }
+            }
+            "edgejwtverify" => {
+                let eff_tokens: Vec<&str> = tokens
+                    .iter()
+                    .skip(1)
+                    .map(String::as_str)
+                    .take_while(|t| !t.starts_with('#'))
+                    .collect();
+                let mut err_msg: Option<String> = None;
+                if eff_tokens.is_empty() {
+                    err_msg = Some(
+                        "EdgeJwtVerify requires 'Off', 'eddsa:pub:<43-b64url>', or 'hs256:file:<abs-path>'."
+                            .to_string(),
+                    );
+                } else if eff_tokens[0].eq_ignore_ascii_case("off") {
+                    if eff_tokens.len() != 1 {
+                        err_msg =
+                            Some("EdgeJwtVerify Off must not include extra arguments.".to_string());
+                    }
+                } else {
+                    let spec = eff_tokens[0];
+                    if let Some(pk) = spec.strip_prefix("eddsa:pub:") {
+                        let bytes = pk.as_bytes();
+                        let pk_ok = bytes.len() == 43
+                            && bytes.iter().enumerate().all(|(idx, &b)| {
+                                edge_b64url_char_val(b)
+                                    .map(|v| idx != 42 || (v & 0x03) == 0)
+                                    .unwrap_or(false)
+                            });
+                        if !pk_ok {
+                            err_msg = Some(
+                                "Invalid EdgeJwtVerify eddsa:pub key (expected 43-char unpadded canonical base64url Ed25519 public key)."
+                                    .to_string(),
+                            );
+                        }
+                    } else if let Some(fpath) = spec.strip_prefix("hs256:file:") {
+                        if fpath.len() < 2
+                            || !fpath.starts_with('/')
+                            || !edge_is_printable_nospace(fpath, 511)
+                            || edge_path_has_dotdot(fpath)
+                            || is_webroot_auth_path(fpath)
+                        {
+                            err_msg = Some(format!(
+                                "Invalid EdgeJwtVerify hs256:file path '{}' (must be an absolute path outside webroot with no '..' segments).",
+                                fpath
+                            ));
+                        }
+                    } else {
+                        err_msg = Some(
+                            "EdgeJwtVerify forbids inline symmetric secrets; use 'eddsa:pub:<43-b64url>' or 'hs256:file:<abs-path>'."
+                                .to_string(),
+                        );
+                    }
+
+                    if err_msg.is_none() {
+                        let mut seen_iss = false;
+                        let mut seen_aud = false;
+                        let mut seen_leeway = false;
+                        let mut seen_hdr = false;
+                        for opt in &eff_tokens[1..] {
+                            if let Some(iss) = opt.strip_prefix("iss=") {
+                                if seen_iss || !edge_is_printable_nospace(iss, 256) {
+                                    err_msg = Some(
+                                        "Invalid or duplicate EdgeJwtVerify iss= option (1..=256 printable non-space ASCII)."
+                                            .to_string(),
+                                    );
+                                    break;
+                                }
+                                seen_iss = true;
+                            } else if let Some(aud) = opt.strip_prefix("aud=") {
+                                if seen_aud || !edge_is_printable_nospace(aud, 256) {
+                                    err_msg = Some(
+                                        "Invalid or duplicate EdgeJwtVerify aud= option (1..=256 printable non-space ASCII)."
+                                            .to_string(),
+                                    );
+                                    break;
+                                }
+                                seen_aud = true;
+                            } else if let Some(lw) = opt.strip_prefix("leeway=") {
+                                if seen_leeway || edge_parse_uint_bound(lw, 0, 300).is_none() {
+                                    err_msg = Some(
+                                        "Invalid or duplicate EdgeJwtVerify leeway= option (expected integer 0..=300)."
+                                            .to_string(),
+                                    );
+                                    break;
+                                }
+                                seen_leeway = true;
+                            } else if let Some(hdr) = opt.strip_prefix("header=") {
+                                if seen_hdr || !edge_is_valid_header_name(hdr) {
+                                    err_msg = Some(
+                                        "Invalid or duplicate EdgeJwtVerify header= option (expected RFC 9110 HTTP header token, 1..=64 chars)."
+                                            .to_string(),
+                                    );
+                                    break;
+                                }
+                                seen_hdr = true;
+                            } else {
+                                err_msg = Some(format!(
+                                    "Unrecognized EdgeJwtVerify option '{}' (allowed: iss=, aud=, leeway=, header=).",
+                                    opt
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(msg) = err_msg {
+                    report.unsupported += 1;
+                    report.findings.push(Finding {
+                        line: l.line_no,
+                        status: FindingStatus::Unsupported,
+                        rule_id: "LHT-EDGE-002",
+                        directive: "EdgeJwtVerify".to_string(),
+                        raw: trimmed.to_string(),
+                        message: msg,
+                        suggestion:
+                            "Use 'EdgeJwtVerify eddsa:pub:<43-b64url>' or 'EdgeJwtVerify hs256:file:/etc/litehttpd/<secret>' (outside webroot, mode 0600/0640)."
+                                .to_string(),
+                    });
+                } else {
+                    report.supported += 1;
+                }
+            }
             "verifiedbot"
             | "verifiedbotnoncereplay"
             | "verifiedbotmaxwindow"
@@ -3536,8 +3889,8 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
         }
         assert_eq!(
             enum_names.len(),
-            132,
-            "expected 132 DIR_* items in htaccess_directive.h; update classification table if new directives were added"
+            135,
+            "expected 135 DIR_* items in htaccess_directive.h; update classification table if new directives were added"
         );
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3796,6 +4149,18 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
                 ),
                 "DIR_CACHE_LOOKUP" => ("CacheLookup public on", Expected::Supported),
                 "DIR_LITEMAGE" => ("LiteMage on", Expected::Partial),
+                "DIR_EDGE_API_KEY" => (
+                    "EdgeApiKey sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef label=ci rate=60/60s",
+                    Expected::Supported,
+                ),
+                "DIR_EDGE_API_KEY_HEADER" => (
+                    "EdgeApiKeyHeader X-Partner-Key",
+                    Expected::Supported,
+                ),
+                "DIR_EDGE_JWT_VERIFY" => (
+                    "EdgeJwtVerify eddsa:pub:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA iss=https://auth.example aud=api leeway=30 header=X-JWT",
+                    Expected::Supported,
+                ),
                 other => panic!("Unclassified C directive enum '{}'", other),
             }
         };
@@ -4443,5 +4808,128 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audits_edge_auth_wp_dynamic_and_all_rule_descriptions() {
+        let ok = concat!(
+            "EdgeApiKey sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef label=app.1 rate=120/60s\n",
+            "EdgeApiKey sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef label=team/alpha\n",
+            "EdgeApiKeyHeader X-Service-Key\n",
+            "EdgeApiKeyHeader X_Partner_Key\n",
+            "EdgeApiKeyHeader default\n",
+            "EdgeApiKey Off\n",
+            "EdgeJwtVerify eddsa:pub:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA iss=https://id.example aud=api leeway=60 header=X-Edge-JWT\n",
+            "EdgeJwtVerify eddsa:pub:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA header=X_Custom_JWT\n",
+            "EdgeJwtVerify hs256:file:/etc/litehttpd/jwt-hs256.key aud=svc\n",
+            "EdgeJwtVerify Off\n",
+            "BotChallengePreset wp-dynamic\n"
+        );
+        let ok_rep = audit_content("edge-ok/.htaccess", ok);
+        assert_eq!(ok_rep.unsupported, 0, "findings: {:?}", ok_rep.findings);
+        assert_eq!(ok_rep.partial, 0, "findings: {:?}", ok_rep.findings);
+        assert_eq!(ok_rep.supported, 11);
+
+        let non_ascii_71 = format!("EdgeApiKey aaaaaa\u{00e9}{}\n", "a".repeat(63));
+        for bad_key in [
+            "EdgeApiKey\n",
+            "EdgeApiKey sk_live_plaintext_secret\n",
+            "EdgeApiKey sha256:1234\n",
+            non_ascii_71.as_str(),
+            "EdgeApiKey Off extra\n",
+            "EdgeApiKey sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef label=\"bad\\\"lbl\"\n",
+            "EdgeApiKey sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef label=\"bad'lbl\"\n",
+            "EdgeApiKey sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef label=\"bad lbl\"\n",
+            "EdgeApiKey sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef rate=0/60s\n",
+            "EdgeApiKey sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef rate=10/99999s\n",
+            "EdgeApiKeyHeader Bad Header\n",
+            "EdgeApiKeyHeader Bad:Header\n",
+        ] {
+            let brep = audit_content("edge-bad-ak/.htaccess", bad_key);
+            assert_eq!(
+                brep.unsupported, 1,
+                "bad_key={bad_key:?} findings={:?}",
+                brep.findings
+            );
+            assert_eq!(brep.findings[0].rule_id, "LHT-EDGE-001");
+        }
+
+        for bad_jwt in [
+            "EdgeJwtVerify\n",
+            "EdgeJwtVerify hs256:inline-secret-value\n",
+            "EdgeJwtVerify hs256:file:relative/secret.key\n",
+            "EdgeJwtVerify hs256:file:/var/www/html/secret.key\n",
+            "EdgeJwtVerify hs256:file:/etc/litehttpd/../var/www/secret.key\n",
+            "EdgeJwtVerify eddsa:pub:short\n",
+            "EdgeJwtVerify eddsa:pub:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB\n",
+            "EdgeJwtVerify eddsa:pub:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA leeway=301\n",
+            "EdgeJwtVerify eddsa:pub:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA header=Bad:Hdr\n",
+        ] {
+            let brep = audit_content("edge-bad-jwt/.htaccess", bad_jwt);
+            assert_eq!(
+                brep.unsupported, 1,
+                "bad_jwt={bad_jwt:?} findings={:?}",
+                brep.findings
+            );
+            assert_eq!(brep.findings[0].rule_id, "LHT-EDGE-002");
+        }
+
+        let bad_preset = audit_content("preset-bad/.htaccess", "BotChallengePreset bogus\n");
+        assert_eq!(bad_preset.unsupported, 1);
+        assert_eq!(bad_preset.findings[0].rule_id, "LHT-CFG-001");
+
+        // All newly added / previously missing rule descriptions resolve explicitly.
+        assert_ne!(
+            rule_short_description("LHT-CACHE-002"),
+            "Unsupported or unknown .htaccess directive"
+        );
+        assert_ne!(
+            rule_short_description("LHT-REWRITE-003"),
+            "Unsupported or unknown .htaccess directive"
+        );
+        assert_ne!(
+            rule_short_description("LHT-REWRITE-004"),
+            "Unsupported or unknown .htaccess directive"
+        );
+        assert_ne!(
+            rule_short_description("LHT-EDGE-001"),
+            "Unsupported or unknown .htaccess directive"
+        );
+        assert_ne!(
+            rule_short_description("LHT-EDGE-002"),
+            "Unsupported or unknown .htaccess directive"
+        );
+        assert_ne!(
+            rule_short_description("LHT-OLS-006"),
+            "Unsupported or unknown .htaccess directive"
+        );
+        assert_eq!(
+            rule_short_description("LHT-DIR-001"),
+            "Unsupported or unknown .htaccess directive"
+        );
+    }
+
+    #[test]
+    fn handles_non_ascii_utf8_boundaries_without_panic() {
+        // 6 ASCII + 2-byte 'é' + 63 ASCII = 71 bytes total (byte 7 lands inside 'é').
+        let ak = format!("EdgeApiKey aaaaaa\u{00e9}{}\n", "a".repeat(63));
+        assert_eq!(ak.trim()["EdgeApiKey ".len()..].len(), 71);
+        let rep = audit_content("utf8-edge/.htaccess", &ak);
+        assert_eq!(rep.unsupported, 1, "findings: {:?}", rep.findings);
+        assert_eq!(rep.findings[0].rule_id, "LHT-EDGE-001");
+
+        // Unicode whitespace (U+3000) immediately after '<' in <If ...> must not panic.
+        let unicode_if = "<\u{3000}If \"%{REQUEST_METHOD} == 'GET'\">\n</If>\n";
+        let if_rep = audit_content("utf8-if/.htaccess", unicode_if);
+        assert_eq!(if_rep.unsupported, 0, "findings: {:?}", if_rep.findings);
+
+        // Direct guard checks against non-ASCII slicing.
+        assert_eq!(extract_if_tag_expr("<\u{3000}a\u{00e9}>", "if"), None);
+        assert_eq!(
+            extract_if_tag_expr("<\u{3000}If \"%{REQUEST_METHOD} == 'GET'\">", "if"),
+            Some("%{REQUEST_METHOD} == 'GET'")
+        );
+        assert!(eval_ifversion_tag("<a\u{00e9}12345678>").is_err());
+        assert!(!is_valid_litespeed_tag_rs("<a\u{00e9}12345678>", false));
     }
 }

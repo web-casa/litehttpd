@@ -1,6 +1,6 @@
 // Package defense parses, merges, and renders LiteHTTPD's managed 5D Defense
 // block in site .htaccess files, provides security presets, and exposes a
-// categorized snippet library covering LiteHTTPD's 132 supported directives.
+// categorized snippet library covering LiteHTTPD's 135 supported directives.
 package defense
 
 import (

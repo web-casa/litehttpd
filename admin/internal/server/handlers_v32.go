@@ -369,6 +369,16 @@ func (s *Server) handleCertsIssue(w http.ResponseWriter, r *http.Request, princi
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "domains or domain is required"})
 		return
 	}
+	if principal.IsSiteRestricted() {
+		if siteName := strings.TrimSpace(req.Site); siteName != "" {
+			if !s.authorizeSite(w, r, principal, siteName) {
+				return
+			}
+		}
+		if !s.authorizeCertDomains(w, r, principal, domains) {
+			return
+		}
+	}
 	challenge := strings.ToLower(strings.TrimSpace(req.Challenge))
 	if challenge == "" {
 		if req.DNSProviderID != "" || hasWildcardDomain(domains) || len(domains) > 1 {
@@ -511,7 +521,7 @@ type certListEntry struct {
 	LastError       string   `json:"last_error,omitempty"`
 }
 
-func (s *Server) handleCertsList(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
+func (s *Server) handleCertsList(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	certs, err := s.Sites.ListCertificates(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -546,6 +556,24 @@ func (s *Server) handleCertsList(w http.ResponseWriter, r *http.Request, _ auth.
 			continue
 		}
 		out = append(out, buildManagedCertEntry(meta))
+	}
+	if principal.IsSiteRestricted() {
+		allSites, serr := s.Sites.List()
+		if serr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": serr.Error()})
+			return
+		}
+		allowedSites, allowedDomains := authorizedSiteSets(principal, allSites)
+		filtered := make([]certListEntry, 0, len(out))
+		for _, entry := range out {
+			if !certEntryAllowed(entry, allowedSites, allowedDomains) {
+				continue
+			}
+			if projected, ok := projectCertEntryForPrincipal(entry, allowedSites, allowedDomains); ok {
+				filtered = append(filtered, projected)
+			}
+		}
+		out = filtered
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"certificates": out})
 }

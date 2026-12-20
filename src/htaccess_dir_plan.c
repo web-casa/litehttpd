@@ -40,7 +40,7 @@ _Static_assert(LHT_DIR_COUNT == LHT_DIR_COUNT_EXPECTED,
 #define PLAN_AI_EXEMPT_TAG 8
 
 /* ------------------------------------------------------------------ */
-/*  Feature mask: exhaustive mapping for all 132 DIR_* types           */
+/*  Feature mask: exhaustive mapping for all 135 DIR_* types           */
 /* ------------------------------------------------------------------ */
 
 LHT_INTERNAL uint64_t htaccess_directive_feature_bit(directive_type_t type)
@@ -240,6 +240,11 @@ LHT_INTERNAL uint64_t htaccess_directive_feature_bit(directive_type_t type)
     case DIR_VERIFIED_BOT_MAX_WINDOW:
     case DIR_VERIFIED_BOT_SIG_POLICY:
         return LHT_FEAT_VERIFIED_BOT;
+
+    case DIR_EDGE_API_KEY:
+    case DIR_EDGE_API_KEY_HEADER:
+    case DIR_EDGE_JWT_VERIFY:
+        return LHT_FEAT_EDGE_AUTH;
     }
     return 0ULL;
 }

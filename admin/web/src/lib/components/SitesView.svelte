@@ -122,7 +122,7 @@
     try {
       const [sRes, lRes] = await Promise.allSettled([
         api.sitesList(),
-        api.olsListenersList(),
+        appState.isAdmin ? api.olsListenersList() : Promise.resolve({ etag: '', listeners: [] }),
       ]);
       if (sRes.status === 'fulfilled') {
         const list = sRes.value.sites ?? [];
@@ -334,7 +334,13 @@
           <Icon name="refresh" size={13} />
           <span>{appState.t.common.refresh}</span>
         </button>
-        <button type="button" class="pg-btn primary sm" onclick={openWizard}>
+        <button
+          type="button"
+          class="pg-btn primary sm"
+          disabled={!appState.hasScope('proxy:write') || (!appState.isAdmin && appState.siteScopeMode === 'restricted')}
+          title={!appState.hasScope('proxy:write') ? appState.t.roles.viewerReadOnly : undefined}
+          onclick={openWizard}
+        >
           <Icon name="plus" size={13} />
           <span>{appState.t.sites.createBtn}</span>
         </button>
@@ -366,7 +372,7 @@
     {:else if filteredSites.length === 0}
       <div class="pg-empty">
         <span>{sites.length === 0 ? appState.t.sites.emptySites : appState.t.common.filterEmpty}</span>
-        {#if sites.length === 0}
+        {#if sites.length === 0 && appState.hasScope('proxy:write') && (appState.isAdmin || appState.siteScopeMode === 'all')}
           <button type="button" class="pg-btn primary sm" onclick={openWizard}>
             <Icon name="plus" size={13} />
             <span>{appState.t.sites.createBtn}</span>
@@ -491,12 +497,14 @@
                     <button
                       type="button"
                       class="pg-btn danger sm"
-                      disabled={site.managed_state === 'external'}
-                      title={site.managed_state === 'external'
-                        ? isZh
-                          ? '外部 VHost（非面板托管），请先在 OLS 中解除关联或手动维护。'
-                          : 'External VHost cannot be deleted from this view.'
-                        : appState.t.common.delete}
+                      disabled={site.managed_state === 'external' || !appState.hasScope('proxy:write')}
+                      title={!appState.hasScope('proxy:write')
+                        ? appState.t.roles.viewerReadOnly
+                        : site.managed_state === 'external'
+                          ? isZh
+                            ? '外部 VHost（非面板托管），请先在 OLS 中解除关联或手动维护。'
+                            : 'External VHost cannot be deleted from this view.'
+                          : appState.t.common.delete}
                       onclick={() => (deleteTarget = site)}
                     >
                       <Icon name="trash" size={13} />

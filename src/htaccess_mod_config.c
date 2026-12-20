@@ -538,10 +538,12 @@ static int mod_config_apply_kv(lht_mod_config_t *cfg, const char *key, const cha
     }
 
     if (strcasecmp(key, "BotChallengePreset") == 0) {
-        if (strcasecmp(val, "wp-login") == 0 || strcasecmp(val, "ai-bots") == 0)
+        if (strcasecmp(val, "wp-login") == 0 || strcasecmp(val, "ai-bots") == 0 ||
+            strcasecmp(val, "wp-dynamic") == 0)
             return mod_config_append_line(cfg, "BotChallengePreset", val);
         lsi_log(NULL, LSI_LOG_ERROR,
-                "mod_htaccess: invalid BotChallengePreset value '%s' (expected wp-login|ai-bots)",
+                "mod_htaccess: invalid BotChallengePreset value '%s' "
+                "(expected wp-login|ai-bots|wp-dynamic)",
                 val);
         return -1;
     }

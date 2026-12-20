@@ -301,6 +301,10 @@ void MockSession::set_req_handler_type(const std::string &handler_type)
 {
     req_handler_type_ = handler_type;
 }
+void MockSession::set_req_file_path(const std::string &file_path)
+{
+    req_file_path_ = file_path;
+}
 
 /* v2 inspection helpers */
 std::string MockSession::get_method() const
@@ -354,6 +358,7 @@ void MockSession::reset()
     method_.clear();
     query_string_.clear();
     req_handler_type_.clear();
+    req_file_path_.clear();
     auth_header_.clear();
     www_authenticate_.clear();
     existing_files_.clear();
@@ -1039,6 +1044,21 @@ const char *lsi_session_get_req_handler_type(lsi_session_t *session)
     auto *m = to_mock(session);
     const std::string &ht = m->get_req_handler_type();
     return ht.empty() ? nullptr : ht.c_str();
+}
+
+const char *lsi_session_get_req_file_path(lsi_session_t *session, int *len)
+{
+    if (len)
+        *len = 0;
+    if (!session)
+        return nullptr;
+    auto *m = to_mock(session);
+    const std::string &fp = m->get_req_file_path();
+    if (fp.empty())
+        return nullptr;
+    if (len)
+        *len = static_cast<int>(fp.size());
+    return fp.c_str();
 }
 
 /* ---- Per-session module data (LSI_DATA_HTTP, etc.) ---- */

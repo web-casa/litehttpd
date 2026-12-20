@@ -271,7 +271,7 @@ class VerifiedBotTest : public ::testing::Test {
 
 TEST_F(VerifiedBotTest, ParsePrintRoundtripContainersAndAllowOverrideGuards)
 {
-    EXPECT_EQ(lht_rs_abi_version(), 6u);
+    EXPECT_EQ(lht_rs_abi_version(), 7u);
 
     const char *valid = "<IfModule mod_verified_bot.c>\n"
                         "VerifiedBot On\n"

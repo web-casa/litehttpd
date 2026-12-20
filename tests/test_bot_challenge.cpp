@@ -747,6 +747,95 @@ TEST_F(BotChallengeTest, OnDemandModePassesNormalRequestsAndTriggersOn5Dimension
     shm_destroy();
 }
 
+TEST_F(BotChallengeTest, WpDynamicPresetMatchesHighCostEndpointsAndNeverTrustsWpCookie)
+{
+    shm_destroy();
+    ASSERT_EQ(shm_init(nullptr, 64), 0);
+
+    const char *cfg = "BotChallenge On\n"
+                      "BotChallengeMode on-demand\n"
+                      "BotChallengeDifficulty 8\n"
+                      "BotChallengeDebugHeader On\n"
+                      "BotChallengePreset wp-dynamic\n";
+    htaccess_directive_t *dirs = htaccess_parse(cfg, strlen(cfg), "wpdyn.htaccess");
+    ASSERT_NE(dirs, nullptr);
+
+    char *printed = htaccess_print(dirs);
+    ASSERT_NE(printed, nullptr);
+    EXPECT_NE(std::string(printed).find("BotChallengePreset wp-dynamic"), std::string::npos);
+    free(printed);
+
+    struct MatchCase {
+        std::string uri;
+        std::string qs;
+        int expect_rc;
+        std::string cookie;
+    };
+    const std::string spaces_pct = []() {
+        std::string out;
+        out.reserve(900);
+        for (int i = 0; i < 300; i++)
+            out += "%20";
+        return out;
+    }();
+    const std::vector<MatchCase> cases = {
+        {"/wp-login.php", "", BC_CHALLENGE, ""},
+        {"/blog/WP-LOGIN.PHP", "", BC_CHALLENGE, ""},
+        {"/%77p-login.php", "", BC_CHALLENGE, ""},
+        {"/xmlrpc.php", "", BC_CHALLENGE, ""},
+        {"/wp-comments-post.php", "", BC_CHALLENGE, ""},
+        {"/wp-json/wp/v2", "", BC_CHALLENGE, ""},
+        {"/wp-json/wp/v2/users", "", BC_CHALLENGE, ""},
+        {"/blog/wp-json/wp/v2/posts", "", BC_CHALLENGE, ""},
+        {"/wp-json/wp%2fv2/users", "", BC_CHALLENGE, ""},
+        {"/", "s=wordpress", BC_CHALLENGE, ""},
+        {"/", "foo=1&s=hello", BC_CHALLENGE, ""},
+        {"/", "s=&s=real", BC_CHALLENGE, ""},
+        {"/", "s=" + spaces_pct + "hello", BC_CHALLENGE, ""},
+        {"/", "s=" + std::string(300, '+') + "hello", BC_CHALLENGE, ""},
+        {"/", "s=" + std::string(8193, '+'), BC_CHALLENGE, ""},
+        {"/", "%73=search", BC_CHALLENGE, ""},
+        {"/", "wc-ajax=get_refreshed_fragments", BC_CHALLENGE, ""},
+        {"/", "foo=1&wc%2dajax=checkout", BC_CHALLENGE, ""},
+        /* Forged wordpress_logged_in_* cookie MUST NOT bypass wp-dynamic! */
+        {"/wp-login.php", "", BC_CHALLENGE, "wordpress_logged_in_deadbeef=admin%7C9999999999"},
+        {"/", "s=secret", BC_CHALLENGE, "wordpress_logged_in_deadbeef=admin%7C9999999999"},
+        /* Non-matching paths & query strings MUST pass cleanly */
+        {"/", "", BC_PASS, ""},
+        {"/about", "", BC_PASS, ""},
+        {"/", "s=", BC_PASS, ""},
+        {"/", "s=%20%20", BC_PASS, ""},
+        {"/", "s=" + std::string(300, '+'), BC_PASS, ""},
+        {"/", "status=ok", BC_PASS, ""},
+        {"/", "my-wc-ajax=1", BC_PASS, ""},
+        {"/wp-cron.php", "", BC_PASS, ""},
+        {"/wp-json/wc-webhook/order", "", BC_PASS, ""},
+        {"/wp-json/wc/v3/orders", "", BC_PASS, ""},
+        {"/wp-json/wp/v20/foo", "", BC_PASS, ""},
+    };
+
+    for (size_t i = 0; i < cases.size(); i++) {
+        session_.reset();
+        session_.set_doc_root(tmp_dir_);
+        session_.set_client_ip("203.0.113." + std::to_string(10 + (i % 200)));
+        session_.set_request_uri(cases[i].uri);
+        if (!cases[i].qs.empty())
+            session_.set_query_string(cases[i].qs);
+        if (!cases[i].cookie.empty())
+            session_.add_request_header("Cookie", cases[i].cookie);
+        int rc = exec_bot_challenge(session_.handle(), dirs, tmp_dir_.c_str());
+        EXPECT_EQ(rc, cases[i].expect_rc)
+            << "uri=" << cases[i].uri << " qs=" << cases[i].qs << " cookie=" << cases[i].cookie;
+        if (cases[i].expect_rc == BC_CHALLENGE) {
+            EXPECT_EQ(session_.get_response_header("X-LiteHTTPD-Challenge"), "preset:wp-dynamic")
+                << "uri=" << cases[i].uri << " qs=" << cases[i].qs;
+        }
+    }
+
+    htaccess_directives_free(dirs);
+    shm_destroy();
+}
+
 TEST_F(BotChallengeTest, FailLimitDecoupledFromMaxTriesAndEscalateFirewall)
 {
     shm_destroy();

@@ -117,7 +117,8 @@ func formatSampleLine(name, labels, value string) string {
 	return name + "{" + labels + "} " + value + "\n"
 }
 
-// EscapePromLabel escapes a Prometheus label value per 0.0.4 rules (\, ", \n)
+// EscapePromLabel escapes a Prometheus label value per 0.0.4 rules (\, ", \n),
+// replaces all other ASCII control bytes (< 0x20 and 0x7f) with a space,
 // and truncates UTF-8-safely so the escaped result is strictly <= MaxPromLabelBytes.
 // When truncation occurs, a stable "~<sha256[:8]>" suffix is appended and truncated is true.
 func EscapePromLabel(raw string) (val string, truncated bool) {
@@ -134,14 +135,14 @@ func EscapePromLabel(raw string) (val string, truncated bool) {
 			continue
 		}
 		var enc string
-		switch r {
-		case '\\':
+		switch {
+		case r == '\\':
 			enc = `\\`
-		case '"':
+		case r == '"':
 			enc = `\"`
-		case '\n':
+		case r == '\n':
 			enc = `\n`
-		case '\r':
+		case r < 0x20 || r == 0x7f:
 			enc = " "
 		default:
 			enc = raw[i : i+size]
@@ -241,6 +242,14 @@ func writeSHMMetrics(w *promWriter, m *shm.Metrics) {
 	if m.HasCL9 {
 		w.writeHeader("litehttpd_shm_policy_epoch", "gauge", "Current CL9 policy epoch counter.")
 		w.writeUint("litehttpd_shm_policy_epoch", "", m.PolicyEpoch)
+	}
+	if m.HasCL10 {
+		w.writeHeader("litehttpd_edge_auth_pass_total", "counter", "Total requests passed by native Edge Auth.")
+		w.writeUint("litehttpd_edge_auth_pass_total", "", m.EdgeAuthPass)
+		w.writeHeader("litehttpd_edge_auth_deny_total", "counter", "Total requests denied by native Edge Auth.")
+		w.writeUint("litehttpd_edge_auth_deny_total", "", m.EdgeAuthDeny)
+		w.writeHeader("litehttpd_edge_auth_ratelimit_total", "counter", "Total requests rate-limited by native Edge Auth.")
+		w.writeUint("litehttpd_edge_auth_ratelimit_total", "", m.EdgeAuthRateLimit)
 	}
 }
 

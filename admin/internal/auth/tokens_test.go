@@ -40,12 +40,20 @@ func TestScopesAndPrincipal(t *testing.T) {
 		t.Fatal("expected unknown scope rejected")
 	}
 
-	sessP := SessionPrincipal(Session{Username: "admin", CSRFToken: "csrf-1"})
+	sessP := SessionPrincipal(Session{Username: "admin", Role: RoleAdmin, SiteScopeMode: SiteScopeAll, CSRFToken: "csrf-1"})
 	if !sessP.IsSession() || sessP.IsToken() || sessP.AuditActor() != "admin" || sessP.CSRFToken != "csrf-1" {
 		t.Fatalf("unexpected session principal: %+v", sessP)
 	}
 	if !sessP.HasScope(ScopeRead) || !sessP.HasScope(ScopeDefenseWrite) || sessP.HasScope("") {
 		t.Fatalf("unexpected admin HasScope behavior for %+v", sessP)
+	}
+	if sessP.IsSiteRestricted() || !sessP.CanAccessSite("any.example") {
+		t.Fatalf("expected admin unrestricted site access: %+v", sessP)
+	}
+	// Empty or unknown role must fail closed with zero scopes and zero site access.
+	emptyP := SessionPrincipal(Session{Username: "ghost"})
+	if len(emptyP.Scopes) != 0 || emptyP.HasScope(ScopeRead) || emptyP.CanAccessSite("any.example") {
+		t.Fatalf("expected empty role to fail closed, got %+v", emptyP)
 	}
 
 	readP := Principal{Kind: PrincipalKindToken, ID: "deadbeef", Name: "ci-reader", Scopes: []string{ScopeRead}}

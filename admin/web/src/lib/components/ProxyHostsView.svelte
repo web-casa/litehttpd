@@ -276,6 +276,7 @@
   }
 
   async function loadListeners() {
+    if (!appState.isAdmin) return;
     try {
       const res = await api.olsListenersList();
       listeners = res.listeners ?? [];
@@ -811,7 +812,13 @@
         <Icon name="refresh" size={13} />
         <span>{appState.t.common.refresh}</span>
       </button>
-      <button type="button" class="pg-btn primary sm" onclick={() => openCreateModal()}>
+      <button
+        type="button"
+        class="pg-btn primary sm"
+        disabled={!appState.hasScope('proxy:write') || (!appState.isAdmin && appState.siteScopeMode === 'restricted')}
+        title={!appState.hasScope('proxy:write') ? appState.t.roles.viewerReadOnly : undefined}
+        onclick={() => openCreateModal()}
+      >
         <Icon name="plus" size={13} />
         <span>{isZh ? '快速反代' : 'Quick Proxy'}</span>
       </button>
@@ -837,10 +844,12 @@
     {:else if proxies.length === 0}
       <div class="pg-empty">
         <span>{appState.t.proxies.empty}</span>
-        <button type="button" class="pg-btn primary sm" onclick={() => openCreateModal()}>
-          <Icon name="plus" size={13} />
-          <span>{isZh ? '快速反代' : 'Quick Proxy'}</span>
-        </button>
+        {#if appState.hasScope('proxy:write') && (appState.isAdmin || appState.siteScopeMode === 'all')}
+          <button type="button" class="pg-btn primary sm" onclick={() => openCreateModal()}>
+            <Icon name="plus" size={13} />
+            <span>{isZh ? '快速反代' : 'Quick Proxy'}</span>
+          </button>
+        {/if}
       </div>
     {:else}
       <div class="pg-table-wrap">
@@ -1010,12 +1019,14 @@
                     <button
                       type="button"
                       class="pg-btn danger sm"
-                      disabled={p.managed_state === 'external'}
-                      title={p.managed_state === 'external'
-                        ? isZh
-                          ? '外部配置不可直接删除'
-                          : 'External config cannot be deleted here'
-                        : undefined}
+                      disabled={p.managed_state === 'external' || !appState.hasScope('proxy:write')}
+                      title={!appState.hasScope('proxy:write')
+                        ? appState.t.roles.viewerReadOnly
+                        : p.managed_state === 'external'
+                          ? isZh
+                            ? '外部配置不可直接删除'
+                            : 'External config cannot be deleted here'
+                          : undefined}
                       onclick={() => (deleteTarget = p)}
                     >
                       <Icon name="trash" size={13} />
