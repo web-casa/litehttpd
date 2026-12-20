@@ -2,6 +2,37 @@
 
 All notable changes to litehttpd will be documented in this file.
 
+## [3.2.0] - 2026-12-20
+
+Major TLS automation, observability, and AI-agent automation release for **`litehttpd-admin`**, adding pure-stdlib **ACME DNS-01 wildcard & multi-SAN certificates**, **3-way TLS & Post-Quantum (`X25519MLKEM768` / `SecP256r1MLKEM768` / `SecP384r1MLKEM1024` / `MLKEM1024`) consistency auditing**, **Systemd unit & opt-in container discovery**, **6-scope least-privilege Bearer API tokens**, an authoritative **80-route OpenAPI 3.1.0 spec**, a pure-stdlib **MCP JSON-RPC 2.0 stdio server**, and the official **`litehttpd-admin` Agent Skill**.
+
+### ACME DNS-01 Wildcard & Multi-SAN Certificates + Credential Vault
+- **Wildcard & Multi-SAN Issuance**: Added pure-stdlib ACME v2 `dns-01` certificate automation supporting wildcard and multi-SAN certificates (e.g., `example.com` + `*.example.com`) alongside existing `http-01`.
+- **3 DNS Providers**: Built-in providers for **Cloudflare**, **Aliyun DNS (`ACS3-HMAC-SHA256`)**, and **Generic Signed Webhook** (with HMAC/Bearer auth and strict credential redaction across API responses and audit logs).
+- **AES-256-GCM Credential Vault & Key Rotation**: Encrypted DNS provider credentials at rest using `secrets.key` (`0600`) with crash-safe key rotation.
+- **Recoverable Cert Transactions & Cleanup Journal**: Added versioned certificate commit/rollback transactions and a persisted DNS TXT cleanup journal to guarantee stale challenge records are removed after crashes or restarts.
+
+### 3-Way TLS & Post-Quantum Consistency Audit
+- **Disk vs Local OLS vs Public DNS**: Added `POST /api/v1/diag/tls` comparing disk PEM certificates (confined under allowed roots including `<StateDir>/certs`), local OLS SNI handshakes, and public DNS endpoints with actionable bilingual diagnostics.
+- **Post-Quantum Key-Exchange Probing**: Probes and reports hybrid/PQ TLS 1.3 groups (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `MLKEM1024`).
+- **Fallback TLS Seeding (`EnsureListenerDefaultSSL`)**: Automatically populates fallback `keyFile`, `certFile`, `certChain 1`, and `sslProtocol 24` on fresh secure OLS `*:443` listeners so BoringSSL initializes cleanly even before individual vhosts add `vhssl` blocks, while preserving any existing listener certificate configuration.
+
+### Systemd & Opt-In Container Discovery
+- **Zero-Exec Systemd Unit Association**: Always-on `/proc/<pid>/cgroup` parsing maps discovered listening sockets directly to their owning systemd units without spawning subprocesses (`CAP_SYS_PTRACE` added to `litehttpd-admin.service` `CapabilityBoundingSet` for accurate cross-process socket correlation).
+- **Opt-In Docker/Podman UDS Discovery**: Disabled by default (`"container_discovery": false` in `admin.json`), with explicit opt-in discovery over Docker/Podman Unix Domain Sockets, honest threat-model disclosure, and `SO_PEERCRED` verification.
+
+### Full AI Agent Automation Ecosystem
+- **6-Scope Least-Privilege Bearer API Tokens**: Added revocable Bearer API tokens (`read`, `diag:read`, `proxy:write`, `cert:write`, `defense:write`, `admin`) with strict header precedence (never falling back to session cookies), CSRF exemption for Bearer writes, per-field scope checks on vhost detail updates, SSE log redaction/gating, and `token:<id>:<name>` audit attribution. Password changes and logout remain strictly session-only.
+- **Authoritative 80-Route OpenAPI 3.1.0 Spec**: Exposed via `GET /api/v1/openapi.json` and `litehttpd-admin openapi`, protected by bidirectional route-parity unit tests.
+- **Pure-Stdlib MCP Stdio Server (`litehttpd-admin mcp`)**: Ships an offline-safe JSON-RPC 2.0 MCP server over stdio, defaulting to **`--read-only`**.
+- **Official Agent Skill**: Added `skills/litehttpd-admin/SKILL.md` documenting safe automation patterns, scopes, CLI workflows, and guardrails.
+
+### Pillar 0 Fixes & Security Hardening
+- **Deterministic CLI Tests**: Fixed `TestAgentCLISubcommands` determinism in CI.
+- **Upstream Probe Fallback**: Updated `ProbeUpstream` to fall back from `HEAD 501` to a zero-body `GET` check.
+- **3-Policy Outbound SSRF Guard (`netguard`)**: Centralized outbound network checks with 3-policy SSRF and cloud-metadata protection, blocking AWS/Alibaba/Azure instance metadata endpoints.
+- **UI & Diagnostic Polish**: Kept the OpenAPI 3.1 URL pill single-line (`white-space: nowrap; overflow-x: auto;`) in the Panel tab and fixed spacing in the Chinese local-OLS self-signed TLS audit message.
+
 ## [3.1.0] - 2026-12-20
 
 Major control-plane and global-configuration release introducing native **`lsi_confparser_t` global module configuration** in `litehttpd_htaccess.so`, the completely redesigned **Paper Grid** `litehttpd-admin` workbench with full **OpenLiteSpeed `1.9.6` WebAdmin parity (zero PHP)**, **AI-era Quick Reverse Proxy & streaming diagnostics**, dual-layer **5D Edge Defense**, and **agent-friendly JSON CLI** commands.

@@ -464,3 +464,133 @@ func TestAttachSSLCompensatesOnRollbackAndWriteJSONFailure(t *testing.T) {
 		t.Fatalf("expected SSLEnabled=false, got %+v err=%v", got, err)
 	}
 }
+
+func TestNormalizeAndCreateWildcardDomainSite(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.StateDir = filepath.Join(dir, "state")
+	cfg.OLSRoot = filepath.Join(dir, "lsws")
+	cfg.SitesRoot = filepath.Join(dir, "www")
+	_ = os.MkdirAll(filepath.Join(cfg.OLSRoot, "conf", "vhosts"), 0o755)
+	_ = os.WriteFile(cfg.OLSConfigPath(), []byte("httpdWorkers 2\n"), 0o644)
+
+	st, err := store.New(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := &Manager{
+		Store: st,
+		Cfg:   cfg,
+		Tx: &olsconf.Transaction{
+			Store:      st,
+			OLSRoot:    cfg.OLSRoot,
+			SkipTest:   true,
+			SkipReload: true,
+		},
+	}
+
+	created, err := mgr.Create(context.Background(), CreateRequest{
+		Name:     "wildcard-site",
+		Domain:   "example.com",
+		Domains:  []string{"example.com", "*.example.com"},
+		Template: TemplateStatic,
+	})
+	if err != nil {
+		t.Fatalf("expected wildcard site create to succeed, got %v", err)
+	}
+	if len(created.Domains) != 2 || created.Domains[1] != "*.example.com" {
+		t.Fatalf("unexpected wildcard domains: %+v", created.Domains)
+	}
+	if _, err := normalizeDomains("*.*.example.com", nil); err == nil {
+		t.Fatal("expected multi-label wildcard rejection")
+	}
+	if _, err := normalizeDomains("*.com", nil); err == nil {
+		t.Fatal("expected bare-TLD wildcard rejection")
+	}
+}
+
+func TestDeletePropagatesNonNotExistErrorAndCompensatesOnSaveFailure(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.StateDir = filepath.Join(dir, "state")
+	cfg.OLSRoot = filepath.Join(dir, "lsws")
+	cfg.SitesRoot = filepath.Join(dir, "www")
+	if err := os.MkdirAll(filepath.Join(cfg.OLSRoot, "conf", "vhosts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.OLSConfigPath(), []byte("httpdWorkers 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.New(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgrInit := &Manager{Store: st, Cfg: cfg, Tx: &olsconf.Transaction{Store: st, OLSRoot: cfg.OLSRoot, SkipTest: true, SkipReload: true}}
+	if _, cerr := mgrInit.Create(context.Background(), CreateRequest{
+		Name: "delcomp", Domain: "delcomp.example.test", Template: TemplateStatic,
+	}); cerr != nil {
+		t.Fatal(cerr)
+	}
+	origHTTPD, err := os.ReadFile(cfg.OLSConfigPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sitesJSON := st.Path(sitesFile)
+	origSites, err := os.ReadFile(sitesJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. When sites.json write fails after Tx.Apply removes the vhost block,
+	//    Delete must compensate via Tx.Rollback and restore httpd_config.conf.
+	binDir := filepath.Join(dir, "bin")
+	_ = os.MkdirAll(binDir, 0o755)
+	olsBin := filepath.Join(binDir, "openlitespeed")
+	_ = os.WriteFile(olsBin, []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	marker := filepath.Join(dir, "poisoned-del")
+	ctrlBin := filepath.Join(binDir, "lswsctrl")
+	ctrlScript := "#!/bin/sh\n" +
+		"if [ ! -f '" + marker + "' ]; then\n" +
+		"  touch '" + marker + "'\n" +
+		"  rm -f '" + sitesJSON + "'\n" +
+		"  mkdir -p '" + sitesJSON + "'\n" +
+		"fi\n" +
+		"exit 0\n"
+	_ = os.WriteFile(ctrlBin, []byte(ctrlScript), 0o755)
+
+	mgr := &Manager{
+		Store: st,
+		Cfg:   cfg,
+		Tx: &olsconf.Transaction{
+			Store:   st,
+			OLSRoot: cfg.OLSRoot,
+			CLI:     cli.NewRunnerWithBins(cli.Binaries{OLSRoot: cfg.OLSRoot, OLSBin: olsBin, LSWSCtrlBin: ctrlBin}),
+			ProbeFn: func(context.Context) error { return nil },
+		},
+	}
+	if derr := mgr.Delete(context.Background(), "delcomp"); derr == nil || !strings.Contains(derr.Error(), "rolled back httpd_config.conf") {
+		t.Fatalf("expected compensating rollback error on Delete save failure, got %v", derr)
+	}
+	afterHTTPD, _ := os.ReadFile(cfg.OLSConfigPath())
+	if !bytes.Equal(afterHTTPD, origHTTPD) {
+		t.Fatalf("expected httpd_config.conf restored after Delete rollback:\ngot:\n%s\nwant:\n%s", afterHTTPD, origHTTPD)
+	}
+	_ = os.RemoveAll(sitesJSON)
+	_ = os.WriteFile(sitesJSON, origSites, 0o600)
+
+	// 2. Non-ErrNotExist error reading httpd_config.conf (e.g. replaced with directory) must fail.
+	_ = os.Remove(cfg.OLSConfigPath())
+	_ = os.MkdirAll(cfg.OLSConfigPath(), 0o755)
+	if derr := mgr.Delete(context.Background(), "delcomp"); derr == nil || !strings.Contains(derr.Error(), "read httpd_config.conf") {
+		t.Fatalf("expected non-ErrNotExist read error propagated from Delete, got %v", derr)
+	}
+	if _, gerr := mgr.Get("delcomp"); gerr != nil {
+		t.Fatalf("expected site retained in sites.json after httpd_config.conf read error, got %v", gerr)
+	}
+
+	// 3. When httpd_config.conf genuinely does not exist (os.ErrNotExist), Delete still succeeds.
+	_ = os.RemoveAll(cfg.OLSConfigPath())
+	if derr := mgr.Delete(context.Background(), "delcomp"); derr != nil {
+		t.Fatalf("expected Delete to succeed when httpd_config.conf is absent, got %v", derr)
+	}
+}

@@ -1,12 +1,17 @@
 import type {
+  APITokenCreatedResponse,
+  APITokenCreateRequest,
+  APITokenView,
   ApplyResult,
   AuditEvent,
   AuditReport,
   AuthResponse,
   Capabilities,
   CertificateInfo,
+  CertIssueRequest,
   ConfigField,
   ConfigTestResult,
+  ContainerDiscoveryResult,
   DefenseConfig,
   DefenseGlobalResponse,
   DefensePreviewRequest,
@@ -14,6 +19,9 @@ import type {
   DefenseSiteSaveResponse,
   DirectiveSnippet,
   DiscoveredPort,
+  DNSProviderInput,
+  DNSProviderTestResult,
+  DNSProviderView,
   ExplainReport,
   ExtProcessor,
   FirewalldStatus,
@@ -49,6 +57,8 @@ import type {
   SitePolicy,
   SnapshotMeta,
   SSETestResult,
+  TLSAuditReport,
+  TLSAuditRequest,
   WSTestResult,
 } from './types';
 
@@ -183,6 +193,7 @@ export const api = {
       section ? `api/v1/meta/fields?section=${encodeURIComponent(section)}` : 'api/v1/meta/fields',
     ),
   discoverPorts: () => request<{ ports: DiscoveredPort[] }>('api/v1/discover/ports'),
+  discoverContainers: () => request<ContainerDiscoveryResult>('api/v1/discover/containers'),
 
   /* ── Reverse Proxies ── */
   proxiesList: () => request<{ proxies: Site[] }>('api/v1/proxies'),
@@ -401,17 +412,60 @@ export const api = {
     request<{ ok: boolean }>(`api/v1/sites/${encodeURIComponent(name)}`, {
       method: 'DELETE',
     }),
-  sitesSSL: (name: string, force = false) =>
+  sitesSSL: (name: string, forceOrReq: boolean | CertIssueRequest = false) =>
     request<{ site: Site; certificate: IssuedCert }>(
       `api/v1/sites/${encodeURIComponent(name)}/ssl`,
       {
         method: 'POST',
-        body: { force },
+        body: typeof forceOrReq === 'boolean' ? { force: forceOrReq } : forceOrReq,
+      },
+    ),
+  siteIssueSSL: (name: string, req?: CertIssueRequest) =>
+    request<{ site: Site; certificate: IssuedCert }>(
+      `api/v1/sites/${encodeURIComponent(name)}/ssl`,
+      {
+        method: 'POST',
+        body: req ?? {},
       },
     ),
   certsList: () => request<{ certificates: CertificateInfo[] }>('api/v1/certs'),
+  certIssue: (req: CertIssueRequest) =>
+    request<{ certificate: IssuedCert; site?: Site }>('api/v1/certs/issue', {
+      method: 'POST',
+      body: req,
+    }),
+
+  /* ── DNS-01 Providers ── */
+  dnsProvidersList: () => request<{ providers: DNSProviderView[] }>('api/v1/dns-providers'),
+  dnsProviderCreate: (input: DNSProviderInput) =>
+    request<DNSProviderView>('api/v1/dns-providers', {
+      method: 'POST',
+      body: input,
+    }),
+  dnsProviderUpdate: (id: string, input: DNSProviderInput) =>
+    request<DNSProviderView>(`api/v1/dns-providers/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: input,
+    }),
+  dnsProviderDelete: (id: string, force = false) =>
+    request<{ ok: boolean }>(
+      force
+        ? `api/v1/dns-providers/${encodeURIComponent(id)}?force=true`
+        : `api/v1/dns-providers/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+  dnsProviderTest: (id: string) =>
+    request<DNSProviderTestResult>(`api/v1/dns-providers/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+      body: {},
+    }),
 
   /* ── Diagnostics & Logs ── */
+  diagTLS: (req: TLSAuditRequest) =>
+    request<TLSAuditReport>('api/v1/diag/tls', {
+      method: 'POST',
+      body: req,
+    }),
   diagProbe: (target: string) =>
     request<ProbeResult>('api/v1/diag/probe', {
       method: 'POST',
@@ -462,6 +516,18 @@ export const api = {
         body: settings,
       },
     ),
+
+  /* ── API Tokens ── */
+  tokensList: () => request<{ tokens: APITokenView[] }>('api/v1/tokens'),
+  tokenCreate: (req: APITokenCreateRequest) =>
+    request<APITokenCreatedResponse>('api/v1/tokens', {
+      method: 'POST',
+      body: req,
+    }),
+  tokenRevoke: (id: string) =>
+    request<{ ok: boolean }>(`api/v1/tokens/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 
   auditLog: (limit = 150) => request<{ events: AuditEvent[] }>(`api/v1/audit-log?limit=${limit}`),
 };

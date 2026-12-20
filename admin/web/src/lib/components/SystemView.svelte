@@ -3,16 +3,40 @@
   import { api, ApiError, setCSRFToken } from '../api';
   import { fmtTime } from '../format';
   import { appState } from '../state.svelte';
-  import type { AuditEvent, CertificateInfo, LogEntry } from '../types';
+  import type {
+    APITokenScope,
+    APITokenView,
+    AuditEvent,
+    CertificateInfo,
+    DNSProviderInput,
+    DNSProviderTestResult,
+    DNSProviderType,
+    DNSProviderView,
+    LogEntry,
+    TLSAuditReport,
+  } from '../types';
   import Icon from './Icon.svelte';
+  import TLSAuditPanel from './TLSAuditPanel.svelte';
 
   type SysTab = 'logs' | 'certs' | 'panel';
 
   const LOG_FILES = ['error.log', 'stderr.log', 'access.log'] as const;
   const LOG_LEVELS = ['', 'ERROR', 'WARN', 'NOTICE', 'INFO'] as const;
   const LINE_OPTIONS = [50, 100, 300] as const;
+  const TTL_OPTIONS = [7, 30, 90, 365] as const;
+  const TOKEN_SCOPES: APITokenScope[] = [
+    'read',
+    'diag:read',
+    'proxy:write',
+    'cert:write',
+    'defense:write',
+    'admin',
+  ];
 
   let isZh = $derived(appState.locale === 'zh');
+  let tTls = $derived(appState.t.tlsAudit);
+  let tDns = $derived(appState.t.dns);
+  let tTok = $derived(appState.t.tokens);
   let activeTab = $state<SysTab>('logs');
 
   // Logs tab state
@@ -33,6 +57,65 @@
   let certsErr = $state('');
   let certs = $state.raw<CertificateInfo[]>([]);
   let renewingScope = $state('');
+
+  // 3-Way TLS Audit state
+  let quickAuditDomain = $state('');
+  let tlsAuditBusyKey = $state('');
+  let tlsAuditErr = $state('');
+  let tlsAuditReport = $state.raw<TLSAuditReport | null>(null);
+  let tlsAuditSeq = 0;
+
+  // Wildcard / Multi-SAN Issuance form state
+  let showIssueForm = $state(false);
+  let issueDomainsText = $state('');
+  let issueChallenge = $state<'http-01' | 'dns-01'>('dns-01');
+  let issueProviderId = $state('');
+  let issueForce = $state(false);
+  let issueBusy = $state(false);
+  let issueErr = $state('');
+
+  // DNS-01 Providers Vault state
+  let dnsProvidersLoading = $state(false);
+  let dnsProvidersErr = $state('');
+  let dnsProviders = $state.raw<DNSProviderView[]>([]);
+  let dnsTestingId = $state('');
+  let dnsTestResults = $state<Record<string, DNSProviderTestResult>>({});
+
+  let dnsModalOpen = $state(false);
+  let dnsEditingId = $state<string | null>(null);
+  let dnsEditingSummary = $state('');
+  let dnsFormName = $state('');
+  let dnsFormType = $state<DNSProviderType>('cloudflare');
+  let dnsCfToken = $state('');
+  let dnsCfZoneId = $state('');
+  let dnsAliKeyId = $state('');
+  let dnsAliKeySecret = $state('');
+  let dnsAliDomain = $state('');
+  let dnsWhEndpoint = $state('');
+  let dnsWhAllowLoopback = $state(false);
+  let dnsWhBearer = $state('');
+  let dnsWhHmac = $state('');
+  let dnsFormBusy = $state(false);
+  let dnsFormErr = $state('');
+
+  let dnsDeleteTarget = $state.raw<DNSProviderView | null>(null);
+  let dnsDeleteInUse = $state(false);
+  let dnsDeleteBusy = $state(false);
+  let dnsDeleteErr = $state('');
+
+  // API Tokens state
+  let tokensLoading = $state(false);
+  let tokensErr = $state('');
+  let tokens = $state.raw<APITokenView[]>([]);
+  let tokenName = $state('');
+  let tokenTtlDays = $state<number>(90);
+  let tokenScopes = $state<APITokenScope[]>(['read']);
+  let tokenCreateBusy = $state(false);
+  let tokenCreateErr = $state('');
+  let revealedPlaintext = $state('');
+  let revealedTokenName = $state('');
+  let revokeTarget = $state.raw<APITokenView | null>(null);
+  let revokeBusy = $state(false);
 
   // Panel settings state (100% parity with SettingsView.svelte)
   let settingsLoading = $state(false);
@@ -97,6 +180,320 @@
       certsErr = err instanceof ApiError ? err.message : String(err);
     } finally {
       certsLoading = false;
+    }
+  }
+
+  async function loadDNSProviders() {
+    dnsProvidersLoading = true;
+    dnsProvidersErr = '';
+    try {
+      const res = await api.dnsProvidersList();
+      const list = res.providers ?? [];
+      dnsProviders = list;
+      if (!issueProviderId && list.length > 0) {
+        issueProviderId = list[0].id;
+      }
+    } catch (err) {
+      dnsProvidersErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      dnsProvidersLoading = false;
+    }
+  }
+
+  async function loadTokens() {
+    tokensLoading = true;
+    tokensErr = '';
+    try {
+      const res = await api.tokensList();
+      tokens = res.tokens ?? [];
+    } catch (err) {
+      tokensErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      tokensLoading = false;
+    }
+  }
+
+  async function runTLSAudit(opts: { key: string; domain: string; certPath?: string }) {
+    const dom = opts.domain.trim();
+    if (!dom) return;
+    const seq = ++tlsAuditSeq;
+    tlsAuditBusyKey = opts.key;
+    tlsAuditErr = '';
+    tlsAuditReport = null;
+    try {
+      const report = await api.diagTLS({
+        domain: dom,
+        cert_path: opts.certPath || undefined,
+        probe_pqc: true,
+      });
+      if (seq !== tlsAuditSeq) return;
+      tlsAuditReport = report;
+    } catch (err) {
+      if (seq !== tlsAuditSeq) return;
+      tlsAuditErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      if (seq === tlsAuditSeq) tlsAuditBusyKey = '';
+    }
+  }
+
+  async function handleIssueCert(e: SubmitEvent) {
+    e.preventDefault();
+    if (issueBusy) return;
+    issueErr = '';
+    const domains = issueDomainsText
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (domains.length === 0) {
+      issueErr = tDns.domainsRequired;
+      return;
+    }
+    if (issueChallenge === 'dns-01' && !issueProviderId) {
+      issueErr = tDns.providerRequired;
+      return;
+    }
+    issueBusy = true;
+    try {
+      await api.certIssue({
+        domains,
+        challenge: issueChallenge,
+        dns_provider_id: issueChallenge === 'dns-01' ? issueProviderId : undefined,
+        force: issueForce,
+      });
+      appState.toast('ok', tDns.issueOk);
+      issueDomainsText = '';
+      issueForce = false;
+      showIssueForm = false;
+      await loadCerts();
+    } catch (err) {
+      issueErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      issueBusy = false;
+    }
+  }
+
+  function openDNSCreate() {
+    dnsEditingId = null;
+    dnsEditingSummary = '';
+    dnsFormName = '';
+    dnsFormType = 'cloudflare';
+    dnsCfToken = '';
+    dnsCfZoneId = '';
+    dnsAliKeyId = '';
+    dnsAliKeySecret = '';
+    dnsAliDomain = '';
+    dnsWhEndpoint = '';
+    dnsWhAllowLoopback = false;
+    dnsWhBearer = '';
+    dnsWhHmac = '';
+    dnsFormErr = '';
+    dnsModalOpen = true;
+  }
+
+  function openDNSEdit(p: DNSProviderView) {
+    dnsEditingId = p.id;
+    dnsEditingSummary = p.masked_summary ?? '';
+    dnsFormName = p.name;
+    dnsFormType = p.type;
+    dnsCfToken = '';
+    dnsCfZoneId = p.type === 'cloudflare' ? (p.zone_hint ?? '') : '';
+    dnsAliKeyId = '';
+    dnsAliKeySecret = '';
+    dnsAliDomain = p.type === 'aliyun' ? (p.zone_hint ?? '') : '';
+    dnsWhEndpoint = '';
+    dnsWhAllowLoopback = Boolean(p.allow_loopback);
+    dnsWhBearer = '';
+    dnsWhHmac = '';
+    dnsFormErr = '';
+    dnsModalOpen = true;
+  }
+
+  async function handleSaveDNSProvider(e: SubmitEvent) {
+    e.preventDefault();
+    if (dnsFormBusy) return;
+    dnsFormErr = '';
+    const name = dnsFormName.trim();
+    if (!name) {
+      dnsFormErr = tDns.formRequired;
+      return;
+    }
+    const input: DNSProviderInput = { name, type: dnsFormType };
+    if (dnsFormType === 'cloudflare') {
+      if (!dnsEditingId && !dnsCfToken.trim()) {
+        dnsFormErr = tDns.formRequired;
+        return;
+      }
+      input.cloudflare = {
+        api_token: dnsCfToken.trim() || undefined,
+        zone_id: dnsCfZoneId.trim() || undefined,
+      };
+    } else if (dnsFormType === 'aliyun') {
+      if (!dnsEditingId && (!dnsAliKeyId.trim() || !dnsAliKeySecret.trim())) {
+        dnsFormErr = tDns.formRequired;
+        return;
+      }
+      input.aliyun = {
+        access_key_id: dnsAliKeyId.trim() || undefined,
+        access_key_secret: dnsAliKeySecret.trim() || undefined,
+        domain_name: dnsAliDomain.trim() || undefined,
+      };
+    } else {
+      if (!dnsEditingId && !dnsWhEndpoint.trim()) {
+        dnsFormErr = tDns.formRequired;
+        return;
+      }
+      input.webhook = {
+        endpoint_url: dnsWhEndpoint.trim() || undefined,
+        allow_loopback: dnsWhAllowLoopback,
+        bearer_token: dnsWhBearer.trim() || undefined,
+        hmac_secret: dnsWhHmac.trim() || undefined,
+      };
+    }
+    dnsFormBusy = true;
+    try {
+      if (dnsEditingId) {
+        await api.dnsProviderUpdate(dnsEditingId, input);
+      } else {
+        await api.dnsProviderCreate(input);
+      }
+      dnsModalOpen = false;
+      appState.toast('ok', tDns.savedOk);
+      await loadDNSProviders();
+    } catch (err) {
+      dnsFormErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      dnsFormBusy = false;
+    }
+  }
+
+  async function handleTestDNSProvider(p: DNSProviderView) {
+    if (dnsTestingId) return;
+    dnsTestingId = p.id;
+    try {
+      const res = await api.dnsProviderTest(p.id);
+      dnsTestResults = { ...dnsTestResults, [p.id]: res };
+    } catch (err) {
+      dnsTestResults = {
+        ...dnsTestResults,
+        [p.id]: {
+          ok: false,
+          error: err instanceof ApiError ? err.message : String(err),
+        },
+      };
+    } finally {
+      dnsTestingId = '';
+    }
+  }
+
+  function openDNSDelete(p: DNSProviderView) {
+    dnsDeleteTarget = p;
+    dnsDeleteInUse = false;
+    dnsDeleteErr = '';
+  }
+
+  async function handleConfirmDNSDelete(force = false) {
+    if (!dnsDeleteTarget || dnsDeleteBusy) return;
+    dnsDeleteBusy = true;
+    dnsDeleteErr = '';
+    try {
+      await api.dnsProviderDelete(dnsDeleteTarget.id, force);
+      if (issueProviderId === dnsDeleteTarget.id) issueProviderId = '';
+      dnsDeleteTarget = null;
+      dnsDeleteInUse = false;
+      appState.toast('ok', tDns.deletedOk);
+      await loadDNSProviders();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && !force) {
+        dnsDeleteInUse = true;
+        dnsDeleteErr = err.message;
+      } else {
+        dnsDeleteErr = err instanceof ApiError ? err.message : String(err);
+      }
+    } finally {
+      dnsDeleteBusy = false;
+    }
+  }
+
+  function toggleTokenScope(scope: APITokenScope) {
+    if (tokenScopes.includes(scope)) {
+      tokenScopes = tokenScopes.filter((s) => s !== scope);
+    } else {
+      tokenScopes = [...tokenScopes, scope];
+    }
+  }
+
+  function scopeDescription(scope: APITokenScope): string {
+    switch (scope) {
+      case 'read':
+        return tTok.scopeRead;
+      case 'diag:read':
+        return tTok.scopeDiagRead;
+      case 'proxy:write':
+        return tTok.scopeProxyWrite;
+      case 'cert:write':
+        return tTok.scopeCertWrite;
+      case 'defense:write':
+        return tTok.scopeDefenseWrite;
+      case 'admin':
+        return tTok.scopeAdmin;
+    }
+  }
+
+  async function handleCreateToken(e: SubmitEvent) {
+    e.preventDefault();
+    if (tokenCreateBusy) return;
+    tokenCreateErr = '';
+    const name = tokenName.trim();
+    if (!name) {
+      tokenCreateErr = tTok.nameRequired;
+      return;
+    }
+    if (tokenScopes.length === 0) {
+      tokenCreateErr = tTok.scopeRequired;
+      return;
+    }
+    tokenCreateBusy = true;
+    try {
+      const res = await api.tokenCreate({
+        name,
+        scopes: [...tokenScopes],
+        ttl_days: tokenTtlDays,
+      });
+      revealedPlaintext = res.plaintext;
+      revealedTokenName = res.token?.name || name;
+      tokenName = '';
+      tokenScopes = ['read'];
+      appState.toast('ok', tTok.createdOk);
+      await loadTokens();
+      void refreshAudit();
+    } catch (err) {
+      tokenCreateErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      tokenCreateBusy = false;
+    }
+  }
+
+  async function handleConfirmRevoke() {
+    if (!revokeTarget || revokeBusy) return;
+    revokeBusy = true;
+    try {
+      await api.tokenRevoke(revokeTarget.id);
+      revokeTarget = null;
+      appState.toast('ok', tTok.revokedOk);
+      await loadTokens();
+      void refreshAudit();
+    } catch (err) {
+      appState.toast('err', err instanceof ApiError ? err.message : String(err));
+    } finally {
+      revokeBusy = false;
+    }
+  }
+
+  function handleSysKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      if (dnsModalOpen) dnsModalOpen = false;
+      else if (dnsDeleteTarget) dnsDeleteTarget = null;
+      else if (revokeTarget) revokeTarget = null;
     }
   }
 
@@ -170,8 +567,12 @@
         void loadLogs();
       } else if (tab === 'certs') {
         void loadCerts();
+        void loadDNSProviders();
       } else if (tab === 'panel' && !settingsLoaded) {
         void loadPanelSettings();
+        void loadTokens();
+      } else if (tab === 'panel') {
+        void loadTokens();
       }
     });
   });
@@ -196,9 +597,18 @@
   });
 
   async function renewCert(cert: CertificateInfo) {
-    renewingScope = cert.scope;
+    renewingScope = cert.cert_id || cert.scope;
     try {
-      await api.sitesSSL(cert.scope, true);
+      if (cert.challenge === 'dns-01' && cert.dns_provider_id) {
+        await api.certIssue({
+          domains: cert.sans?.length ? cert.sans : [cert.domain],
+          challenge: 'dns-01',
+          dns_provider_id: cert.dns_provider_id,
+          force: true,
+        });
+      } else {
+        await api.siteIssueSSL(cert.scope, { force: true });
+      }
       appState.toast('ok', `${appState.t.sites.sslOk} (${cert.domain})`);
       await loadCerts();
     } catch (err) {
@@ -292,9 +702,41 @@
 
   function sourceLabel(src: CertificateInfo['source']): string {
     if (src === 'acme') return 'ACME';
-    if (src === 'custom') return isZh ? '自定义' : 'Custom';
+    if (src === 'custom') return tTls.sourceCustom;
     return 'Listener';
   }
+
+  function providerTypeLabel(typ: DNSProviderType): string {
+    if (typ === 'cloudflare') return tDns.typeCloudflare;
+    if (typ === 'aliyun') return tDns.typeAliyun;
+    return tDns.typeWebhook;
+  }
+
+  let openApiUrl = $derived.by(() => {
+    if (typeof window === 'undefined') return '/api/v1/openapi.json';
+    const rawPrefix = (originalPrefix || '').trim();
+    if (rawPrefix) {
+      const normalized = rawPrefix.startsWith('/') ? rawPrefix : `/${rawPrefix}`;
+      return `${window.location.origin}${normalized.replace(/\/+$/, '')}/api/v1/openapi.json`;
+    }
+    const basePath = window.location.pathname.replace(/\/(?:setup)?$/, '');
+    return `${window.location.origin}${basePath.replace(/\/+$/, '')}/api/v1/openapi.json`;
+  });
+
+  let mcpConfigSnippet = $derived.by(() =>
+    JSON.stringify(
+      {
+        mcpServers: {
+          litehttpd: {
+            command: 'litehttpd-admin',
+            args: ['mcp', '--read-only'],
+          },
+        },
+      },
+      null,
+      2,
+    ),
+  );
 
   let filteredEvents = $derived.by(() => {
     const q = auditQuery.trim().toLowerCase();
@@ -318,6 +760,8 @@
     return 'err';
   }
 </script>
+
+<svelte:window onkeydown={handleSysKeydown} />
 
 <div class="pg-page">
   <header class="pg-header">
@@ -476,110 +920,385 @@
       {/if}
     </section>
   {:else if activeTab === 'certs'}
-    <section class="pg-surface sys-section">
-      <div class="pg-section-head">
-        <div>
-          <h2 class="pg-section-title">{isZh ? '站点与监听器 TLS 证书总览' : 'Site & Listener TLS Certificates'}</h2>
-          <p class="panel-lead">
-            {isZh
-              ? '自动汇总 ACME、自定义上传与监听器绑定的 SSL/TLS 证书及到期预警状态。'
-              : 'Aggregated view of ACME, custom, and listener certificates with expiry alerts.'}
-          </p>
+    <div class="stack" style="gap:18px">
+      <section class="pg-surface sys-section">
+        <div class="pg-section-head">
+          <div>
+            <h2 class="pg-section-title">{tTls.certsTableTitle}</h2>
+            <p class="panel-lead">{tTls.certsTableDesc}</p>
+          </div>
+          <div class="row" style="gap:8px">
+            <button
+              type="button"
+              class={['pg-btn sm', showIssueForm ? 'subtle' : 'primary']}
+              onclick={() => {
+                issueErr = '';
+                showIssueForm = !showIssueForm;
+              }}
+            >
+              <Icon name={showIssueForm ? 'x' : 'plus'} size={13} />
+              <span>{showIssueForm ? tDns.issueToggleHide : tDns.issueBtn}</span>
+            </button>
+            <button
+              type="button"
+              class="pg-btn subtle sm"
+              disabled={certsLoading}
+              onclick={() => {
+                void loadCerts();
+                void loadDNSProviders();
+              }}
+            >
+              <Icon name="refresh" size={13} />
+              {appState.t.common.refresh}
+            </button>
+          </div>
         </div>
-        <button type="button" class="pg-btn subtle sm" disabled={certsLoading} onclick={() => void loadCerts()}>
-          <Icon name="refresh" size={13} />
-          {appState.t.common.refresh}
-        </button>
-      </div>
 
-      {#if certsErr}
-        <div class="pg-alert err">
-          <Icon name="error" size={15} />
-          <span class="mono">{certsErr}</span>
-        </div>
-      {/if}
+        <!-- Quick 3-Way TLS Audit Bar -->
+        <form
+          class="quick-audit-bar"
+          onsubmit={(e) => {
+            e.preventDefault();
+            void runTLSAudit({ key: '__quick__', domain: quickAuditDomain });
+          }}
+        >
+          <span class="dim quick-audit-label">{tTls.quickLabel}</span>
+          <input
+            type="text"
+            class="pg-input mono quick-audit-input"
+            bind:value={quickAuditDomain}
+            placeholder={tTls.quickPlaceholder}
+          />
+          <button
+            type="submit"
+            class="pg-btn subtle sm"
+            disabled={tlsAuditBusyKey === '__quick__' || !quickAuditDomain.trim()}
+          >
+            <Icon name="shield" size={13} />
+            <span>{tlsAuditBusyKey === '__quick__' ? tTls.running : tTls.runBtn}</span>
+          </button>
+        </form>
 
-      <div class="pg-table-wrap">
-        <table class="pg-table">
-          <thead>
-            <tr>
-              <th>{isZh ? '域名 / SANs' : 'Domain / SANs'}</th>
-              <th>{isZh ? '作用域' : 'Scope'}</th>
-              <th>{isZh ? '来源' : 'Source'}</th>
-              <th>{isZh ? '签发机构' : 'Issuer'}</th>
-              <th>{isZh ? '到期日期' : 'Expires'}</th>
-              <th>{isZh ? '剩余天数' : 'Remaining'}</th>
-              <th class="col-right">{appState.t.common.actions}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#if certsLoading && certs.length === 0}
+        <!-- Collapsible Wildcard / Multi-SAN Issuance Panel -->
+        {#if showIssueForm}
+          <form class="pg-surface bordered stack issue-panel" onsubmit={handleIssueCert}>
+            <div class="pg-section-head">
+              <div>
+                <h3 class="sub-card-title">{tDns.issueTitle}</h3>
+                <p class="panel-lead">{tDns.issueSubtitle}</p>
+              </div>
+            </div>
+            {#if issueErr}
+              <div class="pg-alert err">
+                <Icon name="error" size={15} />
+                <span>{issueErr}</span>
+              </div>
+            {/if}
+            <div class="grid-2">
+              <div class="pg-field">
+                <label class="pg-field-label" for="cert-issue-domains">{tDns.domainsLabel}</label>
+                <input
+                  id="cert-issue-domains"
+                  type="text"
+                  class="pg-input mono"
+                  bind:value={issueDomainsText}
+                  placeholder={tDns.domainsPlaceholder}
+                  required
+                />
+                <span class="pg-field-hint">{tDns.domainsHint}</span>
+              </div>
+              <div class="pg-field">
+                <label class="pg-field-label" for="cert-issue-challenge">{tDns.challengeLabel}</label>
+                <select id="cert-issue-challenge" class="pg-select" bind:value={issueChallenge}>
+                  <option value="http-01">{tDns.challengeHttp}</option>
+                  <option value="dns-01">{tDns.challengeDns}</option>
+                </select>
+              </div>
+            </div>
+            {#if issueChallenge === 'dns-01'}
+              <div class="pg-field">
+                <label class="pg-field-label" for="cert-issue-provider">{tDns.providerLabel}</label>
+                {#if dnsProviders.length === 0}
+                  <div class="pg-alert warn">
+                    <Icon name="warn" size={14} />
+                    <span>{tDns.noProvidersHint}</span>
+                  </div>
+                {:else}
+                  <select id="cert-issue-provider" class="pg-select" bind:value={issueProviderId}>
+                    <option value="">{tDns.providerPlaceholder}</option>
+                    {#each dnsProviders as prov (prov.id)}
+                      <option value={prov.id}>{prov.name} ({providerTypeLabel(prov.type)})</option>
+                    {/each}
+                  </select>
+                {/if}
+              </div>
+            {/if}
+            <div class="row-between">
+              <label class="pg-switch">
+                <input type="checkbox" bind:checked={issueForce} />
+                <span class="pg-switch-track"></span>
+                <span class="switch-text">{tDns.forceLabel}</span>
+              </label>
+              <div class="row" style="gap:8px">
+                <button type="button" class="pg-btn subtle sm" onclick={() => (showIssueForm = false)}>
+                  {appState.t.common.cancel}
+                </button>
+                <button type="submit" class="pg-btn primary sm" disabled={issueBusy}>
+                  <Icon name="lock" size={13} />
+                  <span>{issueBusy ? tDns.issuing : tDns.issueSubmit}</span>
+                </button>
+              </div>
+            </div>
+          </form>
+        {/if}
+
+        {#if tlsAuditErr}
+          <div class="pg-alert err">
+            <Icon name="error" size={15} />
+            <span class="mono">{tlsAuditErr}</span>
+          </div>
+        {/if}
+
+        {#if tlsAuditReport}
+          <TLSAuditPanel report={tlsAuditReport} onClose={() => (tlsAuditReport = null)} />
+        {/if}
+
+        {#if certsErr}
+          <div class="pg-alert err">
+            <Icon name="error" size={15} />
+            <span class="mono">{certsErr}</span>
+          </div>
+        {/if}
+
+        <div class="pg-table-wrap">
+          <table class="pg-table">
+            <thead>
               <tr>
-                <td colspan="7" class="dim" style="text-align:center;padding:24px">{appState.t.common.loading}</td>
+                <th>{tTls.colDomainSans}</th>
+                <th>{tTls.colScope}</th>
+                <th>{tTls.colSource}</th>
+                <th>{tTls.colChallenge}</th>
+                <th>{tTls.colIssuer}</th>
+                <th>{tTls.colExpires}</th>
+                <th>{tTls.colRemaining}</th>
+                <th class="col-right">{appState.t.common.actions}</th>
               </tr>
-            {:else if certs.length === 0}
-              <tr>
-                <td colspan="7" class="dim" style="text-align:center;padding:24px">{appState.t.system.certsEmpty}</td>
-              </tr>
-            {:else}
-              {#each certs as c (`${c.scope}:${c.cert_path}`)}
+            </thead>
+            <tbody>
+              {#if certsLoading && certs.length === 0}
                 <tr>
-                  <td>
-                    <div class="mono" style="font-weight:560">{c.domain || '—'}</div>
-                    {#if c.sans && c.sans.length > 1}
-                      <div class="dim mono" style="font-size:11.5px;overflow-wrap:anywhere">
-                        {c.sans.join(', ')}
-                      </div>
-                    {/if}
-                    {#if c.error}
-                      <div class="cert-err mono">{c.error}</div>
-                    {/if}
-                  </td>
-                  <td class="mono dim">{c.scope}</td>
-                  <td><span class="pg-badge neutral">{sourceLabel(c.source)}</span></td>
-                  <td class="dim" style="font-size:12.5px">{c.issuer || '—'}</td>
-                  <td class="mono tabular dim">{c.not_after ? fmtTime(c.not_after) : '—'}</td>
-                  <td>
-                    <span class={['pg-badge mono tabular', certDaysTone(c)]}>
-                      {#if !c.valid}
-                        {isZh ? '异常/过期' : 'Invalid'}
-                      {:else}
-                        {c.days_remaining}d
+                  <td colspan="8" class="dim" style="text-align:center;padding:24px">{appState.t.common.loading}</td>
+                </tr>
+              {:else if certs.length === 0}
+                <tr>
+                  <td colspan="8" class="dim" style="text-align:center;padding:24px">{appState.t.system.certsEmpty}</td>
+                </tr>
+              {:else}
+                {#each certs as c (`${c.cert_id ?? ''}:${c.scope}:${c.cert_path}`)}
+                  <tr>
+                    <td>
+                      <div class="mono" style="font-weight:560">{c.domain || '—'}</div>
+                      {#if c.sans && c.sans.length > 0}
+                        <div class="san-meta">
+                          {#if c.sans.length > 1}
+                            <span class="pg-badge neutral mono san-count">{c.sans.length} {tTls.sanCountSuffix}</span>
+                          {/if}
+                          <span class="dim mono" style="font-size:11.5px;overflow-wrap:anywhere">
+                            {c.sans.join(', ')}
+                          </span>
+                        </div>
                       {/if}
-                    </span>
-                  </td>
-                  <td class="col-right">
-                    <div class="cert-actions">
-                      {#if c.source !== 'listener'}
+                      {#if c.referenced_sites && c.referenced_sites.length > 0}
+                        <div class="dim mono" style="font-size:11px;margin-top:2px">
+                          {tTls.referencedSites}: {c.referenced_sites.join(', ')}
+                        </div>
+                      {/if}
+                      {#if c.last_error}
+                        <div class="cert-err mono">{tTls.lastError}: {c.last_error}</div>
+                      {:else if c.error}
+                        <div class="cert-err mono">{c.error}</div>
+                      {/if}
+                    </td>
+                    <td class="mono dim">{c.scope}</td>
+                    <td><span class="pg-badge neutral">{sourceLabel(c.source)}</span></td>
+                    <td>
+                      {#if c.challenge}
+                        <span class={['pg-badge mono', c.challenge === 'dns-01' ? 'accent' : 'neutral']}>
+                          {c.challenge === 'dns-01' ? tTls.challengeDns : tTls.challengeHttp}
+                        </span>
+                      {:else}
+                        <span class="dim">—</span>
+                      {/if}
+                    </td>
+                    <td class="dim" style="font-size:12.5px">{c.issuer || '—'}</td>
+                    <td class="mono tabular dim">{c.not_after ? fmtTime(c.not_after) : '—'}</td>
+                    <td>
+                      <span class={['pg-badge mono tabular', certDaysTone(c)]}>
+                        {#if !c.valid}
+                          {tTls.statusInvalid}
+                        {:else}
+                          {c.days_remaining}d
+                        {/if}
+                      </span>
+                    </td>
+                    <td class="col-right">
+                      <div class="cert-actions">
+                        {#if c.domain}
+                          <button
+                            type="button"
+                            class="pg-btn subtle sm"
+                            disabled={tlsAuditBusyKey === (c.cert_id || `${c.scope}:${c.cert_path}`)}
+                            onclick={() =>
+                              void runTLSAudit({
+                                key: c.cert_id || `${c.scope}:${c.cert_path}`,
+                                domain: c.domain,
+                                certPath: c.cert_path,
+                              })}
+                          >
+                            <Icon name="shield" size={12} />
+                            {tlsAuditBusyKey === (c.cert_id || `${c.scope}:${c.cert_path}`) ? tTls.running : tTls.btnLabel}
+                          </button>
+                        {/if}
+                        {#if c.source !== 'listener' && c.scope}
+                          <button
+                            type="button"
+                            class="pg-btn subtle sm"
+                            onclick={() => appState.openSiteDetail(c.scope)}
+                          >
+                            {tTls.sslSettingsBtn}
+                          </button>
+                        {/if}
+                        {#if c.source === 'acme'}
+                          <button
+                            type="button"
+                            class="pg-btn primary sm"
+                            disabled={renewingScope === (c.cert_id || c.scope)}
+                            onclick={() => void renewCert(c)}
+                          >
+                            {renewingScope === (c.cert_id || c.scope)
+                              ? appState.t.sites.issuingSsl
+                              : appState.t.sites.renewSsl}
+                          </button>
+                        {/if}
+                      </div>
+                    </td>
+                  </tr>
+                {/each}
+              {/if}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- DNS-01 Providers Vault -->
+      <section class="pg-surface sys-section">
+        <div class="pg-section-head">
+          <div>
+            <h2 class="pg-section-title">
+              <Icon name="key" size={15} />
+              {tDns.providersTitle}
+            </h2>
+            <p class="panel-lead">{tDns.providersSubtitle}</p>
+          </div>
+          <div class="row" style="gap:8px">
+            <button
+              type="button"
+              class="pg-btn subtle sm"
+              disabled={dnsProvidersLoading}
+              onclick={() => void loadDNSProviders()}
+            >
+              <Icon name="refresh" size={13} />
+              {appState.t.common.refresh}
+            </button>
+            <button type="button" class="pg-btn primary sm" onclick={openDNSCreate}>
+              <Icon name="plus" size={13} />
+              {tDns.addProvider}
+            </button>
+          </div>
+        </div>
+
+        <div class="pg-alert info" style="font-size:12.5px">
+          <Icon name="info" size={14} />
+          <span>{tDns.vaultNote}</span>
+        </div>
+
+        {#if dnsProvidersErr}
+          <div class="pg-alert err">
+            <Icon name="error" size={15} />
+            <span class="mono">{dnsProvidersErr}</span>
+          </div>
+        {/if}
+
+        <div class="pg-table-wrap">
+          <table class="pg-table">
+            <thead>
+              <tr>
+                <th>{tDns.colName}</th>
+                <th>{tDns.colType}</th>
+                <th>{tDns.colZone}</th>
+                <th>{tDns.colCreds}</th>
+                <th class="col-right">{appState.t.common.actions}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#if dnsProvidersLoading && dnsProviders.length === 0}
+                <tr>
+                  <td colspan="5" class="dim" style="text-align:center;padding:20px">{appState.t.common.loading}</td>
+                </tr>
+              {:else if dnsProviders.length === 0}
+                <tr>
+                  <td colspan="5" class="dim" style="text-align:center;padding:22px">{tDns.emptyProviders}</td>
+                </tr>
+              {:else}
+                {#each dnsProviders as prov (prov.id)}
+                  <tr>
+                    <td>
+                      <div style="font-weight:560">{prov.name}</div>
+                      <div class="dim mono" style="font-size:11px">{prov.id}</div>
+                      {#if dnsTestResults[prov.id]}
+                        <div class={['dns-test-status mono', dnsTestResults[prov.id].ok ? 'ok' : 'err']}>
+                          {dnsTestResults[prov.id].ok
+                            ? `${tDns.testPass}${dnsTestResults[prov.id].zone ? ` (${dnsTestResults[prov.id].zone})` : ''}${dnsTestResults[prov.id].message ? ` · ${dnsTestResults[prov.id].message}` : ''}`
+                            : `${tDns.testFail}: ${dnsTestResults[prov.id].error || dnsTestResults[prov.id].message || ''}`}
+                        </div>
+                      {/if}
+                    </td>
+                    <td>
+                      <div class="row" style="gap:5px">
+                        <span class="pg-badge neutral mono">{providerTypeLabel(prov.type)}</span>
+                        {#if prov.allow_loopback}
+                          <span class="pg-badge warn mono">{tDns.loopbackBadge}</span>
+                        {/if}
+                      </div>
+                    </td>
+                    <td class="mono dim" style="font-size:12px;overflow-wrap:anywhere">{prov.zone_hint || '—'}</td>
+                    <td class="mono dim" style="font-size:12px;overflow-wrap:anywhere">{prov.masked_summary}</td>
+                    <td class="col-right">
+                      <div class="cert-actions">
                         <button
                           type="button"
                           class="pg-btn subtle sm"
-                          onclick={() => appState.openSiteDetail(c.scope)}
+                          disabled={dnsTestingId === prov.id}
+                          onclick={() => void handleTestDNSProvider(prov)}
                         >
-                          {isZh ? 'SSL 设置' : 'SSL'}
+                          {dnsTestingId === prov.id ? tDns.testingBtn : tDns.testBtn}
                         </button>
-                      {/if}
-                      {#if c.source === 'acme'}
-                        <button
-                          type="button"
-                          class="pg-btn primary sm"
-                          disabled={renewingScope === c.scope}
-                          onclick={() => void renewCert(c)}
-                        >
-                          {renewingScope === c.scope
-                            ? appState.t.sites.issuingSsl
-                            : appState.t.sites.renewSsl}
+                        <button type="button" class="pg-btn ghost sm" onclick={() => openDNSEdit(prov)}>
+                          {appState.t.common.edit}
                         </button>
-                      {/if}
-                    </div>
-                  </td>
-                </tr>
-              {/each}
-            {/if}
-          </tbody>
-        </table>
-      </div>
-    </section>
+                        <button type="button" class="pg-btn danger sm" onclick={() => openDNSDelete(prov)}>
+                          <Icon name="trash" size={13} />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                {/each}
+              {/if}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
   {:else}
     <!-- Panel & Security Settings (100% parity with SettingsView.svelte) -->
     <div class="stack">
@@ -749,6 +1468,223 @@
         </div>
       </div>
 
+      <!-- API Tokens & AI Agent Ecosystem -->
+      <section class="pg-surface sys-section">
+        <div class="pg-section-head">
+          <div>
+            <h2 class="pg-section-title">
+              <Icon name="terminal" size={15} />
+              {tTok.sectionTitle}
+            </h2>
+            <p class="panel-lead">{tTok.sectionSubtitle}</p>
+          </div>
+          <button type="button" class="pg-btn subtle sm" disabled={tokensLoading} onclick={() => void loadTokens()}>
+            <Icon name="refresh" size={13} />
+            {appState.t.common.refresh}
+          </button>
+        </div>
+
+        {#if revealedPlaintext}
+          <div class="pg-alert warn reveal-box">
+            <Icon name="warn" size={16} />
+            <div class="stack" style="gap:8px">
+              <strong>{tTok.revealTitle} ({revealedTokenName})</strong>
+              <span style="font-size:12.5px">{tTok.revealWarn}</span>
+              <div class="cli-box">
+                <code class="mono" style="overflow-wrap:anywhere;user-select:all">{revealedPlaintext}</code>
+                <button type="button" class="pg-btn subtle sm" onclick={() => void copyText(revealedPlaintext)}>
+                  <Icon name="copy" size={12} />
+                  {appState.t.common.copy}
+                </button>
+              </div>
+              <div>
+                <button
+                  type="button"
+                  class="pg-btn ghost sm"
+                  onclick={() => {
+                    revealedPlaintext = '';
+                    revealedTokenName = '';
+                  }}
+                >
+                  {tTok.dismissBtn}
+                </button>
+              </div>
+            </div>
+          </div>
+        {/if}
+
+        <div class="grid-2" style="align-items:start">
+          <!-- Create Token Form -->
+          <form class="pg-surface bordered stack" onsubmit={handleCreateToken}>
+            <h3 class="sub-card-title">{tTok.createTitle}</h3>
+            {#if tokenCreateErr}
+              <div class="pg-alert err">
+                <Icon name="error" size={14} />
+                <span>{tokenCreateErr}</span>
+              </div>
+            {/if}
+            <div class="grid-2">
+              <div class="pg-field">
+                <label class="pg-field-label" for="tok-name">{tTok.nameLabel}</label>
+                <input
+                  id="tok-name"
+                  class="pg-input mono"
+                  bind:value={tokenName}
+                  placeholder={tTok.namePlaceholder}
+                  required
+                />
+              </div>
+              <div class="pg-field">
+                <label class="pg-field-label" for="tok-ttl">{tTok.ttlLabel}</label>
+                <select id="tok-ttl" class="pg-select" bind:value={tokenTtlDays}>
+                  {#each TTL_OPTIONS as days (days)}
+                    <option value={days}>
+                      {days === 7 ? tTok.ttl7 : days === 30 ? tTok.ttl30 : days === 90 ? tTok.ttl90 : tTok.ttl365}
+                    </option>
+                  {/each}
+                </select>
+              </div>
+            </div>
+
+            <div class="pg-field">
+              <span class="pg-field-label">{tTok.scopesLabel}</span>
+              <div class="scope-grid">
+                {#each TOKEN_SCOPES as sc (sc)}
+                  <label class="scope-item">
+                    <input
+                      type="checkbox"
+                      checked={tokenScopes.includes(sc)}
+                      onchange={() => toggleTokenScope(sc)}
+                    />
+                    <div class="scope-meta">
+                      <span class={['pg-badge mono', sc === 'admin' ? 'warn' : 'neutral']}>{sc}</span>
+                      <span class="dim scope-desc">{scopeDescription(sc)}</span>
+                    </div>
+                  </label>
+                {/each}
+              </div>
+            </div>
+
+            <div class="pg-alert info" style="font-size:12px">
+              <Icon name="info" size={14} />
+              <span>{tTok.adminWarn}</span>
+            </div>
+
+            <div class="form-foot">
+              <button type="submit" class="pg-btn primary sm" disabled={tokenCreateBusy}>
+                <Icon name="plus" size={13} />
+                {tokenCreateBusy ? tTok.creating : tTok.createBtn}
+              </button>
+            </div>
+          </form>
+
+          <!-- OpenAPI 3.1 & MCP Quick Connect Card -->
+          <div class="pg-surface bordered stack">
+            <h3 class="sub-card-title">{tTok.openapiTitle}</h3>
+            <p class="panel-lead">{tTok.openapiDesc}</p>
+
+            <div class="pg-field">
+              <span class="pg-field-label">{tTok.openapiLabel}</span>
+              <div class="cli-box">
+                <code class="mono" style="white-space: nowrap; overflow-x: auto;">{openApiUrl}</code>
+                <div class="row" style="gap:4px;flex-wrap:nowrap">
+                  <button type="button" class="pg-btn ghost sm" onclick={() => void copyText(openApiUrl)}>
+                    <Icon name="copy" size={12} />
+                  </button>
+                  <a class="pg-btn subtle sm" href={openApiUrl} target="_blank" rel="noopener noreferrer">
+                    <Icon name="external" size={12} />
+                    {tTok.openapiOpen}
+                  </a>
+                </div>
+              </div>
+            </div>
+
+            <div class="pg-field">
+              <div class="pg-field-label">
+                <span>{tTok.mcpLabel}</span>
+                <button type="button" class="pg-btn ghost sm" onclick={() => void copyText(mcpConfigSnippet)}>
+                  <Icon name="copy" size={12} />
+                  {appState.t.common.copy}
+                </button>
+              </div>
+              <pre class="pg-code" style="font-size:12px">{mcpConfigSnippet}</pre>
+              <span class="pg-field-hint">{tTok.mcpNote}</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Scoped Tokens Table -->
+        <div class="stack" style="gap:8px;padding-top:4px">
+          <div class="title-with-count">
+            <h3 class="sub-card-title">{tTok.listTitle}</h3>
+            <span class="pg-badge neutral tabular">{tokens.length}</span>
+          </div>
+          {#if tokensErr}
+            <div class="pg-alert err">
+              <Icon name="error" size={14} />
+              <span class="mono">{tokensErr}</span>
+            </div>
+          {/if}
+          <div class="pg-table-wrap">
+            <table class="pg-table">
+              <thead>
+                <tr>
+                  <th>{tTok.colName}</th>
+                  <th>{tTok.colPrefix}</th>
+                  <th>{tTok.colScopes}</th>
+                  <th>{tTok.colExpires}</th>
+                  <th>{tTok.colLastUsed}</th>
+                  <th>{tTok.colStatus}</th>
+                  <th class="col-right">{appState.t.common.actions}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#if tokensLoading && tokens.length === 0}
+                  <tr>
+                    <td colspan="7" class="dim" style="text-align:center;padding:20px">{appState.t.common.loading}</td>
+                  </tr>
+                {:else if tokens.length === 0}
+                  <tr>
+                    <td colspan="7" class="dim" style="text-align:center;padding:20px">{tTok.empty}</td>
+                  </tr>
+                {:else}
+                  {#each tokens as tok (tok.id)}
+                    <tr>
+                      <td style="font-weight:560">{tok.name}</td>
+                      <td class="mono dim">{tok.prefix || `lht_${tok.id}_…`}</td>
+                      <td>
+                        <div class="row" style="gap:4px">
+                          {#each tok.scopes as sc (sc)}
+                            <span class={['pg-badge mono', sc === 'admin' ? 'warn' : 'neutral']}>{sc}</span>
+                          {/each}
+                        </div>
+                      </td>
+                      <td class="mono tabular dim">{tok.expires_at ? fmtTime(tok.expires_at) : tTok.noExpiry}</td>
+                      <td class="mono tabular dim">{tok.last_used_at ? fmtTime(tok.last_used_at) : tTok.neverUsed}</td>
+                      <td>
+                        <span class={['pg-badge', tok.revoked ? 'err' : 'ok']}>
+                          {tok.revoked ? tTok.statusRevoked : tTok.statusActive}
+                        </span>
+                      </td>
+                      <td class="col-right">
+                        <button
+                          type="button"
+                          class="pg-btn danger sm"
+                          disabled={tok.revoked}
+                          onclick={() => (revokeTarget = tok)}
+                        >
+                          {tTok.revokeBtn}
+                        </button>
+                      </td>
+                    </tr>
+                  {/each}
+                {/if}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
       <!-- Audit Log Table -->
       <section class="pg-surface sys-section">
         <div class="pg-section-head">
@@ -825,6 +1761,239 @@
     </div>
   {/if}
 </div>
+
+<!-- DNS-01 Provider Create / Edit Modal -->
+{#if dnsModalOpen}
+  <div class="pg-modal-backdrop" role="presentation">
+    <div class="pg-modal" role="dialog" aria-modal="true" aria-labelledby="dns-modal-title">
+      <div class="pg-modal-head">
+        <h3 id="dns-modal-title" class="pg-modal-title">
+          {dnsEditingId ? tDns.editProvider : tDns.addProvider}
+        </h3>
+        <button type="button" class="pg-btn ghost sm" onclick={() => (dnsModalOpen = false)}>
+          <Icon name="x" size={14} />
+        </button>
+      </div>
+      <form onsubmit={handleSaveDNSProvider}>
+        <div class="pg-modal-body stack">
+          {#if dnsFormErr}
+            <div class="pg-alert err">
+              <Icon name="error" size={14} />
+              <span>{dnsFormErr}</span>
+            </div>
+          {/if}
+          {#if dnsEditingId}
+            <div class="pg-alert info" style="font-size:12.5px">
+              <Icon name="info" size={14} />
+              <span>{tDns.preserveHint}</span>
+            </div>
+          {/if}
+          <div class="grid-2">
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-name">{tDns.nameLabel}</label>
+              <input
+                id="dns-name"
+                class="pg-input"
+                bind:value={dnsFormName}
+                placeholder={tDns.namePlaceholder}
+                required
+              />
+            </div>
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-type">{tDns.typeLabel}</label>
+              <select id="dns-type" class="pg-select" bind:value={dnsFormType}>
+                <option value="cloudflare">{tDns.typeCloudflare}</option>
+                <option value="aliyun">{tDns.typeAliyun}</option>
+                <option value="webhook">{tDns.typeWebhook}</option>
+              </select>
+            </div>
+          </div>
+
+          {#if dnsFormType === 'cloudflare'}
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-cf-token">{tDns.cfTokenLabel}</label>
+              <input
+                id="dns-cf-token"
+                class="pg-input mono"
+                type="password"
+                autocomplete="off"
+                bind:value={dnsCfToken}
+                placeholder={tDns.cfTokenPlaceholder}
+                required={!dnsEditingId}
+              />
+            </div>
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-cf-zone">{tDns.cfZoneLabel}</label>
+              <input
+                id="dns-cf-zone"
+                class="pg-input mono"
+                bind:value={dnsCfZoneId}
+                placeholder={tDns.cfZonePlaceholder}
+              />
+            </div>
+          {:else if dnsFormType === 'aliyun'}
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-ali-id">{tDns.aliKeyIdLabel}</label>
+              <input
+                id="dns-ali-id"
+                class="pg-input mono"
+                autocomplete="off"
+                bind:value={dnsAliKeyId}
+                required={!dnsEditingId}
+              />
+            </div>
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-ali-secret">{tDns.aliKeySecretLabel}</label>
+              <input
+                id="dns-ali-secret"
+                class="pg-input mono"
+                type="password"
+                autocomplete="off"
+                bind:value={dnsAliKeySecret}
+                required={!dnsEditingId}
+              />
+            </div>
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-ali-domain">{tDns.aliDomainLabel}</label>
+              <input
+                id="dns-ali-domain"
+                class="pg-input mono"
+                bind:value={dnsAliDomain}
+                placeholder={tDns.aliDomainPlaceholder}
+              />
+            </div>
+          {:else}
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-wh-url">{tDns.whEndpointLabel}</label>
+              <input
+                id="dns-wh-url"
+                class="pg-input mono"
+                bind:value={dnsWhEndpoint}
+                placeholder={dnsEditingId && dnsEditingSummary
+                  ? `${dnsEditingSummary} (${isZh ? '留空保留原地址' : 'leave blank to keep'})`
+                  : tDns.whEndpointPlaceholder}
+                required={!dnsEditingId}
+              />
+            </div>
+            <label class="pg-switch">
+              <input type="checkbox" bind:checked={dnsWhAllowLoopback} />
+              <span class="pg-switch-track"></span>
+              <span class="switch-text">{tDns.whLoopbackLabel}</span>
+            </label>
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-wh-bearer">{tDns.whBearerLabel}</label>
+              <input
+                id="dns-wh-bearer"
+                class="pg-input mono"
+                type="password"
+                autocomplete="off"
+                bind:value={dnsWhBearer}
+              />
+            </div>
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-wh-hmac">{tDns.whHmacLabel}</label>
+              <input
+                id="dns-wh-hmac"
+                class="pg-input mono"
+                type="password"
+                autocomplete="off"
+                bind:value={dnsWhHmac}
+              />
+              <span class="pg-field-hint">{tDns.whHmacHint}</span>
+            </div>
+          {/if}
+        </div>
+        <div class="pg-modal-foot">
+          <button type="button" class="pg-btn subtle" onclick={() => (dnsModalOpen = false)}>
+            {appState.t.common.cancel}
+          </button>
+          <button type="submit" class="pg-btn primary" disabled={dnsFormBusy}>
+            {dnsFormBusy ? appState.t.common.saving : appState.t.common.save}
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+{/if}
+
+<!-- DNS Provider Delete Confirm Modal -->
+{#if dnsDeleteTarget}
+  <div class="pg-modal-backdrop" role="presentation">
+    <div class="pg-modal" role="dialog" aria-modal="true" aria-labelledby="dns-del-title">
+      <div class="pg-modal-head">
+        <h3 id="dns-del-title" class="pg-modal-title">{tDns.deleteConfirmTitle}</h3>
+        <button type="button" class="pg-btn ghost sm" onclick={() => (dnsDeleteTarget = null)}>
+          <Icon name="x" size={14} />
+        </button>
+      </div>
+      <div class="pg-modal-body stack" style="gap:10px">
+        <p style="margin:0">{tDns.deleteConfirmDesc}</p>
+        <div class="mono" style="font-weight:600">{dnsDeleteTarget.name} ({dnsDeleteTarget.id})</div>
+        {#if dnsDeleteInUse}
+          <div class="pg-alert warn">
+            <Icon name="warn" size={14} />
+            <span>{tDns.forceDeleteWarn}</span>
+          </div>
+        {:else if dnsDeleteErr}
+          <div class="pg-alert err">
+            <Icon name="error" size={14} />
+            <span>{dnsDeleteErr}</span>
+          </div>
+        {/if}
+      </div>
+      <div class="pg-modal-foot">
+        <button type="button" class="pg-btn subtle" onclick={() => (dnsDeleteTarget = null)}>
+          {appState.t.common.cancel}
+        </button>
+        {#if dnsDeleteInUse}
+          <button
+            type="button"
+            class="pg-btn danger"
+            disabled={dnsDeleteBusy}
+            onclick={() => void handleConfirmDNSDelete(true)}
+          >
+            {tDns.forceDeleteBtn}
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="pg-btn danger"
+            disabled={dnsDeleteBusy}
+            onclick={() => void handleConfirmDNSDelete(false)}
+          >
+            {appState.t.common.delete}
+          </button>
+        {/if}
+      </div>
+    </div>
+  </div>
+{/if}
+
+<!-- API Token Revoke Confirm Modal -->
+{#if revokeTarget}
+  <div class="pg-modal-backdrop" role="presentation">
+    <div class="pg-modal" role="dialog" aria-modal="true" aria-labelledby="tok-revoke-title">
+      <div class="pg-modal-head">
+        <h3 id="tok-revoke-title" class="pg-modal-title">{tTok.revokeBtn}</h3>
+        <button type="button" class="pg-btn ghost sm" onclick={() => (revokeTarget = null)}>
+          <Icon name="x" size={14} />
+        </button>
+      </div>
+      <div class="pg-modal-body stack" style="gap:8px">
+        <p style="margin:0">{tTok.revokeConfirm}</p>
+        <div class="mono" style="font-weight:600">{revokeTarget.name} ({revokeTarget.prefix || `lht_${revokeTarget.id}_…`})</div>
+      </div>
+      <div class="pg-modal-foot">
+        <button type="button" class="pg-btn subtle" onclick={() => (revokeTarget = null)}>
+          {appState.t.common.cancel}
+        </button>
+        <button type="button" class="pg-btn danger" disabled={revokeBusy} onclick={() => void handleConfirmRevoke()}>
+          {tTok.revokeBtn}
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
 
 <style>
   .sys-section {
@@ -992,6 +2161,117 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
+  }
+
+  .sub-card-title {
+    margin: 0;
+    font-size: 13.5px;
+    font-weight: 620;
+    color: var(--ink);
+  }
+
+  .quick-audit-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 9px 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--line);
+    background: var(--bg);
+  }
+
+  .quick-audit-label {
+    font-size: 12.5px;
+    white-space: nowrap;
+  }
+
+  .quick-audit-input {
+    flex: 1;
+    min-width: 180px;
+    min-height: 31px;
+    padding: 4px 10px;
+    font-size: 12.5px;
+  }
+
+  .issue-panel {
+    gap: 12px;
+  }
+
+  .san-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 2px;
+  }
+
+  .san-count {
+    min-height: 18px;
+    padding: 0 6px;
+    font-size: 10.5px;
+  }
+
+  .dns-test-status {
+    margin-top: 4px;
+    font-size: 11.5px;
+    overflow-wrap: anywhere;
+  }
+
+  .dns-test-status.ok {
+    color: var(--accent-ink);
+  }
+
+  :root[data-theme='dark'] .dns-test-status.ok {
+    color: var(--accent);
+  }
+
+  .dns-test-status.err {
+    color: var(--red);
+  }
+
+  .reveal-box {
+    border-width: 1px;
+  }
+
+  .scope-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  @media (max-width: 720px) {
+    .scope-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .scope-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    cursor: pointer;
+  }
+
+  .scope-item input {
+    margin-top: 3px;
+    accent-color: var(--accent);
+  }
+
+  .scope-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+
+  .scope-desc {
+    font-size: 11.5px;
+    line-height: 1.35;
   }
 
   @media (max-width: 640px) {

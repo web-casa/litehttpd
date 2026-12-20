@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           litehttpd-admin
-Version:        3.1.0
+Version:        3.2.0
 Release:        1%{?dist}
 Summary:        Standalone zero-PHP HTTPS/UDS control panel for LiteHTTPD
 
@@ -132,5 +132,12 @@ echo ""
 %dir %attr(0700,root,root) /var/lib/litehttpd-admin
 
 %changelog
+* Sun Dec 20 2026 LiteHTTPD <noreply@litehttpd.com> - 3.2.0-1
+- Release litehttpd-admin 3.2.0: ACME DNS-01 wildcard/multi-SAN certificates
+  (Cloudflare, Aliyun, Generic Signed Webhook + AES-256-GCM vault), 3-way
+  TLS/PQC consistency audit, EnsureListenerDefaultSSL fallback cert seeding,
+  zero-exec /proc/<pid>/cgroup Systemd discovery + opt-in Docker/Podman UDS
+  discovery, 6-scope Bearer API tokens, OpenAPI 3.1.0 spec, pure-stdlib MCP
+  stdio server, and netguard SSRF/cloud-metadata protection
 * Sat Dec 19 2026 LiteHTTPD <noreply@litehttpd.com> - 2.14.2-1
 - Add standalone optional litehttpd-admin RPM packaging (EL8/EL9/EL10, x86_64/aarch64)

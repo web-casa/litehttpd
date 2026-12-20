@@ -1,0 +1,1052 @@
+// Package openapi generates an OpenAPI 3.1.0 specification from LiteHTTPD Admin
+// route descriptors and validates bidirectional parity against the live router.
+package openapi
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// SpecVersion is the OpenAPI specification version emitted by Build.
+const SpecVersion = "3.1.0"
+
+// JSONSchemaDialect is the JSON Schema dialect referenced by the emitted spec.
+const JSONSchemaDialect = "https://json-schema.org/draft/2020-12/schema"
+
+// AuthMode constants classify how a route authenticates callers.
+const (
+	AuthPublic      = "public"
+	AuthSessionOnly = "session_only"
+	AuthAny         = "auth"
+)
+
+const (
+	schemaRefPrefix   = "#/components/schemas/"
+	securityRefPrefix = "#/components/securitySchemes/"
+)
+
+// RouteDescriptor describes a single HTTP API route for OpenAPI generation and
+// bidirectional auth/scope parity checking.
+type RouteDescriptor struct {
+	Method         string   // "GET", "POST", "PUT", "DELETE"
+	Path           string   // e.g. "/api/v1/sites/{name}"
+	AuthMode       string   // AuthPublic | AuthSessionOnly | AuthAny
+	Scope          string   // required Bearer scope, e.g. "read", "diag:read", "proxy:write", "cert:write", "defense:write", "admin"
+	CSRF           bool     // true if cookie-authenticated requests must supply X-CSRF-Token
+	Summary        string   // short human-readable summary
+	OperationID    string   // stable OpenAPI operationId
+	Tags           []string // OpenAPI tag groupings
+	RequestSchema  string   // optional schema name under components/schemas
+	ResponseSchema string   // optional schema name under components/schemas
+	Streaming      bool     // true for SSE endpoints (text/event-stream)
+	SuccessStatus  int      // optional HTTP success status code (defaults to 201 for known create routes, else 200)
+}
+
+var httpOperationMethods = map[string]bool{
+	"get":     true,
+	"put":     true,
+	"post":    true,
+	"delete":  true,
+	"options": true,
+	"head":    true,
+	"patch":   true,
+	"trace":   true,
+}
+
+// Build constructs a complete OpenAPI 3.1.0 document from version and routes.
+func Build(version string, routes []RouteDescriptor) map[string]any {
+	if strings.TrimSpace(version) == "" {
+		version = "dev"
+	}
+
+	paths := make(map[string]map[string]any)
+	for _, r := range routes {
+		method := strings.ToLower(strings.TrimSpace(r.Method))
+		path := strings.TrimSpace(r.Path)
+		if method == "" || path == "" {
+			continue
+		}
+		if paths[path] == nil {
+			paths[path] = make(map[string]any)
+		}
+		paths[path][method] = buildOperation(r)
+	}
+
+	return map[string]any{
+		"openapi":           SpecVersion,
+		"jsonSchemaDialect": JSONSchemaDialect,
+		"info": map[string]any{
+			"title":       "LiteHTTPD Admin API",
+			"version":     version,
+			"description": "Zero-PHP standalone HTTPS/UDS control plane API for LiteHTTPD and OpenLiteSpeed. Supports cookie sessions with CSRF protection and least-privilege scoped Bearer tokens.",
+			"license": map[string]any{
+				"name": "GPL-3.0-or-later",
+			},
+		},
+		"servers": []map[string]any{
+			{"url": "/"},
+		},
+		"paths": paths,
+		"components": map[string]any{
+			"securitySchemes": buildSecuritySchemes(),
+			"schemas":         buildSchemas(),
+		},
+	}
+}
+
+// MarshalJSON builds and pretty-prints the OpenAPI 3.1.0 JSON document.
+func MarshalJSON(version string, routes []RouteDescriptor) ([]byte, error) {
+	doc := Build(version, routes)
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal openapi spec: %w", err)
+	}
+	return append(data, '\n'), nil
+}
+
+func buildOperation(r RouteDescriptor) map[string]any {
+	op := map[string]any{
+		"x-litehttpd-auth":  r.AuthMode,
+		"x-litehttpd-scope": r.Scope,
+		"x-litehttpd-csrf":  r.CSRF,
+		"security":          buildSecurity(r.AuthMode, r.Scope),
+		"responses":         buildResponses(r),
+	}
+	if r.Summary != "" {
+		op["summary"] = r.Summary
+	}
+	if r.OperationID != "" {
+		op["operationId"] = r.OperationID
+	}
+	if len(r.Tags) > 0 {
+		tags := make([]string, len(r.Tags))
+		copy(tags, r.Tags)
+		op["tags"] = tags
+	}
+	if params := extractPathParams(r.Path); len(params) > 0 {
+		op["parameters"] = params
+	}
+	if r.RequestSchema != "" {
+		op["requestBody"] = map[string]any{
+			"required": true,
+			"content": map[string]any{
+				"application/json": map[string]any{
+					"schema": schemaRef(r.RequestSchema),
+				},
+			},
+		}
+	}
+	return op
+}
+
+func buildSecurity(authMode, scope string) []map[string][]string {
+	switch authMode {
+	case AuthPublic:
+		return []map[string][]string{}
+	case AuthAny:
+		scopes := []string{}
+		if scope != "" {
+			scopes = []string{scope}
+		}
+		return []map[string][]string{
+			{"BearerAuth": scopes},
+			{"SessionCookie": {}},
+		}
+	case AuthSessionOnly:
+		return []map[string][]string{
+			{"SessionCookie": {}},
+		}
+	default:
+		// Fail closed in generated security requirements for unrecognized modes.
+		return []map[string][]string{
+			{"SessionCookie": {}},
+		}
+	}
+}
+
+func effectiveSuccessStatus(r RouteDescriptor) string {
+	if r.SuccessStatus > 0 {
+		return strconv.Itoa(r.SuccessStatus)
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Method), "POST") {
+		switch strings.TrimSpace(r.Path) {
+		case "/api/v1/proxies", "/api/v1/sites", "/api/v1/dns-providers", "/api/v1/tokens":
+			return "201"
+		}
+	}
+	return "200"
+}
+
+func buildResponses(r RouteDescriptor) map[string]any {
+	status := effectiveSuccessStatus(r)
+	okDesc := "OK"
+	if status == "201" {
+		okDesc = "Created"
+	}
+	var okResponse map[string]any
+	if r.Streaming {
+		streamSchema := map[string]any{"type": "string"}
+		if r.ResponseSchema != "" {
+			streamSchema = schemaRef(r.ResponseSchema)
+		}
+		okResponse = map[string]any{
+			"description": "Server-Sent Events stream",
+			"content": map[string]any{
+				"text/event-stream": map[string]any{
+					"schema": streamSchema,
+				},
+			},
+		}
+	} else {
+		respName := r.ResponseSchema
+		if respName == "" {
+			respName = "GenericObject"
+		}
+		okResponse = map[string]any{
+			"description": okDesc,
+			"content": map[string]any{
+				"application/json": map[string]any{
+					"schema": schemaRef(respName),
+				},
+			},
+		}
+	}
+
+	errContent := map[string]any{
+		"application/json": map[string]any{
+			"schema": schemaRef("ErrorResponse"),
+		},
+	}
+
+	return map[string]any{
+		status: okResponse,
+		"400":  map[string]any{"description": "Bad Request", "content": errContent},
+		"401":  map[string]any{"description": "Unauthorized", "content": errContent},
+		"403":  map[string]any{"description": "Forbidden", "content": errContent},
+		"429":  map[string]any{"description": "Too Many Requests", "content": errContent},
+	}
+}
+
+func extractPathParams(path string) []map[string]any {
+	var params []map[string]any
+	seen := make(map[string]bool)
+	rest := path
+	for {
+		start := strings.IndexByte(rest, '{')
+		if start < 0 {
+			break
+		}
+		rest = rest[start+1:]
+		end := strings.IndexByte(rest, '}')
+		if end < 0 {
+			break
+		}
+		name := strings.TrimSpace(rest[:end])
+		rest = rest[end+1:]
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		params = append(params, map[string]any{
+			"name":     name,
+			"in":       "path",
+			"required": true,
+			"schema": map[string]any{
+				"type": "string",
+			},
+		})
+	}
+	return params
+}
+
+func schemaRef(name string) map[string]any {
+	return map[string]any{"$ref": schemaRefPrefix + name}
+}
+
+func buildSecuritySchemes() map[string]any {
+	return map[string]any{
+		"BearerAuth": map[string]any{ //nolint:gosec // OpenAPI bearerFormat placeholder, not a hardcoded credential
+			"type":         "http",
+			"scheme":       "bearer",
+			"bearerFormat": "lht_<id>_<secret>",
+			"description":  "Scoped API token passed via Authorization: Bearer lht_<8hex>_<43char_base64url>. Presence of Authorization header never falls back to SessionCookie.",
+		},
+		"SessionCookie": map[string]any{
+			"type":        "apiKey",
+			"in":          "cookie",
+			"name":        "litehttpd_admin_session",
+			"description": "Authenticated browser session cookie. Write requests require the matching X-CSRF-Token header.",
+		},
+	}
+}
+
+func buildSchemas() map[string]any {
+	return map[string]any{
+		"ErrorResponse": map[string]any{
+			"type":     "object",
+			"required": []string{"error"},
+			"properties": map[string]any{
+				"error": map[string]any{"type": "string"},
+				"code":  map[string]any{"type": "string"},
+			},
+		},
+		"HealthResponse": map[string]any{
+			"type":     "object",
+			"required": []string{"ok", "version", "release_ui", "ols_running", "shm_available", "tls_expires_at", "audit_write_errors"},
+			"properties": map[string]any{
+				"ok":                 map[string]any{"type": "boolean"},
+				"version":            map[string]any{"type": "string"},
+				"release_ui":         map[string]any{"type": "boolean"},
+				"ols_running":        map[string]any{"type": "boolean"},
+				"shm_available":      map[string]any{"type": "boolean"},
+				"tls_expires_at":     map[string]any{"type": "string", "format": "date-time"},
+				"audit_write_errors": map[string]any{"type": "integer"},
+			},
+		},
+		"Backend": map[string]any{
+			"type":     "object",
+			"required": []string{"scheme", "address"},
+			"properties": map[string]any{
+				"scheme":  map[string]any{"type": "string", "enum": []string{"http", "https", "uds"}},
+				"address": map[string]any{"type": "string"},
+				"port":    map[string]any{"type": "integer", "minimum": 1, "maximum": 65535},
+				"weight":  map[string]any{"type": "integer"},
+				"enabled": map[string]any{"type": "boolean"},
+			},
+		},
+		"Upstream": map[string]any{
+			"type":     "object",
+			"required": []string{"name", "backends"},
+			"properties": map[string]any{
+				"name":         map[string]any{"type": "string"},
+				"backends":     map[string]any{"type": "array", "items": schemaRef("Backend")},
+				"resp_buffer":  map[string]any{"type": "string"},
+				"init_timeout": map[string]any{"type": "integer"},
+				"max_conns":    map[string]any{"type": "integer"},
+				"persist_conn": map[string]any{"type": "boolean"},
+			},
+		},
+		"Route": map[string]any{
+			"type":     "object",
+			"required": []string{"id", "match_type", "path", "action"},
+			"properties": map[string]any{
+				"id":            map[string]any{"type": "string"},
+				"match_type":    map[string]any{"type": "string", "enum": []string{"prefix", "exact"}},
+				"path":          map[string]any{"type": "string"},
+				"action":        map[string]any{"type": "string", "enum": []string{"proxy", "static", "spa", "php", "redirect", "websocket", "deny"}},
+				"upstream":      map[string]any{"type": "string"},
+				"target":        map[string]any{"type": "string"},
+				"strip_prefix":  map[string]any{"type": "boolean"},
+				"status_code":   map[string]any{"type": "integer"},
+				"websocket":     map[string]any{"type": "boolean"},
+				"extra_headers": map[string]any{"type": "string"},
+			},
+		},
+		"Site": map[string]any{
+			"type":     "object",
+			"required": []string{"name", "domain", "template", "doc_root", "vh_root", "vh_conf_path", "enabled", "ssl_enabled", "created_at"},
+			"properties": map[string]any{
+				"name":           map[string]any{"type": "string"},
+				"domain":         map[string]any{"type": "string"},
+				"domains":        stringArraySchema(),
+				"template":       map[string]any{"type": "string", "enum": []string{"static", "wordpress", "proxy"}},
+				"profile":        map[string]any{"type": "string"},
+				"managed_state":  map[string]any{"type": "string", "enum": []string{"managed", "imported", "external"}},
+				"enabled":        map[string]any{"type": "boolean"},
+				"listeners":      stringArraySchema(),
+				"upstreams":      map[string]any{"type": "array", "items": schemaRef("Upstream")},
+				"routes":         map[string]any{"type": "array", "items": schemaRef("Route")},
+				"streaming_mode": map[string]any{"type": "boolean"},
+				"websocket_path": map[string]any{"type": "string"},
+				"force_https":    map[string]any{"type": "boolean"},
+				"defense_preset": map[string]any{"type": "string"},
+				"doc_root":       map[string]any{"type": "string"},
+				"vh_root":        map[string]any{"type": "string"},
+				"vh_conf_path":   map[string]any{"type": "string"},
+				"upstream_port":  map[string]any{"type": "integer"},
+				"ssl_enabled":    map[string]any{"type": "boolean"},
+				"ssl_days_left":  map[string]any{"type": "integer"},
+				"cert_path":      map[string]any{"type": "string"},
+				"key_path":       map[string]any{"type": "string"},
+				"created_at":     map[string]any{"type": "string", "format": "date-time"},
+			},
+		},
+		"QuickProxyRequest": map[string]any{
+			"type":     "object",
+			"required": []string{"domain"},
+			"properties": map[string]any{
+				"name":                 map[string]any{"type": "string"},
+				"domain":               map[string]any{"type": "string"},
+				"domains":              stringArraySchema(),
+				"target":               map[string]any{"type": "string"},
+				"backends":             map[string]any{"type": "array", "items": schemaRef("Backend")},
+				"profile":              map[string]any{"type": "string"},
+				"streaming_mode":       map[string]any{"type": "boolean"},
+				"websocket":            map[string]any{"type": "boolean"},
+				"websocket_path":       map[string]any{"type": "string"},
+				"force_https":          map[string]any{"type": "boolean"},
+				"routes":               map[string]any{"type": "array", "items": schemaRef("Route")},
+				"listeners":            stringArraySchema(),
+				"defense_preset":       map[string]any{"type": "string"},
+				"clear_defense_preset": map[string]any{"type": "boolean"},
+				"auto_ssl":             map[string]any{"type": "boolean"},
+				"enabled":              map[string]any{"type": "boolean"},
+			},
+		},
+		"DNSProviderInput": map[string]any{
+			"type":     "object",
+			"required": []string{"name", "type"},
+			"properties": map[string]any{
+				"name": map[string]any{"type": "string"},
+				"type": map[string]any{"type": "string", "enum": []string{"cloudflare", "aliyun", "webhook"}},
+				"cloudflare": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"api_token": map[string]any{"type": "string", "writeOnly": true},
+						"zone_id":   map[string]any{"type": "string"},
+					},
+				},
+				"aliyun": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"access_key_id":     map[string]any{"type": "string", "writeOnly": true},
+						"access_key_secret": map[string]any{"type": "string", "writeOnly": true},
+						"domain_name":       map[string]any{"type": "string"},
+					},
+				},
+				"webhook": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"endpoint_url":   map[string]any{"type": "string", "format": "uri"},
+						"allow_loopback": map[string]any{"type": "boolean"},
+						"bearer_token":   map[string]any{"type": "string", "writeOnly": true},
+						"hmac_secret":    map[string]any{"type": "string", "writeOnly": true},
+					},
+				},
+			},
+		},
+		"DNSProviderView": map[string]any{
+			"type":     "object",
+			"required": []string{"id", "name", "type", "masked_summary", "created_at", "updated_at"},
+			"properties": map[string]any{
+				"id":             map[string]any{"type": "string"},
+				"name":           map[string]any{"type": "string"},
+				"type":           map[string]any{"type": "string", "enum": []string{"cloudflare", "aliyun", "webhook"}},
+				"zone_hint":      map[string]any{"type": "string"},
+				"masked_summary": map[string]any{"type": "string"},
+				"allow_loopback": map[string]any{"type": "boolean"},
+				"created_at":     map[string]any{"type": "string", "format": "date-time"},
+				"updated_at":     map[string]any{"type": "string", "format": "date-time"},
+			},
+		},
+		"CertIssueRequest": map[string]any{
+			"type": "object",
+			"anyOf": []map[string]any{
+				{"required": []string{"domains"}},
+				{"required": []string{"domain"}},
+			},
+			"properties": map[string]any{
+				"domains":         stringArraySchema(),
+				"domain":          map[string]any{"type": "string"},
+				"challenge":       map[string]any{"type": "string", "enum": []string{"http-01", "dns-01"}},
+				"dns_provider_id": map[string]any{"type": "string"},
+				"force":           map[string]any{"type": "boolean"},
+				"site":            map[string]any{"type": "string"},
+			},
+		},
+		"TLSAuditRequest": map[string]any{
+			"type": "object",
+			"anyOf": []map[string]any{
+				{"required": []string{"domain"}},
+				{"required": []string{"site"}},
+			},
+			"properties": map[string]any{
+				"site":        map[string]any{"type": "string"},
+				"domain":      map[string]any{"type": "string"},
+				"sni":         map[string]any{"type": "string"},
+				"cert_path":   map[string]any{"type": "string"},
+				"local_addr":  map[string]any{"type": "string"},
+				"public_port": map[string]any{"type": "integer", "minimum": 1, "maximum": 65535},
+				"skip_public": map[string]any{"type": "boolean"},
+				"check_hsts":  map[string]any{"type": "boolean"},
+				"probe_pqc":   map[string]any{"type": "boolean"},
+			},
+		},
+		"TLSCertSnapshot":  tlsCertSnapshotSchema(),
+		"TLSProbeEndpoint": tlsEndpointSchema(),
+		"TLSAuditReport": map[string]any{
+			"type":     "object",
+			"required": []string{"domain", "sni", "status", "local", "public", "diagnosis_zh", "diagnosis_en", "verify_note_zh", "verify_note_en"},
+			"properties": map[string]any{
+				"domain":             map[string]any{"type": "string"},
+				"sni":                map[string]any{"type": "string"},
+				"status":             map[string]any{"type": "string", "enum": []string{"ok", "warn", "error"}},
+				"disk_local_match":   map[string]any{"type": "boolean"},
+				"local_public_match": map[string]any{"type": "boolean"},
+				"disk":               schemaRef("TLSCertSnapshot"),
+				"disk_error":         map[string]any{"type": "string"},
+				"local":              schemaRef("TLSProbeEndpoint"),
+				"public":             schemaRef("TLSProbeEndpoint"),
+				"diagnosis_zh":       map[string]any{"type": "string"},
+				"diagnosis_en":       map[string]any{"type": "string"},
+				"verify_note_zh":     map[string]any{"type": "string"},
+				"verify_note_en":     map[string]any{"type": "string"},
+			},
+		},
+		"DiscoveredPort": map[string]any{
+			"type":     "object",
+			"required": []string{"port", "addrs", "category", "publish_recommended", "needs_auth_warning"},
+			"properties": map[string]any{
+				"port":                map[string]any{"type": "integer", "minimum": 1, "maximum": 65535},
+				"addrs":               stringArraySchema(),
+				"pid":                 map[string]any{"type": "integer"},
+				"process":             map[string]any{"type": "string"},
+				"cmdline":             map[string]any{"type": "string"},
+				"category":            map[string]any{"type": "string", "enum": []string{"app", "ai", "system", "database"}},
+				"label":               map[string]any{"type": "string"},
+				"publish_recommended": map[string]any{"type": "boolean"},
+				"needs_auth_warning":  map[string]any{"type": "boolean"},
+				"published_site":      map[string]any{"type": "string"},
+				"systemd_unit":        map[string]any{"type": "string"},
+				"systemd_candidates":  stringArraySchema(),
+				"container_matches": map[string]any{
+					"type": "array",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"container_id":    map[string]any{"type": "string"},
+							"container_name":  map[string]any{"type": "string"},
+							"image":           map[string]any{"type": "string"},
+							"runtime":         map[string]any{"type": "string"},
+							"compose_project": map[string]any{"type": "string"},
+							"private_port":    map[string]any{"type": "integer"},
+							"confidence":      map[string]any{"type": "string", "enum": []string{"exact", "wildcard_bind"}},
+							"hint_domain":     map[string]any{"type": "string"},
+							"hint_profile":    map[string]any{"type": "string"},
+						},
+					},
+				},
+			},
+		},
+		"ContainerDiscoveryResult": map[string]any{
+			"type":     "object",
+			"required": []string{"enabled", "runtimes", "containers", "security_notice_zh", "security_notice_en", "drop_in_snippet"},
+			"properties": map[string]any{
+				"enabled": map[string]any{"type": "boolean"},
+				"runtimes": map[string]any{
+					"type": "array",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"runtime":     map[string]any{"type": "string"},
+							"socket_path": map[string]any{"type": "string"},
+							"available":   map[string]any{"type": "boolean"},
+							"count":       map[string]any{"type": "integer"},
+							"error":       map[string]any{"type": "string"},
+						},
+					},
+				},
+				"containers": map[string]any{
+					"type": "array",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"id":              map[string]any{"type": "string"},
+							"name":            map[string]any{"type": "string"},
+							"image":           map[string]any{"type": "string"},
+							"runtime":         map[string]any{"type": "string"},
+							"state":           map[string]any{"type": "string"},
+							"compose_project": map[string]any{"type": "string"},
+							"ports": map[string]any{
+								"type": "array",
+								"items": map[string]any{
+									"type": "object",
+									"properties": map[string]any{
+										"host_ip":      map[string]any{"type": "string"},
+										"public_port":  map[string]any{"type": "integer"},
+										"private_port": map[string]any{"type": "integer"},
+										"protocol":     map[string]any{"type": "string"},
+									},
+								},
+							},
+							"hint_domain":  map[string]any{"type": "string"},
+							"hint_profile": map[string]any{"type": "string"},
+						},
+					},
+				},
+				"security_notice_zh": map[string]any{"type": "string"},
+				"security_notice_en": map[string]any{"type": "string"},
+				"drop_in_snippet":    map[string]any{"type": "string"},
+			},
+		},
+		"APITokenCreateRequest": map[string]any{
+			"type":     "object",
+			"required": []string{"name", "scopes"},
+			"properties": map[string]any{
+				"name": map[string]any{"type": "string", "minLength": 1, "maxLength": 64},
+				"scopes": map[string]any{
+					"type": "array",
+					"items": map[string]any{
+						"type": "string",
+						"enum": []string{"read", "diag:read", "proxy:write", "cert:write", "defense:write", "admin"},
+					},
+					"minItems": 1,
+				},
+				"ttl_days":  map[string]any{"type": "integer", "minimum": 0, "maximum": 365},
+				"ttl_hours": map[string]any{"type": "integer", "minimum": 0, "maximum": 8760},
+			},
+		},
+		"APITokenView": map[string]any{
+			"type":     "object",
+			"required": []string{"id", "name", "prefix", "scopes", "created_at", "revoked"},
+			"properties": map[string]any{
+				"id":           map[string]any{"type": "string"},
+				"name":         map[string]any{"type": "string"},
+				"prefix":       map[string]any{"type": "string"},
+				"scopes":       stringArraySchema(),
+				"created_at":   map[string]any{"type": "string", "format": "date-time"},
+				"expires_at":   map[string]any{"type": "string", "format": "date-time"},
+				"last_used_at": map[string]any{"type": "string", "format": "date-time"},
+				"revoked_at":   map[string]any{"type": "string", "format": "date-time"},
+				"revoked":      map[string]any{"type": "boolean"},
+			},
+		},
+		"APITokenCreatedResponse": map[string]any{
+			"type":     "object",
+			"required": []string{"token", "plaintext"},
+			"properties": map[string]any{
+				"token":     schemaRef("APITokenView"),
+				"plaintext": map[string]any{"type": "string", "description": "Plaintext bearer token returned once at creation time."},
+			},
+		},
+		"DefensePolicy": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"bot_enabled":              map[string]any{"type": "boolean"},
+				"bot_mode":                 map[string]any{"type": "string"},
+				"bot_provider":             map[string]any{"type": "string"},
+				"bot_difficulty":           map[string]any{"type": "integer"},
+				"bot_ttl":                  map[string]any{"type": "integer"},
+				"bot_action":               map[string]any{"type": "string"},
+				"bot_escalate":             map[string]any{"type": "string"},
+				"bot_preset":               map[string]any{"type": "string"},
+				"altcha_max_number":        map[string]any{"type": "integer"},
+				"altcha_invisible":         map[string]any{"type": "boolean"},
+				"rate_limit_enabled":       map[string]any{"type": "boolean"},
+				"rate_limit_count":         map[string]any{"type": "integer"},
+				"rate_limit_window":        map[string]any{"type": "integer"},
+				"rate_limit_burst":         map[string]any{"type": "integer"},
+				"rate_limit_action":        map[string]any{"type": "string"},
+				"rate_limit_extra":         stringArraySchema(),
+				"brute_force_enabled":      map[string]any{"type": "boolean"},
+				"brute_force_attempts":     map[string]any{"type": "integer"},
+				"brute_force_window":       map[string]any{"type": "integer"},
+				"brute_force_action":       map[string]any{"type": "string"},
+				"brute_force_protect_path": map[string]any{"type": "string"},
+				"ai_policy_enabled":        map[string]any{"type": "boolean"},
+				"ai_search":                map[string]any{"type": "string"},
+				"ai_train":                 map[string]any{"type": "string"},
+				"ai_input":                 map[string]any{"type": "string"},
+				"ai_signal":                map[string]any{"type": "boolean"},
+				"ai_license":               map[string]any{"type": "string"},
+				"ai_verify":                map[string]any{"type": "string"},
+				"verified_bot_enabled":     map[string]any{"type": "boolean"},
+				"verified_bot_sig_policy":  map[string]any{"type": "string"},
+				"sec_rule_engine":          map[string]any{"type": "string"},
+				"preserved_lines":          stringArraySchema(),
+			},
+		},
+		"ProbeResult": map[string]any{
+			"type":     "object",
+			"required": []string{"target", "network", "reachable", "healthy", "dial_ms", "diagnosis_zh", "diagnosis_en"},
+			"properties": map[string]any{
+				"target":       map[string]any{"type": "string"},
+				"network":      map[string]any{"type": "string"},
+				"reachable":    map[string]any{"type": "boolean"},
+				"healthy":      map[string]any{"type": "boolean"},
+				"dial_ms":      map[string]any{"type": "integer"},
+				"status_code":  map[string]any{"type": "integer"},
+				"error":        map[string]any{"type": "string"},
+				"diagnosis_zh": map[string]any{"type": "string"},
+				"diagnosis_en": map[string]any{"type": "string"},
+			},
+		},
+		"SSETestResult": map[string]any{
+			"type":     "object",
+			"required": []string{"target", "event_times_ms", "buffered", "healthy", "diagnosis_zh", "diagnosis_en"},
+			"properties": map[string]any{
+				"target":         map[string]any{"type": "string"},
+				"status_code":    map[string]any{"type": "integer"},
+				"content_type":   map[string]any{"type": "string"},
+				"event_times_ms": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+				"buffered":       map[string]any{"type": "boolean"},
+				"healthy":        map[string]any{"type": "boolean"},
+				"error":          map[string]any{"type": "string"},
+				"diagnosis_zh":   map[string]any{"type": "string"},
+				"diagnosis_en":   map[string]any{"type": "string"},
+			},
+		},
+		"WSTestResult": map[string]any{
+			"type":     "object",
+			"required": []string{"target", "dial_ms", "tls_ms", "upgrade_ms", "accepted", "diagnosis_zh", "diagnosis_en"},
+			"properties": map[string]any{
+				"target":       map[string]any{"type": "string"},
+				"dial_ms":      map[string]any{"type": "integer"},
+				"tls_ms":       map[string]any{"type": "integer"},
+				"upgrade_ms":   map[string]any{"type": "integer"},
+				"status_code":  map[string]any{"type": "integer"},
+				"accepted":     map[string]any{"type": "boolean"},
+				"error":        map[string]any{"type": "string"},
+				"diagnosis_zh": map[string]any{"type": "string"},
+				"diagnosis_en": map[string]any{"type": "string"},
+			},
+		},
+		"GenericObject": map[string]any{
+			"type":                 "object",
+			"additionalProperties": true,
+		},
+	}
+}
+
+func tlsCertSnapshotSchema() map[string]any {
+	return map[string]any{
+		"type":     "object",
+		"required": []string{"subject", "issuer", "sans", "not_before", "not_after", "days_left", "sha256", "self_signed", "serial"},
+		"properties": map[string]any{
+			"subject":     map[string]any{"type": "string"},
+			"issuer":      map[string]any{"type": "string"},
+			"sans":        stringArraySchema(),
+			"not_before":  map[string]any{"type": "string", "format": "date-time"},
+			"not_after":   map[string]any{"type": "string", "format": "date-time"},
+			"days_left":   map[string]any{"type": "integer"},
+			"sha256":      map[string]any{"type": "string"},
+			"self_signed": map[string]any{"type": "boolean"},
+			"serial":      map[string]any{"type": "string"},
+		},
+	}
+}
+
+func tlsEndpointSchema() map[string]any {
+	return map[string]any{
+		"type":     "object",
+		"required": []string{"checked", "reachable", "handshake_ok", "hostname_ok", "chain_trusted", "expired", "self_signed", "pqc_negotiated", "pqc_support", "dial_ms"},
+		"properties": map[string]any{
+			"checked":        map[string]any{"type": "boolean"},
+			"address":        map[string]any{"type": "string"},
+			"sni":            map[string]any{"type": "string"},
+			"reachable":      map[string]any{"type": "boolean"},
+			"handshake_ok":   map[string]any{"type": "boolean"},
+			"hostname_ok":    map[string]any{"type": "boolean"},
+			"chain_trusted":  map[string]any{"type": "boolean"},
+			"expired":        map[string]any{"type": "boolean"},
+			"self_signed":    map[string]any{"type": "boolean"},
+			"verify_error":   map[string]any{"type": "string"},
+			"tls_version":    map[string]any{"type": "string"},
+			"alpn":           map[string]any{"type": "string"},
+			"cipher_suite":   map[string]any{"type": "string"},
+			"curve_id":       map[string]any{"type": "integer"},
+			"curve_name":     map[string]any{"type": "string"},
+			"pqc_negotiated": map[string]any{"type": "boolean"},
+			"pqc_support":    map[string]any{"type": "string", "enum": []string{"negotiated", "supported", "unsupported", "unknown"}},
+			"hsts":           map[string]any{"type": "string"},
+			"dial_ms":        map[string]any{"type": "integer"},
+			"error":          map[string]any{"type": "string"},
+			"cert":           schemaRef("TLSCertSnapshot"),
+		},
+	}
+}
+
+func stringArraySchema() map[string]any {
+	return map[string]any{
+		"type":  "array",
+		"items": map[string]any{"type": "string"},
+	}
+}
+
+// ValidateParity parses specBytes and verifies bidirectionally that:
+//  1. Every (method, path) in routes exists in paths with matching x-litehttpd-auth,
+//     x-litehttpd-scope, x-litehttpd-csrf extensions, and standard OpenAPI security array.
+//  2. No extra/orphan (method, path) exists in paths outside routes.
+//  3. Every operationId is unique across all operations.
+//  4. Every $ref uses #/components/schemas/ or #/components/securitySchemes/ and resolves.
+func ValidateParity(specBytes []byte, routes []RouteDescriptor) error {
+	var root map[string]any
+	if err := json.Unmarshal(specBytes, &root); err != nil {
+		return fmt.Errorf("parse openapi JSON: %w", err)
+	}
+	if ver, _ := root["openapi"].(string); ver != SpecVersion {
+		return fmt.Errorf("openapi version = %q, want %q", ver, SpecVersion)
+	}
+
+	pathsObj, ok := root["paths"].(map[string]any)
+	if !ok {
+		return errors.New("openapi spec missing object field \"paths\"")
+	}
+	schemas, secSchemes, err := extractComponents(root)
+	if err != nil {
+		return err
+	}
+
+	expected, dupProblems := indexExpectedRoutes(routes)
+	problems := make([]string, 0, len(dupProblems))
+	problems = append(problems, dupProblems...)
+
+	actual := collectActualOperations(pathsObj)
+	problems = append(problems, diffOperations(expected, actual)...)
+	problems = append(problems, checkUniqueOperationIDs(actual)...)
+	problems = append(problems, validateRefs(root, schemas, secSchemes, "$")...)
+
+	if len(problems) > 0 {
+		sort.Strings(problems)
+		return errors.New("openapi parity check failed: " + strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+func extractComponents(root map[string]any) (schemas, secSchemes map[string]any, err error) {
+	comps, ok := root["components"].(map[string]any)
+	if !ok {
+		return nil, nil, errors.New("openapi spec missing object field \"components\"")
+	}
+	schemas, ok = comps["schemas"].(map[string]any)
+	if !ok {
+		return nil, nil, errors.New("openapi spec missing object field \"components.schemas\"")
+	}
+	if ss, exists := comps["securitySchemes"].(map[string]any); exists {
+		secSchemes = ss
+	} else {
+		secSchemes = map[string]any{}
+	}
+	return schemas, secSchemes, nil
+}
+
+func indexExpectedRoutes(routes []RouteDescriptor) (expected map[string]RouteDescriptor, problems []string) {
+	expected = make(map[string]RouteDescriptor, len(routes))
+	for _, r := range routes {
+		method := strings.ToLower(strings.TrimSpace(r.Method))
+		path := strings.TrimSpace(r.Path)
+		if method == "" || path == "" {
+			problems = append(problems, fmt.Sprintf("route has empty method or path (%q %q)", r.Method, r.Path))
+			continue
+		}
+		key := method + " " + path
+		if _, dup := expected[key]; dup {
+			problems = append(problems, fmt.Sprintf("duplicate expected route %s", key))
+			continue
+		}
+		expected[key] = r
+	}
+	return expected, problems
+}
+
+func collectActualOperations(pathsObj map[string]any) map[string]map[string]any {
+	actual := make(map[string]map[string]any)
+	for path, rawItem := range pathsObj {
+		item, ok := rawItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		for key, rawOp := range item {
+			method := strings.ToLower(key)
+			if !httpOperationMethods[method] {
+				continue
+			}
+			op, opOK := rawOp.(map[string]any)
+			if !opOK {
+				actual[method+" "+path] = nil
+				continue
+			}
+			actual[method+" "+path] = op
+		}
+	}
+	return actual
+}
+
+func diffOperations(expected map[string]RouteDescriptor, actual map[string]map[string]any) []string {
+	var problems []string
+	for key, r := range expected {
+		op, exists := actual[key]
+		if !exists {
+			problems = append(problems, fmt.Sprintf("missing route in spec: %s", key))
+			continue
+		}
+		if op == nil {
+			problems = append(problems, fmt.Sprintf("operation is not an object: %s", key))
+			continue
+		}
+		problems = append(problems, compareOpExtensions(key, r, op)...)
+		problems = append(problems, compareOpSecurity(key, r, op)...)
+	}
+	for key := range actual {
+		if _, exists := expected[key]; !exists {
+			problems = append(problems, fmt.Sprintf("extra orphan route in spec: %s", key))
+		}
+	}
+	return problems
+}
+
+func checkUniqueOperationIDs(actual map[string]map[string]any) []string {
+	var problems []string
+	keys := make([]string, 0, len(actual))
+	for k := range actual {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	seen := make(map[string]string, len(actual))
+	for _, key := range keys {
+		op := actual[key]
+		if op == nil {
+			continue
+		}
+		rawID, exists := op["operationId"]
+		if !exists {
+			continue
+		}
+		id, ok := rawID.(string)
+		if !ok {
+			problems = append(problems, fmt.Sprintf("%s operationId is not a string", key))
+			continue
+		}
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if prev, dup := seen[id]; dup {
+			problems = append(problems, fmt.Sprintf("duplicate operationId %q used by %s and %s", id, prev, key))
+			continue
+		}
+		seen[id] = key
+	}
+	return problems
+}
+
+func compareOpSecurity(key string, r RouteDescriptor, op map[string]any) []string {
+	rawSec, exists := op["security"]
+	if !exists {
+		return []string{fmt.Sprintf("%s missing security array", key)}
+	}
+	gotList, ok := rawSec.([]any)
+	if !ok {
+		return []string{fmt.Sprintf("%s security is not an array", key)}
+	}
+	gotCanon, err := canonicalizeAnySecurity(gotList)
+	if err != nil {
+		return []string{fmt.Sprintf("%s invalid security entry: %v", key, err)}
+	}
+	wantCanon := canonicalizeTypedSecurity(buildSecurity(r.AuthMode, r.Scope))
+	if strings.Join(gotCanon, "|") != strings.Join(wantCanon, "|") {
+		return []string{fmt.Sprintf("%s security = %v, want %v", key, gotCanon, wantCanon)}
+	}
+	return nil
+}
+
+func canonicalizeTypedSecurity(list []map[string][]string) []string {
+	out := make([]string, 0, len(list))
+	for _, req := range list {
+		out = append(out, formatSecurityRequirement(req))
+	}
+	sort.Strings(out)
+	return out
+}
+
+func canonicalizeAnySecurity(list []any) ([]string, error) {
+	out := make([]string, 0, len(list))
+	for _, raw := range list {
+		obj, ok := raw.(map[string]any)
+		if !ok {
+			return nil, errors.New("requirement must be an object")
+		}
+		req := make(map[string][]string, len(obj))
+		for scheme, rawScopes := range obj {
+			arr, arrOK := rawScopes.([]any)
+			if !arrOK {
+				return nil, fmt.Errorf("scheme %q scopes must be an array", scheme)
+			}
+			scopes := make([]string, 0, len(arr))
+			for _, rs := range arr {
+				s, sOK := rs.(string)
+				if !sOK {
+					return nil, fmt.Errorf("scheme %q scope must be a string", scheme)
+				}
+				scopes = append(scopes, s)
+			}
+			req[scheme] = scopes
+		}
+		out = append(out, formatSecurityRequirement(req))
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func formatSecurityRequirement(req map[string][]string) string {
+	schemes := make([]string, 0, len(req))
+	for s := range req {
+		schemes = append(schemes, s)
+	}
+	sort.Strings(schemes)
+	parts := make([]string, 0, len(schemes))
+	for _, s := range schemes {
+		sc := make([]string, len(req[s]))
+		copy(sc, req[s])
+		sort.Strings(sc)
+		parts = append(parts, s+"=["+strings.Join(sc, ",")+"]")
+	}
+	return "{" + strings.Join(parts, "&") + "}"
+}
+
+func compareOpExtensions(key string, r RouteDescriptor, op map[string]any) []string {
+	var problems []string
+	gotAuth, ok := op["x-litehttpd-auth"].(string)
+	if !ok || gotAuth != r.AuthMode {
+		problems = append(problems, fmt.Sprintf("%s x-litehttpd-auth = %v (present=%t), want %q", key, op["x-litehttpd-auth"], ok, r.AuthMode))
+	}
+	gotScope, ok := op["x-litehttpd-scope"].(string)
+	if !ok || gotScope != r.Scope {
+		problems = append(problems, fmt.Sprintf("%s x-litehttpd-scope = %v (present=%t), want %q", key, op["x-litehttpd-scope"], ok, r.Scope))
+	}
+	gotCSRF, ok := op["x-litehttpd-csrf"].(bool)
+	if !ok || gotCSRF != r.CSRF {
+		problems = append(problems, fmt.Sprintf("%s x-litehttpd-csrf = %v (present=%t), want %t", key, op["x-litehttpd-csrf"], ok, r.CSRF))
+	}
+	return problems
+}
+
+func validateRefs(node any, schemas, secSchemes map[string]any, loc string) []string {
+	var problems []string
+	switch v := node.(type) {
+	case map[string]any:
+		if rawRef, exists := v["$ref"]; exists {
+			ref, ok := rawRef.(string)
+			switch {
+			case !ok:
+				problems = append(problems, fmt.Sprintf("%s.$ref is not a string", loc))
+			case strings.HasPrefix(ref, schemaRefPrefix):
+				name := strings.TrimPrefix(ref, schemaRefPrefix)
+				if name == "" {
+					problems = append(problems, fmt.Sprintf("%s.$ref has empty schema name", loc))
+				} else if _, found := schemas[name]; !found {
+					problems = append(problems, fmt.Sprintf("unresolved $ref %q at %s", ref, loc))
+				}
+			case strings.HasPrefix(ref, securityRefPrefix):
+				name := strings.TrimPrefix(ref, securityRefPrefix)
+				if _, found := secSchemes[name]; !found {
+					problems = append(problems, fmt.Sprintf("unresolved $ref %q at %s", ref, loc))
+				}
+			default:
+				problems = append(problems, fmt.Sprintf("unsupported $ref prefix %q at %s", ref, loc))
+			}
+		}
+		for k, child := range v {
+			problems = append(problems, validateRefs(child, schemas, secSchemes, loc+"."+k)...)
+		}
+	case []any:
+		for i, child := range v {
+			problems = append(problems, validateRefs(child, schemas, secSchemes, fmt.Sprintf("%s[%d]", loc, i))...)
+		}
+	}
+	return problems
+}

@@ -12,5 +12,6 @@
   "ip_allowlist": [],
   "panel_domain": "",
   "acme_staging": false,
-  "acme_email": ""
+  "acme_email": "",
+  "container_discovery": false
 }

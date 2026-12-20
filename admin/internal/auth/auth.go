@@ -131,6 +131,18 @@ type Manager struct {
 	usersIno     uint64
 	usersDev     uint64
 
+	tokenMu        sync.Mutex
+	tokenLastUsed  map[string]time.Time
+	tokenLastFlush time.Time
+	tokenFlushing  bool
+	tokensLoaded   bool
+	tokensExists   bool
+	tokensCache    map[string]apiTokenRecord
+	tokensModTime  time.Time
+	tokensSize     int64
+	tokensIno      uint64
+	tokensDev      uint64
+
 	policyMu  sync.RWMutex
 	allowlist []netip.Prefix
 	prefix    string
@@ -147,16 +159,17 @@ func NewManager(st *store.Store, allowlist []netip.Prefix, secretPrefix string) 
 		return nil, err
 	}
 	m := &Manager{
-		store:       st,
-		pbkdf2Sem:   make(chan struct{}, MaxPBKDF2InFlight),
-		dummySalt:   dummySalt,
-		dummyHash:   dummyHash,
-		nowFn:       func() time.Time { return time.Now().UTC() },
-		sessions:    make(map[string]Session),
-		allowlist:   append([]netip.Prefix(nil), allowlist...),
-		prefix:      secretPrefix,
-		authLimiter: NewRateLimiter(10, time.Minute, MaxRateLimitKeys),
-		apiLimiter:  NewRateLimiter(120, time.Minute, MaxRateLimitKeys),
+		store:         st,
+		pbkdf2Sem:     make(chan struct{}, MaxPBKDF2InFlight),
+		dummySalt:     dummySalt,
+		dummyHash:     dummyHash,
+		nowFn:         func() time.Time { return time.Now().UTC() },
+		sessions:      make(map[string]Session),
+		tokenLastUsed: make(map[string]time.Time),
+		allowlist:     append([]netip.Prefix(nil), allowlist...),
+		prefix:        secretPrefix,
+		authLimiter:   NewRateLimiter(10, time.Minute, MaxRateLimitKeys),
+		apiLimiter:    NewRateLimiter(120, time.Minute, MaxRateLimitKeys),
 	}
 	_ = m.loadSessionsLocked() //nolint:errcheck // missing/corrupt session cache starts empty
 	return m, nil
@@ -896,6 +909,26 @@ func (rl *RateLimiter) Allow(key string, now time.Time) bool {
 	}
 	ent.stamps = append(ent.stamps, now)
 	return true
+}
+
+// IsLimited reports whether key has already reached its limit within the window
+// without consuming a slot or mutating limiter state.
+func (rl *RateLimiter) IsLimited(key string, now time.Time) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+
+	ent, ok := rl.entries[key]
+	if !ok {
+		return false
+	}
+	cutoff := now.Add(-rl.window)
+	active := 0
+	for _, ts := range ent.stamps {
+		if ts.After(cutoff) {
+			active++
+		}
+	}
+	return active >= rl.limit
 }
 
 // FormatFingerprint returns a readable uppercase SHA-256 fingerprint string.

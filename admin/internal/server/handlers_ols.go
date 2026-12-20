@@ -21,7 +21,7 @@ func (s *Server) loadHTTPDDocument() (doc *olsconf.Document, etag, confPath stri
 	return doc, etag, confPath, nil
 }
 
-func (s *Server) applyHTTPDDocument(r *http.Request, sess auth.Session, doc *olsconf.Document, expectedETag, action, target, note string, strict bool) (olsconf.ApplyResult, error) {
+func (s *Server) applyHTTPDDocument(r *http.Request, principal auth.Principal, doc *olsconf.Document, expectedETag, action, target, note string, strict bool) (olsconf.ApplyResult, error) {
 	confPath := s.Cfg.OLSConfigPath()
 	res, err := s.OLS.Apply(r.Context(), olsconf.ApplyRequest{
 		TargetPath:   confPath,
@@ -31,14 +31,14 @@ func (s *Server) applyHTTPDDocument(r *http.Request, sess auth.Session, doc *ols
 		Note:         note,
 	})
 	if err != nil {
-		s.audit(sess.Username, action, target, "failed", auth.RemoteIP(r), err.Error())
+		s.audit(principal.AuditActor(), action, target, "failed", clientIP(r), err.Error())
 		return res, err
 	}
-	s.audit(sess.Username, action, target, "ok", auth.RemoteIP(r), "snapshot="+res.SnapshotID)
+	s.audit(principal.AuditActor(), action, target, "ok", clientIP(r), "snapshot="+res.SnapshotID)
 	return res, nil
 }
 
-func (s *Server) handleOLSServerGet(w http.ResponseWriter, _ *http.Request, _ auth.Session) {
+func (s *Server) handleOLSServerGet(w http.ResponseWriter, _ *http.Request, _ auth.Principal) {
 	confPath := s.Cfg.OLSConfigPath()
 	data, etag, _, err := olsconf.ReadConfigWithETag(confPath)
 	if err != nil {
@@ -67,7 +67,7 @@ func (s *Server) handleOLSServerGet(w http.ResponseWriter, _ *http.Request, _ au
 	})
 }
 
-func (s *Server) handleOLSServerPut(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handleOLSServerPut(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	var req struct {
 		ExpectedETag string                     `json:"expected_etag"`
 		General      *olsconf.ServerGeneral     `json:"general"`
@@ -93,9 +93,9 @@ func (s *Server) handleOLSServerPut(w http.ResponseWriter, r *http.Request, sess
 	}
 	note := req.Note
 	if note == "" {
-		note = "update OLS server config by " + sess.Username
+		note = "update OLS server config by " + principal.AuditActor()
 	}
-	res, err := s.applyHTTPDDocument(r, sess, doc, req.ExpectedETag, "ols_server_update", confPath, note, req.StrictAudit)
+	res, err := s.applyHTTPDDocument(r, principal, doc, req.ExpectedETag, "ols_server_update", confPath, note, req.StrictAudit)
 	if err != nil {
 		writeJSON(w, conflictOrBad(err), map[string]any{"error": err.Error(), "result": res})
 		return
@@ -145,7 +145,7 @@ func applyServerSections(
 	return nil
 }
 
-func (s *Server) handleOLSListenersList(w http.ResponseWriter, _ *http.Request, _ auth.Session) {
+func (s *Server) handleOLSListenersList(w http.ResponseWriter, _ *http.Request, _ auth.Principal) {
 	doc, etag, _, err := s.loadHTTPDDocument()
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
@@ -157,7 +157,7 @@ func (s *Server) handleOLSListenersList(w http.ResponseWriter, _ *http.Request, 
 	})
 }
 
-func (s *Server) handleOLSListenerUpsert(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handleOLSListenerUpsert(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	var req struct {
 		ExpectedETag string                 `json:"expected_etag"`
 		Listener     olsconf.ListenerConfig `json:"listener"`
@@ -177,7 +177,7 @@ func (s *Server) handleOLSListenerUpsert(w http.ResponseWriter, r *http.Request,
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": uerr.Error()})
 		return
 	}
-	res, err := s.applyHTTPDDocument(r, sess, doc, req.ExpectedETag, "ols_listener_upsert", req.Listener.Name, "upsert listener "+req.Listener.Name, false)
+	res, err := s.applyHTTPDDocument(r, principal, doc, req.ExpectedETag, "ols_listener_upsert", req.Listener.Name, "upsert listener "+req.Listener.Name, false)
 	if err != nil {
 		writeJSON(w, conflictOrBad(err), map[string]any{"error": err.Error(), "result": res})
 		return
@@ -189,7 +189,7 @@ func (s *Server) handleOLSListenerUpsert(w http.ResponseWriter, r *http.Request,
 	writeJSON(w, status, res)
 }
 
-func (s *Server) handleOLSListenerDelete(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handleOLSListenerDelete(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	name := r.PathValue("name")
 	var req struct {
 		ExpectedETag string `json:"expected_etag"`
@@ -206,7 +206,7 @@ func (s *Server) handleOLSListenerDelete(w http.ResponseWriter, r *http.Request,
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "listener not found"})
 		return
 	}
-	res, err := s.applyHTTPDDocument(r, sess, doc, req.ExpectedETag, "ols_listener_delete", name, "delete listener "+name, false)
+	res, err := s.applyHTTPDDocument(r, principal, doc, req.ExpectedETag, "ols_listener_delete", name, "delete listener "+name, false)
 	if err != nil {
 		writeJSON(w, conflictOrBad(err), map[string]any{"error": err.Error(), "result": res})
 		return
@@ -214,7 +214,7 @@ func (s *Server) handleOLSListenerDelete(w http.ResponseWriter, r *http.Request,
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleOLSExtProcessorsList(w http.ResponseWriter, _ *http.Request, _ auth.Session) {
+func (s *Server) handleOLSExtProcessorsList(w http.ResponseWriter, _ *http.Request, _ auth.Principal) {
 	doc, etag, _, err := s.loadHTTPDDocument()
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
@@ -230,7 +230,7 @@ func (s *Server) handleOLSExtProcessorsList(w http.ResponseWriter, _ *http.Reque
 	})
 }
 
-func (s *Server) handleOLSExtProcessorUpsert(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handleOLSExtProcessorUpsert(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	var req struct {
 		ExpectedETag string               `json:"expected_etag"`
 		ExtProcessor olsconf.ExtProcessor `json:"ext_processor"`
@@ -250,7 +250,7 @@ func (s *Server) handleOLSExtProcessorUpsert(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": uerr.Error()})
 		return
 	}
-	res, err := s.applyHTTPDDocument(r, sess, doc, req.ExpectedETag, "ols_extproc_upsert", req.ExtProcessor.Name, "upsert extprocessor "+req.ExtProcessor.Name, false)
+	res, err := s.applyHTTPDDocument(r, principal, doc, req.ExpectedETag, "ols_extproc_upsert", req.ExtProcessor.Name, "upsert extprocessor "+req.ExtProcessor.Name, false)
 	if err != nil {
 		writeJSON(w, conflictOrBad(err), map[string]any{"error": err.Error(), "result": res})
 		return
@@ -262,7 +262,7 @@ func (s *Server) handleOLSExtProcessorUpsert(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, status, res)
 }
 
-func (s *Server) handleOLSExtProcessorDelete(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handleOLSExtProcessorDelete(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	name := r.PathValue("name")
 	var req struct {
 		ExpectedETag string `json:"expected_etag"`
@@ -279,7 +279,7 @@ func (s *Server) handleOLSExtProcessorDelete(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "extprocessor not found"})
 		return
 	}
-	res, err := s.applyHTTPDDocument(r, sess, doc, req.ExpectedETag, "ols_extproc_delete", name, "delete extprocessor "+name, false)
+	res, err := s.applyHTTPDDocument(r, principal, doc, req.ExpectedETag, "ols_extproc_delete", name, "delete extprocessor "+name, false)
 	if err != nil {
 		writeJSON(w, conflictOrBad(err), map[string]any{"error": err.Error(), "result": res})
 		return
@@ -287,7 +287,7 @@ func (s *Server) handleOLSExtProcessorDelete(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleOLSScriptHandlersList(w http.ResponseWriter, _ *http.Request, _ auth.Session) {
+func (s *Server) handleOLSScriptHandlersList(w http.ResponseWriter, _ *http.Request, _ auth.Principal) {
 	doc, etag, _, err := s.loadHTTPDDocument()
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
@@ -303,7 +303,7 @@ func (s *Server) handleOLSScriptHandlersList(w http.ResponseWriter, _ *http.Requ
 	})
 }
 
-func (s *Server) handleOLSScriptHandlerUpsert(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handleOLSScriptHandlerUpsert(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	var req struct {
 		ExpectedETag  string                `json:"expected_etag"`
 		ScriptHandler olsconf.ScriptHandler `json:"script_handler"`
@@ -323,7 +323,7 @@ func (s *Server) handleOLSScriptHandlerUpsert(w http.ResponseWriter, r *http.Req
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": uerr.Error()})
 		return
 	}
-	res, err := s.applyHTTPDDocument(r, sess, doc, req.ExpectedETag, "ols_scripthandler_upsert", req.ScriptHandler.Suffix, "upsert scripthandler "+req.ScriptHandler.Suffix, false)
+	res, err := s.applyHTTPDDocument(r, principal, doc, req.ExpectedETag, "ols_scripthandler_upsert", req.ScriptHandler.Suffix, "upsert scripthandler "+req.ScriptHandler.Suffix, false)
 	if err != nil {
 		writeJSON(w, conflictOrBad(err), map[string]any{"error": err.Error(), "result": res})
 		return
@@ -335,7 +335,7 @@ func (s *Server) handleOLSScriptHandlerUpsert(w http.ResponseWriter, r *http.Req
 	writeJSON(w, status, res)
 }
 
-func (s *Server) handleOLSScriptHandlerDelete(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handleOLSScriptHandlerDelete(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	suffix := r.PathValue("suffix")
 	var req struct {
 		ExpectedETag string `json:"expected_etag"`
@@ -352,7 +352,7 @@ func (s *Server) handleOLSScriptHandlerDelete(w http.ResponseWriter, r *http.Req
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "script handler not found"})
 		return
 	}
-	res, err := s.applyHTTPDDocument(r, sess, doc, req.ExpectedETag, "ols_scripthandler_delete", suffix, "delete scripthandler "+suffix, false)
+	res, err := s.applyHTTPDDocument(r, principal, doc, req.ExpectedETag, "ols_scripthandler_delete", suffix, "delete scripthandler "+suffix, false)
 	if err != nil {
 		writeJSON(w, conflictOrBad(err), map[string]any{"error": err.Error(), "result": res})
 		return
@@ -360,22 +360,24 @@ func (s *Server) handleOLSScriptHandlerDelete(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleOLSTest(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+func (s *Server) handleOLSTest(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	res, err := s.CLI.TestOLSConfig(r.Context())
 	if err != nil {
+		s.audit(principal.AuditActor(), "ols_test", "openlitespeed", "failed", clientIP(r), err.Error())
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
+	s.audit(principal.AuditActor(), "ols_test", "openlitespeed", "ok", clientIP(r), "")
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleOLSReload(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handleOLSReload(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	out, err := s.CLI.ReloadOLS(r.Context())
 	if err != nil {
-		s.audit(sess.Username, "ols_reload", "lswsctrl", "failed", auth.RemoteIP(r), err.Error())
+		s.audit(principal.AuditActor(), "ols_reload", "lswsctrl", "failed", clientIP(r), err.Error())
 		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "output": strings.TrimSpace(out), "error": err.Error()})
 		return
 	}
-	s.audit(sess.Username, "ols_reload", "lswsctrl", "ok", auth.RemoteIP(r), "")
+	s.audit(principal.AuditActor(), "ols_reload", "lswsctrl", "ok", clientIP(r), "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": strings.TrimSpace(out)})
 }

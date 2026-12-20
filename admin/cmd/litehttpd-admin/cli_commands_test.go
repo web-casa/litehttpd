@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/json"
@@ -15,9 +16,20 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/web-casa/litehttpd/admin/internal/auth"
+	"github.com/web-casa/litehttpd/admin/internal/config"
+	"github.com/web-casa/litehttpd/admin/internal/openapi"
+	"github.com/web-casa/litehttpd/admin/internal/server"
+	"github.com/web-casa/litehttpd/admin/internal/store"
 )
 
 func TestAgentCLISubcommands(t *testing.T) {
+	prevProbe := testTxProbeFn
+	testTxProbeFn = func() error { return nil }
+	t.Cleanup(func() { testTxProbeFn = prevProbe })
+
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "admin.json")
 	stateDir := filepath.Join(dir, "state")
@@ -244,5 +256,417 @@ func TestReadOnlyCLIAndHealthChecks(t *testing.T) {
 	buf.Reset()
 	if err := cmdProxy([]string{"test", badGatewaySrv.URL, "--config", cfgPath, "--json"}, &buf); !errors.As(err, &ec) || ec.code != 1 {
 		t.Fatalf("expected exitCodeError(1) for 502 on plain probe, got %v\n%s", err, buf.String())
+	}
+}
+
+func TestProxyAddProbeFailureRollsBack(t *testing.T) {
+	prevProbe := testTxProbeFn
+	testTxProbeFn = func() error { return errors.New("probe failed") }
+	t.Cleanup(func() { testTxProbeFn = prevProbe })
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "admin.json")
+	stateDir := filepath.Join(dir, "state")
+	olsRoot := filepath.Join(dir, "lsws")
+	sitesRoot := filepath.Join(dir, "www")
+	_ = os.MkdirAll(filepath.Join(olsRoot, "bin"), 0o755)
+	_ = os.MkdirAll(filepath.Join(olsRoot, "conf", "vhosts"), 0o755)
+	origConf := []byte("httpdWorkers 2\n")
+	confPath := filepath.Join(olsRoot, "conf", "httpd_config.conf")
+	if err := os.WriteFile(confPath, origConf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(olsRoot, "bin", "openlitespeed"), []byte("#!/bin/sh\nprintf '[INFO] ok\\n'\nexit 0\n"), 0o755)
+	_ = os.WriteFile(filepath.Join(olsRoot, "bin", "lswsctrl"), []byte("#!/bin/sh\nexit 0\n"), 0o755)
+
+	rawCfg := fmt.Sprintf(`{
+  "listen_addr": "127.0.0.1:8443",
+  "state_dir": %q,
+  "ols_root": %q,
+  "sites_root": %q,
+  "metrics_shm_path": %q,
+  "firewalld_sock": %q
+}`, stateDir, olsRoot, sitesRoot, filepath.Join(dir, "metrics.shm"), filepath.Join(dir, "fw.sock"))
+	if err := os.WriteFile(cfgPath, []byte(rawCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	err := cmdProxy([]string{"add", "rollback.example.test", "127.0.0.1:3000", "--config", cfgPath}, &buf)
+	if err == nil || !strings.Contains(err.Error(), "probe failed") {
+		t.Fatalf("expected proxy add probe failure error, got %v (out=%s)", err, buf.String())
+	}
+
+	afterConf, rerr := os.ReadFile(confPath)
+	if rerr != nil {
+		t.Fatalf("read httpd_config.conf after rollback: %v", rerr)
+	}
+	if !bytes.Equal(afterConf, origConf) {
+		t.Fatalf("expected httpd_config.conf rolled back to %q, got %q", origConf, afterConf)
+	}
+	if sitesData, serr := os.ReadFile(filepath.Join(stateDir, "sites.json")); serr == nil && strings.Contains(string(sitesData), "rollback.example.test") {
+		t.Fatalf("expected rollback.example.test absent from sites.json, got %s", sitesData)
+	}
+	vhostDir := filepath.Join(olsRoot, "conf", "vhosts", "rollback-example-test")
+	if _, serr := os.Stat(vhostDir); !os.IsNotExist(serr) {
+		t.Fatalf("expected vhost dir rolled back/absent, stat err=%v", serr)
+	}
+}
+
+func TestV32CLICommandsAndMCPStdio(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "admin.json")
+	stateDir := filepath.Join(dir, "state")
+	olsRoot := filepath.Join(dir, "lsws")
+	sitesRoot := filepath.Join(dir, "www")
+	_ = os.MkdirAll(filepath.Join(olsRoot, "conf", "vhosts"), 0o755)
+	_ = os.MkdirAll(filepath.Join(olsRoot, "logs"), 0o755)
+	_ = os.WriteFile(filepath.Join(olsRoot, "conf", "httpd_config.conf"), []byte("httpdWorkers 2\nlistener HTTP {\n  address *:80\n  secure 0\n}\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(olsRoot, "logs", "error.log"), []byte("[INFO] ok\n"), 0o644)
+
+	rawCfg := fmt.Sprintf(`{
+  "listen_addr": "127.0.0.1:8443",
+  "state_dir": %q,
+  "ols_root": %q,
+  "sites_root": %q,
+  "metrics_shm_path": %q,
+  "firewalld_sock": %q
+}`, stateDir, olsRoot, sitesRoot, filepath.Join(dir, "metrics.shm"), filepath.Join(dir, "fw.sock"))
+	if err := os.WriteFile(cfgPath, []byte(rawCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. openapi stdout + --out file parity check.
+	var buf bytes.Buffer
+	if err := cmdOpenAPI(nil, &buf); err != nil {
+		t.Fatalf("cmdOpenAPI stdout failed: %v", err)
+	}
+	if err := openapi.ValidateParity(buf.Bytes(), server.DefaultRouteDescriptors()); err != nil {
+		t.Fatalf("CLI openapi parity failed: %v", err)
+	}
+	outSpec := filepath.Join(dir, "openapi.json")
+	buf.Reset()
+	if err := cmdOpenAPI([]string{"--out", outSpec}, &buf); err != nil {
+		t.Fatalf("cmdOpenAPI --out failed: %v", err)
+	}
+	fileBytes, err := os.ReadFile(outSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perr := openapi.ValidateParity(fileBytes, server.DefaultRouteDescriptors()); perr != nil {
+		t.Fatalf("file openapi parity failed: %v", perr)
+	}
+
+	// 2. token create / list / revoke.
+	buf.Reset()
+	if cerr := cmdToken([]string{"create", "--name", "cli-reader", "--scopes", "read,diag:read", "--ttl", "30d", "--config", cfgPath, "--json"}, &buf); cerr != nil {
+		t.Fatalf("token create failed: %v", cerr)
+	}
+	var tcResp struct {
+		Token     auth.APITokenView `json:"token"`
+		Plaintext string            `json:"plaintext"`
+	}
+	if uerr := json.Unmarshal(buf.Bytes(), &tcResp); uerr != nil {
+		t.Fatal(uerr)
+	}
+	if !strings.HasPrefix(tcResp.Plaintext, "lht_") || len(tcResp.Token.Scopes) != 2 {
+		t.Fatalf("unexpected token create output: %+v", tcResp)
+	}
+	buf.Reset()
+	if lerr := cmdToken([]string{"list", "--config", cfgPath, "--json"}, &buf); lerr != nil {
+		t.Fatalf("token list failed: %v", lerr)
+	}
+	if strings.Contains(buf.String(), tcResp.Plaintext) || !strings.Contains(buf.String(), tcResp.Token.ID) {
+		t.Fatalf("unexpected token list output:\n%s", buf.String())
+	}
+	buf.Reset()
+	if rerr := cmdToken([]string{"revoke", tcResp.Token.ID, "--config", cfgPath}, &buf); rerr != nil {
+		t.Fatalf("token revoke failed: %v", rerr)
+	}
+	buf.Reset()
+	if lerr := cmdToken([]string{"list", "--config", cfgPath, "--json"}, &buf); lerr != nil {
+		t.Fatalf("token list after revoke failed: %v", lerr)
+	}
+	if !strings.Contains(buf.String(), `"revoked": true`) {
+		t.Fatalf("expected revoked=true in token list:\n%s", buf.String())
+	}
+
+	// 3. cert audit against local TLS server & cert issue validation guards.
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer tlsSrv.Close()
+	tlsAddr := strings.TrimPrefix(tlsSrv.URL, "https://")
+	buf.Reset()
+	aerr := cmdCert([]string{"audit", "local.example.test", "--local-addr", tlsAddr, "--skip-public", "--json"}, &buf)
+	var ec exitCodeError
+	if !errors.As(aerr, &ec) || ec.code != 1 {
+		t.Fatalf("expected exitCodeError(1) on self-signed cert audit, got %v", aerr)
+	}
+	if !strings.Contains(buf.String(), `"handshake_ok": true`) {
+		t.Fatalf("expected handshake_ok in cert audit JSON:\n%s", buf.String())
+	}
+	buf.Reset()
+	if ierr := cmdCert([]string{"issue", "*.example.test", "--challenge", "http-01", "--config", cfgPath}, &buf); ierr == nil {
+		t.Fatal("expected error for wildcard with http-01")
+	}
+	buf.Reset()
+	if ierr := cmdCert([]string{"issue", "*.example.test", "--challenge", "dns-01", "--config", cfgPath}, &buf); ierr == nil {
+		t.Fatal("expected error for dns-01 without --dns-provider")
+	}
+
+	// 4. mcp --direct read-only mode: initialize, tools/list (no write tools), tools/call read OK, write denied, audit recorded.
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"litehttpd_list_sites","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"litehttpd_create_proxy","arguments":{"name":"x","domain":"x.example.test","upstream":"http://127.0.0.1:3000"}}}`,
+		"",
+	}, "\n")
+	var mcpOut, mcpErr bytes.Buffer
+	if merr := cmdMCP([]string{"--config", cfgPath, "--direct"}, strings.NewReader(input), &mcpOut, &mcpErr); merr != nil {
+		t.Fatalf("cmdMCP read-only failed: %v stderr=%s", merr, mcpErr.String())
+	}
+	lines := strings.Split(strings.TrimSpace(mcpOut.String()), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 JSON-RPC responses, got %d:\n%s", len(lines), mcpOut.String())
+	}
+	byID := make(map[int]string, len(lines))
+	for _, ln := range lines {
+		var env struct {
+			ID int `json:"id"`
+		}
+		if uerr := json.Unmarshal([]byte(ln), &env); uerr != nil {
+			t.Fatalf("invalid JSON-RPC response line %q: %v", ln, uerr)
+		}
+		byID[env.ID] = ln
+	}
+	if strings.Contains(byID[2], "litehttpd_create_proxy") || strings.Contains(byID[2], "litehttpd_issue_cert") {
+		t.Fatalf("read-only tools/list leaked write tool: %s", byID[2])
+	}
+	if !strings.Contains(byID[3], `\"sites\"`) {
+		t.Fatalf("expected sites result from litehttpd_list_sites: %s", byID[3])
+	}
+	if !strings.Contains(byID[4], "read-only mode") {
+		t.Fatalf("expected read-only denial for litehttpd_create_proxy: %s", byID[4])
+	}
+	st, err := store.New(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := st.ReadAudit(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantActor := fmt.Sprintf("mcp-local-uid:%d", os.Getuid())
+	foundUID := false
+	for _, ev := range events {
+		if ev.Actor == wantActor && ev.Action == "mcp.litehttpd_list_sites" {
+			foundUID = true
+		}
+	}
+	if !foundUID {
+		t.Fatalf("expected direct MCP audit event with actor %q, got %+v", wantActor, events)
+	}
+
+	// 5. mcp --direct --allow-write: IssueCert dry_run returns preflight_only without CA/DNS calls.
+	writeInput := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"litehttpd_issue_cert","arguments":{"domains":["app.example.test"],"challenge":"http-01","dry_run":true}}}`,
+		"",
+	}, "\n")
+	mcpOut.Reset()
+	mcpErr.Reset()
+	if merr := cmdMCP([]string{"--config", cfgPath, "--direct", "--allow-write"}, strings.NewReader(writeInput), &mcpOut, &mcpErr); merr != nil {
+		t.Fatalf("cmdMCP allow-write failed: %v", merr)
+	}
+	if !strings.Contains(mcpOut.String(), "preflight_only") {
+		t.Fatalf("expected preflight_only from dry_run issue_cert, got:\n%s", mcpOut.String())
+	}
+
+	// 6. mcp --url rejects missing token.
+	if uerr := cmdMCP([]string{"--url", "https://127.0.0.1:7080"}, strings.NewReader(""), &mcpOut, &mcpErr); uerr == nil {
+		t.Fatal("expected error when --url is used without token")
+	}
+
+	// 7. mcp --uds works against a live unix socket HTTP server with Bearer token.
+	sockPath := filepath.Join(t.TempDir(), "admin.sock")
+	cfg := config.Default()
+	cfg.ListenAddr = ""
+	cfg.ListenUDS = sockPath
+	cfg.StateDir = stateDir
+	cfg.OLSRoot = olsRoot
+	cfg.SitesRoot = sitesRoot
+	cfg.MetricsSHMPath = filepath.Join(dir, "metrics.shm")
+	cfg.FirewalldSock = filepath.Join(dir, "fw.sock")
+	srv, err := server.New(cfg, "3.2.0-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, bearerVal, err := srv.Auth.CreateAPIToken("mcp-uds", []string{auth.ScopeRead}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokFile := filepath.Join(dir, "mcp.token")
+	if werr := os.WriteFile(tokFile, []byte(bearerVal+"\n"), 0o600); werr != nil {
+		t.Fatal(werr)
+	}
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	httpSrv := &http.Server{Handler: srv.Handler()}
+	go func() { _ = httpSrv.Serve(ln) }()
+	defer func() { _ = httpSrv.Close() }()
+
+	udsInput := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"litehttpd_list_sites","arguments":{}}}`,
+		"",
+	}, "\n")
+	mcpOut.Reset()
+	mcpErr.Reset()
+	if merr := cmdMCP([]string{"--uds", sockPath, "--token-file", tokFile}, strings.NewReader(udsInput), &mcpOut, &mcpErr); merr != nil {
+		t.Fatalf("cmdMCP --uds failed: %v", merr)
+	}
+	if !strings.Contains(mcpOut.String(), `\"sites\"`) {
+		t.Fatalf("expected sites JSON from UDS MCP call, got:\n%s", mcpOut.String())
+	}
+}
+
+func TestMCPBoolFlagsFailClosedAndAPIAuditAndPreflight(t *testing.T) {
+	var out, errBuf bytes.Buffer
+
+	// 1. Space-separated bool flags MUST fail closed and never enable write mode.
+	for _, args := range [][]string{
+		{"--allow-write", "false", "--direct"},
+		{"--allow-write", "FALSE", "--direct"},
+		{"--read-only", "false", "--direct"},
+		{"--direct", "true"},
+		{"--direct", "extra-positional"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if err := cmdMCP(args, strings.NewReader(""), &out, &errBuf); err == nil {
+			t.Errorf("cmdMCP(%v) succeeded, want fail-closed error", args)
+		}
+	}
+
+	// 2. apiMCPBackend dry_run preflight rejects invalid challenge, missing provider ID, and unknown provider ID.
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/dns-providers":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"providers":[{"id":"dp_0123456789abcdef","name":"cf","type":"cloudflare"}]}`))
+		case "/api/v1/certs":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"certificates":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer apiSrv.Close()
+
+	var auditBuf bytes.Buffer
+	backend := &apiMCPBackend{
+		baseURL:  apiSrv.URL,
+		bearer:   "lht_deadbeef_supersecretshouldneverappear",
+		client:   apiSrv.Client(),
+		auditOut: &auditBuf,
+	}
+	ctx := context.Background()
+
+	if _, err := backend.IssueCert(ctx, map[string]any{
+		"domains":   []any{"example.com"},
+		"challenge": "tls-alpn-01",
+		"dry_run":   true,
+	}); err == nil || !strings.Contains(err.Error(), "unsupported challenge") {
+		t.Fatalf("expected unsupported challenge error, got %v", err)
+	}
+	if _, err := backend.IssueCert(ctx, map[string]any{
+		"domains":   []any{"*.example.com"},
+		"challenge": "dns-01",
+		"dry_run":   true,
+	}); err == nil || !strings.Contains(err.Error(), "dns_provider_id is required") {
+		t.Fatalf("expected missing dns_provider_id error, got %v", err)
+	}
+	if _, err := backend.IssueCert(ctx, map[string]any{
+		"domains":         []any{"*.example.com"},
+		"challenge":       "dns-01",
+		"dns_provider_id": "dp_missing00000000",
+		"dry_run":         true,
+	}); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected unknown dns_provider_id error, got %v", err)
+	}
+	okRes, err := backend.IssueCert(ctx, map[string]any{
+		"domains":         []any{"*.example.com", "example.com"},
+		"challenge":       "dns-01",
+		"dns_provider_id": "dp_0123456789abcdef",
+		"dry_run":         true,
+	})
+	if err != nil {
+		t.Fatalf("expected valid dns-01 preflight to succeed, got %v", err)
+	}
+	resMap := okRes.(map[string]any)
+	if resMap["mode"] != "preflight_only" || resMap["providers_checked"] != true {
+		t.Fatalf("unexpected preflight result: %#v", resMap)
+	}
+
+	// 3. Denied write calls in UDS API mode emit structured JSON audit events on stderr without secrets.
+	sockPath := filepath.Join(t.TempDir(), "admin.sock")
+	dir := t.TempDir()
+	olsRoot := filepath.Join(dir, "lsws")
+	_ = os.MkdirAll(filepath.Join(olsRoot, "conf", "vhosts"), 0o755)
+	_ = os.WriteFile(filepath.Join(olsRoot, "conf", "httpd_config.conf"), []byte("httpdWorkers 2\n"), 0o644)
+	cfg := config.Default()
+	cfg.ListenAddr = ""
+	cfg.ListenUDS = sockPath
+	cfg.StateDir = filepath.Join(dir, "state")
+	cfg.OLSRoot = olsRoot
+	cfg.SitesRoot = filepath.Join(dir, "www")
+	cfg.MetricsSHMPath = filepath.Join(dir, "metrics.shm")
+	cfg.FirewalldSock = filepath.Join(dir, "fw.sock")
+	srv, err := server.New(cfg, "3.2.0-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, bearerVal, err := srv.Auth.CreateAPIToken("mcp-audit", []string{auth.ScopeRead}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokFile := filepath.Join(dir, "tok")
+	if werr := os.WriteFile(tokFile, []byte(bearerVal), 0o600); werr != nil {
+		t.Fatal(werr)
+	}
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	httpSrv := &http.Server{Handler: srv.Handler()}
+	go func() { _ = httpSrv.Serve(ln) }()
+	defer func() { _ = httpSrv.Close() }()
+
+	deniedInput := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"litehttpd_create_proxy","arguments":{"name":"p","domain":"p.example.test","upstream":"http://127.0.0.1:8080"}}}`,
+		"",
+	}, "\n")
+	out.Reset()
+	errBuf.Reset()
+	if merr := cmdMCP([]string{"--uds", sockPath, "--token-file", tokFile}, strings.NewReader(deniedInput), &out, &errBuf); merr != nil {
+		t.Fatalf("cmdMCP --uds failed: %v", merr)
+	}
+	if strings.Contains(errBuf.String(), bearerVal) {
+		t.Fatal("bearer token leaked in MCP stderr audit log")
+	}
+	var auditEv map[string]any
+	if uerr := json.Unmarshal(bytes.TrimSpace(errBuf.Bytes()), &auditEv); uerr != nil {
+		t.Fatalf("expected structured JSON audit event on stderr, got %q (err=%v)", errBuf.String(), uerr)
+	}
+	if auditEv["actor"] != "mcp-api" || auditEv["tool"] != "litehttpd_create_proxy" || auditEv["allowed"] != false || auditEv["result"] != "denied" {
+		t.Fatalf("unexpected stderr audit event: %#v", auditEv)
 	}
 }

@@ -1,5 +1,5 @@
 %global ols_version  1.9.6
-%global litehttpd_version 3.1.0
+%global litehttpd_version 3.2.0
 %global install_dir  /usr/local/lsws
 %global third_party_commit 0ef87715ec57d67d01964cb45e21532b0c97a12b
 %global php_version 7.4.33
@@ -46,7 +46,7 @@
 
 Name:           openlitespeed-litehttpd
 Version:        %{ols_version}
-Release:        6.litehttpd%{?dist}
+Release:        7.litehttpd%{?dist}
 Summary:        OpenLiteSpeed with LiteHTTPD patches (fully static, like official)
 AutoReqProv:    no
 
@@ -1650,6 +1650,10 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Sun Dec 20 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.6-7.litehttpd
+- Release LiteHTTPD 3.2.0 on OpenLiteSpeed 1.9.6 (ACME DNS-01 wildcard certs,
+  3-way TLS/PQC audit, Systemd/opt-in container discovery, scoped Bearer API
+  tokens, OpenAPI 3.1.0, MCP stdio server, and Agent Skill)
 * Sat Dec 19 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.6-2.litehttpd
 - LiteHTTPD 2.14.0 on OpenLiteSpeed 1.9.6 (Modularization, 76-Case Apache 2.4 Conformance, PQC Gates & Hot-Path Fix):
   - Enforced build-time X25519MLKEM768 post-quantum TLS 1.3 / HTTP/3 symbol verification across RPM, DEB, tarball, and CI gates

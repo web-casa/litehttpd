@@ -1134,6 +1134,10 @@ func (m *Manager) ImportCustomSSL(ctx context.Context, name, certPEM, keyPEM, ch
 			cleanupNewVer()
 			return fmt.Errorf("%w: %w", ErrValidation, lerr)
 		}
+		if serr := hDoc.EnsureListenerDefaultSSL(443, certPath, keyPath); serr != nil {
+			cleanupNewVer()
+			return fmt.Errorf("%w: %w", ErrValidation, serr)
+		}
 
 		var applyRes olsconf.MultiApplyResult
 		if m.Tx != nil {

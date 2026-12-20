@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -127,6 +128,104 @@ func TestProbeUpstream(t *testing.T) {
 	metaRes := ProbeUpstream(context.Background(), "http://169.254.169.254/latest/meta-data/")
 	if metaRes.Reachable || metaRes.Healthy || metaRes.Error == "" {
 		t.Fatalf("expected cloud metadata blocked, got %+v", metaRes)
+	}
+}
+
+func TestProbeUpstreamHead501Fallback(t *testing.T) {
+	// 1. HEAD 501 -> single GET 200 with streaming body that blocks until canceled.
+	var headCalls, getCalls atomic.Int32
+	streamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			headCalls.Add(1)
+			w.WriteHeader(http.StatusNotImplemented)
+		case http.MethodGet:
+			getCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			<-r.Context().Done()
+		}
+	}))
+	defer streamSrv.Close()
+
+	start := time.Now()
+	res := ProbeUpstream(context.Background(), streamSrv.URL)
+	elapsed := time.Since(start)
+	if !res.Reachable || !res.Healthy || res.StatusCode != http.StatusOK {
+		t.Fatalf("expected 501->GET 200 healthy, got %+v", res)
+	}
+	if headCalls.Load() != 1 || getCalls.Load() != 1 {
+		t.Fatalf("expected 1 HEAD and 1 GET, got head=%d get=%d", headCalls.Load(), getCalls.Load())
+	}
+	if elapsed > time.Second {
+		t.Fatalf("GET fallback hung draining streaming body (%v)", elapsed)
+	}
+
+	// 2. HEAD 500 must NOT fall back to GET.
+	var getOn500 atomic.Int32
+	err500Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			getOn500.Add(1)
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer err500Srv.Close()
+	r500 := ProbeUpstream(context.Background(), err500Srv.URL)
+	if !r500.Reachable || r500.Healthy || r500.StatusCode != http.StatusInternalServerError || getOn500.Load() != 0 {
+		t.Fatalf("expected HEAD 500 without GET fallback, got res=%+v getCalls=%d", r500, getOn500.Load())
+	}
+
+	// 3. HEAD 501 -> GET 503 reports Reachable=true, Healthy=false, StatusCode=503.
+	err503Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusNotImplemented)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer err503Srv.Close()
+	r503 := ProbeUpstream(context.Background(), err503Srv.URL)
+	if !r503.Reachable || r503.Healthy || r503.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 501->GET 503 unhealthy, got %+v", r503)
+	}
+
+	// 4. HEAD 501 -> GET 302 does NOT follow redirect.
+	var redirTargetHit atomic.Bool
+	redirTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirTargetHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer redirTarget.Close()
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusNotImplemented)
+			return
+		}
+		http.Redirect(w, r, redirTarget.URL, http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	rRedir := ProbeUpstream(context.Background(), redirSrv.URL)
+	if !rRedir.Reachable || !rRedir.Healthy || rRedir.StatusCode != http.StatusFound || redirTargetHit.Load() {
+		t.Fatalf("expected 302 without following redirect, got res=%+v hit=%v", rRedir, redirTargetHit.Load())
+	}
+
+	// 5. Context deadline/cancel during GET fallback fails cleanly within deadline.
+	hangSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusNotImplemented)
+			return
+		}
+		<-r.Context().Done()
+	}))
+	defer hangSrv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	rHang := ProbeUpstream(ctx, hangSrv.URL)
+	if !rHang.Reachable || rHang.Healthy || rHang.Error == "" {
+		t.Fatalf("expected timeout error on hanging GET fallback, got %+v", rHang)
 	}
 }
 
@@ -430,5 +529,42 @@ func TestReadLogs(t *testing.T) {
 	bigPage, err := ReadLogs(tmp, LogQuery{File: "access.log", Limit: 5})
 	if err != nil || !bigPage.Truncated || len(bigPage.Entries) != 5 {
 		t.Fatalf("expected truncated tail of 5 entries, got truncated=%v len=%d err=%v", bigPage.Truncated, len(bigPage.Entries), err)
+	}
+
+	// Exported RedactLogLine matches internal redaction.
+	rawLine := "Authorization: Bearer sse-tok-999"
+	if got := RedactLogLine(rawLine); strings.Contains(got, "sse-tok-999") || got != "Authorization: [REDACTED]" {
+		t.Fatalf("unexpected RedactLogLine output: %q", got)
+	}
+}
+
+func TestProbeUpstreamEmptyPathPreservesQuery(t *testing.T) {
+	type seenReq struct {
+		method string
+		path   string
+		query  string
+	}
+	var seen []seenReq
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, seenReq{method: r.Method, path: r.URL.Path, query: r.URL.RawQuery})
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusNotImplemented)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	res := ProbeUpstream(context.Background(), srv.URL+"?token=abc")
+	if !res.Reachable || !res.Healthy || res.StatusCode != http.StatusOK {
+		t.Fatalf("expected reachable+healthy 200, got %+v", res)
+	}
+	if len(seen) != 2 {
+		t.Fatalf("expected HEAD and GET fallback requests, got %+v", seen)
+	}
+	for _, sr := range seen {
+		if sr.path != "/" || sr.query != "token=abc" {
+			t.Fatalf("method %s received path=%q query=%q, want path='/' query='token=abc'", sr.method, sr.path, sr.query)
+		}
 	}
 }

@@ -3,6 +3,7 @@
   import { appState } from '../state.svelte';
   import type {
     Backend,
+    ContainerDiscoveryResult,
     DiscoveredPort,
     ListenerConfig,
     ProbeResult,
@@ -124,6 +125,7 @@
   ];
 
   let isZh = $derived(appState.locale === 'zh');
+  let tDisc = $derived(appState.t.discovery);
 
   let proxies = $state.raw<Site[]>([]);
   let loading = $state(true);
@@ -133,6 +135,13 @@
   let portsLoading = $state(false);
   let portsExpanded = $state(true);
   let showAllPortCats = $state(false);
+
+  // Opt-in container discovery status
+  let containerDiscovery = $state.raw<ContainerDiscoveryResult | null>(null);
+  let containerLoading = $state(false);
+  let containerErr = $state('');
+  let showContainerDisclosure = $state(false);
+  let modalPrefillHint = $state(false);
 
   let listeners = $state.raw<ListenerConfig[]>([]);
 
@@ -215,6 +224,28 @@
     }
   }
 
+  async function loadContainers() {
+    containerLoading = true;
+    containerErr = '';
+    try {
+      containerDiscovery = await api.discoverContainers();
+    } catch (err) {
+      containerErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      containerLoading = false;
+    }
+  }
+
+  async function copySnippet(text: string) {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      appState.toast('ok', appState.t.common.copied);
+    } catch {
+      // ignore clipboard errors
+    }
+  }
+
   async function loadListeners() {
     try {
       const res = await api.olsListenersList();
@@ -225,7 +256,7 @@
   }
 
   async function refreshAll() {
-    await Promise.all([loadProxies(), loadPorts(), loadListeners()]);
+    await Promise.all([loadProxies(), loadPorts(), loadContainers(), loadListeners()]);
   }
 
   $effect(() => {
@@ -294,9 +325,20 @@
     }
   }
 
-  function openCreateModal(prefill?: { target?: string; profile?: ProxyProfileId }) {
+  function resolveHintProfile(raw: string | undefined, fallback: ProxyProfileId): ProxyProfileId {
+    if (!raw) return fallback;
+    const norm = raw.trim().toLowerCase();
+    return PROFILE_OPTIONS.find((opt) => opt.id === norm)?.id ?? fallback;
+  }
+
+  function openCreateModal(prefill?: {
+    target?: string;
+    profile?: ProxyProfileId;
+    domain?: string;
+    fromContainerLabel?: boolean;
+  }) {
     editingName = null;
-    formDomain = '';
+    formDomain = prefill?.domain || '';
     formTarget = prefill?.target || '127.0.0.1:3000';
     const nextProfile = prefill?.profile ?? 'webapp';
     const spec = profileSpec(nextProfile);
@@ -314,11 +356,13 @@
     formWarnings = [];
     modalProbeResult = null;
     previewByRouteUid = {};
+    modalPrefillHint = Boolean(prefill?.fromContainerLabel);
     modalOpen = true;
   }
 
   function openEditModal(p: Site) {
     editingName = p.name;
+    modalPrefillHint = false;
     formDomain = p.domains?.length ? p.domains.join(', ') : p.domain;
     formTarget = primaryTargetForProxy(p) || '127.0.0.1:3000';
     const rawProf = (p.profile || 'webapp').toLowerCase();
@@ -567,6 +611,10 @@
     if (cat === 'database') return 'Database';
     if (cat === 'system') return 'System';
     return 'App';
+  }
+
+  function findContainerHint(pt: DiscoveredPort) {
+    return pt.container_matches?.find((m) => m.hint_domain || m.hint_profile);
   }
 
   let visiblePorts = $derived.by(() => {
@@ -857,6 +905,22 @@
                 >
                   {categoryBadgeLabel(pt.category)}
                 </span>
+                {#if pt.systemd_unit}
+                  <span class="pg-badge neutral mono disc-badge" title={tDisc.systemdTitle}>
+                    <Icon name="server" size={11} />
+                    {pt.systemd_unit}
+                  </span>
+                {/if}
+                {#if pt.container_matches && pt.container_matches.length > 0}
+                  {#each pt.container_matches as cm (`${cm.runtime}:${cm.container_id}:${cm.private_port}`)}
+                    <span
+                      class={['pg-badge mono disc-badge', cm.confidence === 'exact' ? 'ok' : 'neutral']}
+                      title={`${tDisc.containerMatchTitle}: ${cm.image}`}
+                    >
+                      {cm.runtime}:{cm.container_name}{#if cm.compose_project} ({cm.compose_project}){/if} · {cm.confidence === 'exact' ? tDisc.confidenceExact : tDisc.confidenceWildcard}
+                    </span>
+                  {/each}
+                {/if}
                 {#if pt.process || pt.label}
                   <span class="dim port-proc">{pt.label || pt.process}</span>
                 {/if}
@@ -880,11 +944,19 @@
                   <button
                     type="button"
                     class="pg-btn subtle sm"
-                    onclick={() =>
+                    onclick={() => {
+                      const fallbackProfile: ProxyProfileId =
+                        pt.category === 'ai' ? 'ai-inference' : 'webapp';
+                      const hintMatch = findContainerHint(pt);
                       openCreateModal({
                         target: `http://127.0.0.1:${pt.port}`,
-                        profile: pt.category === 'ai' ? 'ai-inference' : 'webapp',
-                      })}
+                        profile: resolveHintProfile(hintMatch?.hint_profile, fallbackProfile),
+                        domain: hintMatch?.hint_domain || undefined,
+                        fromContainerLabel: Boolean(
+                          hintMatch?.hint_domain || hintMatch?.hint_profile,
+                        ),
+                      });
+                    }}
                   >
                     <Icon name="plus" size={12} />
                     <span>{appState.t.proxies.publishBtn}</span>
@@ -896,6 +968,69 @@
         </div>
       {/if}
     {/if}
+
+    <!-- Opt-in Container Discovery Status Bar -->
+    <div class="container-status-bar">
+      <div class="container-status-row">
+        <div class="row" style="gap:8px">
+          <Icon name="layers" size={13} />
+          <span class="container-bar-title">{tDisc.containerBarTitle}</span>
+          {#if containerLoading && !containerDiscovery}
+            <span class="dim" style="font-size:12px">{tDisc.loadingStatus}</span>
+          {:else if containerErr}
+            <span class="pg-badge err mono">{containerErr}</span>
+          {:else if containerDiscovery}
+            {#if containerDiscovery.enabled}
+              <span class="pg-badge ok">{tDisc.enabledBadge}</span>
+              <span class="pg-badge neutral mono tabular">
+                {containerDiscovery.containers.length} {tDisc.containerCount}
+              </span>
+              {#each containerDiscovery.runtimes as rt (rt.runtime)}
+                <span
+                  class={['pg-badge mono', rt.available ? 'ok' : 'warn']}
+                  title={rt.error || rt.socket_path}
+                >
+                  {rt.runtime}: {rt.available ? `${tDisc.runtimeOk} (${rt.count})` : tDisc.runtimeUnavailable}
+                </span>
+              {/each}
+            {:else}
+              <span class="pg-badge neutral">{tDisc.disabledBadge}</span>
+              <button
+                type="button"
+                class="pg-btn ghost sm"
+                onclick={() => (showContainerDisclosure = !showContainerDisclosure)}
+              >
+                <Icon name="info" size={12} />
+                {showContainerDisclosure ? tDisc.hideDisclosure : tDisc.enableDisclosure}
+              </button>
+            {/if}
+          {/if}
+        </div>
+      </div>
+
+      {#if containerDiscovery && !containerDiscovery.enabled && showContainerDisclosure}
+        <div class="container-disclosure stack" style="gap:10px">
+          <div class="pg-alert warn" style="font-size:12.5px">
+            <Icon name="warn" size={14} />
+            <span>{isZh ? containerDiscovery.security_notice_zh : containerDiscovery.security_notice_en}</span>
+          </div>
+          <div class="pg-field">
+            <div class="pg-field-label">
+              <span>{tDisc.configSnippetLabel}</span>
+              <button
+                type="button"
+                class="pg-btn ghost sm"
+                onclick={() => void copySnippet(containerDiscovery?.drop_in_snippet || '')}
+              >
+                <Icon name="copy" size={12} />
+                {appState.t.common.copy}
+              </button>
+            </div>
+            <pre class="pg-code" style="font-size:12px">{containerDiscovery.drop_in_snippet}</pre>
+          </div>
+        </div>
+      {/if}
+    </div>
   </section>
 </div>
 
@@ -924,6 +1059,13 @@
             <div class="pg-alert err">
               <Icon name="error" size={15} />
               <span>{formError}</span>
+            </div>
+          {/if}
+
+          {#if modalPrefillHint}
+            <div class="pg-alert info" style="font-size:12.5px">
+              <Icon name="info" size={14} />
+              <span>{tDisc.prefillHint}</span>
             </div>
           {/if}
 
@@ -1483,5 +1625,40 @@
     font-size: 12px;
     color: var(--ink-2);
     overflow-wrap: anywhere;
+  }
+
+  .disc-badge {
+    font-size: 11px;
+    min-height: 20px;
+    padding: 1px 7px;
+  }
+
+  .container-status-bar {
+    padding-top: 10px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .container-status-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .container-bar-title {
+    font-size: 12.5px;
+    font-weight: 560;
+    color: var(--ink-2);
+  }
+
+  .container-disclosure {
+    padding: 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--line);
+    background: var(--bg);
   }
 </style>

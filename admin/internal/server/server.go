@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	posixpath "path"
 	"path/filepath"
@@ -28,8 +29,10 @@ import (
 	"github.com/web-casa/litehttpd/admin/internal/cli"
 	"github.com/web-casa/litehttpd/admin/internal/config"
 	"github.com/web-casa/litehttpd/admin/internal/defense"
+	"github.com/web-casa/litehttpd/admin/internal/diag"
 	"github.com/web-casa/litehttpd/admin/internal/firewalld"
 	"github.com/web-casa/litehttpd/admin/internal/olsconf"
+	"github.com/web-casa/litehttpd/admin/internal/openapi"
 	"github.com/web-casa/litehttpd/admin/internal/shm"
 	"github.com/web-casa/litehttpd/admin/internal/site"
 	"github.com/web-casa/litehttpd/admin/internal/store"
@@ -67,6 +70,7 @@ type Server struct {
 	Auth    *auth.Manager
 	Certs   *acme.CertManager
 	ACME    *acme.Client
+	Vault   *acme.Vault
 	CLI     *cli.Runner
 	FWD     *firewalld.Client
 	OLS     *olsconf.Transaction
@@ -139,6 +143,8 @@ func New(cfg config.Config, version string) (*Server, error) {
 		}
 	}
 	acmeClient := acme.NewClient(st, cfg.ACMEChallengeDir(), dirURL, settings.ACMEEmail)
+	vault := acme.NewVault(st)
+	acmeClient.Vault = vault
 
 	runner := cli.NewRunner(cfg.OLSRoot)
 	tx := &olsconf.Transaction{
@@ -168,6 +174,7 @@ func New(cfg config.Config, version string) (*Server, error) {
 		Auth:     authMgr,
 		Certs:    certs,
 		ACME:     acmeClient,
+		Vault:    vault,
 		CLI:      runner,
 		FWD:      firewalld.NewClient(cfg.FirewalldSock),
 		OLS:      tx,
@@ -196,8 +203,48 @@ func New(cfg config.Config, version string) (*Server, error) {
 		return nil
 	}
 
+	acmeClient.OnSiteCertUpdated = func(certID string, _ []string, certPath, _ string) error {
+		if s.OLS == nil || s.OLS.SkipReload {
+			return nil
+		}
+		if !s.isCertReferencedByAnySite(certID, certPath) {
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if s.CLI != nil {
+			if _, err := s.CLI.ReloadOLS(ctx); err != nil {
+				return err
+			}
+		}
+		if s.OLS.ProbeFn != nil {
+			return s.OLS.ProbeFn(ctx)
+		}
+		if !s.Proc.Collect().OLSRunning {
+			return errors.New("OLS master process not alive after certificate reload")
+		}
+		return nil
+	}
+
 	s.registerRoutes()
 	return s, nil
+}
+
+func (s *Server) isCertReferencedByAnySite(certID, certPath string) bool {
+	if certID != "" && s.ACME != nil {
+		if meta, err := s.ACME.GetCertMeta(certID); err == nil && len(meta.ReferencedSites) > 0 {
+			return true
+		}
+	}
+	cleanTarget := filepath.Clean(certPath)
+	if sites, err := s.Sites.List(); err == nil {
+		for _, st := range sites {
+			if st.CertPath != "" && filepath.Clean(st.CertPath) == cleanTarget {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Handler returns the root HTTP handler with security headers, IP allowlist, and prefix guard.
@@ -238,93 +285,17 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
-func (s *Server) registerRoutes() {
-	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
-	s.mux.HandleFunc("GET /api/v1/setup/status", s.handleSetupStatus)
-	s.mux.HandleFunc("POST /api/v1/setup", s.handleSetup)
-
-	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
-	s.mux.HandleFunc("POST /api/v1/auth/logout", s.requireAuth(true, s.handleLogout))
-	s.mux.HandleFunc("GET /api/v1/auth/me", s.requireAuth(false, s.handleMe))
-	s.mux.HandleFunc("POST /api/v1/auth/password", s.requireAuth(true, s.handleChangePassword))
-
-	s.mux.HandleFunc("GET /api/v1/dashboard/metrics", s.requireAuth(false, s.handleMetrics))
-	s.mux.HandleFunc("GET /api/v1/dashboard/stream", s.requireAuth(false, s.handleStream))
-
-	s.mux.HandleFunc("GET /api/v1/capabilities", s.requireAuth(false, s.handleCapabilities))
-	s.mux.HandleFunc("GET /api/v1/meta/fields", s.requireAuth(false, s.handleMetaFields))
-	s.mux.HandleFunc("GET /api/v1/discover/ports", s.requireAuth(false, s.handleDiscoverPorts))
-
-	s.mux.HandleFunc("GET /api/v1/proxies", s.requireAuth(false, s.handleProxiesList))
-	s.mux.HandleFunc("POST /api/v1/proxies", s.requireAuth(true, s.handleProxiesCreate))
-	s.mux.HandleFunc("PUT /api/v1/proxies/{name}", s.requireAuth(true, s.handleProxiesUpdate))
-	s.mux.HandleFunc("DELETE /api/v1/proxies/{name}", s.requireAuth(true, s.handleProxiesDelete))
-
-	s.mux.HandleFunc("GET /api/v1/defense", s.requireAuth(false, s.handleGetDefense))
-	s.mux.HandleFunc("PUT /api/v1/defense", s.requireAuth(true, s.handlePutDefense))
-	s.mux.HandleFunc("POST /api/v1/defense/preview", s.requireAuth(true, s.handleDefensePreview))
-
-	s.mux.HandleFunc("GET /api/v1/firewalld/status", s.requireAuth(false, s.handleFWDStatus))
-	s.mux.HandleFunc("GET /api/v1/firewalld/bans", s.requireAuth(false, s.handleFWDBans))
-	s.mux.HandleFunc("POST /api/v1/firewalld/ban", s.requireAuth(true, s.handleFWDBan))
-	s.mux.HandleFunc("POST /api/v1/firewalld/unban", s.requireAuth(true, s.handleFWDUnban))
-	s.mux.HandleFunc("POST /api/v1/firewalld/flush", s.requireAuth(true, s.handleFWDFlush))
-
-	s.mux.HandleFunc("GET /api/v1/htaccess/list", s.requireAuth(false, s.handleHtaccessList))
-	s.mux.HandleFunc("GET /api/v1/htaccess/file", s.requireAuth(false, s.handleHtaccessGet))
-	s.mux.HandleFunc("PUT /api/v1/htaccess/file", s.requireAuth(true, s.handleHtaccessPut))
-	s.mux.HandleFunc("POST /api/v1/htaccess/audit", s.requireAuth(true, s.handleHtaccessAudit))
-	s.mux.HandleFunc("POST /api/v1/htaccess/explain", s.requireAuth(true, s.handleHtaccessExplain))
-	s.mux.HandleFunc("GET /api/v1/htaccess/snippets", s.requireAuth(false, s.handleHtaccessSnippets))
-
-	s.mux.HandleFunc("GET /api/v1/ols/config", s.requireAuth(false, s.handleOLSGet))
-	s.mux.HandleFunc("PUT /api/v1/ols/config", s.requireAuth(true, s.handleOLSPut))
-	s.mux.HandleFunc("POST /api/v1/ols/audit", s.requireAuth(true, s.handleOLSAudit))
-	s.mux.HandleFunc("GET /api/v1/ols/snapshots", s.requireAuth(false, s.handleOLSSnapshots))
-	s.mux.HandleFunc("POST /api/v1/ols/snapshots/{id}/rollback", s.requireAuth(true, s.handleOLSRollback))
-	s.mux.HandleFunc("GET /api/v1/ols/server", s.requireAuth(false, s.handleOLSServerGet))
-	s.mux.HandleFunc("PUT /api/v1/ols/server", s.requireAuth(true, s.handleOLSServerPut))
-	s.mux.HandleFunc("GET /api/v1/ols/listeners", s.requireAuth(false, s.handleOLSListenersList))
-	s.mux.HandleFunc("POST /api/v1/ols/listeners", s.requireAuth(true, s.handleOLSListenerUpsert))
-	s.mux.HandleFunc("PUT /api/v1/ols/listeners/{name}", s.requireAuth(true, s.handleOLSListenerUpsert))
-	s.mux.HandleFunc("DELETE /api/v1/ols/listeners/{name}", s.requireAuth(true, s.handleOLSListenerDelete))
-	s.mux.HandleFunc("GET /api/v1/ols/extprocessors", s.requireAuth(false, s.handleOLSExtProcessorsList))
-	s.mux.HandleFunc("POST /api/v1/ols/extprocessors", s.requireAuth(true, s.handleOLSExtProcessorUpsert))
-	s.mux.HandleFunc("PUT /api/v1/ols/extprocessors/{name}", s.requireAuth(true, s.handleOLSExtProcessorUpsert))
-	s.mux.HandleFunc("DELETE /api/v1/ols/extprocessors/{name}", s.requireAuth(true, s.handleOLSExtProcessorDelete))
-	s.mux.HandleFunc("GET /api/v1/ols/scripthandlers", s.requireAuth(false, s.handleOLSScriptHandlersList))
-	s.mux.HandleFunc("POST /api/v1/ols/scripthandlers", s.requireAuth(true, s.handleOLSScriptHandlerUpsert))
-	s.mux.HandleFunc("PUT /api/v1/ols/scripthandlers/{suffix}", s.requireAuth(true, s.handleOLSScriptHandlerUpsert))
-	s.mux.HandleFunc("DELETE /api/v1/ols/scripthandlers/{suffix}", s.requireAuth(true, s.handleOLSScriptHandlerDelete))
-	s.mux.HandleFunc("POST /api/v1/ols/test", s.requireAuth(true, s.handleOLSTest))
-	s.mux.HandleFunc("POST /api/v1/ols/reload", s.requireAuth(true, s.handleOLSReload))
-
-	s.mux.HandleFunc("GET /api/v1/sites", s.requireAuth(false, s.handleSitesList))
-	s.mux.HandleFunc("POST /api/v1/sites", s.requireAuth(true, s.handleSitesCreate))
-	s.mux.HandleFunc("GET /api/v1/sites/{name}/detail", s.requireAuth(false, s.handleSitesDetailGet))
-	s.mux.HandleFunc("PUT /api/v1/sites/{name}/detail", s.requireAuth(true, s.handleSitesDetailPut))
-	s.mux.HandleFunc("POST /api/v1/sites/{name}/ssl/custom", s.requireAuth(true, s.handleSitesCustomSSL))
-	s.mux.HandleFunc("DELETE /api/v1/sites/{name}", s.requireAuth(true, s.handleSitesDelete))
-	s.mux.HandleFunc("POST /api/v1/sites/{name}/ssl", s.requireAuth(true, s.handleSitesSSL))
-
-	s.mux.HandleFunc("POST /api/v1/diag/probe", s.requireAuth(true, s.handleDiagProbe))
-	s.mux.HandleFunc("POST /api/v1/diag/sse", s.requireAuth(true, s.handleDiagSSE))
-	s.mux.HandleFunc("POST /api/v1/diag/ws", s.requireAuth(true, s.handleDiagWS))
-	s.mux.HandleFunc("POST /api/v1/diag/route-preview", s.requireAuth(true, s.handleDiagRoutePreview))
-	s.mux.HandleFunc("POST /api/v1/diag/inspect", s.requireAuth(true, s.handleDiagInspect))
-	s.mux.HandleFunc("GET /api/v1/logs", s.requireAuth(false, s.handleLogs))
-	s.mux.HandleFunc("GET /api/v1/certs", s.requireAuth(false, s.handleCertsList))
-
-	s.mux.HandleFunc("GET /api/v1/settings", s.requireAuth(false, s.handleSettingsGet))
-	s.mux.HandleFunc("PUT /api/v1/settings", s.requireAuth(true, s.handleSettingsPut))
-	s.mux.HandleFunc("GET /api/v1/audit-log", s.requireAuth(false, s.handleAuditLog))
-}
-
 // ListenAndServe starts TCP HTTPS (if ListenAddr != "") and/or UDS (if ListenUDS != ""),
 // runs the background ACME renewal loop, and shuts down gracefully on ctx cancellation.
 func (s *Server) ListenAndServe(ctx context.Context) error {
 	if _, err := s.Auth.EnsureSetupToken(); err != nil {
 		return fmt.Errorf("ensure setup token: %w", err)
+	}
+	if rerr := s.ACME.RecoverPendingTransactions(); rerr != nil {
+		s.audit("system", "acme_tx_recover", "tx_journal.json", "failed", "local", rerr.Error())
+	}
+	if n := s.ACME.RecoverPendingDNSCleanups(ctx, s.Vault); n > 0 {
+		s.audit("system", "acme_dns_cleanup_recover", "dns_cleanup.json", "ok", "local", fmt.Sprintf("recovered=%d", n))
 	}
 
 	s.ACME.StartRenewalLoop(ctx, 24*time.Hour, func() []string {
@@ -412,6 +383,21 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		}()
 	}
 
+	flushCtx, flushCancel := context.WithCancel(ctx)
+	defer flushCancel()
+	go func() {
+		t := time.NewTicker(5 * time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-flushCtx.Done():
+				return
+			case <-t.C:
+				_ = s.Auth.FlushTokenUsage() //nolint:errcheck // best-effort periodic token usage flush
+			}
+		}
+	}()
+
 	select {
 	case err := <-errCh:
 		return err
@@ -423,33 +409,122 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	for _, srv := range servers {
 		_ = srv.Shutdown(shCtx) //nolint:errcheck // best-effort graceful shutdown
 	}
+	_ = s.Auth.FlushTokenUsage() //nolint:errcheck // best-effort flush of throttled token usage on shutdown
 	return nil
 }
 
+func isAllowedOSSystemSymlink(path string) bool {
+	if path != "/var/run" && path != "/tmp" {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	return (path == "/var/run" && resolved == "/run") || (path == "/tmp" && resolved == "/private/tmp")
+}
+
+func checkUDSPathAncestors(cleanDir string) error {
+	vol := filepath.VolumeName(cleanDir)
+	rest := strings.TrimPrefix(cleanDir, vol)
+	cur := vol + string(filepath.Separator)
+	for _, seg := range strings.Split(rest, string(filepath.Separator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		next := filepath.Join(cur, seg)
+		info, err := os.Lstat(next)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("stat uds path component %s: %w", next, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if !isAllowedOSSystemSymlink(next) {
+				return fmt.Errorf("uds directory path component %s is a symlink", next)
+			}
+			cur = next
+			continue
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("uds path component %s is not a directory", next)
+		}
+		cur = next
+	}
+	return nil
+}
+
+func isOwnedByRootOrSelf(info os.FileInfo) (uint32, error) {
+	uid, err := fileOwnerUID(info)
+	if err != nil {
+		return 0, err
+	}
+	euid := os.Geteuid()
+	if uid != 0 && (euid < 0 || int64(uid) != int64(euid)) {
+		return uid, fmt.Errorf("untrusted owner uid %d (expected 0 or %d)", uid, euid)
+	}
+	return uid, nil
+}
+
 func ensureSafeUDSDir(dir string) error {
-	info, err := os.Lstat(dir)
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return fmt.Errorf("resolve uds dir %s: %w", dir, err)
+	}
+	cleanDir := filepath.Clean(absDir)
+	if aerr := checkUDSPathAncestors(cleanDir); aerr != nil {
+		return aerr
+	}
+
+	info, err := os.Lstat(cleanDir)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("stat uds dir %s: %w", dir, err)
+			return fmt.Errorf("stat uds dir %s: %w", cleanDir, err)
 		}
-		if merr := os.MkdirAll(dir, 0o750); merr != nil {
-			return fmt.Errorf("mkdir uds dir %s: %w", dir, merr)
+		createPerm := os.FileMode(0o750)
+		parentInfo, perr := os.Stat(filepath.Dir(cleanDir))
+		if perr == nil && parentInfo.Mode().Perm()&0o002 != 0 {
+			createPerm = 0o700
 		}
-		if cerr := os.Chmod(dir, 0o750); cerr != nil { //nolint:gosec // G302: newly created UDS dir allows group access for authorized local peers
-			return fmt.Errorf("chmod uds dir %s: %w", dir, cerr)
+		if merr := os.MkdirAll(cleanDir, createPerm); merr != nil {
+			return fmt.Errorf("mkdir uds dir %s: %w", cleanDir, merr)
+		}
+		if cerr := os.Chmod(cleanDir, createPerm); cerr != nil { //nolint:gosec // G302: newly created UDS dir uses 0700 under world-writable parent or 0750 otherwise
+			return fmt.Errorf("chmod uds dir %s: %w", cleanDir, cerr)
+		}
+		info, err = os.Lstat(cleanDir)
+		if err != nil {
+			return fmt.Errorf("stat created uds dir %s: %w", cleanDir, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("uds parent path %s is not a real directory", cleanDir)
+		}
+		if _, oerr := isOwnedByRootOrSelf(info); oerr != nil {
+			return fmt.Errorf("uds dir %s: %w", cleanDir, oerr)
 		}
 		return nil
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return fmt.Errorf("uds parent path %s is not a real directory", dir)
+		return fmt.Errorf("uds parent path %s is not a real directory", cleanDir)
 	}
-	if info.Mode().Perm()&0o002 != 0 {
-		return fmt.Errorf("refusing world-writable uds parent dir %s (mode %04o)", dir, info.Mode().Perm())
+	uid, oerr := isOwnedByRootOrSelf(info)
+	if oerr != nil {
+		return fmt.Errorf("uds dir %s: %w", cleanDir, oerr)
+	}
+	perm := info.Mode().Perm()
+	if perm&0o002 != 0 {
+		return fmt.Errorf("refusing world-writable uds parent dir %s (mode %04o)", cleanDir, perm)
+	}
+	if uid != 0 && perm&0o020 != 0 {
+		return fmt.Errorf("refusing group-writable non-root uds parent dir %s (mode %04o)", cleanDir, perm)
+	}
+	parentInfo, perr := os.Stat(filepath.Dir(cleanDir))
+	if perr == nil && parentInfo.Mode().Perm()&0o002 != 0 && perm != 0o700 {
+		return fmt.Errorf("refusing uds dir %s under world-writable parent without mode 0700 (mode %04o)", cleanDir, perm)
 	}
 	return nil
 }
-
-type authedHandler func(w http.ResponseWriter, r *http.Request, sess auth.Session)
 
 func rateLimitKey(r *http.Request) string {
 	if uid, ok := peerUIDFromContext(r.Context()); ok {
@@ -458,9 +533,31 @@ func rateLimitKey(r *http.Request) string {
 	return auth.RemoteIP(r)
 }
 
-func (s *Server) requireAuth(checkCSRF bool, next authedHandler) http.HandlerFunc {
+func clientIP(r *http.Request) string {
+	return rateLimitKey(r)
+}
+
+func extractBearerToken(authHdr string) (string, bool) {
+	if len(authHdr) < 7 || !strings.EqualFold(authHdr[:7], "bearer ") {
+		return "", false
+	}
+	val := strings.TrimSpace(authHdr[7:])
+	if val == "" {
+		return "", false
+	}
+	return val, true
+}
+
+func (s *Server) requireRouteAuth(spec routeSpec) http.HandlerFunc {
+	target := spec.Method + " " + spec.Path
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.Auth.AllowAPIRequest(rateLimitKey(r)) {
+		ip := clientIP(r)
+		authValues := r.Header.Values("Authorization")
+		if len(authValues) > 0 {
+			s.handleBearerRouteAuth(w, r, spec, target, ip, authValues)
+			return
+		}
+		if !s.Auth.AllowAPIRequest(ip) {
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
 			return
 		}
@@ -469,14 +566,72 @@ func (s *Server) requireAuth(checkCSRF bool, next authedHandler) http.HandlerFun
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 			return
 		}
-		if checkCSRF {
-			if err := auth.VerifyCSRF(r, sess); err != nil {
-				writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+		if spec.CSRF {
+			if cerr := auth.VerifyCSRF(r, sess); cerr != nil {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": cerr.Error()})
 				return
 			}
 		}
-		next(w, r, sess)
+		spec.AuthedHandler(w, r, auth.SessionPrincipal(sess))
 	}
+}
+
+func (s *Server) handleBearerRouteAuth(w http.ResponseWriter, r *http.Request, spec routeSpec, target, ip string, authValues []string) {
+	if len(authValues) != 1 {
+		_, err := s.Auth.AuthenticateBearer("", ip)
+		if errors.Is(err, auth.ErrRateLimited) {
+			s.audit("anonymous", "auth.bearer_rate_limited", target, "denied", ip, err.Error())
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
+			return
+		}
+		s.audit("anonymous", "auth.bearer_rejected", target, "denied", ip, "multiple Authorization headers")
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid authorization header"})
+		return
+	}
+	authHdr := strings.TrimSpace(authValues[0])
+	bearerVal, ok := extractBearerToken(authHdr)
+	if !ok {
+		_, err := s.Auth.AuthenticateBearer("", ip)
+		if errors.Is(err, auth.ErrRateLimited) {
+			s.audit("anonymous", "auth.bearer_rate_limited", target, "denied", ip, err.Error())
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
+			return
+		}
+		s.audit("anonymous", "auth.bearer_rejected", target, "denied", ip, "unsupported authorization scheme")
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid authorization header"})
+		return
+	}
+	principal, err := s.Auth.AuthenticateBearer(bearerVal, ip)
+	if err != nil {
+		if errors.Is(err, auth.ErrRateLimited) {
+			actor := "anonymous"
+			var rle *auth.TokenRateLimitError
+			if errors.As(err, &rle) {
+				actor = rle.Principal.AuditActor()
+			}
+			s.audit(actor, "auth.bearer_rate_limited", target, "denied", ip, err.Error())
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
+			return
+		}
+		s.audit("anonymous", "auth.bearer_rejected", target, "denied", ip, err.Error())
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+		return
+	}
+	if spec.AuthMode == openapi.AuthSessionOnly {
+		s.audit(principal.AuditActor(), "auth.session_required", target, "denied", ip, "bearer token rejected on session-only endpoint")
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "session authentication required"})
+		return
+	}
+	if spec.Scope != "" && !principal.HasScope(spec.Scope) {
+		s.audit(principal.AuditActor(), "auth.scope_denied", target, "denied", ip, "required_scope="+spec.Scope)
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error":          "insufficient token scope",
+			"required_scope": spec.Scope,
+		})
+		return
+	}
+	// CSRF is intentionally exempted strictly for authenticated Bearer requests.
+	spec.AuthedHandler(w, r, principal)
 }
 
 func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request, prefix string) {
@@ -568,14 +723,66 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v) //nolint:errcheck // client disconnect during response write
 }
 
+func sanitizeAuditField(s string, maxRunes int) string {
+	if s == "" || maxRunes <= 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(s), maxRunes*4))
+	count := 0
+	for _, r := range s {
+		if count >= maxRunes {
+			break
+		}
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+		count++
+	}
+	return b.String()
+}
+
+func unauthAuditActor(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < 3 || len(trimmed) > 32 {
+		return "anonymous"
+	}
+	for _, r := range trimmed {
+		isAlphaNum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		if !isAlphaNum && r != '.' && r != '_' && r != '-' {
+			return "anonymous"
+		}
+	}
+	return trimmed
+}
+
+func safeAuditTarget(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" {
+		u.User = nil
+		u.RawQuery = ""
+		u.Fragment = ""
+		return u.String()
+	}
+	if pathOnly, _, hasQ := strings.Cut(trimmed, "?"); hasQ {
+		trimmed = pathOnly
+	}
+	return diag.RedactLogLine(trimmed)
+}
+
 func (s *Server) audit(actor, action, target, result, remoteIP, detail string) {
 	if err := s.Store.AppendAudit(store.AuditEvent{
-		Actor:    actor,
+		Actor:    sanitizeAuditField(actor, 128),
 		Action:   action,
-		Target:   target,
+		Target:   sanitizeAuditField(target, 256),
 		Result:   result,
 		RemoteIP: remoteIP,
-		Detail:   detail,
+		Detail:   sanitizeAuditField(detail, 1024),
 	}); err != nil {
 		s.auditWriteErrors.Add(1)
 	}
@@ -644,7 +851,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, auth.ErrWeakPassword), errors.Is(err, auth.ErrInvalidUsername):
 			status = http.StatusBadRequest
 		}
-		s.audit(req.Username, "setup", "setup.json", "failed", ip, err.Error())
+		s.audit(unauthAuditActor(req.Username), "setup", "setup.json", "failed", ip, err.Error())
 		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
@@ -654,7 +861,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	auth.SetSessionCookie(w, sid)
-	s.audit(req.Username, "setup", "users.json", "ok", ip, "initial admin created")
+	s.audit(sess.Username, "setup", "users.json", "ok", ip, "initial admin created")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"username":   sess.Username,
 		"csrf_token": sess.CSRFToken,
@@ -679,7 +886,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, auth.ErrAuthBusy) {
 			status = http.StatusServiceUnavailable
 		}
-		s.audit(req.Username, "login", "session", "failed", ip, err.Error())
+		s.audit(unauthAuditActor(req.Username), "login", "session", "failed", ip, err.Error())
 		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
@@ -689,29 +896,43 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	auth.SetSessionCookie(w, sid)
-	s.audit(req.Username, "login", "session", "ok", ip, "")
+	s.audit(sess.Username, "login", "session", "ok", ip, "")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"username":   sess.Username,
 		"csrf_token": sess.CSRFToken,
 	})
 }
 
-func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	s.Auth.RevokeSession(r)
 	auth.ClearSessionCookie(w)
-	s.audit(sess.Username, "logout", "session", "ok", auth.RemoteIP(r), "")
+	s.audit(principal.AuditActor(), "logout", "session", "ok", clientIP(r), "")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (s *Server) handleMe(w http.ResponseWriter, _ *http.Request, sess auth.Session) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"username":   sess.Username,
-		"csrf_token": sess.CSRFToken,
-		"expires_at": sess.ExpiresAt.UTC().Format(time.RFC3339),
-	})
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
+	resp := map[string]any{
+		"username":     principal.Name,
+		"csrf_token":   principal.CSRFToken,
+		"auth_kind":    principal.Kind,
+		"principal_id": principal.ID,
+		"scopes":       principal.Scopes,
+	}
+	if principal.IsSession() {
+		if _, sess, err := s.Auth.GetSession(r); err == nil {
+			resp["expires_at"] = sess.ExpiresAt.UTC().Format(time.RFC3339)
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
+	ip := clientIP(r)
+	if !s.Auth.AllowAuthRequest(ip) {
+		s.audit(principal.AuditActor(), "password_change", principal.Name, "denied", ip, "rate limit exceeded")
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many password change attempts"})
+		return
+	}
 	var req struct {
 		CurrentPassword string `json:"current_password"`
 		NewPassword     string `json:"new_password"`
@@ -719,28 +940,39 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, se
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if err := s.Auth.Authenticate(sess.Username, req.CurrentPassword); err != nil {
+	if err := s.Auth.Authenticate(principal.Name, req.CurrentPassword); err != nil {
+		if errors.Is(err, auth.ErrAuthBusy) {
+			s.audit(principal.AuditActor(), "password_change", principal.Name, "failed", ip, err.Error())
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+			return
+		}
+		s.audit(principal.AuditActor(), "password_change", principal.Name, "failed", ip, "current password incorrect")
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "current password incorrect"})
 		return
 	}
-	if err := s.Auth.SetPassword(sess.Username, req.NewPassword); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if err := s.Auth.SetPassword(principal.Name, req.NewPassword); err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, auth.ErrAuthBusy) {
+			status = http.StatusServiceUnavailable
+		}
+		s.audit(principal.AuditActor(), "password_change", principal.Name, "failed", ip, err.Error())
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
-	sid, newSess, err := s.Auth.CreateSession(sess.Username, auth.RemoteIP(r))
+	sid, newSess, err := s.Auth.CreateSession(principal.Name, auth.RemoteIP(r))
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	auth.SetSessionCookie(w, sid)
-	s.audit(sess.Username, "password_change", sess.Username, "ok", auth.RemoteIP(r), "")
+	s.audit(principal.AuditActor(), "password_change", principal.Name, "ok", ip, "")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"csrf_token": newSess.CSRFToken,
 	})
 }
 
-func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request, _ auth.Session) {
+func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request, _ auth.Principal) {
 	m, mErr := shm.ReadMetrics(s.Cfg.MetricsSHMPath)
 	sys := s.Proc.Collect()
 	resp := map[string]any{
@@ -754,7 +986,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request, _ auth.Se
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
@@ -765,11 +997,14 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, _ auth.Ses
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
+	includeLogs := principal.HasScope(auth.ScopeDiagRead)
 	errLogPath := s.Cfg.OLSErrorLogPath()
 	logOffset := int64(0)
-	if info, err := os.Stat(errLogPath); err == nil {
-		if info.Size() > 4096 {
-			logOffset = info.Size() - 4096
+	if includeLogs {
+		if info, err := os.Stat(errLogPath); err == nil {
+			if info.Size() > 4096 {
+				logOffset = info.Size() - 4096
+			}
 		}
 	}
 
@@ -790,11 +1025,14 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, _ auth.Ses
 		if b, err := json.Marshal(payload); err == nil {
 			_, _ = fmt.Fprintf(w, "event: metrics\ndata: %s\n\n", b) //nolint:errcheck // client disconnect terminates SSE stream
 		}
-		lines, newOff := tailNewLines(errLogPath, logOffset)
-		logOffset = newOff
-		for _, ln := range lines {
-			if b, err := json.Marshal(map[string]string{"line": ln}); err == nil {
-				_, _ = fmt.Fprintf(w, "event: log\ndata: %s\n\n", b) //nolint:errcheck // client disconnect terminates SSE stream
+		if includeLogs {
+			lines, newOff := tailNewLines(errLogPath, logOffset)
+			logOffset = newOff
+			for _, ln := range lines {
+				redacted := diag.RedactLogLine(ln)
+				if b, err := json.Marshal(map[string]string{"line": redacted}); err == nil {
+					_, _ = fmt.Fprintf(w, "event: log\ndata: %s\n\n", b) //nolint:errcheck // client disconnect terminates SSE stream
+				}
 			}
 		}
 		flusher.Flush()
@@ -806,8 +1044,21 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, _ auth.Ses
 		case <-r.Context().Done():
 			return
 		case <-ticker.C:
-			if _, err := s.Auth.ValidateSession(r); err != nil {
-				return
+			if principal.IsSession() {
+				if _, err := s.Auth.ValidateSession(r); err != nil {
+					s.audit(principal.AuditActor(), "stream_terminated", "/api/v1/dashboard/stream", "denied", clientIP(r), err.Error())
+					return
+				}
+			} else {
+				bearerVal, ok := extractBearerToken(strings.TrimSpace(r.Header.Get("Authorization")))
+				if !ok {
+					s.audit(principal.AuditActor(), "stream_terminated", "/api/v1/dashboard/stream", "denied", clientIP(r), "missing bearer token")
+					return
+				}
+				if _, err := s.Auth.ValidateBearerNoQuota(bearerVal); err != nil {
+					s.audit(principal.AuditActor(), "stream_terminated", "/api/v1/dashboard/stream", "denied", clientIP(r), err.Error())
+					return
+				}
 			}
 			sendTick()
 		}
@@ -853,7 +1104,7 @@ func tailNewLines(path string, offset int64) (lines []string, newOffset int64) {
 	return out, newOff
 }
 
-func (s *Server) handleGetDefense(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+func (s *Server) handleGetDefense(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 	scope := normalizeDefenseScope(r.URL.Query().Get("scope"))
 	if scope != "global" {
 		s.handleGetSiteDefense(w, r, scope)
@@ -883,10 +1134,10 @@ func (s *Server) handleGetDefense(w http.ResponseWriter, r *http.Request, _ auth
 	})
 }
 
-func (s *Server) handlePutDefense(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handlePutDefense(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	scope := normalizeDefenseScope(r.URL.Query().Get("scope"))
 	if scope != "global" {
-		s.handlePutSiteDefense(w, r, sess, scope)
+		s.handlePutSiteDefense(w, r, principal, scope)
 		return
 	}
 	var req struct {
@@ -915,18 +1166,18 @@ func (s *Server) handlePutDefense(w http.ResponseWriter, r *http.Request, sess a
 		TargetPath:   confPath,
 		Candidate:    olsconf.Render(doc),
 		ExpectedETag: req.ExpectedETag,
-		Note:         "update defense config by " + sess.Username,
+		Note:         "update defense config by " + principal.AuditActor(),
 	})
 	if err != nil {
-		s.audit(sess.Username, "defense_update", confPath, "failed", auth.RemoteIP(r), err.Error())
+		s.audit(principal.AuditActor(), "defense_update", confPath, "failed", clientIP(r), err.Error())
 		writeJSON(w, conflictOrBad(err), map[string]any{"error": err.Error(), "result": res})
 		return
 	}
-	s.audit(sess.Username, "defense_update", confPath, "ok", auth.RemoteIP(r), "")
+	s.audit(principal.AuditActor(), "defense_update", confPath, "ok", clientIP(r), "")
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleFWDStatus(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+func (s *Server) handleFWDStatus(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 	st, err := s.FWD.Aggregate(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -935,7 +1186,7 @@ func (s *Server) handleFWDStatus(w http.ResponseWriter, r *http.Request, _ auth.
 	writeJSON(w, http.StatusOK, st)
 }
 
-func (s *Server) handleFWDBans(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+func (s *Server) handleFWDBans(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 	st, err := s.FWD.Status(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -944,7 +1195,7 @@ func (s *Server) handleFWDBans(w http.ResponseWriter, r *http.Request, _ auth.Se
 	writeJSON(w, http.StatusOK, st)
 }
 
-func (s *Server) handleFWDBan(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handleFWDBan(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	var req struct {
 		IP     string `json:"ip"`
 		TTL    uint64 `json:"ttl"`
@@ -959,15 +1210,15 @@ func (s *Server) handleFWDBan(w http.ResponseWriter, r *http.Request, sess auth.
 		if errors.Is(err, firewalld.ErrBadArgument) || errors.Is(err, firewalld.ErrRemote) {
 			status = http.StatusBadRequest
 		}
-		s.audit(sess.Username, "firewalld_ban", req.IP, "failed", auth.RemoteIP(r), err.Error())
+		s.audit(principal.AuditActor(), "firewalld_ban", req.IP, "failed", clientIP(r), err.Error())
 		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
-	s.audit(sess.Username, "firewalld_ban", canonical, "ok", auth.RemoteIP(r), fmt.Sprintf("ttl=%d source=%s", req.TTL, req.Source))
+	s.audit(principal.AuditActor(), "firewalld_ban", canonical, "ok", clientIP(r), fmt.Sprintf("ttl=%d source=%s", req.TTL, req.Source))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ip": canonical})
 }
 
-func (s *Server) handleFWDUnban(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handleFWDUnban(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	var req struct {
 		IP string `json:"ip"`
 	}
@@ -980,15 +1231,15 @@ func (s *Server) handleFWDUnban(w http.ResponseWriter, r *http.Request, sess aut
 		if errors.Is(err, firewalld.ErrBadArgument) || errors.Is(err, firewalld.ErrRemote) {
 			status = http.StatusBadRequest
 		}
-		s.audit(sess.Username, "firewalld_unban", req.IP, "failed", auth.RemoteIP(r), err.Error())
+		s.audit(principal.AuditActor(), "firewalld_unban", req.IP, "failed", clientIP(r), err.Error())
 		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
-	s.audit(sess.Username, "firewalld_unban", canonical, "ok", auth.RemoteIP(r), "")
+	s.audit(principal.AuditActor(), "firewalld_unban", canonical, "ok", clientIP(r), "")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ip": canonical})
 }
 
-func (s *Server) handleHtaccessList(w http.ResponseWriter, _ *http.Request, _ auth.Session) {
+func (s *Server) handleHtaccessList(w http.ResponseWriter, _ *http.Request, _ auth.Principal) {
 	sites, err := s.Sites.List()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -1077,7 +1328,7 @@ func (s *Server) confineWPRoot(wpRoot string) (string, error) {
 	return realTarget, nil
 }
 
-func (s *Server) handleHtaccessGet(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+func (s *Server) handleHtaccessGet(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 	siteName := r.URL.Query().Get("site")
 	rel := r.URL.Query().Get("path")
 	if rel == "" {
@@ -1110,7 +1361,7 @@ func (s *Server) handleHtaccessGet(w http.ResponseWriter, r *http.Request, _ aut
 	})
 }
 
-func (s *Server) handleHtaccessPut(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handleHtaccessPut(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	var req struct {
 		Site         string `json:"site"`
 		Path         string `json:"path"`
@@ -1160,7 +1411,7 @@ func (s *Server) handleHtaccessPut(w http.ResponseWriter, r *http.Request, sess 
 	} else {
 		epochWarning = berr.Error()
 	}
-	s.audit(sess.Username, "htaccess_save", req.Site+":"+req.Path, "ok", auth.RemoteIP(r), fmt.Sprintf("epoch_bumped=%v", epochBumped))
+	s.audit(principal.AuditActor(), "htaccess_save", req.Site+":"+req.Path, "ok", clientIP(r), fmt.Sprintf("epoch_bumped=%v", epochBumped))
 	resp := map[string]any{
 		"ok":           true,
 		"etag":         store.SHA256Hex([]byte(req.Content)),
@@ -1173,7 +1424,7 @@ func (s *Server) handleHtaccessPut(w http.ResponseWriter, r *http.Request, sess 
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) handleHtaccessAudit(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+func (s *Server) handleHtaccessAudit(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	var req struct {
 		Site    string `json:"site"`
 		Path    string `json:"path"`
@@ -1181,6 +1432,10 @@ func (s *Server) handleHtaccessAudit(w http.ResponseWriter, r *http.Request, _ a
 	}
 	if !decodeJSON(w, r, &req) {
 		return
+	}
+	auditTarget := req.Site
+	if req.Content != "" && auditTarget == "" {
+		auditTarget = "inline"
 	}
 	var data []byte
 	if req.Content != "" {
@@ -1190,17 +1445,21 @@ func (s *Server) handleHtaccessAudit(w http.ResponseWriter, r *http.Request, _ a
 		if rel == "" {
 			rel = ".htaccess"
 		}
+		auditTarget = req.Site + ":" + rel
 		if err := validateHtaccessRelPath(rel); err != nil {
+			s.audit(principal.AuditActor(), "htaccess_audit", auditTarget, "failed", clientIP(r), err.Error())
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
 		docRoot, err := s.resolveSiteDocRoot(req.Site)
 		if err != nil {
+			s.audit(principal.AuditActor(), "htaccess_audit", auditTarget, "failed", clientIP(r), err.Error())
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 			return
 		}
 		data, err = site.ReadConfinedFile(docRoot, rel, site.MaxHtaccessBytes)
 		if err != nil {
+			s.audit(principal.AuditActor(), "htaccess_audit", auditTarget, "failed", clientIP(r), err.Error())
 			if errors.Is(err, os.ErrNotExist) {
 				writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 				return
@@ -1211,24 +1470,28 @@ func (s *Server) handleHtaccessAudit(w http.ResponseWriter, r *http.Request, _ a
 	}
 	tmpDir, err := os.MkdirTemp(s.Store.Dir(), "htaudit-*")
 	if err != nil {
+		s.audit(principal.AuditActor(), "htaccess_audit", auditTarget, "failed", clientIP(r), err.Error())
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	defer func() { _ = os.RemoveAll(tmpDir) }() //nolint:errcheck // best-effort temp audit dir cleanup
 	target := filepath.Join(tmpDir, ".htaccess")
 	if werr := os.WriteFile(target, data, 0o600); werr != nil {
+		s.audit(principal.AuditActor(), "htaccess_audit", auditTarget, "failed", clientIP(r), werr.Error())
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": werr.Error()})
 		return
 	}
 	rep, err := s.CLI.AuditHtaccess(r.Context(), target)
 	if err != nil {
+		s.audit(principal.AuditActor(), "htaccess_audit", auditTarget, "failed", clientIP(r), err.Error())
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
+	s.audit(principal.AuditActor(), "htaccess_audit", auditTarget, "ok", clientIP(r), "")
 	writeJSON(w, http.StatusOK, rep)
 }
 
-func (s *Server) handleHtaccessExplain(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+func (s *Server) handleHtaccessExplain(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	var req struct {
 		Site   string `json:"site"`
 		URI    string `json:"uri"`
@@ -1241,8 +1504,10 @@ func (s *Server) handleHtaccessExplain(w http.ResponseWriter, r *http.Request, _
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	auditTarget := req.Site + ":" + safeAuditTarget(req.URI)
 	docRoot, err := s.resolveSiteDocRoot(req.Site)
 	if err != nil {
+		s.audit(principal.AuditActor(), "htaccess_explain", auditTarget, "failed", clientIP(r), err.Error())
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
@@ -1256,9 +1521,11 @@ func (s *Server) handleHtaccessExplain(w http.ResponseWriter, r *http.Request, _
 		HTTPS:  req.HTTPS,
 	})
 	if err != nil {
+		s.audit(principal.AuditActor(), "htaccess_explain", auditTarget, "failed", clientIP(r), err.Error())
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
+	s.audit(principal.AuditActor(), "htaccess_explain", auditTarget, "ok", clientIP(r), "")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	if _, werr := w.Write(raw); werr != nil {
@@ -1266,7 +1533,7 @@ func (s *Server) handleHtaccessExplain(w http.ResponseWriter, r *http.Request, _
 	}
 }
 
-func (s *Server) handleOLSGet(w http.ResponseWriter, _ *http.Request, _ auth.Session) {
+func (s *Server) handleOLSGet(w http.ResponseWriter, _ *http.Request, _ auth.Principal) {
 	confPath := s.Cfg.OLSConfigPath()
 	data, etag, _, err := olsconf.ReadConfigWithETag(confPath)
 	if err != nil {
@@ -1294,7 +1561,7 @@ func (s *Server) handleOLSGet(w http.ResponseWriter, _ *http.Request, _ auth.Ses
 	})
 }
 
-func (s *Server) handleOLSPut(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handleOLSPut(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	var req struct {
 		ExpectedETag  string                 `json:"expected_etag"`
 		Raw           string                 `json:"raw"`
@@ -1348,15 +1615,15 @@ func (s *Server) handleOLSPut(w http.ResponseWriter, r *http.Request, sess auth.
 		WPRoot:       wpRoot,
 	})
 	if err != nil {
-		s.audit(sess.Username, "ols_config_apply", confPath, "failed", auth.RemoteIP(r), err.Error())
+		s.audit(principal.AuditActor(), "ols_config_apply", confPath, "failed", clientIP(r), err.Error())
 		writeJSON(w, conflictOrBad(err), map[string]any{"error": err.Error(), "result": res})
 		return
 	}
-	s.audit(sess.Username, "ols_config_apply", confPath, "ok", auth.RemoteIP(r), "snapshot="+res.SnapshotID)
+	s.audit(principal.AuditActor(), "ols_config_apply", confPath, "ok", clientIP(r), "snapshot="+res.SnapshotID)
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleOLSAudit(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+func (s *Server) handleOLSAudit(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	var req struct {
 		Raw    string `json:"raw"`
 		WPRoot string `json:"wp_root"`
@@ -1364,8 +1631,13 @@ func (s *Server) handleOLSAudit(w http.ResponseWriter, r *http.Request, _ auth.S
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	auditTarget := s.Cfg.OLSConfigPath()
+	if req.Raw != "" {
+		auditTarget = "inline"
+	}
 	wpRoot, err := s.confineWPRoot(req.WPRoot)
 	if err != nil {
+		s.audit(principal.AuditActor(), "ols_audit", auditTarget, "failed", clientIP(r), err.Error())
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -1373,25 +1645,29 @@ func (s *Server) handleOLSAudit(w http.ResponseWriter, r *http.Request, _ auth.S
 	if req.Raw != "" {
 		tmpDir, terr := os.MkdirTemp(s.Store.Dir(), "olsaudit-*")
 		if terr != nil {
+			s.audit(principal.AuditActor(), "ols_audit", auditTarget, "failed", clientIP(r), terr.Error())
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": terr.Error()})
 			return
 		}
 		defer func() { _ = os.RemoveAll(tmpDir) }() //nolint:errcheck // best-effort temp audit dir cleanup
 		target = filepath.Join(tmpDir, "httpd_config.conf")
 		if werr := os.WriteFile(target, []byte(req.Raw), 0o600); werr != nil {
+			s.audit(principal.AuditActor(), "ols_audit", auditTarget, "failed", clientIP(r), werr.Error())
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": werr.Error()})
 			return
 		}
 	}
 	rep, err := s.CLI.AuditOLSConfig(r.Context(), target, wpRoot)
 	if err != nil {
+		s.audit(principal.AuditActor(), "ols_audit", auditTarget, "failed", clientIP(r), err.Error())
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
+	s.audit(principal.AuditActor(), "ols_audit", auditTarget, "ok", clientIP(r), "")
 	writeJSON(w, http.StatusOK, rep)
 }
 
-func (s *Server) handleOLSSnapshots(w http.ResponseWriter, _ *http.Request, _ auth.Session) {
+func (s *Server) handleOLSSnapshots(w http.ResponseWriter, _ *http.Request, _ auth.Principal) {
 	snaps, err := s.Store.ListSnapshots()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -1400,7 +1676,7 @@ func (s *Server) handleOLSSnapshots(w http.ResponseWriter, _ *http.Request, _ au
 	writeJSON(w, http.StatusOK, map[string]any{"snapshots": snaps})
 }
 
-func (s *Server) handleOLSRollback(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handleOLSRollback(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	id := r.PathValue("id")
 	var req struct {
 		ExpectedETag string `json:"expected_etag"`
@@ -1414,15 +1690,15 @@ func (s *Server) handleOLSRollback(w http.ResponseWriter, r *http.Request, sess 
 		if errors.Is(err, store.ErrNotFound) {
 			status = http.StatusNotFound
 		}
-		s.audit(sess.Username, "ols_rollback", id, "failed", auth.RemoteIP(r), err.Error())
+		s.audit(principal.AuditActor(), "ols_rollback", id, "failed", clientIP(r), err.Error())
 		writeJSON(w, status, map[string]any{"error": err.Error(), "result": res})
 		return
 	}
-	s.audit(sess.Username, "ols_rollback", id, "ok", auth.RemoteIP(r), "")
+	s.audit(principal.AuditActor(), "ols_rollback", id, "ok", clientIP(r), "")
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleSitesList(w http.ResponseWriter, _ *http.Request, _ auth.Session) {
+func (s *Server) handleSitesList(w http.ResponseWriter, _ *http.Request, _ auth.Principal) {
 	sites, err := s.Sites.ListSites()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -1431,7 +1707,7 @@ func (s *Server) handleSitesList(w http.ResponseWriter, _ *http.Request, _ auth.
 	writeJSON(w, http.StatusOK, map[string]any{"sites": sites})
 }
 
-func (s *Server) handleSitesCreate(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handleSitesCreate(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	var req site.CreateRequest
 	if !decodeJSON(w, r, &req) {
 		return
@@ -1439,30 +1715,34 @@ func (s *Server) handleSitesCreate(w http.ResponseWriter, r *http.Request, sess 
 	st, err := s.Sites.Create(r.Context(), req)
 	if err != nil {
 		status := classifySiteError(err)
-		s.audit(sess.Username, "site_create", req.Name, "failed", auth.RemoteIP(r), err.Error())
+		s.audit(principal.AuditActor(), "site_create", req.Name, "failed", clientIP(r), err.Error())
 		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
-	s.audit(sess.Username, "site_create", st.Name, "ok", auth.RemoteIP(r), st.Template+" "+st.Domain)
+	s.audit(principal.AuditActor(), "site_create", st.Name, "ok", clientIP(r), st.Template+" "+st.Domain)
 	writeJSON(w, http.StatusCreated, st)
 }
 
-func (s *Server) handleSitesDelete(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handleSitesDelete(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	name := r.PathValue("name")
 	if err := s.Sites.Delete(r.Context(), name); err != nil {
 		status := classifySiteError(err)
-		s.audit(sess.Username, "site_delete", name, "failed", auth.RemoteIP(r), err.Error())
+		s.audit(principal.AuditActor(), "site_delete", name, "failed", clientIP(r), err.Error())
 		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
-	s.audit(sess.Username, "site_delete", name, "ok", auth.RemoteIP(r), "")
+	s.audit(principal.AuditActor(), "site_delete", name, "ok", clientIP(r), "")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (s *Server) handleSitesSSL(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handleSitesSSL(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	name := r.PathValue("name")
 	var req struct {
-		Force bool `json:"force"`
+		Challenge       string   `json:"challenge"`
+		DNSProviderID   string   `json:"dns_provider_id"`
+		Domains         []string `json:"domains"`
+		IncludeWildcard bool     `json:"include_wildcard"`
+		Force           bool     `json:"force"`
 	}
 	if !decodeOptionalJSON(w, r, &req) {
 		return
@@ -1472,23 +1752,35 @@ func (s *Server) handleSitesSSL(w http.ResponseWriter, r *http.Request, sess aut
 		writeJSON(w, classifySiteError(err), map[string]string{"error": err.Error()})
 		return
 	}
-	issued, err := s.ACME.EnsureCertificate(r.Context(), st.Domain, req.Force)
+	challenge := strings.ToLower(strings.TrimSpace(req.Challenge))
+	if challenge == "" {
+		challenge = acme.ChallengeHTTP01
+	}
+	domains := req.Domains
+	if len(domains) == 0 {
+		domains = []string{st.Domain}
+		if challenge == acme.ChallengeDNS01 && req.IncludeWildcard && !strings.HasPrefix(st.Domain, "*.") {
+			domains = append(domains, "*."+st.Domain)
+		}
+	}
+	issued, status, err := s.issueCertificateByChallenge(r, domains, challenge, strings.TrimSpace(req.DNSProviderID), req.Force)
 	if err != nil {
-		s.audit(sess.Username, "site_ssl", name, "failed", auth.RemoteIP(r), err.Error())
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		s.audit(principal.AuditActor(), "site_ssl", name, "failed", clientIP(r), "challenge="+challenge+" "+err.Error())
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
 	updated, err := s.Sites.AttachSSL(r.Context(), name, issued.CertPath, issued.KeyPath)
 	if err != nil {
-		s.audit(sess.Username, "site_ssl", name, "failed", auth.RemoteIP(r), err.Error())
+		s.audit(principal.AuditActor(), "site_ssl", name, "failed", clientIP(r), err.Error())
 		writeJSON(w, classifySiteError(err), map[string]string{"error": err.Error()})
 		return
 	}
-	s.audit(sess.Username, "site_ssl", name, "ok", auth.RemoteIP(r), st.Domain)
+	s.recordCertSiteRef(issued.CertID, name)
+	s.audit(principal.AuditActor(), "site_ssl", name, "ok", clientIP(r), strings.Join(domains, ",")+" challenge="+challenge)
 	writeJSON(w, http.StatusOK, map[string]any{"site": updated, "certificate": issued})
 }
 
-func (s *Server) handleSettingsGet(w http.ResponseWriter, _ *http.Request, _ auth.Session) {
+func (s *Server) handleSettingsGet(w http.ResponseWriter, _ *http.Request, _ auth.Principal) {
 	s.settingsMu.RLock()
 	cur := s.settings
 	s.settingsMu.RUnlock()
@@ -1499,7 +1791,7 @@ func (s *Server) handleSettingsGet(w http.ResponseWriter, _ *http.Request, _ aut
 	})
 }
 
-func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	var req Settings
 	if !decodeJSON(w, r, &req) {
 		return
@@ -1556,14 +1848,14 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request, sess 
 			certIssued = &ic
 		}
 	}
-	s.audit(sess.Username, "settings_update", "settings.json", "ok", auth.RemoteIP(r), "")
+	s.audit(principal.AuditActor(), "settings_update", "settings.json", "ok", clientIP(r), "")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"settings":    req,
 		"certificate": certIssued,
 	})
 }
 
-func (s *Server) handleAuditLog(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+func (s *Server) handleAuditLog(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 	limit := 100
 	if raw := r.URL.Query().Get("limit"); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 500 {

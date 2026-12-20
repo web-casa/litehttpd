@@ -168,6 +168,11 @@ func levelMatches(lineLevel, want string) bool {
 	return lineLevel == want
 }
 
+// RedactLogLine masks secrets in a single raw log line before returning it to callers.
+func RedactLogLine(line string) string {
+	return redactLine(line)
+}
+
 func redactLine(line string) string {
 	out := jsonSecretPattern.ReplaceAllStringFunc(line, func(m string) string {
 		name, _, ok := strings.Cut(m, ":")

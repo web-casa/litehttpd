@@ -2,17 +2,20 @@
   import { api, ApiError } from '../api';
   import { appState } from '../state.svelte';
   import type {
+    DNSProviderView,
     ListenerBinding,
     ListenerConfig,
     MultiApplyResult,
     RoutePreview,
     Site,
+    TLSAuditReport,
     VHostContext,
     VHostDetail,
     VHostWebSocket,
   } from '../types';
   import FieldHint from './FieldHint.svelte';
   import Icon from './Icon.svelte';
+  import TLSAuditPanel from './TLSAuditPanel.svelte';
 
   type DetailTab =
     | 'general'
@@ -33,6 +36,8 @@
   } = $props();
 
   let isZh = $derived(appState.locale === 'zh');
+  let tTls = $derived(appState.t.tlsAudit);
+  let tDns = $derived(appState.t.dns);
 
   let activeTab = $state<DetailTab>('general');
   let loading = $state(true);
@@ -56,6 +61,16 @@
 
   // ACME & custom SSL
   let issuingSSL = $state(false);
+  let sslChallenge = $state<'http-01' | 'dns-01'>('http-01');
+  let sslProviderId = $state('');
+  let sslIncludeWildcard = $state(false);
+  let sslForce = $state(false);
+  let dnsProviders = $state.raw<DNSProviderView[]>([]);
+  let tlsAuditBusy = $state(false);
+  let tlsAuditErr = $state('');
+  let tlsAuditReport = $state.raw<TLSAuditReport | null>(null);
+  let loadSeq = 0;
+  let tlsAuditSeq = 0;
   let showCustomSSL = $state(false);
   let customCertPem = $state('');
   let customKeyPem = $state('');
@@ -188,15 +203,25 @@
   }
 
   async function loadAll(targetName: string) {
+    const seq = ++loadSeq;
     loading = true;
     loadError = '';
     try {
-      const [detRes, lisRes] = await Promise.allSettled([
+      const [detRes, lisRes, dnsRes] = await Promise.allSettled([
         api.sitesDetailGet(targetName),
         api.olsListenersList(),
+        api.dnsProvidersList(),
       ]);
+      if (seq !== loadSeq) return;
       if (detRes.status !== 'fulfilled') {
         throw detRes.reason;
+      }
+      if (dnsRes.status === 'fulfilled') {
+        const list = dnsRes.value.providers ?? [];
+        dnsProviders = list;
+        if (!sslProviderId && list.length > 0) {
+          sslProviderId = list[0].id;
+        }
       }
       if (lisRes.status === 'fulfilled') {
         listenersLoaded = true;
@@ -206,14 +231,21 @@
         applyLoadedState(detRes.value, []);
       }
     } catch (err) {
+      if (seq !== loadSeq) return;
       loadError = err instanceof ApiError ? err.message : String(err);
     } finally {
-      loading = false;
+      if (seq === loadSeq) loading = false;
     }
   }
 
   $effect(() => {
-    void loadAll(siteName);
+    const target = siteName;
+    tlsAuditSeq++;
+    tlsAuditBusy = false;
+    tlsAuditReport = null;
+    tlsAuditErr = '';
+    sslForce = false;
+    void loadAll(target);
   });
 
   function buildListenerBindings(): ListenerBinding[] {
@@ -316,15 +348,46 @@
   /* ── ACME & Custom PEM SSL ── */
   async function handleIssueAcme() {
     if (!site || issuingSSL) return;
+    if (sslChallenge === 'dns-01' && !sslProviderId) {
+      appState.toast('warn', tDns.providerRequired);
+      return;
+    }
     issuingSSL = true;
     try {
-      await api.sitesSSL(site.name, site.ssl_enabled);
+      await api.siteIssueSSL(site.name, {
+        challenge: sslChallenge,
+        dns_provider_id: sslChallenge === 'dns-01' ? sslProviderId : undefined,
+        include_wildcard: sslChallenge === 'dns-01' ? sslIncludeWildcard : false,
+        force: sslForce,
+      });
+      sslForce = false;
       appState.toast('ok', appState.t.sites.sslOk);
       await loadAll(siteName);
     } catch (err) {
       appState.toast('err', err instanceof ApiError ? err.message : String(err), 6000);
     } finally {
       issuingSSL = false;
+    }
+  }
+
+  async function handleRunTLSAudit() {
+    if (!site || tlsAuditBusy) return;
+    const seq = ++tlsAuditSeq;
+    tlsAuditBusy = true;
+    tlsAuditErr = '';
+    tlsAuditReport = null;
+    try {
+      const report = await api.diagTLS({
+        site: site.name,
+        probe_pqc: true,
+      });
+      if (seq !== tlsAuditSeq) return;
+      tlsAuditReport = report;
+    } catch (err) {
+      if (seq !== tlsAuditSeq) return;
+      tlsAuditErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      if (seq === tlsAuditSeq) tlsAuditBusy = false;
     }
   }
 
@@ -892,6 +955,15 @@
               {/if}
             </div>
             <div class="row">
+              <button
+                type="button"
+                class="pg-btn subtle sm"
+                disabled={tlsAuditBusy}
+                onclick={() => void handleRunTLSAudit()}
+              >
+                <Icon name="shield" size={13} />
+                <span>{tlsAuditBusy ? tTls.running : tTls.btnLabel}</span>
+              </button>
               <button type="button" class="pg-btn subtle sm" onclick={() => { customSSLError = ''; showCustomSSL = true; }}>
                 <Icon name="key" size={13} />
                 <span>{appState.t.sites.customSsl}</span>
@@ -902,16 +974,80 @@
                   {issuingSSL
                     ? appState.t.sites.issuingSsl
                     : site?.ssl_enabled
-                      ? isZh
-                        ? '续期 ACME 证书'
-                        : 'Renew ACME SSL'
-                      : isZh
-                        ? '一键申请 ACME HTTP-01'
-                        : 'Issue ACME HTTP-01'}
+                      ? appState.t.sites.renewSsl
+                      : sslChallenge === 'dns-01'
+                        ? tDns.siteIssueDns
+                        : tDns.siteIssueHttp}
                 </span>
               </button>
             </div>
           </div>
+
+          <!-- ACME Challenge Selector (HTTP-01 / DNS-01 + Wildcard) -->
+          <div class="ssl-challenge-box pg-surface bordered">
+            <div class="grid-2" style="align-items:end">
+              <div class="pg-field">
+                <label class="pg-field-label" for="vh-ssl-challenge">{tDns.challengeLabel}</label>
+                <select id="vh-ssl-challenge" class="pg-select" bind:value={sslChallenge}>
+                  <option value="http-01">{tDns.challengeHttp}</option>
+                  <option value="dns-01">{tDns.challengeDns}</option>
+                </select>
+              </div>
+              {#if sslChallenge === 'dns-01'}
+                <div class="pg-field">
+                  <label class="pg-field-label" for="vh-ssl-provider">{tDns.providerLabel}</label>
+                  {#if dnsProviders.length === 0}
+                    <div class="pg-alert warn" style="padding:7px 10px;font-size:12px">
+                      <Icon name="warn" size={13} />
+                      <span>{tDns.noProvidersHint}</span>
+                    </div>
+                  {:else}
+                    <select id="vh-ssl-provider" class="pg-select" bind:value={sslProviderId}>
+                      <option value="">{tDns.providerPlaceholder}</option>
+                      {#each dnsProviders as prov (prov.id)}
+                        <option value={prov.id}>{prov.name} ({prov.type})</option>
+                      {/each}
+                    </select>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+            <div class="row-between" style="gap:10px;flex-wrap:wrap">
+              <div class="row" style="gap:16px;flex-wrap:wrap">
+                {#if sslChallenge === 'dns-01'}
+                  <label class="pg-switch">
+                    <input type="checkbox" bind:checked={sslIncludeWildcard} />
+                    <span class="pg-switch-track"></span>
+                    <span style="font-size:13px">
+                      {tDns.includeWildcard}
+                      {#if site?.domain}
+                        <code class="mono" style="margin-left:4px">*.{site.domain.replace(/^\*\./, '')}</code>
+                      {/if}
+                    </span>
+                  </label>
+                {/if}
+                <label class="pg-switch">
+                  <input type="checkbox" bind:checked={sslForce} />
+                  <span class="pg-switch-track"></span>
+                  <span style="font-size:13px">{tDns.forceRenew}</span>
+                </label>
+              </div>
+              {#if sslChallenge === 'dns-01'}
+                <span class="dim" style="font-size:12px">{tDns.siteChallengeHint}</span>
+              {/if}
+            </div>
+          </div>
+
+          {#if tlsAuditErr}
+            <div class="pg-alert err">
+              <Icon name="error" size={15} />
+              <span class="mono">{tlsAuditErr}</span>
+            </div>
+          {/if}
+
+          {#if tlsAuditReport}
+            <TLSAuditPanel report={tlsAuditReport} onClose={() => (tlsAuditReport = null)} />
+          {/if}
 
           <div class="grid-3">
             <div class="pg-field">
@@ -1670,5 +1806,13 @@
     border-radius: var(--radius-sm);
     font-size: 12.5px;
     flex-wrap: wrap;
+  }
+
+  .ssl-challenge-box {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 14px;
+    background: var(--bg);
   }
 </style>

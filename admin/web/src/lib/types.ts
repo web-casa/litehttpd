@@ -100,6 +100,54 @@ export interface EffectiveField {
 
 export type DiscoveredPortCategory = 'app' | 'ai' | 'system' | 'database';
 
+export interface ContainerPort {
+  host_ip?: string;
+  public_port: number;
+  private_port: number;
+  protocol: string;
+}
+
+export interface ContainerMatch {
+  container_id: string;
+  container_name: string;
+  image: string;
+  runtime: string;
+  compose_project?: string;
+  private_port: number;
+  confidence: 'exact' | 'wildcard_bind' | string;
+  hint_domain?: string;
+  hint_profile?: string;
+}
+
+export interface DiscoveredContainer {
+  id: string;
+  name: string;
+  image: string;
+  runtime: string;
+  state: string;
+  compose_project?: string;
+  ports?: ContainerPort[];
+  hint_domain?: string;
+  hint_profile?: string;
+}
+
+export interface RuntimeStatus {
+  runtime: string;
+  socket_path: string;
+  available: boolean;
+  count: number;
+  error?: string;
+}
+
+export interface ContainerDiscoveryResult {
+  enabled: boolean;
+  runtimes: RuntimeStatus[];
+  containers: DiscoveredContainer[];
+  security_notice_zh: string;
+  security_notice_en: string;
+  drop_in_snippet: string;
+}
+
 export interface DiscoveredPort {
   port: number;
   addrs: string[];
@@ -111,6 +159,9 @@ export interface DiscoveredPort {
   publish_recommended: boolean;
   needs_auth_warning: boolean;
   published_site?: string;
+  systemd_unit?: string;
+  systemd_candidates?: string[];
+  container_matches?: ContainerMatch[];
 }
 
 /* ── SHM Telemetry & System Metrics ── */
@@ -976,8 +1027,61 @@ export interface SiteDetailUpdate {
   note?: string;
 }
 
+export type DNSProviderType = 'cloudflare' | 'aliyun' | 'webhook';
+
+export interface DNSProviderView {
+  id: string;
+  name: string;
+  type: DNSProviderType;
+  zone_hint?: string;
+  masked_summary: string;
+  allow_loopback?: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DNSProviderInput {
+  name: string;
+  type: DNSProviderType;
+  cloudflare?: {
+    api_token?: string;
+    zone_id?: string;
+  };
+  aliyun?: {
+    access_key_id?: string;
+    access_key_secret?: string;
+    domain_name?: string;
+  };
+  webhook?: {
+    endpoint_url?: string;
+    allow_loopback?: boolean;
+    bearer_token?: string;
+    hmac_secret?: string;
+  };
+}
+
+export interface DNSProviderTestResult {
+  ok: boolean;
+  zone?: string;
+  message?: string;
+  error?: string;
+}
+
+export interface CertIssueRequest {
+  domains?: string[];
+  domain?: string;
+  challenge?: 'http-01' | 'dns-01';
+  dns_provider_id?: string;
+  force?: boolean;
+  site?: string;
+  include_wildcard?: boolean;
+}
+
 export interface IssuedCert {
   domain: string;
+  domains?: string[];
+  cert_id?: string;
+  challenge?: 'http-01' | 'dns-01' | string;
   cert_path: string;
   key_path: string;
   not_after: string;
@@ -985,10 +1089,15 @@ export interface IssuedCert {
 }
 
 export interface CertificateInfo {
+  cert_id?: string;
   scope: string;
   source: 'acme' | 'custom' | 'listener';
   domain: string;
   sans?: string[];
+  challenge?: 'http-01' | 'dns-01' | string;
+  dns_provider_id?: string;
+  referenced_sites?: string[];
+  last_error?: string;
   issuer?: string;
   not_before?: string;
   not_after?: string;
@@ -1000,6 +1109,70 @@ export interface CertificateInfo {
 }
 
 export type CertSummary = CertificateInfo;
+
+export interface TLSAuditRequest {
+  domain?: string;
+  site?: string;
+  sni?: string;
+  cert_path?: string;
+  local_addr?: string;
+  public_port?: number;
+  skip_public?: boolean;
+  check_hsts?: boolean;
+  probe_pqc?: boolean;
+}
+
+export interface TLSCertSnapshot {
+  subject: string;
+  issuer: string;
+  sans: string[];
+  not_before: string;
+  not_after: string;
+  days_left: number;
+  sha256: string;
+  self_signed: boolean;
+  serial: string;
+}
+
+export interface TLSProbeEndpoint {
+  checked: boolean;
+  address?: string;
+  sni?: string;
+  reachable: boolean;
+  handshake_ok: boolean;
+  hostname_ok: boolean;
+  chain_trusted: boolean;
+  expired: boolean;
+  self_signed: boolean;
+  verify_error?: string;
+  tls_version?: string;
+  alpn?: string;
+  cipher_suite?: string;
+  curve_id?: number;
+  curve_name?: string;
+  pqc_negotiated: boolean;
+  pqc_support: 'negotiated' | 'supported' | 'unsupported' | 'unknown' | string;
+  hsts?: string;
+  dial_ms: number;
+  error?: string;
+  cert?: TLSCertSnapshot;
+}
+
+export interface TLSAuditReport {
+  domain: string;
+  sni: string;
+  status: 'ok' | 'warn' | 'error';
+  disk_local_match?: boolean;
+  local_public_match?: boolean;
+  disk?: TLSCertSnapshot;
+  disk_error?: string;
+  local: TLSProbeEndpoint;
+  public: TLSProbeEndpoint;
+  diagnosis_zh: string;
+  diagnosis_en: string;
+  verify_note_zh: string;
+  verify_note_en: string;
+}
 
 /* ── Diagnostics & Logs ── */
 
@@ -1119,6 +1292,37 @@ export interface AuditEvent {
   result: string;
   remote_ip?: string;
   detail?: string;
+}
+
+export type APITokenScope =
+  | 'read'
+  | 'diag:read'
+  | 'proxy:write'
+  | 'cert:write'
+  | 'defense:write'
+  | 'admin';
+
+export interface APITokenView {
+  id: string;
+  name: string;
+  prefix?: string;
+  scopes: string[];
+  created_at: string;
+  expires_at?: string;
+  last_used_at?: string;
+  revoked_at?: string;
+  revoked: boolean;
+}
+
+export interface APITokenCreateRequest {
+  name: string;
+  scopes: string[];
+  ttl_days?: number;
+}
+
+export interface APITokenCreatedResponse {
+  token: APITokenView;
+  plaintext: string;
 }
 
 export interface ToastMessage {

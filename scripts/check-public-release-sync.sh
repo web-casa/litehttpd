@@ -86,7 +86,7 @@ fi
 cp -a "$tmpdir/private/public-repo/litehttpd/." "$tmpdir/before/"
 cp -a "$tmpdir/private/public-repo/litehttpd/." "$tmpdir/after/"
 
-managed_dirs="src include tools tests docs patches rust firewalld admin packaging scripts .github"
+managed_dirs="src include tools tests docs patches rust firewalld admin packaging scripts skills .github"
 for managed_dir in $managed_dirs; do
     rm -rf "$tmpdir/after/$managed_dir"
     if [ -d "$tmpdir/private/$managed_dir" ]; then
@@ -110,7 +110,7 @@ find "$tmpdir/after" -name .git -prune -o -type d \
     \( -name node_modules -o -name dist -o -name out -o -name build \
        -o -name 'build-*' -o -name target -o -name __pycache__ \
        -o -name _deps -o -name CMakeFiles -o -name .astro \) \
-    -exec rm -rf {} +
+    -prune -exec rm -rf {} +
 find "$tmpdir/after" -name .git -prune -o -type f \
     \( -name '*.so' -o -name '*.o' -o -name '*.a' -o -name '*.dylib' \
        -o -name '*.gcda' -o -name '*.gcno' -o -name '*.gcov' -o -name '*.pyc' \

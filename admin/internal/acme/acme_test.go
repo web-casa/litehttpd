@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -331,5 +332,94 @@ func TestFullHTTP01FlowBadNonceRetryAndHotReload(t *testing.T) {
 	ae := &acmeError{Type: "urn:ietf:params:acme:error:rateLimited", Detail: "slow down", Status: 429}
 	if !strings.Contains(ae.Error(), "rateLimited") {
 		t.Fatalf("unexpected ACMEError.Error(): %q", ae.Error())
+	}
+}
+
+func TestClientSetConfigAndEnsureAccountConcurrencyAndCorruptKey(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var accts atomic.Int32
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	mux.HandleFunc("GET /dir1", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"newNonce":   srv.URL + "/nonce",
+			"newAccount": srv.URL + "/acct",
+			"newOrder":   srv.URL + "/order",
+		})
+	})
+	mux.HandleFunc("GET /dir2", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"newNonce":   srv.URL + "/nonce",
+			"newAccount": srv.URL + "/acct",
+			"newOrder":   srv.URL + "/order",
+		})
+	})
+	mux.HandleFunc("HEAD /nonce", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Replay-Nonce", "n1")
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("POST /acct", func(w http.ResponseWriter, _ *http.Request) {
+		accts.Add(1)
+		w.Header().Set("Replay-Nonce", "n2")
+		w.Header().Set("Location", srv.URL+"/acct/1")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"status":"valid"}`))
+	})
+
+	c := NewClient(st, filepath.Join(dir, "ch"), srv.URL+"/dir1", "a@example.test")
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				c.cfgMu.RLock()
+				if derr := c.ensureDirectory(context.Background()); derr == nil {
+					_ = c.ensureAccount(context.Background())
+				}
+				c.cfgMu.RUnlock()
+			}
+		}()
+	}
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				target := srv.URL + "/dir1"
+				if (j+id)%2 == 0 {
+					target = srv.URL + "/dir2"
+				}
+				_ = c.SetConfig(target, "a@example.test")
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Corrupt existing account key MUST return an explicit error without overwriting it.
+	corruptDir := t.TempDir()
+	cst, err := store.New(corruptDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cc := NewClient(cst, filepath.Join(corruptDir, "ch"), srv.URL+"/dir1", "a@example.test")
+	keyPath := filepath.Join(cst.Dir(), "acme", cc.accountKeyFilename(srv.URL+"/dir1"))
+	if werr := store.AtomicWrite(keyPath, []byte("not-a-valid-pem-key"), 0o600); werr != nil {
+		t.Fatal(werr)
+	}
+	if derr := cc.ensureDirectory(context.Background()); derr != nil {
+		t.Fatal(derr)
+	}
+	if aerr := cc.ensureAccount(context.Background()); aerr == nil || !strings.Contains(aerr.Error(), "corrupt ACME account key") {
+		t.Fatalf("expected corrupt account key error, got %v", aerr)
+	}
+	after, _ := os.ReadFile(keyPath)
+	if string(after) != "not-a-valid-pem-key" {
+		t.Fatal("ensureAccount must not overwrite existing corrupt key file")
 	}
 }

@@ -1264,3 +1264,57 @@ func TestCrossReviewHardening(t *testing.T) {
 		t.Fatalf("ApplyVHostDetail partially mutated doc on error: %q", Render(atomicDoc))
 	}
 }
+
+func TestEnsureListenerDefaultSSL(t *testing.T) {
+	raw := `listener SSL {
+  address                 *:443
+  secure                  1
+  map                     Example example.com
+}
+`
+	doc, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	certPath := "/var/lib/litehttpd-admin/certs/default/fullchain.pem"
+	keyPath := "/var/lib/litehttpd-admin/certs/default/privkey.pem"
+	if err = doc.EnsureListenerDefaultSSL(443, certPath, keyPath); err != nil {
+		t.Fatalf("EnsureListenerDefaultSSL failed: %v", err)
+	}
+	rendered := Render(doc)
+	for _, want := range []string{
+		"  keyFile " + keyPath,
+		"  certFile " + certPath,
+		"  certChain 1",
+		"  sslProtocol 24",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("expected rendered listener to contain %q, got:\n%s", want, rendered)
+		}
+	}
+
+	// Preserve existing keyFile/certFile when already configured.
+	existingCert := "/etc/ssl/existing/fullchain.pem"
+	existingKey := "/etc/ssl/existing/privkey.pem"
+	rawExisting := "listener SSL {\n" +
+		"  address                 *:443\n" +
+		"  secure                  1\n" +
+		"  keyFile                 " + existingKey + "\n" +
+		"  certFile                " + existingCert + "\n" +
+		"  map                     Example example.com\n" +
+		"}\n"
+	existingDoc, err := Parse(rawExisting)
+	if err != nil {
+		t.Fatalf("Parse existing failed: %v", err)
+	}
+	if err := existingDoc.EnsureListenerDefaultSSL(443, certPath, keyPath); err != nil {
+		t.Fatalf("EnsureListenerDefaultSSL existing failed: %v", err)
+	}
+	existingRendered := Render(existingDoc)
+	if existingRendered != rawExisting {
+		t.Fatalf("expected existing listener SSL config preserved unchanged:\nwant:\n%s\ngot:\n%s", rawExisting, existingRendered)
+	}
+	if strings.Contains(existingRendered, certPath) || strings.Contains(existingRendered, keyPath) {
+		t.Fatalf("existing listener keyFile/certFile should not be overwritten:\n%s", existingRendered)
+	}
+}

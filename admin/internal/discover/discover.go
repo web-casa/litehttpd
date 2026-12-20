@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,28 +20,28 @@ import (
 
 const maxCmdlineLen = 256
 
-var sensitiveCmdFlags = map[string]bool{
-	"--password":      true,
-	"--passwd":        true,
-	"--token":         true,
-	"--secret":        true,
-	"--api-key":       true,
-	"--apikey":        true,
-	"--auth":          true,
-	"--access-token":  true,
-	"--refresh-token": true,
-	"--client-secret": true,
+var sensitiveFlagSubstrings = []string{
+	"pass",
+	"pwd",
+	"secret",
+	"token",
+	"key",
+	"auth",
+	"cred",
 }
 
 var sensitiveEnvTokens = []string{
-	"PASSWORD",
-	"PASSWD",
-	"TOKEN",
+	"PASS",
+	"PWD",
 	"SECRET",
-	"API_KEY",
-	"APIKEY",
+	"TOKEN",
+	"KEY",
 	"AUTH",
+	"CRED",
+	"AWS_",
 }
+
+var urlCredPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]*@)`)
 
 // ProcSocket is a single parsed listening entry from /proc/net/tcp or /proc/net/tcp6.
 type ProcSocket struct {
@@ -54,22 +55,27 @@ type ProcSocket struct {
 // DiscoveredPort describes a listening local TCP service with optional process
 // metadata and LiteHTTPD reverse-proxy classification.
 type DiscoveredPort struct {
-	Port               int      `json:"port"`
-	Addrs              []string `json:"addrs"`
-	PID                int      `json:"pid,omitempty"`
-	Process            string   `json:"process,omitempty"`
-	Cmdline            string   `json:"cmdline,omitempty"`
-	Category           string   `json:"category"` // "app" | "ai" | "system" | "database"
-	Label              string   `json:"label,omitempty"`
-	PublishRecommended bool     `json:"publish_recommended"`
-	NeedsAuthWarning   bool     `json:"needs_auth_warning"`
-	PublishedSite      string   `json:"published_site,omitempty"`
+	Port               int              `json:"port"`
+	Addrs              []string         `json:"addrs"`
+	PID                int              `json:"pid,omitempty"`
+	Process            string           `json:"process,omitempty"`
+	Cmdline            string           `json:"cmdline,omitempty"`
+	Category           string           `json:"category"` // "app" | "ai" | "system" | "database"
+	Label              string           `json:"label,omitempty"`
+	PublishRecommended bool             `json:"publish_recommended"`
+	NeedsAuthWarning   bool             `json:"needs_auth_warning"`
+	PublishedSite      string           `json:"published_site,omitempty"`
+	SystemdUnit        string           `json:"systemd_unit,omitempty"`
+	SystemdCandidates  []string         `json:"systemd_candidates,omitempty"`
+	ContainerMatches   []ContainerMatch `json:"container_matches,omitempty"`
 }
 
 type procInfo struct {
-	pid     int
-	comm    string
-	cmdline string
+	pid               int
+	comm              string
+	cmdline           string
+	systemdUnit       string
+	systemdCandidates []string
 }
 
 // ParseProcNetTCP parses /proc/net/tcp or /proc/net/tcp6 and returns entries
@@ -222,14 +228,14 @@ func buildInodeMap(ctx context.Context, root *os.Root, procRoot string) map[uint
 		if perr != nil || pid <= 0 {
 			continue
 		}
+		startBefore, okBefore := readProcStartTime(root, ent.Name())
 		fdDir := filepath.Join(procRoot, ent.Name(), "fd")
 		fds, ferr := os.ReadDir(fdDir)
 		if ferr != nil {
 			// Unprivileged processes cannot inspect foreign /proc/<pid>/fd; degrade gracefully.
 			continue
 		}
-		var info procInfo
-		loaded := false
+		var pidInodes []uint64
 		for _, fd := range fds {
 			link, lerr := os.Readlink(filepath.Join(fdDir, fd.Name()))
 			if lerr != nil {
@@ -239,10 +245,17 @@ func buildInodeMap(ctx context.Context, root *os.Root, procRoot string) map[uint
 			if !ok {
 				continue
 			}
-			if !loaded {
-				info = readProcInfo(root, ent.Name(), pid)
-				loaded = true
-			}
+			pidInodes = append(pidInodes, inode)
+		}
+		if len(pidInodes) == 0 {
+			continue
+		}
+		info := readProcInfo(root, ent.Name(), pid)
+		startAfter, okAfter := readProcStartTime(root, ent.Name())
+		if !procStartTimeMatches(startBefore, okBefore, startAfter, okAfter) {
+			continue
+		}
+		for _, inode := range pidInodes {
 			if _, exists := out[inode]; !exists {
 				out[inode] = info
 			}
@@ -272,6 +285,7 @@ func readProcInfo(root *os.Root, pidStr string, pid int) procInfo {
 		raw := strings.ReplaceAll(string(data), "\x00", " ")
 		info.cmdline = redactCmdline(strings.TrimSpace(raw))
 	}
+	info.systemdUnit, info.systemdCandidates = readSystemdUnits(root, pidStr)
 	return info
 }
 
@@ -290,22 +304,40 @@ func redactCmdline(raw string) string {
 		}
 		if k, _, hasEq := strings.Cut(tok, "="); hasEq {
 			kl := strings.ToLower(k)
-			if sensitiveCmdFlags[kl] || isSensitiveEnvKey(k) {
+			if kl == "-p" || isSensitiveFlagName(kl) || isSensitiveEnvKey(k) {
 				fields[i] = k + "=[REDACTED]"
 				continue
 			}
 		}
-		if sensitiveCmdFlags[strings.ToLower(tok)] {
+		if isSensitiveFlagName(strings.ToLower(tok)) {
 			redactNext = true
+			continue
 		}
+		fields[i] = urlCredPattern.ReplaceAllString(tok, "${1}***@")
 	}
 	return truncateRunes(strings.Join(fields, " "), maxCmdlineLen)
+}
+
+func isSensitiveFlagName(lower string) bool {
+	if !strings.HasPrefix(lower, "-") {
+		return false
+	}
+	name := strings.TrimLeft(lower, "-")
+	if name == "" {
+		return false
+	}
+	for _, pat := range sensitiveFlagSubstrings {
+		if strings.Contains(name, pat) {
+			return true
+		}
+	}
+	return false
 }
 
 func isSensitiveEnvKey(key string) bool {
 	upper := strings.ToUpper(key)
 	for _, pat := range sensitiveEnvTokens {
-		if upper == pat || strings.HasSuffix(upper, "_"+pat) {
+		if strings.Contains(upper, pat) {
 			return true
 		}
 	}
@@ -356,6 +388,8 @@ func aggregateAndClassify(sockets []ProcSocket, inodes map[uint64]procInfo, alre
 				Label:              label,
 				PublishRecommended: pubRec,
 				NeedsAuthWarning:   authWarn,
+				SystemdUnit:        pi.systemdUnit,
+				SystemdCandidates:  append([]string(nil), pi.systemdCandidates...),
 			}
 			if alreadyPublished != nil {
 				dp.PublishedSite = alreadyPublished[s.Port]

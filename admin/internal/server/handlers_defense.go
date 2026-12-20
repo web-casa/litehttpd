@@ -52,7 +52,7 @@ func (s *Server) handleGetSiteDefense(w http.ResponseWriter, r *http.Request, si
 	})
 }
 
-func (s *Server) handlePutSiteDefense(w http.ResponseWriter, r *http.Request, sess auth.Session, siteName string) {
+func (s *Server) handlePutSiteDefense(w http.ResponseWriter, r *http.Request, principal auth.Principal, siteName string) {
 	var req struct {
 		ExpectedETag string              `json:"expected_etag"`
 		Policy       *defense.SitePolicy `json:"policy"`
@@ -111,7 +111,7 @@ func (s *Server) handlePutSiteDefense(w http.ResponseWriter, r *http.Request, se
 		return site.WriteConfinedHtaccess(st.DocRoot, ".htaccess", []byte(merged))
 	})
 	if err != nil {
-		s.audit(sess.Username, "defense_site_update", siteName, "failed", auth.RemoteIP(r), err.Error())
+		s.audit(principal.AuditActor(), "defense_site_update", siteName, "failed", clientIP(r), err.Error())
 		writeJSON(w, conflictOrBad(err), map[string]string{"error": err.Error()})
 		return
 	}
@@ -126,7 +126,7 @@ func (s *Server) handlePutSiteDefense(w http.ResponseWriter, r *http.Request, se
 			epochWarn = berr.Error()
 		}
 	}
-	s.audit(sess.Username, "defense_site_update", siteName, "ok", auth.RemoteIP(r), "")
+	s.audit(principal.AuditActor(), "defense_site_update", siteName, "ok", clientIP(r), "")
 	resp := map[string]any{
 		"ok":           true,
 		"scope":        siteName,
@@ -142,7 +142,7 @@ func (s *Server) handlePutSiteDefense(w http.ResponseWriter, r *http.Request, se
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) handleDefensePreview(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+func (s *Server) handleDefensePreview(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 	var req struct {
 		Scope   string                 `json:"scope"`
 		Defense *olsconf.DefenseConfig `json:"defense"`
@@ -203,7 +203,7 @@ func (s *Server) handleDefensePreview(w http.ResponseWriter, r *http.Request, _ 
 	})
 }
 
-func (s *Server) handleHtaccessSnippets(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+func (s *Server) handleHtaccessSnippets(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 	all := defense.Snippets()
 	category := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("category")))
 	if category == "" {
@@ -219,7 +219,7 @@ func (s *Server) handleHtaccessSnippets(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, http.StatusOK, map[string]any{"snippets": filtered})
 }
 
-func (s *Server) handleFWDFlush(w http.ResponseWriter, r *http.Request, sess auth.Session) {
+func (s *Server) handleFWDFlush(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	var req struct {
 		Scope string `json:"scope"`
 	}
@@ -236,10 +236,10 @@ func (s *Server) handleFWDFlush(w http.ResponseWriter, r *http.Request, sess aut
 		if errors.Is(err, firewalld.ErrBadArgument) || errors.Is(err, firewalld.ErrRemote) {
 			status = http.StatusBadRequest
 		}
-		s.audit(sess.Username, "firewalld_flush", scope, "failed", auth.RemoteIP(r), err.Error())
+		s.audit(principal.AuditActor(), "firewalld_flush", scope, "failed", clientIP(r), err.Error())
 		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
-	s.audit(sess.Username, "firewalld_flush", scope, "ok", auth.RemoteIP(r), msg)
+	s.audit(principal.AuditActor(), "firewalld_flush", scope, "ok", clientIP(r), msg)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "scope": scope, "result": msg})
 }

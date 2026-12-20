@@ -23,8 +23,8 @@ import (
 	"github.com/web-casa/litehttpd/admin/internal/webui"
 )
 
-// version is injected at build time via -ldflags "-X main.version=3.0.0".
-var version = "3.0.0-dev"
+// version is injected at build time via -ldflags "-X main.version=3.2.0".
+var version = "3.2.0-dev"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -54,6 +54,14 @@ func main() {
 		err = cmdSites(args, os.Stdout)
 	case "doctor":
 		err = cmdDoctor(args, os.Stdout)
+	case "cert":
+		err = cmdCert(args, os.Stdout)
+	case "token":
+		err = cmdToken(args, os.Stdout)
+	case "openapi":
+		err = cmdOpenAPI(args, os.Stdout)
+	case "mcp":
+		err = cmdMCP(args, os.Stdin, os.Stdout, os.Stderr)
 	case "version", "-v", "--version":
 		fmt.Printf("litehttpd-admin %s (%s, release_webui=%v)\n", version, runtime.Version(), webui.IsReleaseUI())
 	case "help", "-h", "--help":
@@ -91,6 +99,13 @@ Usage:
   litehttpd-admin proxy test <domain-or-target> [--config ...] [--sse] [--ws] [--json]
   litehttpd-admin sites list [--config ...] [--json]
   litehttpd-admin doctor [--config ...] [--json]
+  litehttpd-admin cert issue <domain[,domain2]> [--config ...] [--challenge http-01|dns-01] [--dns-provider <id>] [--site <name>] [--force] [--json]
+  litehttpd-admin cert audit [<domain>] [--config ...] [--site <name>] [--local-addr <host:port>] [--skip-public] [--probe-pqc] [--check-hsts] [--json]
+  litehttpd-admin token create --name <name> --scopes <s1,s2> [--ttl 90d] [--config ...] [--json]
+  litehttpd-admin token list [--config ...] [--json]
+  litehttpd-admin token revoke <id> [--config ...]
+  litehttpd-admin openapi [--out <file>]
+  litehttpd-admin mcp [--config ...] [--read-only=true] [--allow-write] [--uds <path> | --url <https> --token-file <path> | --direct]
   litehttpd-admin version
 `, version)
 }

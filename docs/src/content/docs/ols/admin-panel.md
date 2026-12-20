@@ -1,15 +1,27 @@
 ---
 title: "litehttpd-admin (Zero-PHP Control Panel)"
-description: "LiteHTTPD v3.1.0 Paper Grid zero-PHP HTTPS/UDS control panel with full OpenLiteSpeed 1.9.6 WebAdmin parity, AI-era quick reverse proxy, dual-layer 5D defense, and agent-friendly CLI."
+description: "LiteHTTPD v3.2.0 Paper Grid zero-PHP HTTPS/UDS control panel with ACME DNS-01 wildcard certs, 3-way TLS/PQC audit, Systemd/opt-in container discovery, scoped Bearer tokens, OpenAPI 3.1.0, and MCP stdio server."
 ---
 
-**`litehttpd-admin`** is an optional, standalone, zero-PHP HTTPS and Unix Domain Socket (UDS) control panel for **LiteHTTPD `v3.1.0`**. Built with pure-stdlib **Go `1.27.5`** (zero external Go dependencies, `CGO_ENABLED=0` static ELF) and a redesigned **Svelte `5` / Vite `8` Paper Grid** UI, it delivers **full OpenLiteSpeed `1.9.6` WebAdmin parity (zero PHP)**, **AI-era Quick Reverse Proxy & SSE streaming diagnostics**, **dual-layer 5D Edge Defense**, and an **agent-friendly JSON CLI**.
+**`litehttpd-admin`** is an optional, standalone, zero-PHP HTTPS and Unix Domain Socket (UDS) control panel for **LiteHTTPD `v3.2.0`**. Built with pure-stdlib **Go `1.27.5`** (zero external Go dependencies, `CGO_ENABLED=0` static ELF) and a redesigned **Svelte `5` / Vite `8` Paper Grid** UI, it delivers **full OpenLiteSpeed `1.9.6` WebAdmin parity (zero PHP)**, **ACME DNS-01 wildcard certificates**, **3-way TLS/PQC consistency auditing**, **Systemd & opt-in container discovery**, **AI-era Quick Reverse Proxy & SSE streaming diagnostics**, **dual-layer 5D Edge Defense**, and a full **AI Agent automation ecosystem** (scoped Bearer tokens, OpenAPI 3.1.0, `litehttpd-admin mcp`, and `skills/litehttpd-admin/SKILL.md`).
 
 :::tip
 `litehttpd-admin` is distributed as an **independent optional package** (`x86_64` & `aarch64`). You can install it alongside `openlitespeed-litehttpd` or `litehttpd`, leave port `7080` untouched, or explicitly switch over with `sudo litehttpd-admin takeover-7080` (reversible anytime with `--revert`).
 :::
 
-## What's New in `v3.1.0` — Paper Grid Workbench
+## What's New in `v3.2.0` — DNS-01 Wildcard TLS, PQC Audit & AI Agent Ecosystem
+
+- **ACME DNS-01 Wildcard & Multi-SAN Certificates**: Pure-stdlib `dns-01` issuance (`example.com` + `*.example.com`) with **Cloudflare**, **Aliyun DNS (`ACS3-HMAC-SHA256`)**, and **Generic Signed Webhook** providers, stored inside an **AES-256-GCM credential vault** (`secrets.key` `0600` with crash-safe key rotation), recoverable versioned cert transactions, and a persisted DNS cleanup journal.
+- **3-Way TLS & Post-Quantum Consistency Audit**: `POST /api/v1/diag/tls` compares **Disk PEM** vs **Local OLS** vs **Public DNS**, probing hybrid/PQ TLS 1.3 groups (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `MLKEM1024`). `EnsureListenerDefaultSSL` automatically seeds fallback TLS certs on fresh secure `*:443` listeners while preserving existing configurations.
+- **Systemd & Opt-In Container Discovery**: Always-on zero-exec `/proc/<pid>/cgroup` Systemd unit association (`CAP_SYS_PTRACE` in `litehttpd-admin.service` for accurate cross-process socket correlation) plus default-OFF (`"container_discovery": false`) opt-in Docker/Podman UDS discovery with `SO_PEERCRED` verification.
+- **AI Agent Automation Ecosystem**:
+  - **6-Scope Least-Privilege Bearer API Tokens** (`read`, `diag:read`, `proxy:write`, `cert:write`, `defense:write`, `admin`; password changes and logout remain strictly session-only).
+  - **Authoritative 80-Route OpenAPI 3.1.0 Spec** (`GET /api/v1/openapi.json` and `litehttpd-admin openapi`).
+  - **Pure-Stdlib MCP JSON-RPC 2.0 Stdio Server** (`litehttpd-admin mcp`, defaulting to `--read-only`).
+  - **Official Agent Skill** (`skills/litehttpd-admin/SKILL.md`).
+- **Hardening & Reliability**: `HEAD 501 -> GET` zero-body fallback in `ProbeUpstream` and centralized 3-policy `netguard` SSRF/cloud-metadata protection blocking AWS/Alibaba/Azure metadata endpoints.
+
+## Highlights from `v3.1.0` — Paper Grid Workbench
 
 - **Paper Grid UI & Zero-Flash System Theme**: Borderless 3-group, 8-view navigation (`Overview`, `Reverse Proxies`, `Sites & VHosts`, `Listeners & Backends`, `5D Edge Defense`, `.htaccess & Diag`, `Server Config`, `Logs & Panel`) with the official LiteHTTPD logo, default follow-system **`System | Light | Dark`** theming (`theme-init.js`, strict CSP `script-src 'self'`), and **68 bilingual inline field explanations (`FieldHint`)**.
 - **AI-Era Quick Reverse Proxy & Diagnostics**: "Two inputs to reverse proxy" (`domain` + `127.0.0.1:port` / `uds://`), **11 behavioral Application Profiles** including SSE zero-buffer streaming (`respBuffer 0`, `initTimeout 300`, `addDefaultCharset off`), multi-backend load balancing (`type loadbalancer`), per-route upstream target & `strip_prefix` `RewriteRule`, WebSocket proxy path persistence, `/proc/net/tcp(6)` local port discovery with AI service auth warnings (e.g. Ollama `:11434`), and live Upstream / SSE Streaming / RFC 6455 WebSocket / Route Preview diagnostics with SSRF & cloud-metadata guardrails.
@@ -137,6 +149,8 @@ Inspect live OLS error/access logs, panel status, capability diagnostics (includ
 | `litehttpd-admin proxy test <domain-or-target> [--sse\|--ws] [--json]` | Run live upstream reachability, SSE zero-buffer streaming, or RFC 6455 WebSocket upgrade diagnostics |
 | `litehttpd-admin sites list [--config <path>] [--json]` | List discovered virtual hosts and site metadata |
 | `litehttpd-admin doctor [--config <path>] [--json]` | Read-only health check (read-only store open, live OLS/module capability & PQC detection) |
+| `litehttpd-admin openapi [--config <path>]` | Emit the authoritative 80-route OpenAPI 3.1.0 JSON specification |
+| `litehttpd-admin mcp [--read-only]` | Run the pure-stdlib MCP JSON-RPC 2.0 stdio server (defaults to `--read-only`) |
 | `litehttpd-admin version` | Print build version, Go toolchain version, and `release_webui` flag |
 
 Example automation workflow:
@@ -168,7 +182,7 @@ See also [CLI Toolchain](/ols/cli-tools/) for `litehttpd-audit --ols-config`, `l
 
 ## Comparison: `litehttpd-admin` vs Legacy OLS WebAdmin vs LLStack v2.0
 
-| Feature | `litehttpd-admin` (`v3.1.0`) | Legacy OLS WebAdmin | [LLStack v2.0](https://www.llstack.com/) |
+| Feature | `litehttpd-admin` (`v3.2.0`) | Legacy OLS WebAdmin | [LLStack v2.0](https://www.llstack.com/) |
 | :--- | :--- | :--- | :--- |
 | **Runtime** | Pure-stdlib Go `1.27.5` (zero PHP) | Embedded `admin_php` (PHP) | Pure Go dual-process |
 | **OLS `1.9.6` WebAdmin Parity** | Full (VHost 8-tab, Listeners, Compression/Zstd, Tuning, Security) | Yes | Full |
@@ -176,8 +190,8 @@ See also [CLI Toolchain](/ols/cli-tools/) for `litehttpd-audit --ols-config`, `l
 | **Real-time SHM CL0–CL9 SSE** | Yes | No | Yes |
 | **Dual-Layer 5D Defense & `firewalld`** | Yes (`module litehttpd_htaccess` + `.htaccess` + UDS) | No | Yes |
 | **Atomic Multi-File Rollback (`ApplyMulti`)** | Yes (`ExpectedSHA256` + snapshots) | Manual | Yes |
-| **Agent-Friendly JSON CLI** | Yes (`proxy add/list/test`, `sites list`, `doctor`) | No | Yes (26 MCP tools) |
-| **ACME v2 HTTP-01 TLS** | Built-in | Manual | Built-in |
+| **Agent-Friendly JSON CLI & MCP** | Yes (JSON CLI, OpenAPI 3.1.0, `litehttpd-admin mcp`, `SKILL.md`) | No | Yes (26 MCP tools) |
+| **ACME v2 HTTP-01 & DNS-01 TLS** | Built-in (wildcard + 3 DNS providers + vault) | Manual | Built-in |
 | **Databases / PHP Fleet / DR / MCP** | Out of scope (focused web panel) | No | Yes (PostgreSQL, MariaDB, WordPress toolkit, DR, 26 MCP tools) |
 | **Best For** | Lightweight single-node LiteHTTPD/OLS ops & AI proxy hosting | Legacy compatibility | Full-stack Enterprise Linux hosting |
 

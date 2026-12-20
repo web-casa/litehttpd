@@ -173,19 +173,91 @@ func TestDiscoverPortsLiveAndMockProc(t *testing.T) {
 }
 
 func TestRedactCmdline(t *testing.T) {
-	got := redactCmdline("app --password supersecret --token=tok123 --secret mysec --api-key k99 --auth bear DB_PASSWORD=pw OPENAI_API_KEY=sk-live --port 3000")
-	for _, secret := range []string{"supersecret", "tok123", "mysec", "k99", "bear", "=pw", "sk-live"} {
+	got := redactCmdline("app --password supersecret --token=tok123 --secret mysec --api-key k99 --auth bear --db-pwd pwd123 -password shortpw -p=flagpw --port 3000 -p 8080")
+	for _, secret := range []string{"supersecret", "tok123", "mysec", "k99", "bear", "pwd123", "shortpw", "flagpw"} {
 		if strings.Contains(got, secret) {
 			t.Fatalf("secret %q leaked in redacted cmdline: %q", secret, got)
 		}
 	}
-	if !strings.Contains(got, "--port 3000") {
-		t.Fatalf("expected non-secret flag preserved: %q", got)
+	if !strings.Contains(got, "--port 3000") || !strings.Contains(got, "-p 8080") {
+		t.Fatalf("expected non-secret flags preserved: %q", got)
+	}
+	gotEnv := redactCmdline("app DB_PASSWORD=pw OPENAI_API_KEY=sk-live MY_CRED_DATA=cred1 AWS_ACCESS_KEY_ID=AKIA123")
+	for _, secret := range []string{"=pw", "sk-live", "cred1", "AKIA123"} {
+		if strings.Contains(gotEnv, secret) {
+			t.Fatalf("env secret %q leaked in redacted cmdline: %q", secret, gotEnv)
+		}
+	}
+	gotURL := redactCmdline("app postgres://user:pgpass@127.0.0.1:5432/db redis://:redispass@127.0.0.1:6379/0 --dsn=mysql://root:mypw@db/app")
+	for _, secret := range []string{"pgpass", "redispass", "mypw"} {
+		if strings.Contains(gotURL, secret) {
+			t.Fatalf("url secret %q leaked in redacted cmdline: %q", secret, gotURL)
+		}
+	}
+	if !strings.Contains(gotURL, "postgres://***@127.0.0.1:5432/db") ||
+		!strings.Contains(gotURL, "redis://***@127.0.0.1:6379/0") ||
+		!strings.Contains(gotURL, "--dsn=mysql://***@db/app") {
+		t.Fatalf("expected redacted URL credentials in cmdline: %q", gotURL)
 	}
 	longCmd := "node " + strings.Repeat("a", 400)
 	trunc := redactCmdline(longCmd)
 	if len(trunc) != maxCmdlineLen || !strings.HasSuffix(trunc, "...") {
 		t.Fatalf("expected cmdline truncated to %d chars with '...', got len=%d", maxCmdlineLen, len(trunc))
+	}
+}
+
+func TestProcStartTimeReuseGuard(t *testing.T) {
+	if !procStartTimeMatches(0, false, 0, false) {
+		t.Fatal("expected absent stat on both sides to be allowed")
+	}
+	if !procStartTimeMatches(100, true, 100, true) {
+		t.Fatal("expected matching start times to pass")
+	}
+	if procStartTimeMatches(100, true, 200, true) {
+		t.Fatal("expected mismatched start times to fail")
+	}
+	if procStartTimeMatches(100, true, 0, false) {
+		t.Fatal("expected disappearing stat to fail")
+	}
+	if procStartTimeMatches(0, false, 200, true) {
+		t.Fatal("expected appearing stat to fail")
+	}
+
+	tmp := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(tmp, "net"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(tmp, "77", "fd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tcp := "  sl local_address rem_address st tx rx tr tm retrnsmt uid timeout inode\n" +
+		"   0: 0100007F:0FA0 00000000:0000 0A 00:00 00:00 00 1000 0 8888 1 0 100 0 0 10 0\n"
+	if err := os.WriteFile(filepath.Join(tmp, "net", "tcp"), []byte(tcp), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stat := "77 (svc) S 1 77 77 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 55555 0 0\n"
+	if err := os.WriteFile(filepath.Join(tmp, "77", "stat"), []byte(stat), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "77", "comm"), []byte("svc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "77", "cmdline"), []byte("svc\x00--port\x004000"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "77", "cgroup"), []byte("0::/system.slice/svc.service\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("socket:[8888]", filepath.Join(tmp, "77", "fd", "3")); err != nil {
+		t.Fatal(err)
+	}
+
+	ports, err := discoverPortsFromProc(context.Background(), tmp, nil)
+	if err != nil {
+		t.Fatalf("discoverPortsFromProc with stat error: %v", err)
+	}
+	if len(ports) != 1 || ports[0].PID != 77 || ports[0].SystemdUnit != "svc.service" {
+		t.Fatalf("unexpected mock discovery with matching stat: %+v", ports)
 	}
 }
 

@@ -266,29 +266,46 @@ func generateSelfSigned(certPath, keyPath, extraDomain string) error {
 
 // IssuedCert holds paths and metadata for an issued domain certificate.
 type IssuedCert struct {
-	Domain   string    `json:"domain"`
-	CertPath string    `json:"cert_path"`
-	KeyPath  string    `json:"key_path"`
-	NotAfter time.Time `json:"not_after"`
-	Reused   bool      `json:"reused"`
+	CertID        string    `json:"cert_id,omitempty"`
+	Domain        string    `json:"domain"`
+	Domains       []string  `json:"domains,omitempty"`
+	Challenge     string    `json:"challenge,omitempty"`
+	DNSProviderID string    `json:"dns_provider_id,omitempty"`
+	Version       string    `json:"version,omitempty"`
+	CertPath      string    `json:"cert_path"`
+	KeyPath       string    `json:"key_path"`
+	NotAfter      time.Time `json:"not_after"`
+	Reused        bool      `json:"reused"`
 }
 
-// Client is a pure-stdlib ACME v2 (RFC 8555) HTTP-01 client.
+// Client is a pure-stdlib ACME v2 (RFC 8555) HTTP-01 and DNS-01 client.
 type Client struct {
-	Store         *store.Store
-	DirectoryURL  string
-	Email         string
-	ChallengeDir  string
-	HTTPClient    *http.Client
-	PollInterval  time.Duration
-	PollTimeout   time.Duration
-	OnCertUpdated func(domain, certPath, keyPath string) error
+	Store             *store.Store
+	DirectoryURL      string
+	Email             string
+	ChallengeDir      string
+	HTTPClient        *http.Client
+	PollInterval      time.Duration
+	PollTimeout       time.Duration
+	DNSPollInterval   time.Duration
+	DNSPollTimeout    time.Duration
+	TXTResolver       TXTResolver
+	Vault             *Vault
+	OnCertUpdated     func(domain, certPath, keyPath string) error
+	OnSiteCertUpdated func(certID string, domains []string, certPath, keyPath string) error
 
-	mu         sync.Mutex
-	directory  *directoryResp
-	accountKey *ecdsa.PrivateKey
-	accountURL string
-	nonces     []string
+	cfgMu  sync.RWMutex
+	acctMu sync.Mutex
+	txMu   sync.Mutex
+
+	mu              sync.Mutex
+	directory       *directoryResp
+	accountKey      *ecdsa.PrivateKey
+	accountURL      string
+	nonces          []string
+	activeDNSOwners map[string]bool
+	certLocksMu     sync.Mutex
+	certLocks       map[string]*sync.Mutex
 }
 
 type directoryResp struct {
@@ -337,6 +354,8 @@ func (c *Client) SetConfig(dirURL, email string) error {
 			return fmt.Errorf("invalid ACME contact email %q", email)
 		}
 	}
+	c.cfgMu.Lock()
+	defer c.cfgMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if dirURL != "" && dirURL != c.DirectoryURL {
@@ -362,16 +381,21 @@ func (c *Client) accountKeyFilename(dirURL string) string {
 	}
 }
 
-// CertPaths returns the persistent cert and key file paths for domain.
-func (c *Client) CertPaths(domain string) (certPath, keyPath string) {
-	safe := strings.ToLower(strings.TrimSpace(domain))
-	dir := filepath.Join(c.Store.Dir(), "acme", "certs", safe)
+// CertPathsForID returns the persistent cert and key file paths for a canonical certID.
+func (c *Client) CertPathsForID(certID string) (certPath, keyPath string) {
+	dir := filepath.Join(c.Store.Dir(), "acme", "certs", certID)
 	return filepath.Join(dir, "fullchain.pem"), filepath.Join(dir, "privkey.pem")
 }
 
-// NeedsRenewal checks whether domain lacks a valid certificate or expires within RenewBefore.
-func (c *Client) NeedsRenewal(domain string, now time.Time) (bool, time.Time) {
-	certPath, keyPath := c.CertPaths(domain)
+// CertPaths returns the persistent cert and key file paths for domain.
+func (c *Client) CertPaths(domain string) (certPath, keyPath string) {
+	return c.CertPathsForID(SafeCertDirName(domain))
+}
+
+// NeedsRenewalDomains checks whether certID lacks a valid certificate covering all
+// domains or expires within RenewBefore.
+func (c *Client) NeedsRenewalDomains(certID string, domains []string, now time.Time) (bool, time.Time) {
+	certPath, keyPath := c.CertPathsForID(certID)
 	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
 	if err != nil || len(pair.Certificate) == 0 {
 		return true, time.Time{}
@@ -380,57 +404,91 @@ func (c *Client) NeedsRenewal(domain string, now time.Time) (bool, time.Time) {
 	if err != nil {
 		return true, time.Time{}
 	}
-	if err := leaf.VerifyHostname(domain); err != nil {
+	if err := leafMatchesAllDomains(leaf, domains); err != nil {
+		return true, leaf.NotAfter
+	}
+	if now.Before(leaf.NotBefore.Add(-5 * time.Minute)) {
 		return true, leaf.NotAfter
 	}
 	return leaf.NotAfter.Sub(now) < RenewBefore, leaf.NotAfter
 }
 
-// EnsureCertificate obtains or renews an HTTP-01 certificate for domain under flock.
+// NeedsRenewal checks whether domain lacks a valid certificate or expires within RenewBefore.
+func (c *Client) NeedsRenewal(domain string, now time.Time) (bool, time.Time) {
+	clean := strings.ToLower(strings.TrimSpace(domain))
+	return c.NeedsRenewalDomains(SafeCertDirName(clean), []string{clean}, now)
+}
+
+// EnsureCertificate obtains or renews an HTTP-01 certificate for domain under flock
+// and installs it through the recoverable versioned cert transaction.
 // Existing valid certificates are never overwritten on failure.
 func (c *Client) EnsureCertificate(ctx context.Context, domain string, force bool) (IssuedCert, error) {
+	c.cfgMu.RLock()
+	defer c.cfgMu.RUnlock()
+	return c.ensureCertificateLocked(ctx, domain, force)
+}
+
+func (c *Client) ensureCertificateLocked(ctx context.Context, domain string, force bool) (IssuedCert, error) {
 	domain = strings.ToLower(strings.TrimSpace(domain))
 	if err := config.ValidateDomain(domain); err != nil {
 		return IssuedCert{}, err
 	}
+	certID := SafeCertDirName(domain)
+	unlock := c.lockCertID(certID)
+	defer unlock()
+
 	var out IssuedCert
 	err := c.Store.LockFile(renewLockFile, func() error {
-		certPath, keyPath := c.CertPaths(domain)
+		certPath, keyPath := c.CertPathsForID(certID)
 		if !force {
-			needs, notAfter := c.NeedsRenewal(domain, time.Now().UTC())
+			needs, notAfter := c.NeedsRenewalDomains(certID, []string{domain}, time.Now().UTC())
 			if !needs {
 				out = IssuedCert{
-					Domain:   domain,
-					CertPath: certPath,
-					KeyPath:  keyPath,
-					NotAfter: notAfter,
-					Reused:   true,
+					CertID:    certID,
+					Domain:    domain,
+					Domains:   []string{domain},
+					Challenge: ChallengeHTTP01,
+					CertPath:  certPath,
+					KeyPath:   keyPath,
+					NotAfter:  notAfter,
+					Reused:    true,
 				}
 				return nil
 			}
 		}
 		certPEM, keyPEM, notAfter, err := c.issueHTTP01(ctx, domain)
 		if err != nil {
+			c.updateCertMetaError(certID, err.Error())
 			return err
 		}
-		if err := os.MkdirAll(filepath.Dir(certPath), 0o700); err != nil {
-			return err
+		c.mu.Lock()
+		dirURL := c.DirectoryURL
+		c.mu.Unlock()
+		meta := CertMeta{
+			CertID:        certID,
+			Domains:       []string{domain},
+			DirectoryURL:  dirURL,
+			Challenge:     ChallengeHTTP01,
+			CertPath:      certPath,
+			KeyPath:       keyPath,
+			LastRenewedAt: time.Now().UTC().Format(time.RFC3339),
 		}
-		var reloadFn func() error
-		if c.OnCertUpdated != nil {
-			reloadFn = func() error {
-				return c.OnCertUpdated(domain, certPath, keyPath)
-			}
-		}
-		if err := installCertPairAtomic(certPath, keyPath, certPEM, keyPEM, reloadFn); err != nil {
+		reloadFn := c.buildReloadCallback(certID, []string{domain}, certPath, keyPath)
+		ver, err := c.installVersionedCertTx(certID, []string{domain}, certPEM, keyPEM, &meta, reloadFn)
+		if err != nil {
+			c.updateCertMetaError(certID, err.Error())
 			return err
 		}
 		out = IssuedCert{
-			Domain:   domain,
-			CertPath: certPath,
-			KeyPath:  keyPath,
-			NotAfter: notAfter,
-			Reused:   false,
+			CertID:    certID,
+			Domain:    domain,
+			Domains:   []string{domain},
+			Challenge: ChallengeHTTP01,
+			Version:   ver,
+			CertPath:  certPath,
+			KeyPath:   keyPath,
+			NotAfter:  notAfter,
+			Reused:    false,
 		}
 		return nil
 	})
@@ -438,22 +496,17 @@ func (c *Client) EnsureCertificate(ctx context.Context, domain string, force boo
 }
 
 // StartRenewalLoop runs one immediate renewal pass at startup, then periodic checks
-// for all domains returned by domainsFn.
+// for all managed cert_meta.json entries and legacy domains returned by domainsFn.
 func (c *Client) StartRenewalLoop(ctx context.Context, interval time.Duration, domainsFn func() []string) {
 	if interval <= 0 {
 		interval = 24 * time.Hour
 	}
 	runOnce := func() {
-		for _, dom := range domainsFn() {
-			if ctx.Err() != nil {
-				return
-			}
-			if needs, _ := c.NeedsRenewal(dom, time.Now().UTC()); needs {
-				if _, rerr := c.EnsureCertificate(ctx, dom, false); rerr != nil {
-					fmt.Fprintf(os.Stderr, "acme: renewal failed for %s: %v\n", dom, rerr)
-				}
-			}
+		var legacy []string
+		if domainsFn != nil {
+			legacy = domainsFn()
 		}
+		c.RenewManagedCerts(ctx, c.Vault, legacy)
 	}
 	go func() {
 		if ctx.Err() != nil {
@@ -492,8 +545,14 @@ func (c *Client) issueHTTP01(ctx context.Context, domain string) (certPEM, keyPE
 		Certificate    string   `json:"certificate"`
 	}
 	c.mu.Lock()
-	newOrderURL := c.directory.NewOrder
+	var newOrderURL string
+	if c.directory != nil {
+		newOrderURL = c.directory.NewOrder
+	}
 	c.mu.Unlock()
+	if newOrderURL == "" {
+		return nil, nil, time.Time{}, errors.New("ACME directory metadata is unavailable")
+	}
 	orderURL, err := c.signedPost(ctx, newOrderURL, orderReq, &order)
 	if err != nil {
 		return nil, nil, time.Time{}, fmt.Errorf("newOrder: %w", err)
@@ -750,6 +809,9 @@ func (c *Client) ensureDirectory(ctx context.Context) error {
 }
 
 func (c *Client) ensureAccount(ctx context.Context) error {
+	c.acctMu.Lock()
+	defer c.acctMu.Unlock()
+
 	c.mu.Lock()
 	hasKey := c.accountKey != nil
 	hasURL := c.accountURL != ""
@@ -761,18 +823,28 @@ func (c *Client) ensureAccount(ctx context.Context) error {
 	}
 	c.mu.Unlock()
 
+	if hasKey && hasURL {
+		return nil
+	}
+
 	if !hasKey {
 		keyPath := filepath.Join(c.Store.Dir(), "acme", c.accountKeyFilename(dirURL))
 		var key *ecdsa.PrivateKey
-		if raw, _, err := store.ReadRegularBounded(keyPath, 64*1024); err == nil {
+		raw, _, rerr := store.ReadRegularBounded(keyPath, 64*1024)
+		switch {
+		case rerr == nil:
 			block, _ := pem.Decode(raw)
-			if block != nil {
-				if parsed, perr := x509.ParseECPrivateKey(block.Bytes); perr == nil {
-					key = parsed
-				}
+			if block == nil {
+				return fmt.Errorf("corrupt ACME account key %s: missing PEM block", keyPath)
 			}
-		}
-		if key == nil {
+			parsed, perr := x509.ParseECPrivateKey(block.Bytes)
+			if perr != nil {
+				return fmt.Errorf("corrupt ACME account key %s: %w", keyPath, perr)
+			}
+			key = parsed
+		case !errors.Is(rerr, os.ErrNotExist):
+			return fmt.Errorf("read ACME account key %s: %w", keyPath, rerr)
+		default:
 			var err error
 			key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 			if err != nil {
@@ -796,6 +868,9 @@ func (c *Client) ensureAccount(ctx context.Context) error {
 
 	if hasURL {
 		return nil
+	}
+	if newAccountURL == "" {
+		return errors.New("ACME directory metadata missing newAccount URL")
 	}
 
 	payload := map[string]any{
@@ -854,8 +929,14 @@ func (c *Client) getNonce(ctx context.Context) (string, error) {
 		c.mu.Unlock()
 		return nonce, nil
 	}
-	newNonceURL := c.directory.NewNonce
+	var newNonceURL string
+	if c.directory != nil {
+		newNonceURL = c.directory.NewNonce
+	}
 	c.mu.Unlock()
+	if newNonceURL == "" {
+		return "", errors.New("ACME directory metadata missing newNonce URL")
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, newNonceURL, http.NoBody)
 	if err != nil {
@@ -900,7 +981,12 @@ func (c *Client) signedPostWithJWK(ctx context.Context, url string, payload, out
 }
 
 func (c *Client) signedPostAsGet(ctx context.Context, url string, out any) (string, error) {
-	return c.doJWS(ctx, url, nil, false, out)
+	loc, _, err := c.doJWSMeta(ctx, url, nil, false, out)
+	return loc, err
+}
+
+func (c *Client) signedPostAsGetMeta(ctx context.Context, url string, out any) (loc string, retryAfter time.Duration, err error) {
+	return c.doJWSMeta(ctx, url, nil, false, out)
 }
 
 func (c *Client) downloadCert(ctx context.Context, url string) ([]byte, error) {
@@ -942,39 +1028,45 @@ func (c *Client) downloadCert(ctx context.Context, url string) ([]byte, error) {
 }
 
 func (c *Client) doJWS(ctx context.Context, url string, payload []byte, useJWK bool, out any) (string, error) {
+	loc, _, err := c.doJWSMeta(ctx, url, payload, useJWK, out)
+	return loc, err
+}
+
+func (c *Client) doJWSMeta(ctx context.Context, url string, payload []byte, useJWK bool, out any) (loc string, retryAfter time.Duration, err error) {
 	for attempt := 0; attempt <= maxBadNonceRetries; attempt++ {
 		nonce, err := c.getNonce(ctx)
 		if err != nil {
-			return "", err
+			return "", 0, err
 		}
 		jwsBytes, err := c.signJWS(url, payload, nonce, useJWK)
 		if err != nil {
-			return "", err
+			return "", 0, err
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(jwsBytes))
 		if err != nil {
-			return "", err
+			return "", 0, err
 		}
 		req.Header.Set("Content-Type", "application/jose+json")
 		resp, err := c.HTTPClient.Do(req)
 		if err != nil {
-			return "", err
+			return "", 0, err
 		}
 		c.saveNonce(resp)
 		data, rerr := io.ReadAll(io.LimitReader(resp.Body, maxACMERespBytes))
-		loc := resp.Header.Get("Location")
+		loc = resp.Header.Get("Location")
+		retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"))
 		status := resp.StatusCode
 		_ = resp.Body.Close() //nolint:errcheck // best-effort response body close
 		if rerr != nil {
-			return "", rerr
+			return "", 0, rerr
 		}
 		if status >= 200 && status < 300 {
 			if out != nil && len(bytes.TrimSpace(data)) > 0 {
 				if err := json.Unmarshal(data, out); err != nil {
-					return "", err
+					return "", 0, err
 				}
 			}
-			return loc, nil
+			return loc, retryAfter, nil
 		}
 		var ae acmeError
 		if json.Unmarshal(data, &ae) == nil {
@@ -982,11 +1074,11 @@ func (c *Client) doJWS(ctx context.Context, url string, payload []byte, useJWK b
 			if strings.Contains(ae.Type, "badNonce") && attempt < maxBadNonceRetries {
 				continue
 			}
-			return "", &ae
+			return "", 0, &ae
 		}
-		return "", fmt.Errorf("ACME HTTP %d: %s", status, strings.TrimSpace(string(data)))
+		return "", 0, fmt.Errorf("ACME HTTP %d: %s", status, strings.TrimSpace(string(data)))
 	}
-	return "", errors.New("exceeded ACME badNonce retry limit")
+	return "", 0, errors.New("exceeded ACME badNonce retry limit")
 }
 
 func (c *Client) signJWS(url string, payload []byte, nonce string, useJWK bool) ([]byte, error) {

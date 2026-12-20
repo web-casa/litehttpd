@@ -105,3 +105,64 @@ func TestValidationRejectsUnsafeConfig(t *testing.T) {
 		t.Fatalf("expected challenge dir created, err=%v", err)
 	}
 }
+
+func TestWildcardDomainAndContainerSocketConfig(t *testing.T) {
+	for _, valid := range []string{"example.com", "sub.example.com", "*.example.com", "*.sub.example.com", " *.Example.COM "} {
+		if err := ValidateWildcardOrDomain(valid); err != nil {
+			t.Errorf("expected %q valid, got %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{"", "*.com", "*.*.example.com", "foo.*.example.com", "*example.com", "*.", "example", "bad_domain.com"} {
+		if err := ValidateWildcardOrDomain(invalid); err == nil {
+			t.Errorf("expected %q rejected", invalid)
+		}
+	}
+	// PanelDomain must still strictly reject wildcards.
+	badPanel := filepath.Join(t.TempDir(), "panel.json")
+	if err := os.WriteFile(badPanel, []byte(`{"panel_domain":"*.example.com"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(badPanel); err == nil {
+		t.Fatal("expected wildcard panel_domain rejected")
+	}
+
+	// Default ContainerDiscovery is false and sockets are empty.
+	def := Default()
+	if def.ContainerDiscovery || def.DockerSock != "" || def.PodmanSock != "" {
+		t.Fatalf("unexpected container discovery defaults: %+v", def)
+	}
+
+	// Valid absolute socket paths load cleanly.
+	goodCfg := filepath.Join(t.TempDir(), "good-sock.json")
+	if err := os.WriteFile(goodCfg, []byte(`{"container_discovery":true,"docker_sock":"/var/run/docker.sock","podman_sock":"/run/podman/podman.sock"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(goodCfg)
+	if err != nil {
+		t.Fatalf("expected valid socket config, got %v", err)
+	}
+	if !loaded.ContainerDiscovery || loaded.DockerSock != "/var/run/docker.sock" || loaded.PodmanSock != "/run/podman/podman.sock" {
+		t.Fatalf("unexpected loaded config: %+v", loaded)
+	}
+
+	for _, tc := range []struct {
+		name string
+		json string
+	}{
+		{"relative docker_sock", `{"docker_sock":"var/run/docker.sock"}`},
+		{"traversal docker_sock", `{"docker_sock":"/var/run/../docker.sock"}`},
+		{"control char docker_sock", "{\"docker_sock\":\"/var/run/docker\\n.sock\"}"},
+		{"nul char podman_sock", "{\"podman_sock\":\"/run/podman\\u0000.sock\"}"},
+		{"del char podman_sock", "{\"podman_sock\":\"/run/podman\\u007f.sock\"}"},
+		{"relative podman_sock", `{"podman_sock":"podman.sock"}`},
+		{"traversal podman_sock", `{"podman_sock":"/run/../podman.sock"}`},
+	} {
+		p := filepath.Join(t.TempDir(), "bad-sock.json")
+		if err := os.WriteFile(p, []byte(tc.json), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(p); err == nil {
+			t.Errorf("%s: expected validation error for %s", tc.name, tc.json)
+		}
+	}
+}

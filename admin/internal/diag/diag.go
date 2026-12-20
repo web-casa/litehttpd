@@ -22,6 +22,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/web-casa/litehttpd/admin/internal/netguard"
 )
 
 const (
@@ -43,8 +45,6 @@ var (
 	allowedUDSRoots = append([]string(nil), DefaultAllowedUDSRoots...)
 
 	probeSem = make(chan struct{}, maxConcurrentProbes)
-
-	awsIPv6IMDS = netip.MustParseAddr("fd00:ec2::254")
 )
 
 // SetAllowedUDSRoots replaces the allowlist of directory roots permitted for uds:// probes.
@@ -87,25 +87,11 @@ func acquireProbeSlot(ctx context.Context) (release func(), err error) {
 }
 
 func checkAllowedIP(ip netip.Addr) error {
-	if !ip.IsValid() {
-		return errors.New("destination IP is invalid")
-	}
-	ip = ip.Unmap()
-	switch {
-	case ip.IsUnspecified():
-		return fmt.Errorf("destination IP %s is blocked (unspecified)", ip)
-	case ip.IsMulticast(), ip.IsLinkLocalMulticast():
-		return fmt.Errorf("destination IP %s is blocked (multicast)", ip)
-	case ip.IsLinkLocalUnicast():
-		return fmt.Errorf("destination IP %s is blocked (link-local / metadata range)", ip)
-	case ip == awsIPv6IMDS:
-		return fmt.Errorf("destination IP %s is blocked (cloud metadata endpoint)", ip)
-	default:
-		return nil
-	}
+	return netguard.CheckIP(ip, netguard.PolicyUpstreamProbe)
 }
 
 func safeDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	ipDial := netguard.SafeDialContext(dialer, netguard.PolicyUpstreamProbe)
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if network == "unix" {
 			clean, err := validateUDSTarget(addr)
@@ -114,39 +100,7 @@ func safeDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr
 			}
 			return dialer.DialContext(ctx, "unix", clean)
 		}
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, fmt.Errorf("invalid dial address %q: %w", addr, err)
-		}
-		hostTrim := strings.Trim(host, "[]")
-		if ip, perr := netip.ParseAddr(hostTrim); perr == nil {
-			if cerr := checkAllowedIP(ip); cerr != nil {
-				return nil, cerr
-			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
-		}
-		ips, rerr := net.DefaultResolver.LookupNetIP(ctx, "ip", hostTrim)
-		if rerr != nil {
-			return nil, rerr
-		}
-		if len(ips) == 0 {
-			return nil, fmt.Errorf("no IP addresses resolved for %q", hostTrim)
-		}
-		// Reject the destination if ANY resolved IP violates destination policy.
-		for _, ip := range ips {
-			if cerr := checkAllowedIP(ip); cerr != nil {
-				return nil, fmt.Errorf("host %q resolved to blocked address: %w", hostTrim, cerr)
-			}
-		}
-		var lastErr error
-		for _, ip := range ips {
-			conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
-			if derr == nil {
-				return conn, nil
-			}
-			lastErr = derr
-		}
-		return nil, lastErr
+		return ipDial(ctx, network, addr)
 	}
 }
 
@@ -301,7 +255,9 @@ func ProbeUpstream(ctx context.Context, target string) ProbeResult {
 	res.Network = "tcp"
 	headURL := rawURL
 	if u.Path == "" {
-		headURL = strings.TrimRight(rawURL, "/") + "/"
+		uCopy := *u
+		uCopy.Path = "/"
+		headURL = uCopy.String()
 	}
 	return probeDialAndHead(probeCtx, res, "tcp", addr, headURL, doHTTP)
 }
@@ -341,6 +297,10 @@ func probeDialAndHead(ctx context.Context, res ProbeResult, network, addr, headU
 		},
 	}
 
+	return doProbeHTTP(ctx, client, res, headURL)
+}
+
+func doProbeHTTP(ctx context.Context, client *http.Client, res ProbeResult, headURL string) ProbeResult {
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, headURL, http.NoBody)
 	if err != nil {
 		res.Error = err.Error()
@@ -359,17 +319,42 @@ func probeDialAndHead(ctx context.Context, res ProbeResult, network, addr, headU
 		res.DiagnosisEN = "Port is listening, but HTTP HEAD probe failed (may be non-HTTP or slow upstream)."
 		return res
 	}
-	defer func() { _ = resp.Body.Close() }()                                 //nolint:errcheck // best-effort response close
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxProbeBodyBytes)) //nolint:errcheck // best-effort body drain
-	res.StatusCode = resp.StatusCode
-	if resp.StatusCode > 0 && resp.StatusCode < 500 {
+	statusCode := resp.StatusCode
+	if statusCode == http.StatusNotImplemented {
+		_ = resp.Body.Close() //nolint:errcheck // close HEAD response before GET fallback
+		getReq, gerr := http.NewRequestWithContext(ctx, http.MethodGet, headURL, http.NoBody)
+		if gerr != nil {
+			res.Error = gerr.Error()
+			res.DiagnosisZH = "上游对 HEAD 返回 501，但构造 HTTP GET 回退请求失败。"
+			res.DiagnosisEN = "Upstream returned 501 to HEAD, but constructing the HTTP GET fallback request failed."
+			return res
+		}
+		getResp, gerr := client.Do(getReq)
+		if gerr != nil {
+			res.Error = gerr.Error()
+			if isTLSError(gerr) {
+				res.DiagnosisZH, res.DiagnosisEN = explainConnError(gerr)
+				return res
+			}
+			res.DiagnosisZH = "上游对 HEAD 返回 501，但 HTTP GET 回退探测未收到有效响应。"
+			res.DiagnosisEN = "Upstream returned 501 to HEAD, and the HTTP GET fallback probe failed."
+			return res
+		}
+		statusCode = getResp.StatusCode
+		_ = getResp.Body.Close() //nolint:errcheck // read 0 bytes from GET fallback body
+	} else {
+		defer func() { _ = resp.Body.Close() }()                                 //nolint:errcheck // best-effort response close
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxProbeBodyBytes)) //nolint:errcheck // best-effort body drain
+	}
+	res.StatusCode = statusCode
+	if statusCode > 0 && statusCode < 500 {
 		res.Healthy = true
-		res.DiagnosisZH = fmt.Sprintf("上游可达（HTTP %d，拨号耗时 %dms）。", resp.StatusCode, res.DialMs)
-		res.DiagnosisEN = fmt.Sprintf("Upstream reachable (HTTP %d, dial %dms).", resp.StatusCode, res.DialMs)
+		res.DiagnosisZH = fmt.Sprintf("上游可达（HTTP %d，拨号耗时 %dms）。", statusCode, res.DialMs)
+		res.DiagnosisEN = fmt.Sprintf("Upstream reachable (HTTP %d, dial %dms).", statusCode, res.DialMs)
 	} else {
 		res.Healthy = false
-		res.DiagnosisZH = fmt.Sprintf("上游已响应但返回异常状态码 HTTP %d，请检查后端日志。", resp.StatusCode)
-		res.DiagnosisEN = fmt.Sprintf("Upstream responded with HTTP %d; check backend logs.", resp.StatusCode)
+		res.DiagnosisZH = fmt.Sprintf("上游已响应但返回异常状态码 HTTP %d，请检查后端日志。", statusCode)
+		res.DiagnosisEN = fmt.Sprintf("Upstream responded with HTTP %d; check backend logs.", statusCode)
 	}
 	return res
 }

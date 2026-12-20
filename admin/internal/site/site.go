@@ -691,7 +691,7 @@ func normalizeDomains(primary string, extras []string) ([]string, error) {
 		if d == "" {
 			return nil
 		}
-		if err := config.ValidateDomain(d); err != nil {
+		if err := config.ValidateWildcardOrDomain(d); err != nil {
 			return fmt.Errorf("%w: %w", ErrValidation, err)
 		}
 		if !seen[d] {
@@ -909,7 +909,13 @@ func (m *Manager) Delete(ctx context.Context, name string) error {
 
 		httpdConfPath := m.Cfg.OLSConfigPath()
 		origBytes, origETag, _, rerr := olsconf.ReadConfigWithETag(httpdConfPath)
-		if rerr == nil {
+		var applyRes olsconf.ApplyResult
+		applied := false
+		if rerr != nil {
+			if !errors.Is(rerr, os.ErrNotExist) {
+				return fmt.Errorf("read httpd_config.conf: %w", rerr)
+			}
+		} else {
 			doc, perr := olsconf.Parse(string(origBytes))
 			if perr != nil {
 				return perr
@@ -927,19 +933,34 @@ func (m *Manager) Delete(ctx context.Context, name string) error {
 				}
 			}
 			if removed && m.Tx != nil {
-				if _, err := m.Tx.Apply(ctx, olsconf.ApplyRequest{
+				var aerr error
+				applyRes, aerr = m.Tx.Apply(ctx, olsconf.ApplyRequest{
 					TargetPath:   httpdConfPath,
 					Candidate:    olsconf.Render(doc),
 					ExpectedETag: origETag,
 					Note:         "delete site " + name,
-				}); err != nil {
-					return err
+				})
+				if aerr != nil {
+					return aerr
 				}
+				applied = true
 			}
 		}
 
 		sites = append(sites[:idx], sites[idx+1:]...)
-		return m.saveManaged(sites)
+		if werr := m.saveManaged(sites); werr != nil {
+			if applied && applyRes.SnapshotID != "" {
+				rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+				defer rbCancel()
+				if rbRes, rbErr := m.Tx.Rollback(rbCtx, applyRes.SnapshotID, applyRes.NewETag); rbErr != nil {
+					return fmt.Errorf("persist %s: %w (compensating rollback of snapshot %s failed: %w; rolled_back=%v; rollback_err=%s)",
+						sitesFile, werr, applyRes.SnapshotID, rbErr, rbRes.RolledBack, rbRes.RollbackErr)
+				}
+				return fmt.Errorf("persist %s (rolled back httpd_config.conf): %w", sitesFile, werr)
+			}
+			return werr
+		}
+		return nil
 	})
 }
 
@@ -1028,6 +1049,12 @@ func (m *Manager) AttachSSL(ctx context.Context, name, certPath, keyPath string)
 				return fmt.Errorf("%w: map 443 SSL listener: %w (%w)", ErrValidation, err, rbErr)
 			}
 			return fmt.Errorf("%w: map 443 SSL listener: %w", ErrValidation, err)
+		}
+		if err := hDoc.EnsureListenerDefaultSSL(443, certPath, keyPath); err != nil {
+			if rbErr := rollbackVH(); rbErr != nil {
+				return fmt.Errorf("%w: default 443 SSL cert: %w (%w)", ErrValidation, err, rbErr)
+			}
+			return fmt.Errorf("%w: default 443 SSL cert: %w", ErrValidation, err)
 		}
 		var httpdRes olsconf.ApplyResult
 		if m.Tx != nil {

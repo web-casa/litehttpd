@@ -386,6 +386,57 @@ func (d *Document) EnsureListenerMapChecked(listenerName, address, secure, vhost
 	return nil
 }
 
+// EnsureListenerDefaultSSL populates fallback keyFile/certFile/certChain/sslProtocol
+// on a secure listener matching targetPort when either keyFile or certFile is missing.
+// OpenLiteSpeed requires listener-level fallback TLS files to initialize BoringSSL
+// on the port even when individual virtual hosts define their own vhssl blocks.
+func (d *Document) EnsureListenerDefaultSSL(targetPort int, certPath, keyPath string) error {
+	if certPath == "" || keyPath == "" {
+		return nil
+	}
+	if err := ValidateDirectiveValue(certPath); err != nil {
+		return err
+	}
+	if err := ValidateDirectiveValue(keyPath); err != nil {
+		return err
+	}
+	for _, n := range d.Nodes {
+		if n.Kind != NodeBlock || !strings.EqualFold(n.Key, "listener") {
+			continue
+		}
+		sec, _ := GetDirective(n.Children, "secure")
+		if strings.TrimSpace(sec) != "1" {
+			continue
+		}
+		addr, _ := GetDirective(n.Children, "address")
+		if targetPort > 0 && ParsePort(addr) != targetPort {
+			continue
+		}
+		existingKey, _ := GetDirective(n.Children, "keyFile")
+		existingCert, _ := GetDirective(n.Children, "certFile")
+		if strings.TrimSpace(existingKey) != "" && strings.TrimSpace(existingCert) != "" {
+			return nil
+		}
+		if err := SetDirective(&n.Children, "  ", "keyFile", keyPath); err != nil {
+			return err
+		}
+		if err := SetDirective(&n.Children, "  ", "certFile", certPath); err != nil {
+			return err
+		}
+		if err := SetDirective(&n.Children, "  ", "certChain", "1"); err != nil {
+			return err
+		}
+		if proto, _ := GetDirective(n.Children, "sslProtocol"); strings.TrimSpace(proto) == "" {
+			if err := SetDirective(&n.Children, "  ", "sslProtocol", "24"); err != nil {
+				return err
+			}
+		}
+		n.Dirty = true
+		return nil
+	}
+	return nil
+}
+
 func insertListenerMap(listener *Node, vhostName, domains string) {
 	wildcardIdx := -1
 	for i, ch := range listener.Children {

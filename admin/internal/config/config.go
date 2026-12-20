@@ -28,21 +28,24 @@ var secretPrefixRE = regexp.MustCompile(`^/[A-Za-z0-9._~-]{4,64}$`)
 
 // Config holds runtime settings for litehttpd-admin.
 type Config struct {
-	ListenAddr       string   `json:"listen_addr"`
-	ListenUDS        string   `json:"listen_uds"`
-	UDSAllowedUIDs   []uint32 `json:"uds_allowed_uids"`
-	StateDir         string   `json:"state_dir"`
-	OLSRoot          string   `json:"ols_root"`
-	SitesRoot        string   `json:"sites_root"`
-	ACMEWebroot      string   `json:"acme_webroot,omitempty"`
-	MetricsSHMPath   string   `json:"metrics_shm_path"`
-	FirewalldSock    string   `json:"firewalld_sock"`
-	SecretPathPrefix string   `json:"secret_path_prefix"`
-	IPAllowlist      []string `json:"ip_allowlist"`
-	PanelDomain      string   `json:"panel_domain"`
-	ACMEStaging      bool     `json:"acme_staging"`
-	ACMEEmail        string   `json:"acme_email,omitempty"`
-	ACMEDirectoryURL string   `json:"acme_directory_url,omitempty"`
+	ListenAddr         string   `json:"listen_addr"`
+	ListenUDS          string   `json:"listen_uds"`
+	UDSAllowedUIDs     []uint32 `json:"uds_allowed_uids"`
+	StateDir           string   `json:"state_dir"`
+	OLSRoot            string   `json:"ols_root"`
+	SitesRoot          string   `json:"sites_root"`
+	ACMEWebroot        string   `json:"acme_webroot,omitempty"`
+	MetricsSHMPath     string   `json:"metrics_shm_path"`
+	FirewalldSock      string   `json:"firewalld_sock"`
+	SecretPathPrefix   string   `json:"secret_path_prefix"`
+	IPAllowlist        []string `json:"ip_allowlist"`
+	PanelDomain        string   `json:"panel_domain"`
+	ACMEStaging        bool     `json:"acme_staging"`
+	ACMEEmail          string   `json:"acme_email,omitempty"`
+	ACMEDirectoryURL   string   `json:"acme_directory_url,omitempty"`
+	ContainerDiscovery bool     `json:"container_discovery"`
+	DockerSock         string   `json:"docker_sock,omitempty"`
+	PodmanSock         string   `json:"podman_sock,omitempty"`
 }
 
 // Default returns safe baseline configuration values.
@@ -174,6 +177,32 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("invalid panel_domain: %w", err)
 		}
 	}
+	if err := validateOptionalSocketPath("docker_sock", c.DockerSock); err != nil {
+		return err
+	}
+	if err := validateOptionalSocketPath("podman_sock", c.PodmanSock); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateOptionalSocketPath(name, p string) error {
+	if p == "" {
+		return nil
+	}
+	if !filepath.IsAbs(p) {
+		return fmt.Errorf("invalid %s: must be an absolute path", name)
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("invalid %s: must not contain control characters", name)
+		}
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return fmt.Errorf("invalid %s: must not contain '..' path segments", name)
+		}
+	}
 	return nil
 }
 
@@ -235,6 +264,23 @@ func ValidateDomain(d string) error {
 		}
 	}
 	return nil
+}
+
+// ValidateWildcardOrDomain accepts either a standard domain or a single leading
+// wildcard ("*.<base>") whose base domain is valid and contains at least one dot.
+func ValidateWildcardOrDomain(raw string) error {
+	d := strings.ToLower(strings.TrimSpace(raw))
+	if strings.HasPrefix(d, "*.") {
+		if len(d) > 253 {
+			return fmt.Errorf("invalid wildcard domain length: %q", d)
+		}
+		base := strings.TrimPrefix(d, "*.")
+		if err := ValidateDomain(base); err != nil {
+			return fmt.Errorf("invalid wildcard domain %q: %w", d, err)
+		}
+		return nil
+	}
+	return ValidateDomain(d)
 }
 
 // OLSConfigPath returns the primary httpd_config.conf path under OLSRoot.

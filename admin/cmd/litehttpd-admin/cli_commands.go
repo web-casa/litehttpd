@@ -7,18 +7,23 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/web-casa/litehttpd/admin/internal/acme"
+	"github.com/web-casa/litehttpd/admin/internal/auth"
 	"github.com/web-casa/litehttpd/admin/internal/cli"
 	"github.com/web-casa/litehttpd/admin/internal/config"
 	"github.com/web-casa/litehttpd/admin/internal/diag"
 	"github.com/web-casa/litehttpd/admin/internal/discover"
 	"github.com/web-casa/litehttpd/admin/internal/firewalld"
 	"github.com/web-casa/litehttpd/admin/internal/olsconf"
+	"github.com/web-casa/litehttpd/admin/internal/openapi"
+	"github.com/web-casa/litehttpd/admin/internal/server"
 	"github.com/web-casa/litehttpd/admin/internal/shm"
 	"github.com/web-casa/litehttpd/admin/internal/site"
 	"github.com/web-casa/litehttpd/admin/internal/store"
@@ -30,6 +35,8 @@ type exitCodeError struct {
 }
 
 func (e exitCodeError) Error() string { return e.msg }
+
+var testTxProbeFn func() error
 
 func newSiteManager(cfg config.Config) (*site.Manager, *store.Store, error) {
 	st, err := store.New(cfg.StateDir)
@@ -46,6 +53,10 @@ func newSiteManager(cfg config.Config) (*site.Manager, *store.Store, error) {
 	}
 	if cfg.OLSRoot != "" {
 		tx.AllowedRoots = []string{filepath.Join(cfg.OLSRoot, "conf")}
+	}
+	if testTxProbeFn != nil {
+		fn := testTxProbeFn
+		tx.ProbeFn = func(context.Context) error { return fn() }
 	}
 	return &site.Manager{
 		Store: st,
@@ -67,6 +78,8 @@ func newReadOnlySiteManager(cfg config.Config) (*site.Manager, error) {
 
 // reorderFlags moves --flag / --flag value arguments ahead of positional args
 // so Go's stdlib flag.FlagSet accepts flags before OR after positional arguments.
+// Space-separated boolean values (e.g. --dry-run false) are normalized to
+// --dry-run=false so they are never silently treated as positional arguments.
 func reorderFlags(args []string, boolFlags map[string]bool) []string {
 	flags := make([]string, 0, len(args))
 	pos := make([]string, 0, len(args))
@@ -80,9 +93,18 @@ func reorderFlags(args []string, boolFlags map[string]bool) []string {
 			pos = append(pos, tok)
 			continue
 		}
-		flags = append(flags, tok)
 		name := strings.TrimLeft(tok, "-")
-		if strings.Contains(name, "=") || boolFlags[name] {
+		if !strings.Contains(name, "=") && boolFlags[name] {
+			if i+1 < len(args) && (strings.EqualFold(args[i+1], "true") || strings.EqualFold(args[i+1], "false")) {
+				flags = append(flags, tok+"="+strings.ToLower(args[i+1]))
+				i++
+				continue
+			}
+			flags = append(flags, tok)
+			continue
+		}
+		flags = append(flags, tok)
+		if strings.Contains(name, "=") {
 			continue
 		}
 		if i+1 < len(args) {
@@ -91,6 +113,30 @@ func reorderFlags(args []string, boolFlags map[string]bool) []string {
 		}
 	}
 	return append(flags, pos...)
+}
+
+func rejectSpaceSeparatedBoolFlags(args []string, boolFlags map[string]bool) error {
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		if tok == "--" {
+			return nil
+		}
+		if !strings.HasPrefix(tok, "-") || tok == "-" {
+			continue
+		}
+		name := strings.TrimLeft(tok, "-")
+		if strings.Contains(name, "=") {
+			continue
+		}
+		if boolFlags[name] {
+			if i+1 < len(args) && (strings.EqualFold(args[i+1], "true") || strings.EqualFold(args[i+1], "false")) {
+				return fmt.Errorf("boolean flag %s does not accept a separate value %q (use %s=%s)", tok, args[i+1], tok, strings.ToLower(args[i+1]))
+			}
+			continue
+		}
+		i++
+	}
+	return nil
 }
 
 func writeJSONOut(w io.Writer, v any) error {
@@ -579,5 +625,452 @@ func printDoctorReport(out io.Writer, rep DoctorReport) error {
 		lines = append(lines, "  error: "+e)
 	}
 	_, err := fmt.Fprintln(out, strings.Join(lines, "\n"))
+	return err
+}
+
+func newACMEClientWithVault(cfg config.Config, st *store.Store) (*acme.Client, *acme.Vault) {
+	dirURL := cfg.ACMEDirectoryURL
+	if dirURL == "" {
+		if cfg.ACMEStaging {
+			dirURL = acme.StagingDirectoryURL
+		} else {
+			dirURL = acme.ProductionDirectoryURL
+		}
+	}
+	client := acme.NewClient(st, cfg.ACMEChallengeDir(), dirURL, cfg.ACMEEmail)
+	vault := acme.NewVault(st)
+	client.Vault = vault
+	return client, vault
+}
+
+func splitCommaList(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		trimmed := strings.TrimSpace(part)
+		if trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func hasWildcard(domains []string) bool {
+	for _, d := range domains {
+		if strings.HasPrefix(strings.TrimSpace(d), "*.") {
+			return true
+		}
+	}
+	return false
+}
+
+func parseTTLDur(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "0" {
+		return 0, nil
+	}
+	if strings.HasSuffix(s, "d") || strings.HasSuffix(s, "D") {
+		daysStr := strings.TrimSpace(s[:len(s)-1])
+		days, err := strconv.Atoi(daysStr)
+		if err != nil || days < 0 {
+			return 0, fmt.Errorf("invalid --ttl value %q", raw)
+		}
+		return time.Duration(days) * 24 * time.Hour, nil
+	}
+	dur, err := time.ParseDuration(s)
+	if err != nil || dur < 0 {
+		return 0, fmt.Errorf("invalid --ttl value %q", raw)
+	}
+	return dur, nil
+}
+
+func resolveSiteLocalHTTPSAddrFromCfg(cfg config.Config, siteName, domain string) string {
+	data, _, _, err := olsconf.ReadConfigWithETag(cfg.OLSConfigPath())
+	if err != nil {
+		return "127.0.0.1:443"
+	}
+	doc, perr := olsconf.Parse(string(data))
+	if perr != nil {
+		return "127.0.0.1:443"
+	}
+	listeners := doc.ListListenerConfigs()
+	domLower := strings.ToLower(strings.TrimSpace(domain))
+	fallback := ""
+	for _, lc := range listeners {
+		if lc.Secure != "1" {
+			continue
+		}
+		ep := listenerAddrToLoopback(lc.Address)
+		if ep == "" {
+			continue
+		}
+		for _, mp := range lc.Maps {
+			if siteName != "" && strings.EqualFold(mp.VHost, siteName) {
+				return ep
+			}
+			for _, d := range strings.FieldsFunc(mp.Domains, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' }) {
+				dl := strings.ToLower(strings.TrimSpace(d))
+				if domLower != "" && dl == domLower {
+					return ep
+				}
+				if dl == "*" && fallback == "" {
+					fallback = ep
+				}
+			}
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return "127.0.0.1:443"
+}
+
+func listenerAddrToLoopback(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	port := olsconf.ParsePort(raw)
+	if port <= 0 || port > 65535 {
+		return ""
+	}
+	host := raw
+	if idx := strings.LastIndexByte(raw, ':'); idx >= 0 {
+		host = strings.TrimSpace(raw[:idx])
+	}
+	host = strings.Trim(host, "[]")
+	switch strings.ToUpper(host) {
+	case "", "*", "0.0.0.0", "ANY", "127.0.0.1", "LOCALHOST":
+		return net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	case "::", "::1":
+		return net.JoinHostPort("::1", strconv.Itoa(port))
+	default:
+		return net.JoinHostPort(host, strconv.Itoa(port))
+	}
+}
+
+func cmdCert(args []string, out io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("usage: litehttpd-admin cert <issue|audit> [options]")
+	}
+	switch args[0] {
+	case "issue":
+		return cmdCertIssue(args[1:], out)
+	case "audit":
+		return cmdCertAudit(args[1:], out)
+	default:
+		return fmt.Errorf("unknown cert subcommand %q (expected issue or audit)", args[0])
+	}
+}
+
+func cmdCertIssue(args []string, out io.Writer) error {
+	reordered := reorderFlags(args, map[string]bool{"force": true, "json": true})
+	fs := flag.NewFlagSet("cert issue", flag.ContinueOnError)
+	fs.SetOutput(out)
+	cfgPath := fs.String("config", "", "path to admin.json")
+	challenge := fs.String("challenge", "", "challenge type (http-01|dns-01)")
+	providerID := fs.String("dns-provider", "", "DNS provider ID (required for dns-01)")
+	siteName := fs.String("site", "", "optional site name to attach issued certificate")
+	force := fs.Bool("force", false, "force renewal even if certificate is still valid")
+	asJSON := fs.Bool("json", false, "emit JSON output")
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return errors.New("usage: litehttpd-admin cert issue <domain[,domain2]> [--config ...] [--challenge http-01|dns-01] [--dns-provider <id>] [--site <name>] [--force] [--json]")
+	}
+	domains := splitCommaList(fs.Arg(0))
+	if len(domains) == 0 {
+		return errors.New("at least one domain is required")
+	}
+	ch := strings.ToLower(strings.TrimSpace(*challenge))
+	if ch == "" {
+		if strings.TrimSpace(*providerID) != "" || hasWildcard(domains) || len(domains) > 1 {
+			ch = acme.ChallengeDNS01
+		} else {
+			ch = acme.ChallengeHTTP01
+		}
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	mgr, st, err := newSiteManager(cfg)
+	if err != nil {
+		return err
+	}
+	acmeClient, vault := newACMEClientWithVault(cfg, st)
+	ctx := context.Background()
+
+	var issued acme.IssuedCert
+	switch ch {
+	case acme.ChallengeDNS01:
+		pid := strings.TrimSpace(*providerID)
+		if pid == "" {
+			return errors.New("--dns-provider is required for dns-01 challenge")
+		}
+		prov, _, perr := vault.ResolveProvider(pid)
+		if perr != nil {
+			return perr
+		}
+		issued, err = acmeClient.IssueDNS01(ctx, domains, pid, prov, *force)
+	case acme.ChallengeHTTP01:
+		if len(domains) > 1 || hasWildcard(domains) {
+			return errors.New("http-01 supports a single non-wildcard domain; use --challenge dns-01")
+		}
+		issued, err = acmeClient.EnsureCertificate(ctx, domains[0], *force)
+	default:
+		return fmt.Errorf("unsupported challenge %q (expected http-01 or dns-01)", ch)
+	}
+	if err != nil {
+		return err
+	}
+	resp := map[string]any{"certificate": issued}
+	if sn := strings.TrimSpace(*siteName); sn != "" {
+		attached, aerr := mgr.AttachSSL(ctx, sn, issued.CertPath, issued.KeyPath)
+		if aerr != nil {
+			return aerr
+		}
+		resp["site"] = attached
+	}
+	if *asJSON {
+		return writeJSONOut(out, resp)
+	}
+	_, werr := fmt.Fprintf(out, "Issued cert %s (challenge=%s, reused=%v, cert=%s)\n", issued.CertID, issued.Challenge, issued.Reused, issued.CertPath)
+	return werr
+}
+
+func cmdCertAudit(args []string, out io.Writer) error {
+	reordered := reorderFlags(args, map[string]bool{"skip-public": true, "probe-pqc": true, "check-hsts": true, "json": true})
+	fs := flag.NewFlagSet("cert audit", flag.ContinueOnError)
+	fs.SetOutput(out)
+	cfgPath := fs.String("config", "", "path to admin.json")
+	siteName := fs.String("site", "", "optional site name to load domain/cert/listener defaults")
+	localAddr := fs.String("local-addr", "", "override local OLS endpoint (host:port)")
+	skipPublic := fs.Bool("skip-public", false, "skip public DNS endpoint probe")
+	probePQC := fs.Bool("probe-pqc", true, "probe post-quantum key exchange support")
+	checkHSTS := fs.Bool("check-hsts", false, "perform HEAD HSTS check on valid public cert")
+	asJSON := fs.Bool("json", false, "emit JSON output")
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+
+	req := diag.AuditTLSRequest{
+		LocalAddr:  strings.TrimSpace(*localAddr),
+		SkipPublic: *skipPublic,
+		ProbePQC:   *probePQC,
+		CheckHSTS:  *checkHSTS,
+	}
+	if fs.NArg() > 0 {
+		req.Domain = strings.TrimSpace(fs.Arg(0))
+	}
+	if sn := strings.TrimSpace(*siteName); sn != "" {
+		cfg, err := config.Load(*cfgPath)
+		if err != nil {
+			return err
+		}
+		mgr, err := newReadOnlySiteManager(cfg)
+		if err != nil {
+			return err
+		}
+		det, derr := mgr.GetSiteDetail(context.Background(), sn)
+		if derr != nil {
+			return derr
+		}
+		if req.Domain == "" {
+			req.Domain = det.Site.Domain
+		}
+		if req.CertPath == "" {
+			if det.Site.CertPath != "" {
+				req.CertPath = det.Site.CertPath
+			} else if det.Detail.SSL.CertFile != "" {
+				req.CertPath = det.Detail.SSL.CertFile
+			}
+		}
+		if req.LocalAddr == "" {
+			req.LocalAddr = resolveSiteLocalHTTPSAddrFromCfg(cfg, sn, req.Domain)
+		}
+	}
+	if req.Domain == "" {
+		return errors.New("usage: litehttpd-admin cert audit [<domain>] [--site <name>] [--local-addr <host:port>] [--skip-public] [--probe-pqc] [--check-hsts] [--json]")
+	}
+	rep := diag.AuditTLS(context.Background(), req)
+	if *asJSON {
+		if err := writeJSONOut(out, rep); err != nil {
+			return err
+		}
+	} else {
+		line := fmt.Sprintf("TLS Audit %s (sni=%s): status=%s local_pqc=%s public_pqc=%s\n%s",
+			rep.Domain, rep.SNI, rep.Status, rep.Local.PQCSupport, rep.Public.PQCSupport, rep.DiagnosisEN)
+		if _, err := fmt.Fprintln(out, line); err != nil {
+			return err
+		}
+	}
+	if rep.Status == "error" {
+		return exitCodeError{code: 1}
+	}
+	return nil
+}
+
+func cmdToken(args []string, out io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("usage: litehttpd-admin token <create|list|revoke> [options]")
+	}
+	switch args[0] {
+	case "create":
+		return cmdTokenCreate(args[1:], out)
+	case "list":
+		return cmdTokenList(args[1:], out)
+	case "revoke":
+		return cmdTokenRevoke(args[1:], out)
+	default:
+		return fmt.Errorf("unknown token subcommand %q (expected create, list, or revoke)", args[0])
+	}
+}
+
+func cmdTokenCreate(args []string, out io.Writer) error {
+	reordered := reorderFlags(args, map[string]bool{"json": true})
+	fs := flag.NewFlagSet("token create", flag.ContinueOnError)
+	fs.SetOutput(out)
+	cfgPath := fs.String("config", "", "path to admin.json")
+	name := fs.String("name", "", "human-readable token name")
+	scopesRaw := fs.String("scopes", "", "comma-separated scopes (read,diag:read,proxy:write,cert:write,defense:write,admin)")
+	ttlRaw := fs.String("ttl", "90d", "token lifetime (e.g. 90d, 24h)")
+	asJSON := fs.Bool("json", false, "emit JSON output")
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+	scopes := splitCommaList(*scopesRaw)
+	ttl, err := parseTTLDur(*ttlRaw)
+	if err != nil {
+		return err
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	st, err := store.New(cfg.StateDir)
+	if err != nil {
+		return err
+	}
+	authMgr, err := auth.NewManager(st, nil, cfg.SecretPathPrefix)
+	if err != nil {
+		return err
+	}
+	view, issuedValue, err := authMgr.CreateAPIToken(*name, scopes, ttl)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeJSONOut(out, map[string]any{
+			"token":     view,
+			"plaintext": issuedValue,
+		})
+	}
+	_, werr := fmt.Fprintf(out, "ID:        %s\nName:      %s\nScopes:    %s\nExpiresAt: %s\nToken:     %s\nNote: Save this token now; it will not be shown again.\n",
+		view.ID, view.Name, strings.Join(view.Scopes, ","), view.ExpiresAt, issuedValue)
+	return werr
+}
+
+func cmdTokenList(args []string, out io.Writer) error {
+	reordered := reorderFlags(args, map[string]bool{"json": true})
+	fs := flag.NewFlagSet("token list", flag.ContinueOnError)
+	fs.SetOutput(out)
+	cfgPath := fs.String("config", "", "path to admin.json")
+	asJSON := fs.Bool("json", false, "emit JSON output")
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	st, err := store.New(cfg.StateDir)
+	if err != nil {
+		return err
+	}
+	authMgr, err := auth.NewManager(st, nil, cfg.SecretPathPrefix)
+	if err != nil {
+		return err
+	}
+	views, err := authMgr.ListAPITokens()
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeJSONOut(out, map[string]any{
+			"tokens":           views,
+			"available_scopes": auth.AllScopes(),
+		})
+	}
+	if len(views) == 0 {
+		_, werr := fmt.Fprintln(out, "No API tokens configured.")
+		return werr
+	}
+	for _, v := range views {
+		status := "active"
+		if v.Revoked {
+			status = "revoked"
+		}
+		if _, werr := fmt.Fprintf(out, "%-10s %-20s %-28s %-8s %s\n", v.ID, v.Name, strings.Join(v.Scopes, ","), status, v.ExpiresAt); werr != nil {
+			return werr
+		}
+	}
+	return nil
+}
+
+func cmdTokenRevoke(args []string, out io.Writer) error {
+	reordered := reorderFlags(args, nil)
+	fs := flag.NewFlagSet("token revoke", flag.ContinueOnError)
+	fs.SetOutput(out)
+	cfgPath := fs.String("config", "", "path to admin.json")
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return errors.New("usage: litehttpd-admin token revoke <id> [--config ...]")
+	}
+	id := strings.TrimSpace(fs.Arg(0))
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	st, err := store.New(cfg.StateDir)
+	if err != nil {
+		return err
+	}
+	authMgr, err := auth.NewManager(st, nil, cfg.SecretPathPrefix)
+	if err != nil {
+		return err
+	}
+	if err := authMgr.RevokeAPIToken(id); err != nil {
+		return err
+	}
+	_, werr := fmt.Fprintf(out, "Revoked API token %s.\n", id)
+	return werr
+}
+
+func cmdOpenAPI(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("openapi", flag.ContinueOnError)
+	fs.SetOutput(out)
+	outPath := fs.String("out", "", "write OpenAPI JSON to file instead of stdout")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	routes := server.DefaultRouteDescriptors()
+	data, err := openapi.MarshalJSON(version, routes)
+	if err != nil {
+		return err
+	}
+	if verr := openapi.ValidateParity(data, routes); verr != nil {
+		return verr
+	}
+	if target := strings.TrimSpace(*outPath); target != "" {
+		if werr := store.AtomicWrite(target, data, 0o644); werr != nil {
+			return werr
+		}
+		_, werr := fmt.Fprintf(out, "Wrote OpenAPI 3.1.0 spec to %s\n", target)
+		return werr
+	}
+	_, err = out.Write(data)
 	return err
 }

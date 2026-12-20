@@ -16,7 +16,7 @@ import (
 	"github.com/web-casa/litehttpd/admin/internal/olsconf"
 )
 
-func (s *Server) handleDiagProbe(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+func (s *Server) handleDiagProbe(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	var req struct {
 		Target string `json:"target"`
 	}
@@ -24,10 +24,15 @@ func (s *Server) handleDiagProbe(w http.ResponseWriter, r *http.Request, _ auth.
 		return
 	}
 	res := diag.ProbeUpstream(r.Context(), req.Target)
+	auditRes := "ok"
+	if res.Error != "" {
+		auditRes = "failed"
+	}
+	s.audit(principal.AuditActor(), "diag_probe", safeAuditTarget(req.Target), auditRes, clientIP(r), res.Error)
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleDiagSSE(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+func (s *Server) handleDiagSSE(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	var req struct {
 		URL        string `json:"url"`
 		TimeoutSec int    `json:"timeout_sec"`
@@ -37,10 +42,15 @@ func (s *Server) handleDiagSSE(w http.ResponseWriter, r *http.Request, _ auth.Se
 	}
 	dur := time.Duration(req.TimeoutSec) * time.Second
 	res := diag.TestSSEStreaming(r.Context(), req.URL, dur)
+	auditRes := "ok"
+	if res.Error != "" {
+		auditRes = "failed"
+	}
+	s.audit(principal.AuditActor(), "diag_sse", safeAuditTarget(req.URL), auditRes, clientIP(r), res.Error)
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleDiagWS(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+func (s *Server) handleDiagWS(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	var req struct {
 		URL string `json:"url"`
 	}
@@ -48,10 +58,15 @@ func (s *Server) handleDiagWS(w http.ResponseWriter, r *http.Request, _ auth.Ses
 		return
 	}
 	res := diag.TestWebSocket(r.Context(), req.URL)
+	auditRes := "ok"
+	if res.Error != "" {
+		auditRes = "failed"
+	}
+	s.audit(principal.AuditActor(), "diag_ws", safeAuditTarget(req.URL), auditRes, clientIP(r), res.Error)
 	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleDiagRoutePreview(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+func (s *Server) handleDiagRoutePreview(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 	var req struct {
 		RequestPath string `json:"request_path"`
 		Prefix      string `json:"prefix"`
@@ -78,7 +93,7 @@ type inspectRequest struct {
 	RunExplain bool   `json:"run_explain"`
 }
 
-func (s *Server) handleDiagInspect(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+func (s *Server) handleDiagInspect(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 	var req inspectRequest
 	if !decodeJSON(w, r, &req) {
 		return
@@ -272,7 +287,7 @@ func findExtProc(eps []olsconf.ExtProcessor, name string) *olsconf.ExtProcessor 
 	return nil
 }
 
-func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request, _ auth.Session) {
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 	q := r.URL.Query()
 	fileParam := strings.TrimSpace(q.Get("file"))
 	switch strings.ToLower(fileParam) {

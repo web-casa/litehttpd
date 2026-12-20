@@ -398,4 +398,52 @@ func TestEnsureSafeUDSDir(t *testing.T) {
 	if err := ensureSafeUDSDir(reg); err == nil {
 		t.Fatal("expected regular file to be rejected")
 	}
+
+	// 6. Symlink in ancestor component is rejected.
+	if err := ensureSafeUDSDir(filepath.Join(sym, "child")); err == nil {
+		t.Fatal("expected symlink ancestor dir to be rejected")
+	}
+
+	// 7. World-writable parent requires existing dir to have strict mode 0700.
+	wwParent := filepath.Join(base, "wwparent")
+	if err := os.Mkdir(wwParent, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(wwParent, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	childLoose := filepath.Join(wwParent, "loose")
+	if err := os.Mkdir(childLoose, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(childLoose, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureSafeUDSDir(childLoose); err == nil {
+		t.Fatal("expected 0755 dir under world-writable parent to be rejected")
+	}
+	childStrict := filepath.Join(wwParent, "strict")
+	if err := os.Mkdir(childStrict, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(childStrict, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureSafeUDSDir(childStrict); err != nil {
+		t.Fatalf("expected 0700 dir under world-writable parent to be accepted: %v", err)
+	}
+
+	// 8. Non-root group-writable dir is rejected.
+	if os.Geteuid() != 0 {
+		gwDir := filepath.Join(base, "gw")
+		if err := os.Mkdir(gwDir, 0o770); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(gwDir, 0o770); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureSafeUDSDir(gwDir); err == nil {
+			t.Fatal("expected non-root group-writable dir to be rejected")
+		}
+	}
 }

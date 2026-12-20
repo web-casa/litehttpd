@@ -5,7 +5,7 @@
 %global _lto_cflags %{nil}
 
 Name:           litehttpd
-Version:        3.1.0
+Version:        3.2.0
 Release:        1%{?dist}
 Summary:        Apache .htaccess compatibility module for OpenLiteSpeed
 
@@ -199,6 +199,10 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Sun Dec 20 2026 LiteHTTPD <noreply@litehttpd.com> - 3.2.0-1
+- Release LiteHTTPD 3.2.0 aligned with litehttpd-admin 3.2.0 (ACME DNS-01
+  wildcard certs, 3-way TLS/PQC audit, scoped Bearer API tokens, OpenAPI 3.1.0,
+  MCP stdio server, and Agent Skill)
 * Sat Dec 19 2026 LiteHTTPD <noreply@litehttpd.com> - 2.14.0-1
 - Release LiteHTTPD 2.14.0 (Modularization, 76-Case Apache 2.4 Conformance, PQC Gates & Hot-Path Fix):
   - Modularized src/mod_htaccess.c into 4 C11 TUs with frozen 399-symbol .so export allowlist gate
