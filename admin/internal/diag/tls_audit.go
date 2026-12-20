@@ -28,7 +28,7 @@ const (
 	defaultTLSAuditWindow      = 5 * time.Second
 	defaultPQCProbeWindow      = 3 * time.Second
 	defaultHSTSTimeout         = 3 * time.Second
-	defaultTotalTLSAuditWindow = 12 * time.Second
+	defaultTotalTLSAuditWindow = 15 * time.Second
 	maxCertPEMBytes            = 1 << 20
 
 	pqcSupportNegotiated  = "negotiated"
@@ -40,8 +40,8 @@ const (
 	auditStatusWarn  = "warn"
 	auditStatusError = "error"
 
-	verifyNoteZH = "说明：证书校验基于 Go x509.Certificate.Verify（检查主机名、有效期与信任链，ExtKeyUsageServerAuth），不执行在线 OCSP/CRL 吊销检查。"
-	verifyNoteEN = "Note: verification uses Go x509.Certificate.Verify (hostname, validity window, and trust chain with ExtKeyUsageServerAuth) and does not perform live online OCSP/CRL revocation checks."
+	verifyNoteZH = "说明：证书校验基于 Go x509.Certificate.Verify（检查主机名、有效期与信任链，ExtKeyUsageServerAuth）；若服务器返回 OCSP Stapling 会自动本地校验，仅在勾选 check_ocsp 时执行在线 RFC 6960 OCSP/CRL 吊销检查（目前仅实现 OCSP）。"
+	verifyNoteEN = "Note: verification uses Go x509.Certificate.Verify (hostname, validity window, and trust chain with ExtKeyUsageServerAuth); stapled OCSP responses are verified locally when present, and live online OCSP/CRL revocation checks (OCSP only) run only when check_ocsp is enabled."
 )
 
 var (
@@ -67,6 +67,7 @@ type AuditTLSRequest struct {
 	PublicPort int    `json:"public_port,omitempty"`
 	SkipPublic bool   `json:"skip_public,omitempty"`
 	CheckHSTS  bool   `json:"check_hsts,omitempty"`
+	CheckOCSP  bool   `json:"check_ocsp,omitempty"`
 	ProbePQC   bool   `json:"probe_pqc,omitempty"`
 }
 
@@ -103,6 +104,7 @@ type TLSProbeEndpoint struct {
 	PQCNegotiated bool             `json:"pqc_negotiated"`
 	PQCSupport    string           `json:"pqc_support"`
 	HSTS          string           `json:"hsts,omitempty"`
+	OCSP          *OCSPAuditResult `json:"ocsp,omitempty"`
 	DialMs        int64            `json:"dial_ms"`
 	Error         string           `json:"error,omitempty"`
 	Cert          *TLSCertSnapshot `json:"cert,omitempty"`
@@ -170,7 +172,7 @@ func auditTLSWithRoots(ctx context.Context, req AuditTLSRequest, roots *x509.Cer
 	} else {
 		localDialer := &net.Dialer{Timeout: defaultTLSAuditWindow}
 		localDial := netguard.SafeDialContext(localDialer, netguard.PolicyUpstreamProbe)
-		report.Local = probeTLSEndpoint(auditCtx, localDial, localAddr, sni, req.ProbePQC, roots, now)
+		report.Local = probeTLSEndpoint(auditCtx, localDial, localAddr, sni, req.ProbePQC, req.CheckOCSP, roots, now)
 	}
 
 	if !req.SkipPublic {
@@ -189,7 +191,7 @@ func auditTLSWithRoots(ctx context.Context, req AuditTLSRequest, roots *x509.Cer
 				pubDialer := &net.Dialer{Timeout: defaultTLSAuditWindow}
 				pubDial = netguard.SafeDialContext(pubDialer, netguard.PolicyPublicOnly)
 			}
-			report.Public = probeTLSEndpoint(auditCtx, pubDial, pubAddr, sni, req.ProbePQC, roots, now)
+			report.Public = probeTLSEndpoint(auditCtx, pubDial, pubAddr, sni, req.ProbePQC, req.CheckOCSP, roots, now)
 			if req.CheckHSTS && report.Public.ChainTrusted && report.Public.HostnameOK && !report.Public.Expired {
 				report.Public.HSTS = fetchPublicHSTS(auditCtx, sni, pubPort, roots)
 			}
@@ -373,6 +375,7 @@ func probeTLSEndpoint(
 	dialFn func(ctx context.Context, network, addr string) (net.Conn, error),
 	addr, sni string,
 	probePQC bool,
+	checkOCSP bool,
 	roots *x509.CertPool,
 	now time.Time,
 ) TLSProbeEndpoint {
@@ -403,8 +406,43 @@ func probeTLSEndpoint(
 	if len(state.PeerCertificates) > 0 {
 		ep.Cert = buildCertSnapshot(state.PeerCertificates[0], now)
 	}
+	vr := verifyLeafCertificate(state, sni, now, roots)
 	ep.HostnameOK, ep.ChainTrusted, ep.Expired, ep.SelfSigned, ep.VerifyError =
-		verifyLeafCertificate(state, sni, now, roots)
+		vr.hostnameOK, vr.chainTrusted, vr.expired, vr.selfSigned, vr.verifyErr
+	chains := vr.chains
+
+	if len(state.PeerCertificates) > 0 {
+		leaf := state.PeerCertificates[0]
+		issuer := findTrustedIssuer(chains)
+		if len(state.OCSPResponse) > 0 {
+			if issuer != nil {
+				ep.OCSP = VerifyOCSPResponse(state.OCSPResponse, leaf, issuer, now, OCSPSourceStapled)
+			} else {
+				ep.OCSP = &OCSPAuditResult{
+					Status: OCSPStatusUnknown,
+					Source: OCSPSourceStapled,
+					Error:  "trusted issuer certificate unavailable to verify stapled OCSP response",
+				}
+			}
+		}
+		if checkOCSP && (ep.OCSP == nil || (ep.OCSP.Status != OCSPStatusGood && ep.OCSP.Status != OCSPStatusRevoked)) {
+			switch {
+			case issuer != nil && len(leaf.OCSPServer) > 0:
+				ep.OCSP = CheckOCSPOnline(ctx, leaf, issuer, now)
+			case len(leaf.OCSPServer) > 0 && ep.OCSP == nil:
+				ep.OCSP = &OCSPAuditResult{
+					Status: OCSPStatusUnknown,
+					Source: OCSPSourceOnline,
+					Error:  "trusted issuer certificate unavailable to perform OCSP verification",
+				}
+			case ep.OCSP == nil:
+				ep.OCSP = &OCSPAuditResult{
+					Status: OCSPStatusNotApplicable,
+					Source: OCSPSourceNone,
+				}
+			}
+		}
+	}
 
 	if ep.PQCNegotiated {
 		ep.PQCSupport = pqcSupportNegotiated
@@ -460,21 +498,41 @@ func isPQCHandshakeRejection(err error) bool {
 	return false
 }
 
+func findTrustedIssuer(chains [][]*x509.Certificate) *x509.Certificate {
+	for _, chain := range chains {
+		if len(chain) >= 2 && chain[1] != nil {
+			return chain[1]
+		}
+	}
+	return nil
+}
+
+type leafVerifyResult struct {
+	hostnameOK   bool
+	chainTrusted bool
+	expired      bool
+	selfSigned   bool
+	chains       [][]*x509.Certificate
+	verifyErr    string
+}
+
 func verifyLeafCertificate(
 	state tls.ConnectionState,
 	sni string,
 	now time.Time,
 	roots *x509.CertPool,
-) (hostnameOK, chainTrusted, expired, selfSigned bool, verifyErr string) {
+) leafVerifyResult {
 	if len(state.PeerCertificates) == 0 {
-		return false, false, false, false, "server presented no peer certificates"
+		return leafVerifyResult{verifyErr: "server presented no peer certificates"}
 	}
 	leaf := state.PeerCertificates[0]
-	expired = now.Before(leaf.NotBefore) || now.After(leaf.NotAfter)
-	selfSigned = isCertSelfSigned(leaf)
+	res := leafVerifyResult{
+		expired:    now.Before(leaf.NotBefore) || now.After(leaf.NotAfter),
+		selfSigned: isCertSelfSigned(leaf),
+	}
 
 	hErr := leaf.VerifyHostname(sni)
-	hostnameOK = hErr == nil
+	res.hostnameOK = hErr == nil
 
 	interPool := x509.NewCertPool()
 	for _, ic := range state.PeerCertificates[1:] {
@@ -487,16 +545,18 @@ func verifyLeafCertificate(
 		CurrentTime:   now,
 		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
-	if _, err := leaf.Verify(opts); err != nil {
-		chainTrusted = false
-		verifyErr = err.Error()
+	verifiedChains, err := leaf.Verify(opts)
+	if err != nil {
+		res.chainTrusted = false
+		res.verifyErr = err.Error()
 	} else {
-		chainTrusted = true
+		res.chainTrusted = true
+		res.chains = verifiedChains
 	}
-	if !hostnameOK && verifyErr == "" {
-		verifyErr = hErr.Error()
+	if !res.hostnameOK && res.verifyErr == "" {
+		res.verifyErr = hErr.Error()
 	}
-	return hostnameOK, chainTrusted, expired, selfSigned, verifyErr
+	return res
 }
 
 func fetchPublicHSTS(ctx context.Context, sni string, port int, roots *x509.CertPool) string {
@@ -631,5 +691,9 @@ func appendEndpointFindings(
 			*errsZH = append(*errsZH, fmt.Sprintf("%s证书链校验失败：%s", labelZH, ep.VerifyError))
 			*errsEN = append(*errsEN, fmt.Sprintf("%s certificate chain verification failed: %s", labelEN, ep.VerifyError))
 		}
+	}
+	if ep.OCSP != nil && ep.OCSP.Status == OCSPStatusRevoked {
+		*errsZH = append(*errsZH, fmt.Sprintf("%s证书已被 OCSP 吊销", labelZH))
+		*errsEN = append(*errsEN, fmt.Sprintf("%s certificate is revoked according to OCSP", labelEN))
 	}
 }

@@ -305,14 +305,17 @@ func TestFullHTTP01FlowBadNonceRetryAndHotReload(t *testing.T) {
 	// StartRenewalLoop performs an immediate initial check.
 	checked := make(chan struct{}, 1)
 	ctxLoop, cancelLoop := context.WithCancel(context.Background())
-	defer cancelLoop()
-	client.StartRenewalLoop(ctxLoop, 24*time.Hour, func() []string {
+	renewalDone := client.StartRenewalLoop(ctxLoop, 24*time.Hour, func() []string {
 		select {
 		case checked <- struct{}{}:
 		default:
 		}
 		return nil
 	})
+	defer func() {
+		cancelLoop()
+		<-renewalDone
+	}()
 	select {
 	case <-checked:
 	case <-time.After(2 * time.Second):

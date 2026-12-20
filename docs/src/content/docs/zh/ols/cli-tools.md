@@ -79,6 +79,11 @@ litehttpd-audit --ols-config /usr/local/lsws/conf/httpd_config.conf \
 ```bash
 litehttpd-firewalld metrics --prometheus
 litehttpd-firewalld metrics --json
+
+# 动态白名单管理（v3.3.0+，仅管理员）
+litehttpd-firewalld allow 203.0.113.10 --note "monitoring" [--force]
+litehttpd-firewalld unallow 203.0.113.10
+litehttpd-firewalld whitelist [--json]
 ```
 
 另请参阅 [防火墙集成](/zh/ols/firewall/) 与 [监控指标](/zh/ols/metrics/)。
@@ -105,6 +110,14 @@ sudo litehttpd-admin proxy test chat.example.com --sse --json
 sudo litehttpd-admin proxy test ws.example.com --ws --json
 sudo litehttpd-admin sites list --json
 sudo litehttpd-admin doctor --json            # 只读打开存储 + 实时 PQC 与能力探测
+
+# 脱敏配置导出/导入、LSPHP 探测、OpenAPI 与 MCP（v3.2.0 / v3.3.0）
+sudo litehttpd-admin config export --out litehttpd-bundle.json
+sudo litehttpd-admin config import --file litehttpd-bundle.json --dry-run \
+  --credential-policy keep_existing --json
+sudo litehttpd-admin php list --json          # 基于 os.OpenRoot + lsphp -v 的安全探测
+sudo litehttpd-admin openapi                  # 输出 119 路由 OpenAPI 3.1.0 JSON
+sudo litehttpd-admin mcp --read-only=true     # 19 个 MCP 工具（默认 16 只读 + 3 可选写入）
 ```
 
 完整安装、Paper Grid 工作台视图与安全架构请参阅 [`litehttpd-admin` 使用指南](/zh/ols/admin-panel/)。

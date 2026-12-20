@@ -5,6 +5,8 @@
     Backend,
     ContainerDiscoveryResult,
     DiscoveredPort,
+    HealthMonSiteConfig,
+    HealthMonSiteStatus,
     ListenerConfig,
     ProbeResult,
     QuickProxyRequest,
@@ -124,6 +126,25 @@
     { id: 'monitor', zh: '仅观测', en: 'Monitor Only' },
   ];
 
+  const HEADER_PRESETS = [
+    { id: 'none', zh: '无 (none)', en: 'None' },
+    { id: 'strict_security', zh: '严格安全头 (strict_security)', en: 'Strict Security Headers' },
+    { id: 'cors_api', zh: 'CORS API 预设 (cors_api)', en: 'CORS API Preset' },
+    { id: 'hide_server', zh: '隐藏服务器指纹 (hide_server)', en: 'Hide Server Banner' },
+  ];
+
+  const DEFAULT_HEALTHMON_CFG: HealthMonSiteConfig = {
+    enabled: true,
+    interval_sec: 30,
+    health_path: '/',
+    expected_min: 200,
+    expected_max: 399,
+    auto_eject: false,
+    fail_threshold: 3,
+    recover_threshold: 2,
+    cooldown_sec: 120,
+  };
+
   let isZh = $derived(appState.locale === 'zh');
   let tDisc = $derived(appState.t.discovery);
 
@@ -149,6 +170,10 @@
   let probingByName = $state<Record<string, boolean>>({});
   let probeResultsByName = $state<Record<string, ProbeResult>>({});
 
+  // v3.3.0: HealthMon status map
+  let healthBySite = $state<Record<string, HealthMonSiteStatus>>({});
+  let hmProbingBySite = $state<Record<string, boolean>>({});
+
   // Delete confirm modal
   let deleteTarget = $state.raw<Site | null>(null);
   let deleting = $state(false);
@@ -165,7 +190,11 @@
   let formForceHttps = $state(false);
   let formListeners = $state<string[]>([]);
   let formDefensePreset = $state('');
+  let formHeaderPreset = $state('none');
   let showAdvanced = $state(false);
+  let showHealthMon = $state(false);
+  let formHealthMon = $state<HealthMonSiteConfig>({ ...DEFAULT_HEALTHMON_CFG });
+  let hmConfigLoading = $state(false);
 
   interface BackendDraft {
     id: number;
@@ -255,8 +284,83 @@
     }
   }
 
+  async function loadHealthMonStatus() {
+    try {
+      const res = await api.healthmonStatus();
+      const map: Record<string, HealthMonSiteStatus> = {};
+      for (const st of res.items ?? []) {
+        map[st.site_name] = st;
+      }
+      healthBySite = map;
+    } catch {
+      // Optional subsystem when backend healthmon is unavailable
+    }
+  }
+
+  async function runHealthMonProbe(siteName: string) {
+    if (hmProbingBySite[siteName]) return;
+    hmProbingBySite = { ...hmProbingBySite, [siteName]: true };
+    try {
+      const res = await api.healthmonProbe(siteName);
+      healthBySite = { ...healthBySite, [siteName]: res.status };
+      appState.toast('ok', isZh ? `已完成 ${siteName} 健康探测` : `Probed ${siteName}`);
+    } catch (err) {
+      appState.toast('err', err instanceof ApiError ? err.message : String(err));
+    } finally {
+      hmProbingBySite = { ...hmProbingBySite, [siteName]: false };
+    }
+  }
+
+  function summarizeHealthMon(siteName: string): {
+    label: string;
+    tone: string;
+    rtText: string;
+    availText: string;
+  } | null {
+    const st = healthBySite[siteName];
+    if (!st || !st.backends?.length) return null;
+    const total = st.backends.length;
+    const ejectedCount = st.backends.filter((b) => b.ejected).length;
+    const checked = st.backends.filter((b) => b.healthy !== undefined);
+    const healthyCount = st.backends.filter((b) => b.healthy === true).length;
+    const avgRT =
+      checked.length > 0
+        ? Math.round(checked.reduce((s, b) => s + (b.last_rt_ms || 0), 0) / checked.length)
+        : null;
+    const withAvail = st.backends.filter((b) => b.availability_24h !== undefined);
+    const avgAvail =
+      withAvail.length > 0
+        ? withAvail.reduce((s, b) => s + (b.availability_24h ?? 0), 0) / withAvail.length
+        : null;
+
+    let label = 'unknown';
+    let tone = 'neutral';
+    if (ejectedCount > 0) {
+      label = isZh ? `已摘除 (${ejectedCount})` : `ejected (${ejectedCount})`;
+      tone = 'warn';
+    } else if (checked.length === 0) {
+      label = isZh ? '待探测' : 'pending';
+      tone = 'neutral';
+    } else if (healthyCount === total) {
+      label = 'healthy';
+      tone = 'ok';
+    } else if (healthyCount > 0) {
+      label = 'degraded';
+      tone = 'warn';
+    } else {
+      label = 'down';
+      tone = 'err';
+    }
+    return {
+      label,
+      tone,
+      rtText: avgRT !== null ? `${avgRT}ms` : '',
+      availText: avgAvail !== null ? `${avgAvail.toFixed(1)}% 24h` : '',
+    };
+  }
+
   async function refreshAll() {
-    await Promise.all([loadProxies(), loadPorts(), loadContainers(), loadListeners()]);
+    await Promise.all([loadProxies(), loadPorts(), loadContainers(), loadListeners(), loadHealthMonStatus()]);
   }
 
   $effect(() => {
@@ -349,7 +453,10 @@
     formForceHttps = false;
     formListeners = [];
     formDefensePreset = '';
+    formHeaderPreset = 'none';
     showAdvanced = false;
+    showHealthMon = false;
+    formHealthMon = { ...DEFAULT_HEALTHMON_CFG };
     formBackends = [];
     formRoutes = [];
     formError = '';
@@ -379,6 +486,23 @@
     formForceHttps = Boolean(p.force_https);
     formListeners = [...(p.listeners ?? [])];
     formDefensePreset = p.defense_preset ?? '';
+    formHeaderPreset = p.header_preset || 'none';
+    showHealthMon = false;
+    formHealthMon = { ...DEFAULT_HEALTHMON_CFG };
+    hmConfigLoading = true;
+    void api
+      .healthmonConfigGet(p.name)
+      .then((res) => {
+        if (editingName === p.name && res?.config) {
+          formHealthMon = { ...DEFAULT_HEALTHMON_CFG, ...res.config };
+        }
+      })
+      .catch(() => {
+        // Ignore if not configured yet
+      })
+      .finally(() => {
+        if (editingName === p.name) hmConfigLoading = false;
+      });
 
     const bes = p.upstreams?.[0]?.backends ?? [];
     formBackends =
@@ -562,6 +686,8 @@
       listeners: isUpdate ? formListeners : formListeners.length > 0 ? formListeners : undefined,
       defense_preset: formDefensePreset,
       clear_defense_preset: isUpdate && formDefensePreset === '' ? true : undefined,
+      header_preset: formHeaderPreset !== 'none' ? formHeaderPreset : undefined,
+      clear_header_preset: isUpdate && formHeaderPreset === 'none' ? true : undefined,
       routes: isUpdate ? cleanRoutes : cleanRoutes.length > 0 ? cleanRoutes : undefined,
     };
 
@@ -570,13 +696,33 @@
       const res = editingName
         ? await api.proxiesUpdate(editingName, payload)
         : await api.proxiesCreate(payload);
+      const savedName = res.name || editingName;
+      if (savedName && (showHealthMon || editingName)) {
+        try {
+          await api.healthmonConfigPut(savedName, {
+            ...formHealthMon,
+            interval_sec: Math.min(300, Math.max(10, Number(formHealthMon.interval_sec) || 30)),
+            expected_min: Math.min(599, Math.max(100, Number(formHealthMon.expected_min) || 200)),
+            expected_max: Math.min(599, Math.max(100, Number(formHealthMon.expected_max) || 399)),
+            fail_threshold: Math.min(100, Math.max(1, Number(formHealthMon.fail_threshold) || 3)),
+            recover_threshold: Math.min(100, Math.max(1, Number(formHealthMon.recover_threshold) || 2)),
+            cooldown_sec: Math.min(3600, Math.max(120, Number(formHealthMon.cooldown_sec) || 120)),
+          });
+        } catch (hmErr) {
+          appState.toast(
+            'warn',
+            hmErr instanceof ApiError ? `HealthMon: ${hmErr.message}` : String(hmErr),
+            5000,
+          );
+        }
+      }
       if (res.warnings?.length) {
         appState.toast('warn', res.warnings[0], 6000);
       } else {
         appState.toast('ok', editingName ? appState.t.proxies.updatedOk : appState.t.proxies.createdOk);
       }
       modalOpen = false;
-      await Promise.all([loadProxies(), loadPorts()]);
+      await Promise.all([loadProxies(), loadPorts(), loadHealthMonStatus()]);
     } catch (err) {
       formError = err instanceof ApiError ? err.message : String(err);
     } finally {
@@ -628,6 +774,16 @@
 
   let currentProfileSpec = $derived(profileSpec(formProfile));
   let activeLbCount = $derived(formBackends.filter((b) => b.enabled && b.address.trim()).length);
+  let totalLbSlots = $derived(
+    formBackends
+      .filter((b) => b.enabled && b.address.trim())
+      .reduce((sum, b) => sum + Math.max(1, Math.min(32, Number.parseInt(b.weight, 10) || 1)), 0),
+  );
+  function weightPercent(be: BackendDraft): string {
+    if (!be.enabled || totalLbSlots <= 0) return '0%';
+    const w = Math.max(1, Math.min(32, Number.parseInt(be.weight, 10) || 1));
+    return `${((w / totalLbSlots) * 100).toFixed(0)}%`;
+  }
 </script>
 
 <svelte:window onkeydown={handleKeydown} />
@@ -704,7 +860,17 @@
               <tr>
                 <td>
                   <div class="probe-cell">
-                    {#if probingByName[p.name]}
+                    {#if summarizeHealthMon(p.name)}
+                      <span class={['pg-badge mono', summarizeHealthMon(p.name)?.tone ?? 'neutral']} title={isZh ? '主动健康监控状态' : 'Active health monitor status'}>
+                        <span class={['probe-dot', summarizeHealthMon(p.name)?.tone === 'ok' ? 'ok' : summarizeHealthMon(p.name)?.tone === 'err' ? 'err' : 'amber']}></span>
+                        {summarizeHealthMon(p.name)?.label ?? 'unknown'}
+                      </span>
+                      {#if summarizeHealthMon(p.name)?.rtText || summarizeHealthMon(p.name)?.availText}
+                        <div class="dim mono tabular" style="font-size:11px">
+                          {summarizeHealthMon(p.name)?.rtText}{summarizeHealthMon(p.name)?.rtText && summarizeHealthMon(p.name)?.availText ? ' · ' : ''}{summarizeHealthMon(p.name)?.availText}
+                        </div>
+                      {/if}
+                    {:else if probingByName[p.name]}
                       <span class="pg-badge neutral mono">…</span>
                     {:else if probeResultsByName[p.name]}
                       <button
@@ -744,6 +910,14 @@
                         {isZh ? '探活' : 'Probe'}
                       </button>
                     {/if}
+                    <button
+                      type="button"
+                      class="pg-btn ghost sm hm-probe-btn"
+                      disabled={Boolean(hmProbingBySite[p.name])}
+                      onclick={() => void runHealthMonProbe(p.name)}
+                    >
+                      {hmProbingBySite[p.name] ? '…' : isZh ? '立即探测' : 'Probe Now'}
+                    </button>
                   </div>
                 </td>
                 <td>
@@ -1232,22 +1406,31 @@
             </div>
 
             <div class="pg-field">
-              <span class="pg-field-label">{isZh ? '绑定监听器（留空默认 HTTP/HTTPS）' : 'Listeners (blank = default)'}</span>
-              <div class="row" style="gap:6px">
-                {#if listeners.length === 0}
-                  <span class="dim" style="font-size:12.5px">{isZh ? '自动匹配默认 :80 / :443' : 'Auto-attach :80 / :443'}</span>
-                {:else}
-                  {#each listeners as l (l.name)}
-                    <button
-                      type="button"
-                      class={['pg-chip mono', { active: formListeners.includes(l.name) }]}
-                      onclick={() => toggleListener(l.name)}
-                    >
-                      {l.name} ({l.address})
-                    </button>
-                  {/each}
-                {/if}
-              </div>
+              <label class="pg-field-label" for="px-header-preset">{isZh ? '代理安全头 / CORS 预设' : 'Security Headers / CORS Preset'}</label>
+              <select id="px-header-preset" class="pg-select mono" bind:value={formHeaderPreset}>
+                {#each HEADER_PRESETS as hp (hp.id)}
+                  <option value={hp.id}>{isZh ? hp.zh : hp.en}</option>
+                {/each}
+              </select>
+            </div>
+          </div>
+
+          <div class="pg-field">
+            <span class="pg-field-label">{isZh ? '绑定监听器（留空默认 HTTP/HTTPS）' : 'Listeners (blank = default)'}</span>
+            <div class="row" style="gap:6px">
+              {#if listeners.length === 0}
+                <span class="dim" style="font-size:12.5px">{isZh ? '自动匹配默认 :80 / :443' : 'Auto-attach :80 / :443'}</span>
+              {:else}
+                {#each listeners as l (l.name)}
+                  <button
+                    type="button"
+                    class={['pg-chip mono', { active: formListeners.includes(l.name) }]}
+                    onclick={() => toggleListener(l.name)}
+                  >
+                    {l.name} ({l.address})
+                  </button>
+                {/each}
+              {/if}
             </div>
           </div>
 
@@ -1290,23 +1473,50 @@
                       </span>
                     </div>
                   {/if}
+                  {#if formBackends.length > 0}
+                    <div class={['pg-alert', totalLbSlots > 32 ? 'warn' : 'info']} style="padding:8px 10px; font-size:12px">
+                      <Icon name={totalLbSlots > 32 ? 'warn' : 'info'} size={14} />
+                      <span>
+                        {isZh
+                          ? `当前权重槽位总计 ${totalLbSlots} / 32（OLS 负载均衡池通过槽位展开实现灰度比例，总槽位建议 ≤ 32）。`
+                          : `Total weight slots: ${totalLbSlots} / 32 (OLS expands weights into slots; keep total ≤ 32).`}
+                      </span>
+                    </div>
+                  {/if}
                   {#each formBackends as be (be.id)}
-                    <div class="be-row">
-                      <select class="pg-select mono" bind:value={be.scheme}>
-                        <option value="http">http</option>
-                        <option value="https">https</option>
-                        <option value="uds">uds</option>
-                      </select>
-                      <input class="pg-input mono" bind:value={be.address} placeholder={be.scheme === 'uds' ? '/run/app.sock' : '127.0.0.1'} />
-                      <input class="pg-input mono" bind:value={be.port} disabled={be.scheme === 'uds'} placeholder="3000" />
-                      <input class="pg-input mono" type="number" min="1" bind:value={be.weight} placeholder="weight" />
-                      <label class="pg-switch" title={appState.t.common.enabled}>
-                        <input type="checkbox" bind:checked={be.enabled} />
-                        <span class="pg-switch-track"></span>
-                      </label>
-                      <button type="button" class="pg-btn danger sm" onclick={() => removeBackendRow(be.id)}>
-                        <Icon name="trash" size={12} />
-                      </button>
+                    <div class="be-card">
+                      <div class="be-row">
+                        <select class="pg-select mono" bind:value={be.scheme}>
+                          <option value="http">http</option>
+                          <option value="https">https</option>
+                          <option value="uds">uds</option>
+                        </select>
+                        <input class="pg-input mono" bind:value={be.address} placeholder={be.scheme === 'uds' ? '/run/app.sock' : '127.0.0.1'} />
+                        <input class="pg-input mono" bind:value={be.port} disabled={be.scheme === 'uds'} placeholder="3000" />
+                        <input class="pg-input mono" type="number" min="1" max="32" bind:value={be.weight} placeholder="weight" />
+                        <label class="pg-switch" title={appState.t.common.enabled}>
+                          <input type="checkbox" bind:checked={be.enabled} />
+                          <span class="pg-switch-track"></span>
+                        </label>
+                        <button type="button" class="pg-btn danger sm" onclick={() => removeBackendRow(be.id)}>
+                          <Icon name="trash" size={12} />
+                        </button>
+                      </div>
+                      <div class="weight-slider-row">
+                        <span class="dim" style="font-size:11.5px">{isZh ? '灰度权重' : 'Weight'}</span>
+                        <input
+                          type="range"
+                          min="1"
+                          max="16"
+                          class="weight-range"
+                          aria-label={isZh ? '后端权重滑块' : 'Backend weight slider'}
+                          value={Math.min(16, Math.max(1, Number.parseInt(be.weight, 10) || 1))}
+                          oninput={(e) => (be.weight = e.currentTarget.value)}
+                        />
+                        <span class="mono tabular pg-badge neutral" style="min-height:20px;font-size:11px">
+                          w={be.weight || '1'} · {weightPercent(be)}
+                        </span>
+                      </div>
                     </div>
                   {/each}
                 </div>
@@ -1367,6 +1577,85 @@
                       </div>
                     {/each}
                   {/if}
+                </div>
+              </div>
+            {/if}
+          </div>
+
+          <!-- Collapsible Health Monitor & Auto-Eject Settings -->
+          <div class="adv-box">
+            <button
+              type="button"
+              class="adv-toggle"
+              aria-expanded={showHealthMon}
+              onclick={() => (showHealthMon = !showHealthMon)}
+            >
+              <span>
+                {isZh ? '健康监控与自动摘除 (HealthMon)' : 'Health Monitoring & Auto-Eject'}
+              </span>
+              <span class={['pg-badge mono', formHealthMon.auto_eject ? 'warn' : 'neutral']}>
+                {formHealthMon.auto_eject
+                  ? isZh ? '自动摘除已开启' : 'auto_eject ON'
+                  : isZh ? '只读观测模式' : 'read-only'}
+              </span>
+            </button>
+
+            {#if showHealthMon}
+              <div class="stack" style="gap:12px; padding-top:14px">
+                {#if hmConfigLoading}
+                  <div class="dim" style="font-size:12px">{appState.t.common.loading}</div>
+                {/if}
+                <div class="pg-alert warn" style="font-size:12px; padding:8px 10px">
+                  <Icon name="info" size={14} />
+                  <span>
+                    {isZh
+                      ? '说明：默认只读不改配置；开启自动摘除 (auto_eject) 会在故障切换时触发 OLS 重载并可能短暂影响长连接，且始终保留最后 1 个存活节点。'
+                      : 'Note: read-only by default. Enabling auto_eject triggers an OLS reload on failover (which may briefly affect long connections) and always keeps at least 1 live backend.'}
+                  </span>
+                </div>
+                <div class="row" style="gap:18px; flex-wrap:wrap">
+                  <label class="pg-switch">
+                    <input type="checkbox" bind:checked={formHealthMon.enabled} />
+                    <span class="pg-switch-track"></span>
+                    <span>{isZh ? '启用主动健康探测' : 'Enable active probing'}</span>
+                  </label>
+                  <label class="pg-switch">
+                    <input type="checkbox" bind:checked={formHealthMon.auto_eject} />
+                    <span class="pg-switch-track"></span>
+                    <span>{isZh ? '开启自动摘除 (auto_eject)' : 'Enable auto-eject'}</span>
+                  </label>
+                </div>
+                <div class="grid-3">
+                  <div class="pg-field">
+                    <label class="pg-field-label" for="hm-interval">{isZh ? '探测间隔 (s)' : 'Interval (s)'}</label>
+                    <input id="hm-interval" class="pg-input mono tabular" type="number" min="10" max="300" bind:value={formHealthMon.interval_sec} />
+                  </div>
+                  <div class="pg-field">
+                    <label class="pg-field-label" for="hm-path">{isZh ? '健康路径' : 'Health Path'}</label>
+                    <input id="hm-path" class="pg-input mono" bind:value={formHealthMon.health_path} placeholder="/healthz" />
+                  </div>
+                  <div class="pg-field">
+                    <label class="pg-field-label" for="hm-cool">{isZh ? '冷却时间 (s)' : 'Cooldown (s)'}</label>
+                    <input id="hm-cool" class="pg-input mono tabular" type="number" min="120" max="3600" bind:value={formHealthMon.cooldown_sec} />
+                  </div>
+                </div>
+                <div class="grid-4">
+                  <div class="pg-field">
+                    <label class="pg-field-label" for="hm-min">expected_min</label>
+                    <input id="hm-min" class="pg-input mono tabular" type="number" min="100" max="599" bind:value={formHealthMon.expected_min} />
+                  </div>
+                  <div class="pg-field">
+                    <label class="pg-field-label" for="hm-max">expected_max</label>
+                    <input id="hm-max" class="pg-input mono tabular" type="number" min="100" max="599" bind:value={formHealthMon.expected_max} />
+                  </div>
+                  <div class="pg-field">
+                    <label class="pg-field-label" for="hm-fail">{isZh ? '失败阈值' : 'Fail threshold'}</label>
+                    <input id="hm-fail" class="pg-input mono tabular" type="number" min="1" max="100" bind:value={formHealthMon.fail_threshold} />
+                  </div>
+                  <div class="pg-field">
+                    <label class="pg-field-label" for="hm-rec">{isZh ? '恢复阈值' : 'Recover threshold'}</label>
+                    <input id="hm-rec" class="pg-input mono tabular" type="number" min="1" max="100" bind:value={formHealthMon.recover_threshold} />
+                  </div>
                 </div>
               </div>
             {/if}
@@ -1660,5 +1949,36 @@
     border-radius: var(--radius-md);
     border: 1px solid var(--line);
     background: var(--bg);
+  }
+
+  .hm-probe-btn {
+    min-height: 22px;
+    padding: 1px 6px;
+    font-size: 11px;
+  }
+
+  .be-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+  }
+
+  .weight-slider-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .weight-range {
+    flex: 1;
+    accent-color: var(--accent);
+  }
+
+  .probe-dot.amber {
+    background: var(--amber);
   }
 </style>

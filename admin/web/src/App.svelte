@@ -1,21 +1,70 @@
 <script lang="ts">
+  import type { Component } from 'svelte';
   import { onMount } from 'svelte';
   import { api, ApiError, setUnauthorizedHandler } from './lib/api';
   import DashboardView from './lib/components/DashboardView.svelte';
-  import DefenseView from './lib/components/DefenseView.svelte';
-  import HtaccessView from './lib/components/HtaccessView.svelte';
   import Icon, { type IconName } from './lib/components/Icon.svelte';
   import LoginView from './lib/components/LoginView.svelte';
   import Logo from './lib/components/Logo.svelte';
-  import ProxyHostsView from './lib/components/ProxyHostsView.svelte';
-  import ServerConfigView from './lib/components/ServerConfigView.svelte';
-  import SetupView from './lib/components/SetupView.svelte';
-  import SitesView from './lib/components/SitesView.svelte';
-  import SystemView from './lib/components/SystemView.svelte';
   import ToastHost from './lib/components/ToastHost.svelte';
-  import TrafficView from './lib/components/TrafficView.svelte';
   import { appState, resolveViewFromHash } from './lib/state.svelte';
   import type { AuthResponse, SetupStatus, ThemeMode, ViewId } from './lib/types';
+
+  type LazyViewId = Exclude<ViewId, 'dashboard'>;
+
+  const viewLoaders: Record<LazyViewId, () => Promise<{ default: Component }>> = {
+    proxies: () => import('./lib/components/ProxyHostsView.svelte'),
+    sites: () => import('./lib/components/SitesView.svelte'),
+    traffic: () => import('./lib/components/TrafficView.svelte'),
+    defense: () => import('./lib/components/DefenseView.svelte'),
+    htaccess: () => import('./lib/components/HtaccessView.svelte'),
+    server: () => import('./lib/components/ServerConfigView.svelte'),
+    system: () => import('./lib/components/SystemView.svelte'),
+  };
+
+  let loadedViews = $state<Partial<Record<LazyViewId, Component>>>({});
+  let viewLoadErr = $state<Partial<Record<LazyViewId, string>>>({});
+  let setupComp = $state.raw<Component<{ status: SetupStatus; onComplete: (auth: AuthResponse) => void }> | null>(null);
+  let setupLoadErr = $state('');
+  let setupLoadSeq = $state(0);
+  let ActiveCmp = $derived(appState.view !== 'dashboard' ? loadedViews[appState.view] ?? null : null);
+  let SetupCmp = $derived(setupComp);
+
+  $effect(() => {
+    void setupLoadSeq;
+    if (gate === 'setup' && !setupComp) {
+      setupLoadErr = '';
+      void import('./lib/components/SetupView.svelte')
+        .then((m) => {
+          setupComp = m.default;
+          setupLoadErr = '';
+        })
+        .catch((err) => {
+          setupLoadErr = err instanceof Error ? err.message : String(err);
+        });
+    }
+  });
+
+  $effect(() => {
+    const v = appState.view;
+    if (gate !== 'ready' || v === 'dashboard' || loadedViews[v]) return;
+    const loader = viewLoaders[v];
+    void loader()
+      .then((mod) => {
+        loadedViews = { ...loadedViews, [v]: mod.default };
+        if (viewLoadErr[v]) {
+          const nextErr = { ...viewLoadErr };
+          delete nextErr[v];
+          viewLoadErr = nextErr;
+        }
+      })
+      .catch((err) => {
+        viewLoadErr = {
+          ...viewLoadErr,
+          [v]: err instanceof Error ? err.message : String(err),
+        };
+      });
+  });
 
   type Gate = 'loading' | 'setup' | 'login' | 'ready';
 
@@ -248,7 +297,25 @@
     <div class="dim mono" style="font-size:12.5px">{appState.t.common.loading}</div>
   </div>
 {:else if gate === 'setup' && setupStatus}
-  <SetupView status={setupStatus} onComplete={(auth) => handleAuthSuccess(auth, true)} />
+  {#if SetupCmp}
+    <SetupCmp status={setupStatus} onComplete={(auth) => handleAuthSuccess(auth, true)} />
+  {:else if setupLoadErr}
+    <div class="boot-screen">
+      <Logo size={42} />
+      <div class="pg-alert err" role="alert" style="max-width:440px">
+        <Icon name="error" size={15} />
+        <span>{setupLoadErr}</span>
+      </div>
+      <button type="button" class="pg-btn primary sm" onclick={() => (setupLoadSeq += 1)}>
+        {appState.locale === 'zh' ? '重试' : 'Retry'}
+      </button>
+    </div>
+  {:else}
+    <div class="boot-screen">
+      <Logo size={42} />
+      <div class="dim mono" style="font-size:12.5px">{appState.t.common.loading}</div>
+    </div>
+  {/if}
 {:else if gate === 'login'}
   <div class="login-wrap">
     {#if bootError}
@@ -469,7 +536,7 @@
           {#if appState.policyEpoch !== null}
             <span>policy_epoch #{appState.policyEpoch}</span>
           {/if}
-          <span>v{appState.version || '3.1.0'}</span>
+          <span>v{appState.version || '3.3.0'}</span>
         </div>
       </div>
     </nav>
@@ -478,20 +545,19 @@
       <main class="view-host">
         {#if appState.view === 'dashboard'}
           <DashboardView />
-        {:else if appState.view === 'proxies'}
-          <ProxyHostsView />
-        {:else if appState.view === 'sites'}
-          <SitesView />
-        {:else if appState.view === 'traffic'}
-          <TrafficView />
-        {:else if appState.view === 'defense'}
-          <DefenseView />
-        {:else if appState.view === 'htaccess'}
-          <HtaccessView />
-        {:else if appState.view === 'server'}
-          <ServerConfigView />
-        {:else if appState.view === 'system'}
-          <SystemView />
+        {:else if ActiveCmp}
+          <ActiveCmp />
+        {:else if viewLoadErr[appState.view]}
+          <div class="pg-page">
+            <div class="pg-alert err">
+              <Icon name="error" size={15} />
+              <span class="mono">{viewLoadErr[appState.view]}</span>
+            </div>
+          </div>
+        {:else}
+          <div class="pg-page">
+            <div class="pg-empty">{appState.t.common.loading}</div>
+          </div>
         {/if}
       </main>
     </div>

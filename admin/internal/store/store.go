@@ -3,6 +3,7 @@
 package store
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -79,21 +80,79 @@ func (s *Store) Path(name string) string {
 	return filepath.Join(s.dir, name)
 }
 
-// LockFile acquires an exclusive cross-process advisory flock on state_dir/<name>
-// and invokes fn while holding it.
-func (s *Store) LockFile(name string, fn func() error) error {
+func (s *Store) openLockFile(name string) (*os.File, string, error) {
 	clean := filepath.Base(name)
 	if clean == "" || clean == "." || clean == ".." {
-		return fmt.Errorf("invalid lock name %q", name)
+		return nil, "", fmt.Errorf("invalid lock name %q", name)
 	}
 	lockPath := filepath.Join(s.dir, clean)
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
-		return fmt.Errorf("open lock %s: %w", lockPath, err)
+		return nil, "", fmt.Errorf("open lock %s: %w", lockPath, err)
+	}
+	return f, lockPath, nil
+}
+
+// LockFile acquires an exclusive cross-process advisory flock on state_dir/<name>
+// and invokes fn while holding it.
+func (s *Store) LockFile(name string, fn func() error) error {
+	f, lockPath, err := s.openLockFile(name)
+	if err != nil {
+		return err
 	}
 	defer func() { _ = f.Close() }() //nolint:errcheck // best-effort file close
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
 		return fmt.Errorf("flock %s: %w", lockPath, err)
+	}
+	defer func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) //nolint:errcheck // best-effort unlock on deferred close
+	}()
+	return fn()
+}
+
+// LockFileWithContext acquires an exclusive cross-process advisory flock on
+// state_dir/<name> using non-blocking LOCK_EX|LOCK_NB with bounded backoff polling
+// and aborts promptly when ctx is canceled or times out.
+func (s *Store) LockFileWithContext(ctx context.Context, name string, fn func() error) error {
+	if ctx == nil {
+		return errors.New("lock context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f, lockPath, err := s.openLockFile(name)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }() //nolint:errcheck // best-effort file close
+
+	const (
+		initialBackoff = 5 * time.Millisecond
+		maxBackoff     = 50 * time.Millisecond
+	)
+	backoff := initialBackoff
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			return fmt.Errorf("flock %s: %w", lockPath, err)
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			return fmt.Errorf("flock %s: %w", lockPath, cerr)
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("flock %s: %w", lockPath, ctx.Err())
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
 	}
 	defer func() {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) //nolint:errcheck // best-effort unlock on deferred close

@@ -131,12 +131,37 @@ litehttpd-firewalld flush --all --yes
   only kernel-confirmed entries, retains failed entries with `dirty = true` for
   retry, and reports `ok f removed=N failed=M` (exiting non-zero if `failed > 0`).
 
+## Dynamic Whitelist (v3.3.0+)
+
+Administrators (`root` or the daemon's `euid`) can manage a persisted dynamic IP/CIDR whitelist alongside immutable static protection rules (`builtin` reserved ranges and `env` targets from `LITEHTTPD_FW_PROTECTED_IPS`):
+
+```bash
+# Add an IP or canonical CIDR to the dynamic whitelist (note: max 128 bytes, no commas/control chars)
+litehttpd-firewalld allow 203.0.113.10 --note "monitoring node"
+litehttpd-firewalld allow 198.51.100.0/24 --note "office egress"
+
+# Override an active broader parent CIDR ban (otherwise rejected with err parent_ban_conflict)
+litehttpd-firewalld allow 203.0.113.10 --force
+
+# Remove a dynamic whitelist entry (builtin/env entries are immutable and return err protected)
+litehttpd-firewalld unallow 203.0.113.10
+
+# List static (builtin, env) and dynamic whitelist entries (table or JSON)
+litehttpd-firewalld whitelist
+litehttpd-firewalld whitelist --json
+```
+
+- **Persistence**: Dynamic entries (up to `4096`) are written atomically to `/var/lib/litehttpd/whitelist.db` (mode `0600`, override with `LITEHTTPD_FW_WHITELIST_DB`) **before** updating `firewall.db` or publishing in-memory state, and reconciled ahead of stale bans on restart.
+- **Immutable Static Protection**: Built-in reserved ranges (`builtin`) and `LITEHTTPD_FW_PROTECTED_IPS` entries (`env`) cannot be removed (`err protected`); dynamic entries overlapping a static protected target are rejected.
+- **Bidirectional CIDR Overlap & Parent-Ban Guard**: Active bans overlapping a newly allowed target are checked bidirectionally; if a broader parent CIDR ban covers the allowed target, `allow` fails closed with `err parent_ban_conflict <cidr>` unless `--force` is supplied.
+
 ## Environment
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `LITEHTTPD_FW_SOCK` | `/run/litehttpd-firewalld/firewall.sock` | Socket path (both sides honour it) |
 | `LITEHTTPD_FW_DB` | `/var/lib/litehttpd/firewall.db` | Persistence file (`0600`) |
+| `LITEHTTPD_FW_WHITELIST_DB` | `/var/lib/litehttpd/whitelist.db` (sibling of `LITEHTTPD_FW_DB`) | Dynamic whitelist persistence file (`0600`) |
 | `LITEHTTPD_FW_SOCK_GROUP` | `nogroup,nobody` | Group granted socket access |
 | `LITEHTTPD_FW_SOCK_GID` | (from group lookup) | Numeric group override |
 | `LITEHTTPD_FW_ALLOWED_UID` | (unset) | Additional UID permitted by `SO_PEERCRED` |

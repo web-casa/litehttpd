@@ -79,6 +79,11 @@ Disabled by default (`systemctl enable --now litehttpd-firewalld` to opt in). Al
 ```bash
 litehttpd-firewalld metrics --prometheus
 litehttpd-firewalld metrics --json
+
+# Dynamic whitelist management (v3.3.0+, admin only)
+litehttpd-firewalld allow 203.0.113.10 --note "monitoring" [--force]
+litehttpd-firewalld unallow 203.0.113.10
+litehttpd-firewalld whitelist [--json]
 ```
 
 See [Firewall Integration](/ols/firewall/) and [Metrics](/ols/metrics/).
@@ -105,6 +110,14 @@ sudo litehttpd-admin proxy test chat.example.com --sse --json
 sudo litehttpd-admin proxy test ws.example.com --ws --json
 sudo litehttpd-admin sites list --json
 sudo litehttpd-admin doctor --json            # Read-only store open + live PQC & capability check
+
+# Config bundle export/import, PHP detection, OpenAPI & MCP (v3.2.0 / v3.3.0)
+sudo litehttpd-admin config export --out litehttpd-bundle.json
+sudo litehttpd-admin config import --file litehttpd-bundle.json --dry-run \
+  --credential-policy keep_existing --json
+sudo litehttpd-admin php list --json          # Safe os.OpenRoot + lsphp -v probe
+sudo litehttpd-admin openapi                  # Emit 119-route OpenAPI 3.1.0 JSON
+sudo litehttpd-admin mcp --read-only=true     # 19 MCP tools (16 read-only default + 3 opt-in write)
 ```
 
 See the full [`litehttpd-admin` guide](/ols/admin-panel/) for installation, Paper Grid UI views, and security details.

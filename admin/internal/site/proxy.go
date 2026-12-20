@@ -35,6 +35,8 @@ type QuickProxyRequest struct {
 	Listeners          []string  `json:"listeners,omitempty"`
 	DefensePreset      string    `json:"defense_preset,omitempty"`
 	ClearDefensePreset bool      `json:"clear_defense_preset,omitempty"`
+	HeaderPreset       string    `json:"header_preset,omitempty"`
+	ClearHeaderPreset  bool      `json:"clear_header_preset,omitempty"`
 	AutoSSL            bool      `json:"auto_ssl,omitempty"`
 	Enabled            *bool     `json:"enabled,omitempty"`
 }
@@ -133,6 +135,7 @@ func (m *Manager) CreateQuickProxy(ctx context.Context, req QuickProxyRequest) (
 		ForceHTTPS:     forceHTTPS,
 		Listeners:      req.Listeners,
 		DefensePreset:  req.DefensePreset,
+		HeaderPreset:   req.HeaderPreset,
 		AutoSSL:        req.AutoSSL,
 		Enabled:        req.Enabled,
 	}, req.StreamingMode != nil, req.WebSocket != nil)
@@ -248,6 +251,9 @@ func (m *Manager) UpdateProxy(ctx context.Context, name string, req QuickProxyRe
 		if err := applyProxyToVHostDoc(curVHDoc, prevSite, s, req.Routes != nil, enableWS, s.WebSocketPath); err != nil {
 			return err
 		}
+		if aErr := m.reapplySiteAccessList(curVHDoc, s); aErr != nil {
+			return aErr
+		}
 		vhConf := olsconf.Render(curVHDoc)
 		if _, verr := olsconf.VerifyRoundTrip(vhConf); verr != nil {
 			return fmt.Errorf("updated vhconf failed round-trip: %w", verr)
@@ -340,6 +346,7 @@ func (m *Manager) UpdateProxy(ctx context.Context, name string, req QuickProxyRe
 				m.bumpPolicyEpochQuietly()
 			}
 
+			s.Generation++
 			sites[idx] = s
 			if werr := m.saveManaged(sites); werr != nil {
 				var extraErrs []string
@@ -440,6 +447,18 @@ func applyProxyUpdateFields(s *Site, req QuickProxyRequest, curDet olsconf.VHost
 		}
 		s.DefensePreset = strings.ToLower(strings.TrimSpace(req.DefensePreset))
 	}
+	if req.ClearHeaderPreset && req.HeaderPreset != "" {
+		return nil, false, validationf("cannot specify both clear_header_preset and header_preset")
+	}
+	if req.ClearHeaderPreset {
+		s.HeaderPreset = ""
+	} else if req.HeaderPreset != "" {
+		hp, herr := ValidateHeaderPreset(req.HeaderPreset)
+		if herr != nil {
+			return nil, false, herr
+		}
+		s.HeaderPreset = hp
+	}
 	if req.WebSocketPath != "" {
 		if werr := validateWebSocketPath(req.WebSocketPath); werr != nil {
 			return nil, false, werr
@@ -491,6 +510,10 @@ func applyProxyUpdateFields(s *Site, req QuickProxyRequest, curDet olsconf.VHost
 }
 
 func applyProxyToVHostDoc(doc *olsconf.Document, prev, next Site, routesReplaced, enableWS bool, wsPath string) error {
+	return applyProxyToVHostDocFiltered(doc, prev, next, routesReplaced, enableWS, wsPath, nil)
+}
+
+func applyProxyToVHostDocFiltered(doc *olsconf.Document, prev, next Site, routesReplaced, enableWS bool, wsPath string, ejected map[string]bool) error {
 	// Identify previous managed proxy extprocessors so custom/lsphp extprocessors stay intact.
 	removeEP := make(map[string]bool)
 	removeEPPrefix := make([]string, 0, 4+len(prev.Upstreams)+len(next.Upstreams))
@@ -582,7 +605,7 @@ func applyProxyToVHostDoc(doc *olsconf.Document, prev, next Site, routesReplaced
 
 	// Render new managed proxy blocks (extprocessors, contexts, websockets) and parse into CST nodes.
 	var proxyBuf strings.Builder
-	stripRules, err := writeProxyBlocks(&proxyBuf, next, enableWS, wsPath)
+	stripRules, err := writeProxyBlocksFiltered(&proxyBuf, next, enableWS, wsPath, ejected)
 	if err != nil {
 		return err
 	}
@@ -1171,6 +1194,7 @@ func (m *Manager) ImportCustomSSL(ctx context.Context, name, certPEM, keyPEM, ch
 		target.CertPath = certPath
 		target.KeyPath = keyPath
 		if idx >= 0 {
+			target.Generation++
 			sites[idx] = target
 			if werr := m.saveManaged(sites); werr != nil {
 				if m.Tx != nil && applyRes.SnapshotID != "" {
@@ -1497,6 +1521,9 @@ func buildImportedSiteWithPaths(olsRoot string, vh olsconf.VHostBlock, meta vhos
 			s.Template = TemplateProxy
 			be, berr := ParseTarget(ep.Address)
 			if berr == nil {
+				if be.ID == "" {
+					be.ID = ep.Name
+				}
 				if s.UpstreamPort == 0 && be.Scheme != "uds" {
 					s.UpstreamPort = be.Port
 				}
@@ -1518,11 +1545,15 @@ func buildImportedSiteWithPaths(olsRoot string, vh olsconf.VHostBlock, meta vhos
 		if c.URI == "/.well-known/acme-challenge/" {
 			continue
 		}
+		act := c.Type
+		if strings.EqualFold(act, "loadbalancer") {
+			act = "proxy"
+		}
 		s.Routes = append(s.Routes, Route{
 			ID:           strings.Trim(c.URI, "/"),
 			MatchType:    "prefix",
 			Path:         c.URI,
-			Action:       c.Type,
+			Action:       act,
 			Upstream:     c.Handler,
 			Target:       c.Location,
 			StripPrefix:  c.StripPrefix,

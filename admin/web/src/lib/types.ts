@@ -909,6 +909,7 @@ export type AppProfile =
   | 'custom';
 
 export interface Backend {
+  id?: string;
   scheme: 'http' | 'https' | 'uds';
   address: string;
   port?: number;
@@ -953,6 +954,10 @@ export interface Site {
   websocket_path?: string;
   force_https?: boolean;
   defense_preset?: string;
+  access_list_id?: string;
+  header_preset?: string;
+  php_version?: string;
+  generation?: number;
   doc_root: string;
   vh_root: string;
   vh_conf_path: string;
@@ -979,6 +984,8 @@ export interface QuickProxyRequest {
   listeners?: string[];
   defense_preset?: string;
   clear_defense_preset?: boolean;
+  header_preset?: string;
+  clear_header_preset?: boolean;
   auto_ssl?: boolean;
   enabled?: boolean;
 }
@@ -1027,7 +1034,7 @@ export interface SiteDetailUpdate {
   note?: string;
 }
 
-export type DNSProviderType = 'cloudflare' | 'aliyun' | 'webhook';
+export type DNSProviderType = 'cloudflare' | 'aliyun' | 'dnspod' | 'route53' | 'webhook';
 
 export interface DNSProviderView {
   id: string;
@@ -1051,6 +1058,20 @@ export interface DNSProviderInput {
     access_key_id?: string;
     access_key_secret?: string;
     domain_name?: string;
+  };
+  dnspod?: {
+    secret_id?: string;
+    secret_key?: string;
+    region?: 'cn' | 'intl' | string;
+    domain_name?: string;
+    record_line?: string;
+    record_line_id?: string;
+  };
+  route53?: {
+    access_key_id?: string;
+    secret_access_key?: string;
+    session_token?: string;
+    hosted_zone_id?: string;
   };
   webhook?: {
     endpoint_url?: string;
@@ -1119,7 +1140,20 @@ export interface TLSAuditRequest {
   public_port?: number;
   skip_public?: boolean;
   check_hsts?: boolean;
+  check_ocsp?: boolean;
   probe_pqc?: boolean;
+}
+
+export interface OCSPAuditResult {
+  status: 'good' | 'revoked' | 'unknown' | 'not_applicable' | string;
+  source: 'stapled' | 'online' | 'none' | string;
+  responder?: string;
+  this_update?: string;
+  next_update?: string;
+  produced_at?: string;
+  revoked_at?: string;
+  reason?: string;
+  error?: string;
 }
 
 export interface TLSCertSnapshot {
@@ -1153,6 +1187,7 @@ export interface TLSProbeEndpoint {
   pqc_negotiated: boolean;
   pqc_support: 'negotiated' | 'supported' | 'unsupported' | 'unknown' | string;
   hsts?: string;
+  ocsp?: OCSPAuditResult;
   dial_ms: number;
   error?: string;
   cert?: TLSCertSnapshot;
@@ -1329,4 +1364,454 @@ export interface ToastMessage {
   id: number;
   kind: 'ok' | 'err' | 'warn' | 'info';
   text: string;
+}
+
+/* ── v3.3.0: Access Lists ── */
+
+export type AccessListIPMode = 'off' | 'allow' | 'deny';
+export type AccessListPreset = 'private_rfc1918' | 'loopback' | 'cloudflare_ipv4' | 'cloudflare_ipv6';
+
+export interface AccessListBasicUser {
+  username: string;
+  enabled: boolean;
+  note?: string;
+  created_at?: string;
+}
+
+export interface AccessListBasicUserInput {
+  username: string;
+  password?: string;
+  enabled?: boolean;
+  note?: string;
+}
+
+export interface AccessListAPIKey {
+  id: string;
+  label?: string;
+  enabled: boolean;
+  created_at?: string;
+}
+
+export interface AccessListCreatedAPIKey {
+  entry: AccessListAPIKey;
+  secret: string;
+  basic_auth: string;
+}
+
+export interface AccessList {
+  id: string;
+  name: string;
+  description?: string;
+  ip_mode: AccessListIPMode;
+  ip_cidrs?: string[];
+  presets?: AccessListPreset[];
+  basic_users?: AccessListBasicUser[];
+  api_keys?: AccessListAPIKey[];
+  path_prefixes?: string[];
+  auth_realm_title?: string;
+  updated_at: string;
+}
+
+export interface AccessListCreateRequest {
+  name: string;
+  description?: string;
+  ip_mode?: AccessListIPMode;
+  ip_cidrs?: string[];
+  presets?: string[];
+  basic_users?: AccessListBasicUserInput[];
+  api_key_labels?: string[];
+  path_prefixes?: string[];
+  auth_realm_title?: string;
+}
+
+export interface AccessListUpdateRequest {
+  name?: string;
+  description?: string;
+  ip_mode?: AccessListIPMode;
+  ip_cidrs?: string[];
+  presets?: string[];
+  basic_users?: AccessListBasicUserInput[];
+  path_prefixes?: string[];
+  auth_realm_title?: string;
+}
+
+/* ── v3.3.0: Upstream Health Monitor ── */
+
+export interface HealthMonSiteConfig {
+  enabled: boolean;
+  interval_sec: number;
+  health_path: string;
+  expected_min: number;
+  expected_max: number;
+  auto_eject: boolean;
+  fail_threshold: number;
+  recover_threshold: number;
+  cooldown_sec: number;
+}
+
+export interface HealthMonBackendStatus {
+  backend_id: string;
+  url: string;
+  enabled: boolean;
+  ejected: boolean;
+  healthy?: boolean;
+  last_status_code?: number;
+  last_rt_ms: number;
+  last_error?: string;
+  last_checked_at?: string;
+  consecutive_fail: number;
+  consecutive_ok: number;
+  availability_24h?: number;
+  samples_24h: number;
+  missing_buckets: number;
+}
+
+export interface HealthMonSiteStatus {
+  site_name: string;
+  config: HealthMonSiteConfig;
+  last_reload_at?: string;
+  backends: HealthMonBackendStatus[];
+}
+
+export interface HealthMonBucket {
+  ts: number;
+  total: number;
+  ok: number;
+  sum_rt_ms: number;
+  max_rt_ms: number;
+}
+
+export interface HealthMonBackendHistory {
+  backend_id: string;
+  url: string;
+  availability_24h?: number;
+  samples_24h: number;
+  missing_buckets: number;
+  buckets: HealthMonBucket[];
+}
+
+/* ── v3.3.0: RTReport & Telemetry Time Series ── */
+
+export type TelemetryTier = '1h' | '24h' | '7d';
+
+export interface RTReqRate {
+  vhost?: string;
+  req_processing: number;
+  req_per_sec: number;
+  tot_reqs: number;
+  pub_cache_hits_per_sec: number;
+  total_pub_cache_hits: number;
+  private_cache_hits_per_sec: number;
+  total_private_cache_hits: number;
+  static_hits_per_sec: number;
+  total_static_hits: number;
+}
+
+export interface RTExtApp {
+  type: string;
+  vhost?: string;
+  name: string;
+  cmax_conn: number;
+  emax_conn: number;
+  pool_size: number;
+  inuse_conn: number;
+  idle_conn: number;
+  waitq_depth: number;
+  req_per_sec: number;
+  tot_reqs: number;
+}
+
+export interface RTReportSnapshot {
+  sampled: boolean;
+  worker_files: number;
+  stale_files: number;
+  incomplete_files: number;
+  truncated_files?: boolean;
+  collected_at: string;
+  version?: string;
+  uptime?: string;
+  bps_in: number;
+  bps_out: number;
+  ssl_bps_in: number;
+  ssl_bps_out: number;
+  max_conn: number;
+  max_ssl_conn: number;
+  plain_conn: number;
+  avail_conn: number;
+  idle_conn: number;
+  ssl_conn: number;
+  avail_ssl: number;
+  global_req_rate: RTReqRate;
+  vhost_rates: RTReqRate[];
+  ext_apps: RTExtApp[];
+}
+
+export interface TelemetryPoint {
+  ts: number;
+  rps: number;
+  cache_hit_rate: number;
+  defense_blocked_delta: number;
+  bps_in: number;
+  bps_out: number;
+  active_conn: number;
+  cpu_percent: number;
+  mem_percent: number;
+  max_waitq: number;
+}
+
+export interface TelemetrySeriesResponse {
+  tier: TelemetryTier;
+  points: TelemetryPoint[];
+  latest?: TelemetryPoint | null;
+}
+
+/* ── v3.3.0: Live Access Log SSE ── */
+
+export interface AccessLogEvent {
+  ts?: string;
+  client_ip: string;
+  method: string;
+  path: string;
+  status: number;
+  bytes: number;
+  ua?: string;
+  raw: string;
+}
+
+export interface AccessLogStatusBuckets {
+  '2xx': number;
+  '3xx': number;
+  '4xx': number;
+  '5xx': number;
+}
+
+export interface AccessLogIPCount {
+  ip: string;
+  count: number;
+}
+
+export interface AccessLogStats {
+  active_streams?: number;
+  dropped_lines?: number;
+  status_buckets: AccessLogStatusBuckets;
+  top_ips: AccessLogIPCount[];
+}
+
+/* ── v3.3.0: Firewalld Whitelist ── */
+
+export interface FirewalldWhitelistEntry {
+  target: string;
+  origin: 'builtin' | 'env' | 'dynamic' | string;
+  added_at: number;
+  note: string;
+}
+
+export interface FirewalldWhitelistStatus {
+  entries: FirewalldWhitelistEntry[];
+  dynamic_count: number;
+  static_count: number;
+}
+
+/* ── v3.3.0: Alerts Center ── */
+
+export type AlertChannelType = 'webhook' | 'telegram' | 'slack' | 'discord' | 'smtp';
+
+export interface AlertChannelInput {
+  name: string;
+  type: AlertChannelType;
+  enabled?: boolean;
+  webhook?: {
+    url: string;
+    allow_loopback?: boolean;
+    hmac_secret?: string;
+  };
+  telegram?: {
+    bot_token: string;
+    chat_id: string;
+  };
+  slack?: {
+    webhook_url: string;
+  };
+  discord?: {
+    webhook_url: string;
+  };
+  smtp?: {
+    host: string;
+    port: number;
+    tls_mode?: 'starttls' | 'implicit' | string;
+    username?: string;
+    password?: string;
+    from: string;
+    to: string[];
+  };
+}
+
+export interface AlertChannelView {
+  id: string;
+  name: string;
+  type: AlertChannelType;
+  enabled: boolean;
+  masked_summary: string;
+  allow_loopback?: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AlertRule {
+  id: string;
+  enabled: boolean;
+  severity: 'info' | 'warning' | 'critical' | string;
+  threshold: number;
+  critical_below?: number;
+  consecutive_required?: number;
+  cooldown_minutes: number;
+  channels?: string[];
+}
+
+export interface AlertHistoryEntry {
+  id: string;
+  event_id: string;
+  rule: string;
+  severity: string;
+  status: 'firing' | 'resolved' | string;
+  target?: string;
+  summary: string;
+  channel_id: string;
+  channel_name: string;
+  channel_type: string;
+  delivered: boolean;
+  error?: string;
+  timestamp: string;
+}
+
+export interface AlertEngineStats {
+  sent_total: number;
+  failed_total: number;
+  dropped_total: number;
+  queue_len: number;
+}
+
+/* ── v3.3.0: Snapshot Diffs & Multi-File Snapshots ── */
+
+export interface DiffResult {
+  unified_text: string;
+  added_lines: number;
+  removed_lines: number;
+  changed: boolean;
+  truncated: boolean;
+  summary: string;
+}
+
+export interface SnapshotDiffResponse {
+  id: string;
+  target_path?: string;
+  diff: DiffResult;
+}
+
+export interface MultiSnapshotMeta {
+  id: string;
+  created_at: string;
+  note?: string;
+  files: string[];
+}
+
+export interface MultiSnapshotFileDiff {
+  path: string;
+  status: 'unchanged' | 'added' | 'deleted' | 'modified' | string;
+  diff: DiffResult;
+}
+
+export interface MultiSnapshotDiffResponse {
+  id: string;
+  files: MultiSnapshotFileDiff[];
+}
+
+/* ── v3.3.0: Config Migration Bundle ── */
+
+export type CredentialPolicy = 'keep_existing' | 'require_reenter' | 'clear';
+
+export interface BundlePlaceholders {
+  has_redacted_access_credentials: boolean;
+  credential_policy_hint: string;
+  requires_tls_cert_rebind: boolean;
+  requires_alert_channel_secrets: boolean;
+  requires_dns_provider_secrets: boolean;
+  notes?: string[];
+}
+
+export interface BundleV1 {
+  schema_version: number;
+  panel_version: string;
+  exported_at: string;
+  sites: unknown[];
+  access_lists: unknown[];
+  defense_policies: unknown[];
+  alert_rules: unknown[];
+  server_tuning_safe?: Record<string, unknown>;
+  placeholders: BundlePlaceholders;
+}
+
+export interface BundlePreviewToken {
+  bundle_sha256: string;
+  target_etags: Record<string, string>;
+  overwrite_sites: string[];
+  credential_policy: CredentialPolicy;
+  expires_at: string;
+  digest: string;
+}
+
+export interface BundlePreviewResult {
+  can_apply: boolean;
+  credential_policy: CredentialPolicy;
+  conflicts: string[];
+  unauthorized_conflicts: string[];
+  requires_credential_reentry: boolean;
+  warnings?: string[];
+  diff: DiffResult;
+  preview_token: BundlePreviewToken;
+}
+
+/* ── v3.3.0: PHP Runtime & Pools ── */
+
+export interface PHPVersionInfo {
+  key: string;
+  rel_path: string;
+  path: string;
+  installed: boolean;
+  safe: boolean;
+  unsafe_reason?: string;
+  exact_version?: string;
+  probe_error?: string;
+}
+
+export interface PHPPoolInfo {
+  name: string;
+  address: string;
+  path: string;
+  max_conns: string;
+  instances: string;
+  persist_conn: string;
+  auto_start: string;
+  php_lsapi_children: string;
+  warnings?: string[];
+}
+
+export interface PHPInventory {
+  ols_root: string;
+  versions: PHPVersionInfo[];
+  pools: PHPPoolInfo[];
+}
+
+export interface PHPPoolRequest {
+  name: string;
+  version_key: string;
+  socket_path?: string;
+  max_conns?: number;
+  instances?: number;
+  persist_conn?: boolean;
+  php_lsapi_children?: number;
+  mem_soft_limit?: string;
+  mem_hard_limit?: string;
+  proc_soft_limit?: string;
+  proc_hard_limit?: string;
 }

@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	MaxCommandBytes  = 512
-	MaxResponseBytes = 4 * 1024 * 1024 // accommodates large `sj` tables
-	DefaultTimeout   = 3 * time.Second
+	MaxCommandBytes       = 512
+	MaxResponseBytes      = 4 * 1024 * 1024 // accommodates large `sj` / `wlj` tables
+	MaxWhitelistNoteBytes = 128
+	DefaultTimeout        = 3 * time.Second
 )
 
 var (
@@ -54,6 +55,37 @@ type StatusResponse struct {
 	ActiveCIDRCount uint64     `json:"active_cidr_count"`
 	Totals          Totals     `json:"totals"`
 	Entries         []BanEntry `json:"entries,omitempty"`
+}
+
+// WhitelistEntry matches a single element of `wlj` entries[].
+type WhitelistEntry struct {
+	Target  string `json:"target"`
+	Origin  string `json:"origin"`
+	AddedAt uint64 `json:"added_at"`
+	Note    string `json:"note"`
+}
+
+// WhitelistStatus matches the JSON returned by `wlj`.
+type WhitelistStatus struct {
+	Entries      []WhitelistEntry `json:"entries"`
+	DynamicCount int              `json:"dynamic_count"`
+	StaticCount  int              `json:"static_count"`
+}
+
+func validateWhitelistNote(note string) (string, error) {
+	note = strings.TrimSpace(note)
+	if len(note) > MaxWhitelistNoteBytes {
+		return "", fmt.Errorf("%w: whitelist note exceeds %d bytes", ErrBadArgument, MaxWhitelistNoteBytes)
+	}
+	if strings.ContainsRune(note, ',') {
+		return "", fmt.Errorf("%w: whitelist note must not contain ','", ErrBadArgument)
+	}
+	for _, r := range note {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("%w: whitelist note must not contain control characters", ErrBadArgument)
+		}
+	}
+	return note, nil
 }
 
 // Client talks to litehttpd-firewalld over a Unix domain socket.
@@ -206,4 +238,68 @@ func (c *Client) Flush(ctx context.Context, scope string) (string, error) {
 		return "", fmt.Errorf("%w: unexpected response %q", ErrRemote, resp)
 	}
 	return strings.TrimSpace(strings.TrimPrefix(resp, "ok f ")), nil
+}
+
+// WhitelistList executes `wlj` and decodes static and dynamic whitelist entries.
+func (c *Client) WhitelistList(ctx context.Context) (WhitelistStatus, error) {
+	raw, err := c.send(ctx, "wlj")
+	if err != nil {
+		return WhitelistStatus{}, err
+	}
+	var wl WhitelistStatus
+	if err := json.Unmarshal([]byte(raw), &wl); err != nil {
+		return WhitelistStatus{}, fmt.Errorf("decode firewalld wlj: %w", err)
+	}
+	if wl.Entries == nil {
+		wl.Entries = []WhitelistEntry{}
+	}
+	return wl, nil
+}
+
+// WhitelistAdd executes `wa,<target>[,<note>][,force]` (admin-only on daemon).
+func (c *Client) WhitelistAdd(ctx context.Context, target, note string, force bool) (string, error) {
+	target = strings.TrimSpace(target)
+	if !safeTargetRE.MatchString(target) {
+		return "", fmt.Errorf("%w: invalid IP/CIDR %q", ErrBadArgument, target)
+	}
+	cleanNote, err := validateWhitelistNote(note)
+	if err != nil {
+		return "", err
+	}
+	var cmd string
+	switch {
+	case force:
+		cmd = fmt.Sprintf("wa,%s,%s,force", target, cleanNote)
+	case cleanNote == "force":
+		// Trailing empty 4th field disambiguates literal note "force" from force flag.
+		cmd = fmt.Sprintf("wa,%s,%s,", target, cleanNote)
+	case cleanNote != "":
+		cmd = fmt.Sprintf("wa,%s,%s", target, cleanNote)
+	default:
+		cmd = "wa," + target
+	}
+	resp, err := c.send(ctx, cmd)
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(resp, "ok wa ") {
+		return "", fmt.Errorf("%w: unexpected response %q", ErrRemote, resp)
+	}
+	return strings.TrimSpace(strings.TrimPrefix(resp, "ok wa ")), nil
+}
+
+// WhitelistDelete executes `wd,<target>` (admin-only on daemon).
+func (c *Client) WhitelistDelete(ctx context.Context, target string) (string, error) {
+	target = strings.TrimSpace(target)
+	if !safeTargetRE.MatchString(target) {
+		return "", fmt.Errorf("%w: invalid IP/CIDR %q", ErrBadArgument, target)
+	}
+	resp, err := c.send(ctx, "wd,"+target)
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(resp, "ok wd ") {
+		return "", fmt.Errorf("%w: unexpected response %q", ErrRemote, resp)
+	}
+	return strings.TrimSpace(strings.TrimPrefix(resp, "ok wd ")), nil
 }

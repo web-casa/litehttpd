@@ -120,12 +120,37 @@ litehttpd-firewalld flush --all --yes
   `flush` 逐项执行 `unblock()`，仅移除内核确认解除的条目，失败条目保留并置 `dirty=true`
   等待周期重试，返回 `ok f removed=N failed=M`（`failed > 0` 时 CLI 返回非零退出码）。
 
+## 动态白名单（v3.3.0+）
+
+管理员（`root` 或与守护进程相同的 `euid`）可在不可变的静态保护规则（`builtin` 保留网段与 `LITEHTTPD_FW_PROTECTED_IPS` 配置的 `env` 目标）之外管理持久化动态 IP/CIDR 白名单：
+
+```bash
+# 添加单 IP 或规范化 CIDR 到动态白名单（备注上限 128 字节，禁止逗号与控制字符）
+litehttpd-firewalld allow 203.0.113.10 --note "monitoring node"
+litehttpd-firewalld allow 198.51.100.0/24 --note "office egress"
+
+# 若存在更宽的父网段封禁，默认拒绝并返回 err parent_ban_conflict；加 --force 可强制解除
+litehttpd-firewalld allow 203.0.113.10 --force
+
+# 移除动态白名单条目（builtin/env 静态保护项不可删除，返回 err protected）
+litehttpd-firewalld unallow 203.0.113.10
+
+# 查看静态（builtin、env）与动态白名单（表格或 JSON）
+litehttpd-firewalld whitelist
+litehttpd-firewalld whitelist --json
+```
+
+- **持久化保证**：动态条目（最多 `4096` 条）以原子写方式先持久化至 `/var/lib/litehttpd/whitelist.db`（权限 `0600`，可通过 `LITEHTTPD_FW_WHITELIST_DB` 覆盖），再更新 `firewall.db` 与内存状态；重启时优先加载白名单并清理与之冲突的历史封禁。
+- **不可变静态保护**：内置保留网段（`builtin`）与 `LITEHTTPD_FW_PROTECTED_IPS`（`env`）禁止删除（`err protected`），且拒绝添加与静态保护目标重叠的动态白名单。
+- **双向 CIDR 重叠与父网段封禁护栏**：添加白名单时会双向校验现有封禁网段重叠关系；若存在覆盖该目标的更宽父 CIDR 封禁，默认 fail-closed 返回 `err parent_ban_conflict <cidr>`，仅在显式传入 `--force` 时解除。
+
 ## 环境变量
 
 | 变量 | 默认值 | 用途 |
 |------|--------|------|
 | `LITEHTTPD_FW_SOCK` | `/run/litehttpd-firewalld/firewall.sock` | socket 路径（两侧一致） |
 | `LITEHTTPD_FW_DB` | `/var/lib/litehttpd/firewall.db` | 持久化文件（`0600`） |
+| `LITEHTTPD_FW_WHITELIST_DB` | `/var/lib/litehttpd/whitelist.db`（默认与 `LITEHTTPD_FW_DB` 同目录） | 动态白名单持久化文件（`0600`） |
 | `LITEHTTPD_FW_SOCK_GROUP` | `nogroup,nobody` | 授予 socket 访问的组 |
 | `LITEHTTPD_FW_SOCK_GID` | （按组名查找） | 数字组覆盖 |
 | `LITEHTTPD_FW_ALLOWED_UID` | （未设置） | 允许通过 `SO_PEERCRED` 的额外 UID |

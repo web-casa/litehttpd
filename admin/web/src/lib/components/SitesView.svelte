@@ -417,7 +417,15 @@
                   </span>
                 </td>
                 <td>
-                  <span class="pg-badge neutral">{profileLabel(site)}</span>
+                  <div class="row" style="gap:4px; flex-wrap:wrap">
+                    <span class="pg-badge neutral">{profileLabel(site)}</span>
+                    {#if site.php_version}
+                      <span class="pg-badge accent mono" style="font-size:11px">{site.php_version}</span>
+                    {/if}
+                    {#if site.access_list_id}
+                      <span class="pg-badge warn mono" style="font-size:11px" title={site.access_list_id}>AL</span>
+                    {/if}
+                  </div>
                 </td>
                 <td>
                   {#if site.listeners && site.listeners.length > 0}

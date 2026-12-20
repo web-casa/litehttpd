@@ -87,13 +87,17 @@ func buildTools() []toolDef {
 				"local_addr": map[string]any{"type": "string", "description": "Optional local OLS endpoint override."},
 				"cert_path":  map[string]any{"type": "string", "description": "Optional certificate file path for the disk probe."},
 				"check_hsts": map[string]any{"type": "boolean", "description": "Perform an optional HEAD request for HSTS inspection when cert is valid."},
+				"check_ocsp": map[string]any{"type": "boolean", "description": "Perform an optional online RFC 6960 OCSP revocation check when no valid stapled response is present."},
 			}, []string{"domain"}),
 			Annotations: readOnlyAnnotations(),
 			Validate: func(args map[string]any) error {
 				if err := requireNonEmptyString(args, "domain"); err != nil {
 					return err
 				}
-				return validateOptionalBool(args, "check_hsts")
+				if err := validateOptionalBool(args, "check_hsts"); err != nil {
+					return err
+				}
+				return validateOptionalBool(args, "check_ocsp")
 			},
 			Invoke: func(ctx context.Context, b Backend, args map[string]any) (any, error) {
 				return b.AuditTLS(ctx, args)
@@ -109,7 +113,10 @@ func buildTools() []toolDef {
 			}, []string{"url"}),
 			Annotations: readOnlyAnnotations(),
 			Validate: func(args map[string]any) error {
-				return requireNonEmptyString(args, "url")
+				if err := requireNonEmptyString(args, "url"); err != nil {
+					return err
+				}
+				return validateOptionalIntRange(args, "timeout_ms", 100, 30000)
 			},
 			Invoke: func(ctx context.Context, b Backend, args map[string]any) (any, error) {
 				return b.ProbeUpstream(ctx, args)
@@ -141,7 +148,10 @@ func buildTools() []toolDef {
 			}, []string{"url"}),
 			Annotations: readOnlyAnnotations(),
 			Validate: func(args map[string]any) error {
-				return requireNonEmptyString(args, "url")
+				if err := requireNonEmptyString(args, "url"); err != nil {
+					return err
+				}
+				return validateOptionalIntRange(args, "timeout_ms", 100, 30000)
 			},
 			Invoke: func(ctx context.Context, b Backend, args map[string]any) (any, error) {
 				return b.TestWS(ctx, args)
@@ -164,14 +174,27 @@ func buildTools() []toolDef {
 		},
 		{
 			Name:        "litehttpd_tail_logs",
-			Description: "Read recent lines from LiteHTTPD/OLS error, access, admin, or audit logs.",
+			Description: "Read recent lines from LiteHTTPD/OLS error, access, or stderr logs.",
 			ReadOnly:    true,
 			InputSchema: objectSchema(map[string]any{
-				"kind":  map[string]any{"type": "string", "enum": []string{"error", "access", "admin", "audit"}, "description": "Log stream to tail."},
+				"kind":  map[string]any{"type": "string", "enum": []string{"error", "access", "stderr"}, "description": "Log stream to tail."},
 				"lines": map[string]any{"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum number of trailing lines."},
-				"site":  map[string]any{"type": "string", "description": "Optional site name filter."},
 			}, nil),
 			Annotations: readOnlyAnnotations(),
+			Validate: func(args map[string]any) error {
+				if raw, exists := args["kind"]; exists && raw != nil {
+					val, ok := raw.(string)
+					if !ok {
+						return fmt.Errorf("argument %q must be a string", "kind")
+					}
+					switch strings.ToLower(strings.TrimSpace(val)) {
+					case "", "error", "access", "stderr":
+					default:
+						return fmt.Errorf("argument %q must be one of: error, access, stderr", "kind")
+					}
+				}
+				return validateOptionalIntRange(args, "lines", 1, 500)
+			},
 			Invoke: func(ctx context.Context, b Backend, args map[string]any) (any, error) {
 				return b.TailLogs(ctx, args)
 			},
@@ -181,19 +204,35 @@ func buildTools() []toolDef {
 			Description: "Create a reverse proxy site (requires --allow-write). Set dry_run=true to preview without modifying state.",
 			ReadOnly:    false,
 			InputSchema: objectSchema(map[string]any{
-				"name":        map[string]any{"type": "string", "description": "Unique site name."},
-				"domain":      map[string]any{"type": "string", "description": "Primary domain name."},
-				"upstream":    map[string]any{"type": "string", "description": "Upstream URL (e.g. http://127.0.0.1:8080)."},
-				"profile":     map[string]any{"type": "string", "description": "Optional proxy profile (e.g. ai-chat, mcp, websocket, default)."},
+				"name":         map[string]any{"type": "string", "description": "Unique site name."},
+				"domain":       map[string]any{"type": "string", "description": "Primary domain name."},
+				"upstream":     map[string]any{"type": "string", "description": "Upstream URL (e.g. http://127.0.0.1:8080)."},
+				"profile":      map[string]any{"type": "string", "description": "Optional proxy profile (e.g. ai-chat, mcp, websocket, default)."},
+				"strip_prefix": map[string]any{"type": "string", "description": "Optional top-level URL path prefix to strip before forwarding (e.g. /api)."},
+				"routes": map[string]any{
+					"type":        "array",
+					"description": "Optional route definitions supporting route-level strip_prefix.",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"id":           map[string]any{"type": "string"},
+							"match_type":   map[string]any{"type": "string"},
+							"path":         map[string]any{"type": "string"},
+							"action":       map[string]any{"type": "string"},
+							"upstream":     map[string]any{"type": "string"},
+							"target":       map[string]any{"type": "string"},
+							"strip_prefix": map[string]any{"type": "boolean"},
+							"status_code":  map[string]any{"type": "integer"},
+							"websocket":    map[string]any{"type": "boolean"},
+						},
+					},
+				},
 				"enable_ssl":  map[string]any{"type": "boolean", "description": "Enable SSL binding when certificate is available."},
 				"force_https": map[string]any{"type": "boolean", "description": "Redirect HTTP requests to HTTPS."},
 				"dry_run":     map[string]any{"type": "boolean", "description": "When true, validate and preview only with zero state mutation."},
 			}, []string{"name", "domain", "upstream"}),
 			Annotations: writeAnnotations(),
 			Validate: func(args map[string]any) error {
-				if _, hasStrip := args["strip_prefix"]; hasStrip {
-					return fmt.Errorf("strip_prefix is not supported by litehttpd_create_proxy; configure route-level strip_prefix via site detail routes")
-				}
 				if err := requireNonEmptyString(args, "name"); err != nil {
 					return err
 				}
@@ -201,6 +240,12 @@ func buildTools() []toolDef {
 					return err
 				}
 				if err := requireNonEmptyString(args, "upstream"); err != nil {
+					return err
+				}
+				if err := validateOptionalStripPrefix(args); err != nil {
+					return err
+				}
+				if err := validateOptionalRoutes(args); err != nil {
 					return err
 				}
 				for _, k := range []string{"enable_ssl", "force_https", "dry_run"} {
@@ -223,17 +268,19 @@ func buildTools() []toolDef {
 				"challenge":       map[string]any{"type": "string", "enum": []string{"http-01", "dns-01"}, "description": "ACME challenge type."},
 				"dns_provider_id": map[string]any{"type": "string", "description": "Configured DNS provider ID (required for dns-01)."},
 				"site":            map[string]any{"type": "string", "description": "Optional site name to bind after issuance."},
+				"staging":         map[string]any{"type": "boolean", "description": "Optional override to use the ACME staging directory."},
+				"email":           map[string]any{"type": "string", "description": "Optional ACME account contact email override."},
 				"dry_run":         map[string]any{"type": "boolean", "description": "When true, run parameter/provider/certificate preflight only (preflight_only)."},
 			}, []string{"domains"}),
 			Annotations: writeAnnotations(),
 			Validate: func(args map[string]any) error {
-				if _, hasStaging := args["staging"]; hasStaging {
-					return fmt.Errorf("staging and email overrides are not supported; configure ACME directory/email in admin settings")
-				}
-				if _, hasEmail := args["email"]; hasEmail {
-					return fmt.Errorf("staging and email overrides are not supported; configure ACME directory/email in admin settings")
-				}
 				if err := requireNonEmptyStringSlice(args, "domains"); err != nil {
+					return err
+				}
+				if err := validateOptionalBool(args, "staging"); err != nil {
+					return err
+				}
+				if err := validateOptionalString(args, "email"); err != nil {
 					return err
 				}
 				return validateOptionalBool(args, "dry_run")
@@ -269,6 +316,61 @@ func buildTools() []toolDef {
 			},
 			Invoke: func(ctx context.Context, b Backend, args map[string]any) (any, error) {
 				return b.UpdateDefense(ctx, args)
+			},
+		},
+		{
+			Name:        "litehttpd_rtreport",
+			Description: "Read aggregated OpenLiteSpeed native RTReport telemetry across active workers.",
+			ReadOnly:    true,
+			InputSchema: objectSchema(map[string]any{}, nil),
+			Annotations: readOnlyAnnotations(),
+			Invoke: func(ctx context.Context, b Backend, _ map[string]any) (any, error) {
+				return b.RTReport(ctx)
+			},
+		},
+		{
+			Name:        "litehttpd_health_status",
+			Description: "Read active upstream health monitoring status and 24-hour availability metrics.",
+			ReadOnly:    true,
+			InputSchema: objectSchema(map[string]any{}, nil),
+			Annotations: readOnlyAnnotations(),
+			Invoke: func(ctx context.Context, b Backend, _ map[string]any) (any, error) {
+				return b.HealthStatus(ctx)
+			},
+		},
+		{
+			Name:        "litehttpd_list_snapshots",
+			Description: "List stored OpenLiteSpeed configuration snapshots.",
+			ReadOnly:    true,
+			InputSchema: objectSchema(map[string]any{}, nil),
+			Annotations: readOnlyAnnotations(),
+			Invoke: func(ctx context.Context, b Backend, _ map[string]any) (any, error) {
+				return b.ListSnapshots(ctx)
+			},
+		},
+		{
+			Name:        "litehttpd_diff_snapshot",
+			Description: "Compute a bounded unified diff between a stored OLS configuration snapshot and the current file.",
+			ReadOnly:    true,
+			InputSchema: objectSchema(map[string]any{
+				"id": map[string]any{"type": "string", "description": "Snapshot ID returned by litehttpd_list_snapshots."},
+			}, []string{"id"}),
+			Annotations: readOnlyAnnotations(),
+			Validate: func(args map[string]any) error {
+				return requireNonEmptyString(args, "id")
+			},
+			Invoke: func(ctx context.Context, b Backend, args map[string]any) (any, error) {
+				return b.DiffSnapshot(ctx, args)
+			},
+		},
+		{
+			Name:        "litehttpd_list_alerts",
+			Description: "List recent redacted alert delivery history entries.",
+			ReadOnly:    true,
+			InputSchema: objectSchema(map[string]any{}, nil),
+			Annotations: readOnlyAnnotations(),
+			Invoke: func(ctx context.Context, b Backend, _ map[string]any) (any, error) {
+				return b.ListAlerts(ctx)
 			},
 		},
 	}
@@ -380,6 +482,90 @@ func validateOptionalBool(args map[string]any, key string) error {
 	}
 	if _, ok := raw.(bool); !ok {
 		return fmt.Errorf("argument %q must be a boolean", key)
+	}
+	return nil
+}
+
+func validateOptionalIntRange(args map[string]any, key string, minVal, maxVal int) error {
+	raw, exists := args[key]
+	if !exists || raw == nil {
+		return nil
+	}
+	var n int
+	switch v := raw.(type) {
+	case int:
+		n = v
+	case float64:
+		if v != float64(int(v)) {
+			return fmt.Errorf("argument %q must be an integer", key)
+		}
+		n = int(v)
+	default:
+		return fmt.Errorf("argument %q must be an integer", key)
+	}
+	if n < minVal || n > maxVal {
+		return fmt.Errorf("argument %q must be between %d and %d", key, minVal, maxVal)
+	}
+	return nil
+}
+
+func validateOptionalString(args map[string]any, key string) error {
+	raw, exists := args[key]
+	if !exists || raw == nil {
+		return nil
+	}
+	val, ok := raw.(string)
+	if !ok {
+		return fmt.Errorf("argument %q must be a string", key)
+	}
+	for _, r := range val {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("argument %q must not contain control characters", key)
+		}
+	}
+	return nil
+}
+
+func validateOptionalStripPrefix(args map[string]any) error {
+	raw, exists := args["strip_prefix"]
+	if !exists || raw == nil {
+		return nil
+	}
+	val, ok := raw.(string)
+	if !ok {
+		return fmt.Errorf("argument %q must be a string", "strip_prefix")
+	}
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, "..") {
+		return fmt.Errorf("argument %q must be a clean path prefix starting with '/'", "strip_prefix")
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("argument %q must not contain control characters", "strip_prefix")
+		}
+	}
+	return nil
+}
+
+func validateOptionalRoutes(args map[string]any) error {
+	raw, exists := args["routes"]
+	if !exists || raw == nil {
+		return nil
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		return fmt.Errorf("argument %q must be an array of route objects", "routes")
+	}
+	for i, item := range arr {
+		obj, itemOK := item.(map[string]any)
+		if !itemOK {
+			return fmt.Errorf("argument routes[%d] must be an object", i)
+		}
+		if sp, hasSP := obj["strip_prefix"]; hasSP && sp != nil {
+			if _, spOK := sp.(bool); !spOK {
+				return fmt.Errorf("argument routes[%d].strip_prefix must be a boolean", i)
+			}
+		}
 	}
 	return nil
 }

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -124,35 +125,43 @@ func isExactLoopbackHostname(host string) bool {
 	return host == "127.0.0.1" || host == "::1" || host == "localhost"
 }
 
+func parseAndCheckBaseHTTPURL(rawURL string) (u *url.URL, scheme, host string, err error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil, "", "", errors.New("URL must not be empty")
+	}
+	if strings.ContainsRune(trimmed, '#') {
+		return nil, "", "", errors.New("URL fragment is not allowed")
+	}
+	u, err = url.Parse(trimmed)
+	if err != nil {
+		return nil, "", "", errors.New("invalid URL syntax")
+	}
+	scheme = strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, "", "", fmt.Errorf("unsupported URL scheme %q (expected http or https)", u.Scheme)
+	}
+	if u.User != nil {
+		return nil, "", "", errors.New("URL userinfo is not allowed")
+	}
+	if u.Fragment != "" {
+		return nil, "", "", errors.New("URL fragment is not allowed")
+	}
+	host = u.Hostname()
+	if u.Host == "" || host == "" {
+		return nil, "", "", errors.New("URL host is required")
+	}
+	return u, scheme, host, nil
+}
+
 // ValidateHTTPURL validates rawURL for safe outbound HTTP/HTTPS use under policy.
 // It rejects empty URLs, non-http/https schemes, userinfo, fragments, and missing hosts.
 // HTTPS is mandatory unless allowLoopbackHTTP is true, policy is PolicyPublicOrLoopback,
 // and the hostname is the exact literal "127.0.0.1", "::1", or "localhost".
 func ValidateHTTPURL(rawURL string, policy Policy, allowLoopbackHTTP bool) (*url.URL, error) {
-	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" {
-		return nil, errors.New("URL must not be empty")
-	}
-	if strings.ContainsRune(trimmed, '#') {
-		return nil, errors.New("URL fragment is not allowed")
-	}
-	u, err := url.Parse(trimmed)
+	u, scheme, host, err := parseAndCheckBaseHTTPURL(rawURL)
 	if err != nil {
-		return nil, errors.New("invalid URL syntax")
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return nil, fmt.Errorf("unsupported URL scheme %q (expected http or https)", u.Scheme)
-	}
-	if u.User != nil {
-		return nil, errors.New("URL userinfo is not allowed")
-	}
-	if u.Fragment != "" {
-		return nil, errors.New("URL fragment is not allowed")
-	}
-	host := u.Hostname()
-	if u.Host == "" || host == "" {
-		return nil, errors.New("URL host is required")
+		return nil, err
 	}
 	if scheme == "http" {
 		if !allowLoopbackHTTP || policy != PolicyPublicOrLoopback || !isExactLoopbackHostname(host) {
@@ -161,6 +170,38 @@ func ValidateHTTPURL(rawURL string, policy Policy, allowLoopbackHTTP bool) (*url
 	}
 	if ip, perr := netip.ParseAddr(host); perr == nil {
 		if cerr := CheckIP(ip, policy); cerr != nil {
+			return nil, cerr
+		}
+	}
+	return u, nil
+}
+
+// ValidateOCSPURL validates an OCSP responder URL per RFC 6960 outbound rules.
+// Only public http/https URLs without userinfo or fragments are permitted;
+// non-public IP literals are rejected via CheckIP(PolicyPublicOnly), and any
+// explicit port must be a valid decimal TCP port in 1..65535 (80/443 or explicit).
+// Callers must pair this with NewHTTPClient(PolicyPublicOnly, ...).
+func ValidateOCSPURL(rawURL string) (*url.URL, error) {
+	u, _, host, err := parseAndCheckBaseHTTPURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return nil, errors.New("URL port must not be empty")
+	}
+	if portStr := u.Port(); portStr != "" {
+		for i := 0; i < len(portStr); i++ {
+			if portStr[i] < '0' || portStr[i] > '9' {
+				return nil, fmt.Errorf("invalid OCSP URL port %q", portStr)
+			}
+		}
+		port, perr := strconv.Atoi(portStr)
+		if perr != nil || port < 1 || port > 65535 {
+			return nil, fmt.Errorf("invalid OCSP URL port %q", portStr)
+		}
+	}
+	if ip, perr := netip.ParseAddr(host); perr == nil {
+		if cerr := CheckIP(ip, PolicyPublicOnly); cerr != nil {
 			return nil, cerr
 		}
 	}

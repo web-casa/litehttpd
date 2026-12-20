@@ -24,25 +24,32 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/web-casa/litehttpd/admin/internal/accesslist"
 	"github.com/web-casa/litehttpd/admin/internal/acme"
+	"github.com/web-casa/litehttpd/admin/internal/alerts"
 	"github.com/web-casa/litehttpd/admin/internal/auth"
 	"github.com/web-casa/litehttpd/admin/internal/cli"
 	"github.com/web-casa/litehttpd/admin/internal/config"
 	"github.com/web-casa/litehttpd/admin/internal/defense"
 	"github.com/web-casa/litehttpd/admin/internal/diag"
 	"github.com/web-casa/litehttpd/admin/internal/firewalld"
+	"github.com/web-casa/litehttpd/admin/internal/healthmon"
 	"github.com/web-casa/litehttpd/admin/internal/olsconf"
 	"github.com/web-casa/litehttpd/admin/internal/openapi"
 	"github.com/web-casa/litehttpd/admin/internal/shm"
 	"github.com/web-casa/litehttpd/admin/internal/site"
 	"github.com/web-casa/litehttpd/admin/internal/store"
+	"github.com/web-casa/litehttpd/admin/internal/telemetry"
 	"github.com/web-casa/litehttpd/admin/internal/webui"
 )
 
 const (
-	MaxJSONBodyBytes = 1 * 1024 * 1024
-	settingsFile     = "settings.json"
-	cspHeader        = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+	MaxJSONBodyBytes                = 1 * 1024 * 1024
+	settingsFile                    = "settings.json"
+	cspHeader                       = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+	maxDashboardStreams             = 8
+	maxDashboardStreamsPerPrincipal = 2
+	sseWriteTimeout                 = 10 * time.Second
 )
 
 // Settings holds runtime-editable panel preferences persisted in settings.json.
@@ -64,24 +71,37 @@ type persistedSettings struct {
 
 // Server ties together all litehttpd-admin subsystems.
 type Server struct {
-	Version string
-	Cfg     config.Config
-	Store   *store.Store
-	Auth    *auth.Manager
-	Certs   *acme.CertManager
-	ACME    *acme.Client
-	Vault   *acme.Vault
-	CLI     *cli.Runner
-	FWD     *firewalld.Client
-	OLS     *olsconf.Transaction
-	Sites   *site.Manager
-	Proc    *shm.ProcCollector
+	Version     string
+	Cfg         config.Config
+	Store       *store.Store
+	Auth        *auth.Manager
+	Certs       *acme.CertManager
+	ACME        *acme.Client
+	Vault       *acme.Vault
+	CLI         *cli.Runner
+	FWD         *firewalld.Client
+	OLS         *olsconf.Transaction
+	Sites       *site.Manager
+	AccessLists *accesslist.Manager
+	AlertsVault *alerts.Vault
+	Alerts      *alerts.Engine
+	Telemetry   *telemetry.Collector
+	HealthMon   *healthmon.Manager
+	AccessLog   *diag.AccessLogStreamer
+	Proc        *shm.ProcCollector
+	RTReportDir string
 
-	auditWriteErrors atomic.Uint64
-	settingsMu       sync.RWMutex
-	settings         Settings
-	mux              *http.ServeMux
-	uiFS             fs.FS
+	auditWriteErrors        atomic.Uint64
+	settingsMu              sync.RWMutex
+	settings                Settings
+	bundleKeyMu             sync.Mutex
+	bundleKey               []byte
+	streamMu                sync.Mutex
+	dashStreamsTotal        int
+	dashStreamsPerPrincipal map[string]int
+	renewalDone             <-chan struct{}
+	mux                     *http.ServeMux
+	uiFS                    fs.FS
 }
 
 // New initializes all subsystems and constructs the HTTP handler.
@@ -162,27 +182,93 @@ func New(cfg config.Config, version string) (*Server, error) {
 		Cfg:   cfg,
 		Tx:    tx,
 	}
+	accessListMgr := &accesslist.Manager{
+		Store: st,
+		OnChange: func(ctx context.Context, list *accesslist.AccessList) error {
+			_, serr := siteMgr.SyncAccessListToSites(ctx, list)
+			return serr
+		},
+	}
+	siteMgr.AccessListResolver = func(id string) (*accesslist.AccessList, error) {
+		al, gerr := accessListMgr.GetRaw(id)
+		if gerr != nil {
+			return nil, gerr
+		}
+		return &al, nil
+	}
+	alertsVault := alerts.NewVault(st)
+	alertsEngine := alerts.NewEngine(st, alertsVault, nil)
+	procCol := shm.NewProcCollector()
+	telemetryCol := telemetry.NewCollector(telemetry.Config{
+		Store:          st,
+		MetricsSHMPath: cfg.MetricsSHMPath,
+		RTReportDir:    shm.DefaultRTReportDir,
+		Proc:           procCol,
+		OnSample: func(sample telemetry.Sample) {
+			detail := ""
+			if !sample.System.OLSRunning {
+				detail = "OpenLiteSpeed master process is not running."
+			}
+			alertsEngine.EvaluateOLS(sample.System.OLSRunning, detail)
+			if sample.HasSHM {
+				alertsEngine.EvaluateDefenseSpike(sample.Point.DefenseBlockedDelta)
+			}
+			if sample.HasRT {
+				for _, app := range sample.RT.ExtApps {
+					target := app.Name
+					if app.VHost != "" {
+						target = app.VHost + "/" + app.Name
+					}
+					alertsEngine.EvaluateExtAppWaitQ(target, app.WaitQDepth)
+				}
+			}
+		},
+	})
+	healthMon := &healthmon.Manager{
+		Store: st,
+		Sites: siteMgr,
+		OnAlert: func(ev healthmon.AlertEvent) {
+			switch ev.Kind {
+			case "upstream_down", "all_backends_unhealthy":
+				alertsEngine.EvaluateUpstream(ev.Site, ev.Backend, false)
+			case "upstream_recovered":
+				alertsEngine.EvaluateUpstream(ev.Site, ev.Backend, true)
+			}
+		},
+	}
 	uiFS, err := webui.FS()
+	if err != nil {
+		return nil, err
+	}
+	bundleKey, err := LoadOrCreateBundleSigningKey(st)
 	if err != nil {
 		return nil, err
 	}
 
 	s := &Server{
-		Version:  version,
-		Cfg:      cfg,
-		Store:    st,
-		Auth:     authMgr,
-		Certs:    certs,
-		ACME:     acmeClient,
-		Vault:    vault,
-		CLI:      runner,
-		FWD:      firewalld.NewClient(cfg.FirewalldSock),
-		OLS:      tx,
-		Sites:    siteMgr,
-		Proc:     shm.NewProcCollector(),
-		settings: settings,
-		mux:      http.NewServeMux(),
-		uiFS:     uiFS,
+		Version:                 version,
+		Cfg:                     cfg,
+		Store:                   st,
+		Auth:                    authMgr,
+		Certs:                   certs,
+		ACME:                    acmeClient,
+		Vault:                   vault,
+		CLI:                     runner,
+		FWD:                     firewalld.NewClient(cfg.FirewalldSock),
+		OLS:                     tx,
+		Sites:                   siteMgr,
+		AccessLists:             accessListMgr,
+		AlertsVault:             alertsVault,
+		Alerts:                  alertsEngine,
+		Telemetry:               telemetryCol,
+		HealthMon:               healthMon,
+		AccessLog:               diag.NewAccessLogStreamer(diag.DefaultAccessLogWindow),
+		Proc:                    procCol,
+		settings:                settings,
+		bundleKey:               bundleKey,
+		dashStreamsPerPrincipal: make(map[string]int),
+		mux:                     http.NewServeMux(),
+		uiFS:                    uiFS,
 	}
 
 	acmeClient.OnCertUpdated = func(domain, certPath, keyPath string) error {
@@ -198,16 +284,21 @@ func New(cfg config.Config, version string) (*Server, error) {
 			if err != nil {
 				return err
 			}
-			return s.Certs.InstallAndReload(certPEM, keyPEM)
+			if ierr := s.Certs.InstallAndReload(certPEM, keyPEM); ierr != nil {
+				return ierr
+			}
 		}
+		s.evaluateManagedCertAlerts()
 		return nil
 	}
 
 	acmeClient.OnSiteCertUpdated = func(certID string, _ []string, certPath, _ string) error {
 		if s.OLS == nil || s.OLS.SkipReload {
+			s.evaluateManagedCertAlerts()
 			return nil
 		}
 		if !s.isCertReferencedByAnySite(certID, certPath) {
+			s.evaluateManagedCertAlerts()
 			return nil
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -218,11 +309,13 @@ func New(cfg config.Config, version string) (*Server, error) {
 			}
 		}
 		if s.OLS.ProbeFn != nil {
-			return s.OLS.ProbeFn(ctx)
-		}
-		if !s.Proc.Collect().OLSRunning {
+			if perr := s.OLS.ProbeFn(ctx); perr != nil {
+				return perr
+			}
+		} else if !s.Proc.Collect().OLSRunning {
 			return errors.New("OLS master process not alive after certificate reload")
 		}
+		s.evaluateManagedCertAlerts()
 		return nil
 	}
 
@@ -297,8 +390,29 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	if n := s.ACME.RecoverPendingDNSCleanups(ctx, s.Vault); n > 0 {
 		s.audit("system", "acme_dns_cleanup_recover", "dns_cleanup.json", "ok", "local", fmt.Sprintf("recovered=%d", n))
 	}
+	if s.AlertsVault != nil {
+		if rerr := s.AlertsVault.RecoverPendingRotation(); rerr != nil {
+			fmt.Fprintf(os.Stderr, "warning: alert vault key rotation recovery failed: %v\n", rerr)
+			s.audit("system", "alerts_key_recover", "alerts.key", "failed", "local", rerr.Error())
+		}
+	}
+	if s.OLS != nil {
+		rep, rerr := s.OLS.RecoverPendingMultiTx()
+		if rerr != nil || rep.Blocked {
+			msg := rep.Error
+			if msg == "" && rerr != nil {
+				msg = rerr.Error()
+			}
+			fmt.Fprintf(os.Stderr, "warning: OLS multi-tx recovery blocked writes: %s\n", msg)
+			s.audit("system", "ols_tx_recover", "olsconf_tx_journal.json", "failed", "local", msg)
+		} else if rep.Recovered {
+			s.audit("system", "ols_tx_recover", "olsconf_tx_journal.json", "ok", "local", "snapshot="+rep.SnapshotID)
+		}
+	}
 
-	s.ACME.StartRenewalLoop(ctx, 24*time.Hour, func() []string {
+	bgCtx, bgCancel := context.WithCancel(ctx)
+	renewalDone := s.ACME.StartRenewalLoop(bgCtx, 24*time.Hour, func() []string {
+		s.evaluateManagedCertAlerts()
 		var domains []string
 		s.settingsMu.RLock()
 		if s.settings.PanelDomain != "" {
@@ -314,6 +428,34 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		}
 		return domains
 	})
+	var alertsDone, telemetryDone, healthMonDone <-chan struct{}
+	if s.Alerts != nil {
+		alertsDone = s.Alerts.Start(bgCtx)
+	}
+	if s.Telemetry != nil {
+		telemetryDone = s.Telemetry.Start(bgCtx)
+	}
+	if s.HealthMon != nil {
+		healthMonDone = s.HealthMon.Start(bgCtx)
+	}
+	s.settingsMu.Lock()
+	s.renewalDone = renewalDone
+	s.settingsMu.Unlock()
+	defer func() {
+		bgCancel()
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		for _, ch := range []<-chan struct{}{renewalDone, alertsDone, telemetryDone, healthMonDone} {
+			if ch == nil {
+				continue
+			}
+			select {
+			case <-ch:
+			case <-timer.C:
+				return
+			}
+		}
+	}()
 
 	handler := s.Handler()
 	var servers []*http.Server
@@ -801,6 +943,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"release_ui":         webui.IsReleaseUI(),
 		"ols_running":        sys.OLSRunning,
 		"shm_available":      shmErr == nil,
+		"recovery_blocked":   s.OLS != nil && s.OLS.IsRecoveryBlocked(),
 		"tls_expires_at":     s.Certs.NotAfter().UTC().Format(time.RFC3339),
 		"audit_write_errors": s.auditWriteErrors.Load(),
 	})
@@ -986,12 +1129,69 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request, _ auth.Pr
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (s *Server) acquireDashboardStream(principalKey string) (func(), bool) {
+	s.streamMu.Lock()
+	defer s.streamMu.Unlock()
+	if s.dashStreamsPerPrincipal == nil {
+		s.dashStreamsPerPrincipal = make(map[string]int)
+	}
+	if s.dashStreamsTotal >= maxDashboardStreams || s.dashStreamsPerPrincipal[principalKey] >= maxDashboardStreamsPerPrincipal {
+		return nil, false
+	}
+	s.dashStreamsTotal++
+	s.dashStreamsPerPrincipal[principalKey]++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.streamMu.Lock()
+			defer s.streamMu.Unlock()
+			if s.dashStreamsTotal > 0 {
+				s.dashStreamsTotal--
+			}
+			if n := s.dashStreamsPerPrincipal[principalKey]; n <= 1 {
+				delete(s.dashStreamsPerPrincipal, principalKey)
+			} else {
+				s.dashStreamsPerPrincipal[principalKey] = n - 1
+			}
+		})
+	}, true
+}
+
+func writeSSEEvent(w http.ResponseWriter, rc *http.ResponseController, flusher http.Flusher, event string, data []byte) bool {
+	if err := rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return false
+	}
+	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, data); err != nil {
+		return false
+	}
+	if err := rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return false
+	}
+	if err := rc.Flush(); err != nil {
+		if errors.Is(err, http.ErrNotSupported) {
+			flusher.Flush()
+			return true
+		}
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
 		return
 	}
+	principalKey := principal.Kind + ":" + principal.ID
+	release, allowed := s.acquireDashboardStream(principalKey)
+	if !allowed {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many concurrent dashboard streams"})
+		return
+	}
+	defer release()
+
+	rc := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -1011,7 +1211,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, principal 
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
-	sendTick := func() {
+	sendTick := func() bool {
 		m, merr := shm.ReadMetrics(s.Cfg.MetricsSHMPath)
 		if merr != nil {
 			m = shm.Metrics{}
@@ -1023,7 +1223,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, principal 
 			"system": sys,
 		}
 		if b, err := json.Marshal(payload); err == nil {
-			_, _ = fmt.Fprintf(w, "event: metrics\ndata: %s\n\n", b) //nolint:errcheck // client disconnect terminates SSE stream
+			if !writeSSEEvent(w, rc, flusher, "metrics", b) {
+				return false
+			}
 		}
 		if includeLogs {
 			lines, newOff := tailNewLines(errLogPath, logOffset)
@@ -1031,14 +1233,18 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, principal 
 			for _, ln := range lines {
 				redacted := diag.RedactLogLine(ln)
 				if b, err := json.Marshal(map[string]string{"line": redacted}); err == nil {
-					_, _ = fmt.Fprintf(w, "event: log\ndata: %s\n\n", b) //nolint:errcheck // client disconnect terminates SSE stream
+					if !writeSSEEvent(w, rc, flusher, "log", b) {
+						return false
+					}
 				}
 			}
 		}
-		flusher.Flush()
+		return true
 	}
 
-	sendTick()
+	if !sendTick() {
+		return
+	}
 	for {
 		select {
 		case <-r.Context().Done():
@@ -1060,7 +1266,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request, principal 
 					return
 				}
 			}
-			sendTick()
+			if !sendTick() {
+				return
+			}
 		}
 	}
 }

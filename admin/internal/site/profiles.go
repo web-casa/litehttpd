@@ -1,6 +1,9 @@
 package site
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/url"
@@ -10,7 +13,79 @@ import (
 	"unicode"
 )
 
-var safeOLSNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+var (
+	safeOLSNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	backendIDRE   = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,31}$`)
+)
+
+// Proxy response header preset identifiers.
+const (
+	HeaderPresetNone           = ""
+	HeaderPresetStrictSecurity = "strict_security"
+	HeaderPresetCORSAPI        = "cors_api"
+	HeaderPresetHideServer     = "hide_server"
+	MaxLoadBalancerSlots       = 32
+)
+
+var headerPresetLines = map[string][]string{
+	HeaderPresetStrictSecurity: {
+		`set Strict-Transport-Security "max-age=31536000; includeSubDomains"`,
+		`set X-Content-Type-Options "nosniff"`,
+		`set X-Frame-Options "SAMEORIGIN"`,
+		`set Referrer-Policy "strict-origin-when-cross-origin"`,
+		`set Permissions-Policy "camera=(), microphone=(), geolocation=()"`,
+	},
+	HeaderPresetCORSAPI: {
+		`set Access-Control-Allow-Origin "*"`,
+		`set Access-Control-Allow-Methods "GET, POST, PUT, PATCH, DELETE, OPTIONS"`,
+		`set Access-Control-Allow-Headers "Authorization, Content-Type, X-Requested-With"`,
+		`set Access-Control-Max-Age "86400"`,
+	},
+	HeaderPresetHideServer: {
+		`unset Server`,
+		`unset X-Powered-By`,
+	},
+}
+
+// ValidateHeaderPreset checks whether preset is empty or a supported proxy header preset.
+func ValidateHeaderPreset(preset string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(preset))
+	if norm == "" {
+		return "", nil
+	}
+	if _, ok := headerPresetLines[norm]; !ok {
+		return "", validationf("unsupported header_preset %q (expected strict_security, cors_api, or hide_server)", preset)
+	}
+	return norm, nil
+}
+
+func mergePresetExtraHeaders(preset, routeExtra string) string {
+	lines := headerPresetLines[strings.ToLower(strings.TrimSpace(preset))]
+	trimmedExtra := strings.TrimSpace(routeExtra)
+	if len(lines) == 0 {
+		return trimmedExtra
+	}
+	if trimmedExtra == "" {
+		return strings.Join(lines, "\n")
+	}
+	overrideKeys := make(map[string]bool)
+	for _, rawLine := range strings.Split(trimmedExtra, "\n") {
+		fields := strings.Fields(strings.TrimSpace(rawLine))
+		if len(fields) >= 2 && (strings.EqualFold(fields[0], "set") || strings.EqualFold(fields[0], "unset")) {
+			overrideKeys[strings.ToLower(fields[1])] = true
+		}
+	}
+	merged := make([]string, 0, len(lines)+4)
+	for _, pLine := range lines {
+		fields := strings.Fields(pLine)
+		if len(fields) >= 2 && overrideKeys[strings.ToLower(fields[1])] {
+			continue
+		}
+		merged = append(merged, pLine)
+	}
+	merged = append(merged, trimmedExtra)
+	return strings.Join(merged, "\n")
+}
 
 // Application behavioral profile constants.
 const (
@@ -614,8 +689,91 @@ func NormalizeDomainSlug(domain string) string {
 	return slug
 }
 
+func newBackendID() (string, error) {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate backend id: %w", err)
+	}
+	return "be_" + hex.EncodeToString(b[:]), nil
+}
+
+func deterministicBackendID(siteName, upName string, idx int, be Backend) string {
+	raw := fmt.Sprintf("%s|%s|%d|%s|%s|%d", siteName, upName, idx, be.Scheme, be.Address, be.Port)
+	sum := sha256.Sum256([]byte(raw))
+	return "be_" + hex.EncodeToString(sum[:4])
+}
+
+func ensureBackendIDs(siteName string, upstreams []Upstream) {
+	for i := range upstreams {
+		seen := make(map[string]bool, len(upstreams[i].Backends))
+		for j := range upstreams[i].Backends {
+			be := &upstreams[i].Backends[j]
+			if be.ID == "" {
+				be.ID = deterministicBackendID(siteName, upstreams[i].Name, j, *be)
+			}
+			if seen[be.ID] {
+				be.ID = deterministicBackendID(siteName, upstreams[i].Name, j+1000, *be)
+			}
+			seen[be.ID] = true
+		}
+	}
+}
+
+func gcdInt(a, b int) int {
+	if a < 0 {
+		a = -a
+	}
+	if b < 0 {
+		b = -b
+	}
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
+}
+
+// normalizeLoadBalancerSlots divides enabled backend weights by their GCD and
+// fails closed if the normalized worker slot count exceeds MaxLoadBalancerSlots (32).
+func normalizeLoadBalancerSlots(enabled []Backend) ([]int, error) {
+	if len(enabled) == 0 {
+		return nil, validationf("at least one enabled backend is required")
+	}
+	weights := make([]int, len(enabled))
+	g := 0
+	for i, be := range enabled {
+		if be.Weight < 0 {
+			return nil, validationf("backend[%d] weight %d must be non-negative", i, be.Weight)
+		}
+		w := be.Weight
+		if w == 0 {
+			w = 1
+		}
+		weights[i] = w
+		if g == 0 {
+			g = w
+		} else {
+			g = gcdInt(g, w)
+		}
+	}
+	if g <= 0 {
+		g = 1
+	}
+	slots := make([]int, len(weights))
+	total := 0
+	for i, w := range weights {
+		s := w / g
+		slots[i] = s
+		total += s
+		if total > MaxLoadBalancerSlots {
+			return nil, validationf("loadbalancer normalized weight slots exceed %d; reduce weights or simplify ratios", MaxLoadBalancerSlots)
+		}
+	}
+	return slots, nil
+}
+
 func normalizeBackends(in []Backend) ([]Backend, error) {
 	out := make([]Backend, 0, len(in))
+	seenIDs := make(map[string]bool, len(in))
 	for i, be := range in {
 		if be.Address == "" {
 			return nil, validationf("backend[%d] address is required", i)
@@ -623,6 +781,21 @@ func normalizeBackends(in []Backend) ([]Backend, error) {
 		if hasUnsafeConfigChars(be.Address) {
 			return nil, validationf("backend[%d] address %q contains forbidden control, whitespace, or config delimiter character", i, be.Address)
 		}
+		id := strings.TrimSpace(be.ID)
+		if id == "" {
+			var ierr error
+			id, ierr = newBackendID()
+			if ierr != nil {
+				return nil, ierr
+			}
+		} else if !backendIDRE.MatchString(id) {
+			return nil, validationf("backend[%d] invalid id %q", i, be.ID)
+		}
+		if seenIDs[id] {
+			return nil, validationf("duplicate backend id %q", id)
+		}
+		seenIDs[id] = true
+
 		addr := be.Address
 		scheme := strings.ToLower(strings.TrimSpace(be.Scheme))
 		if scheme == "" {
@@ -661,11 +834,15 @@ func normalizeBackends(in []Backend) ([]Backend, error) {
 				return nil, validationf("backend[%d] port %d out of range 1..65535", i, port)
 			}
 		}
+		if be.Weight < 0 {
+			return nil, validationf("backend[%d] weight %d must be non-negative", i, be.Weight)
+		}
 		weight := be.Weight
-		if weight <= 0 {
+		if weight == 0 {
 			weight = 1
 		}
 		out = append(out, Backend{
+			ID:      id,
 			Scheme:  scheme,
 			Address: addr,
 			Port:    port,

@@ -1,4 +1,14 @@
 import type {
+  AccessList,
+  AccessListBasicUserInput,
+  AccessListCreatedAPIKey,
+  AccessListCreateRequest,
+  AccessListUpdateRequest,
+  AlertChannelInput,
+  AlertChannelView,
+  AlertEngineStats,
+  AlertHistoryEntry,
+  AlertRule,
   APITokenCreatedResponse,
   APITokenCreateRequest,
   APITokenView,
@@ -6,12 +16,15 @@ import type {
   AuditEvent,
   AuditReport,
   AuthResponse,
+  BundlePreviewResult,
+  BundleV1,
   Capabilities,
   CertificateInfo,
   CertIssueRequest,
   ConfigField,
   ConfigTestResult,
   ContainerDiscoveryResult,
+  CredentialPolicy,
   DefenseConfig,
   DefenseGlobalResponse,
   DefensePreviewRequest,
@@ -25,6 +38,10 @@ import type {
   ExplainReport,
   ExtProcessor,
   FirewalldStatus,
+  FirewalldWhitelistStatus,
+  HealthMonBackendHistory,
+  HealthMonSiteConfig,
+  HealthMonSiteStatus,
   HealthResponse,
   HtaccessFileItem,
   HtaccessFileResponse,
@@ -36,13 +53,19 @@ import type {
   LogPage,
   MetricsResponse,
   MultiApplyResult,
+  MultiSnapshotDiffResponse,
+  MultiSnapshotMeta,
   OLSConfigResponse,
   OLSReloadResult,
   PasswordChangeResponse,
+  PHPInventory,
+  PHPPoolInfo,
+  PHPPoolRequest,
   ProbeResult,
   ProxyResponse,
   QuickProxyRequest,
   RoutePreview,
+  RTReportSnapshot,
   ScriptHandler,
   ServerFullConfig,
   ServerFullConfigUpdate,
@@ -55,8 +78,11 @@ import type {
   SiteDetail,
   SiteDetailUpdate,
   SitePolicy,
+  SnapshotDiffResponse,
   SnapshotMeta,
   SSETestResult,
+  TelemetrySeriesResponse,
+  TelemetryTier,
   TLSAuditReport,
   TLSAuditRequest,
   WSTestResult,
@@ -530,4 +556,207 @@ export const api = {
     }),
 
   auditLog: (limit = 150) => request<{ events: AuditEvent[] }>(`api/v1/audit-log?limit=${limit}`),
+
+  /* ── v3.3.0: Access Lists ── */
+  accessListsList: () =>
+    request<{ items: AccessList[]; presets?: string[] }>('api/v1/access-lists'),
+  accessListCreate: (payload: AccessListCreateRequest) =>
+    request<{ item: AccessList; created_api_keys: AccessListCreatedAPIKey[] }>(
+      'api/v1/access-lists',
+      {
+        method: 'POST',
+        body: payload,
+      },
+    ),
+  accessListUpdate: (id: string, payload: AccessListUpdateRequest) =>
+    request<{ item: AccessList; synced_sites: string[] }>(
+      `api/v1/access-lists/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: payload,
+      },
+    ),
+  accessListDelete: (id: string, force = false) =>
+    request<{ deleted: boolean; unbound_sites: string[] }>(
+      force
+        ? `api/v1/access-lists/${encodeURIComponent(id)}?force=true`
+        : `api/v1/access-lists/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+      },
+    ),
+  accessListAddUser: (id: string, payload: AccessListBasicUserInput) =>
+    request<{ item: AccessList }>(`api/v1/access-lists/${encodeURIComponent(id)}/users`, {
+      method: 'POST',
+      body: payload,
+    }),
+  accessListDeleteUser: (id: string, username: string) =>
+    request<{ item: AccessList }>(
+      `api/v1/access-lists/${encodeURIComponent(id)}/users/${encodeURIComponent(username)}`,
+      { method: 'DELETE' },
+    ),
+  accessListCreateKey: (id: string, label: string) =>
+    request<{ item: AccessList; created_key: AccessListCreatedAPIKey }>(
+      `api/v1/access-lists/${encodeURIComponent(id)}/keys`,
+      {
+        method: 'POST',
+        body: { label },
+      },
+    ),
+  accessListDeleteKey: (id: string, keyId: string) =>
+    request<{ item: AccessList }>(
+      `api/v1/access-lists/${encodeURIComponent(id)}/keys/${encodeURIComponent(keyId)}`,
+      { method: 'DELETE' },
+    ),
+  siteSetAccessList: (siteName: string, access_list_id: string) =>
+    request<{ site: Site }>(`api/v1/sites/${encodeURIComponent(siteName)}/access-list`, {
+      method: 'PUT',
+      body: { access_list_id },
+    }),
+
+  /* ── v3.3.0: Upstream Health Monitoring ── */
+  healthmonStatus: () => request<{ items: HealthMonSiteStatus[] }>('api/v1/healthmon/status'),
+  healthmonHistory: (siteName: string) =>
+    request<{ site: string; backends: HealthMonBackendHistory[] }>(
+      `api/v1/healthmon/history?site=${encodeURIComponent(siteName)}`,
+    ),
+  healthmonConfigGet: (siteName: string) =>
+    request<{ config: HealthMonSiteConfig }>(
+      `api/v1/healthmon/config/${encodeURIComponent(siteName)}`,
+    ),
+  healthmonConfigPut: (siteName: string, config: HealthMonSiteConfig) =>
+    request<{ config: HealthMonSiteConfig }>(
+      `api/v1/healthmon/config/${encodeURIComponent(siteName)}`,
+      {
+        method: 'PUT',
+        body: config,
+      },
+    ),
+  healthmonProbe: (siteName: string) =>
+    request<{ status: HealthMonSiteStatus }>(
+      `api/v1/healthmon/probe/${encodeURIComponent(siteName)}`,
+      {
+        method: 'POST',
+        body: {},
+      },
+    ),
+
+  /* ── v3.3.0: Telemetry & RTReport ── */
+  telemetryRTReport: () => request<RTReportSnapshot>('api/v1/telemetry/rtreport'),
+  telemetrySeries: (tier: TelemetryTier) =>
+    request<TelemetrySeriesResponse>(`api/v1/telemetry/series?tier=${encodeURIComponent(tier)}`),
+  metricsPrometheus: async () => {
+    const res = await fetch(apiUrl('api/v1/metrics/prometheus'), {
+      credentials: 'same-origin',
+    });
+    if (!res.ok) throw new ApiError(res.status, `HTTP ${res.status}`);
+    return res.text();
+  },
+
+  /* ── v3.3.0: Firewalld Whitelist ── */
+  firewalldWhitelistList: () => request<FirewalldWhitelistStatus>('api/v1/firewalld/whitelist'),
+  firewalldWhitelistAdd: (target: string, note: string, force = false) =>
+    request<{ ok: boolean; result: string }>('api/v1/firewalld/whitelist', {
+      method: 'POST',
+      body: { target, note, force },
+    }),
+  firewalldWhitelistDelete: (target: string) =>
+    request<{ ok: boolean; result: string }>(
+      `api/v1/firewalld/whitelist?target=${encodeURIComponent(target)}`,
+      {
+        method: 'DELETE',
+        body: { target },
+      },
+    ),
+
+  /* ── v3.3.0: Alerts Center ── */
+  alertChannelsList: () => request<{ items: AlertChannelView[] }>('api/v1/alerts/channels'),
+  alertChannelCreate: (input: AlertChannelInput) =>
+    request<{ item: AlertChannelView }>('api/v1/alerts/channels', {
+      method: 'POST',
+      body: input,
+    }),
+  alertChannelUpdate: (id: string, input: AlertChannelInput) =>
+    request<{ item: AlertChannelView }>(`api/v1/alerts/channels/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: input,
+    }),
+  alertChannelDelete: (id: string) =>
+    request<{ deleted: boolean }>(`api/v1/alerts/channels/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  alertChannelTest: (id: string) =>
+    request<{ ok: boolean; error?: string }>(
+      `api/v1/alerts/channels/${encodeURIComponent(id)}/test`,
+      { method: 'POST', body: {} },
+    ),
+  alertRulesGet: () => request<{ items: AlertRule[] }>('api/v1/alerts/rules'),
+  alertRulesPut: (items: AlertRule[]) =>
+    request<{ items: AlertRule[] }>('api/v1/alerts/rules', {
+      method: 'PUT',
+      body: { items },
+    }),
+  alertHistory: (limit = 100) =>
+    request<{ items: AlertHistoryEntry[]; stats?: AlertEngineStats }>(
+      `api/v1/alerts/history?limit=${limit}`,
+    ),
+
+  /* ── v3.3.0: Snapshot Diffs & Multi-File Snapshots ── */
+  olsSnapshotDiff: (id: string) =>
+    request<SnapshotDiffResponse>(`api/v1/ols/snapshots/${encodeURIComponent(id)}/diff`),
+  olsMultiSnapshots: () =>
+    request<{ items: MultiSnapshotMeta[] }>('api/v1/ols/snapshots/multi'),
+  olsMultiSnapshotDiff: (id: string) =>
+    request<MultiSnapshotDiffResponse>(
+      `api/v1/ols/snapshots/multi/${encodeURIComponent(id)}/diff`,
+    ),
+  olsMultiRollback: (id: string) =>
+    request<{ rolled_back: boolean; id: string; result: MultiApplyResult }>(
+      `api/v1/ols/snapshots/multi/${encodeURIComponent(id)}/rollback`,
+      {
+        method: 'POST',
+        body: {},
+      },
+    ),
+
+  /* ── v3.3.0: Redacted Config Migration Bundle ── */
+  configExport: () => request<BundleV1>('api/v1/config/export'),
+  configImportPreview: (payload: {
+    bundle: unknown;
+    credential_policy: CredentialPolicy;
+    overwrite_sites: string[];
+  }) =>
+    request<BundlePreviewResult>('api/v1/config/import/preview', {
+      method: 'POST',
+      body: payload,
+    }),
+  configImportApply: (payload: {
+    bundle: unknown;
+    credential_policy: CredentialPolicy;
+    overwrite_sites: string[];
+    preview_token: BundlePreviewResult['preview_token'];
+  }) =>
+    request<{ applied: boolean; sites_applied: number; access_lists_applied: number }>(
+      'api/v1/config/import/apply',
+      {
+        method: 'POST',
+        body: payload,
+      },
+    ),
+
+  /* ── v3.3.0: PHP Runtime & LSAPI Pools ── */
+  phpVersions: () => request<PHPInventory>('api/v1/php/versions'),
+  phpPoolCreate: (payload: PHPPoolRequest) =>
+    request<{ pool: PHPPoolInfo; warnings?: string[] }>('api/v1/php/pools', {
+      method: 'POST',
+      body: payload,
+    }),
+  siteSetPHP: (siteName: string, version_key: string) =>
+    request<{ site: Site; warnings?: string[] }>(
+      `api/v1/sites/${encodeURIComponent(siteName)}/php`,
+      {
+        method: 'PUT',
+        body: { version_key },
+      },
+    ),
 };

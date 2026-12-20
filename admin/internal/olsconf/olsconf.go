@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -33,6 +34,7 @@ var (
 	ErrRoundTripFailed  = errors.New("refusing write-back: lossless round-trip verification failed")
 	ErrETagConflict     = errors.New("config file was modified externally (ETag mismatch)")
 	ErrAuditBlocked     = errors.New("config blocked by litehttpd-audit")
+	ErrRecoveryBlocked  = errors.New("OLS config writes blocked: pending multi-file transaction recovery failed")
 )
 
 // NodeKind identifies a lossless CST node.
@@ -768,6 +770,17 @@ type Transaction struct {
 	ProbeFn      func(ctx context.Context) error
 	SkipTest     bool
 	SkipReload   bool
+
+	txRecoveryBlocked atomic.Bool
+}
+
+// IsRecoveryBlocked reports whether config writes are fail-closed because a
+// previous multi-file transaction recovery did not complete cleanly.
+func (t *Transaction) IsRecoveryBlocked() bool {
+	if t == nil {
+		return false
+	}
+	return t.txRecoveryBlocked.Load()
 }
 
 // EnsureAllowedRoot registers an absolute trusted root directory on t if not
@@ -904,6 +917,9 @@ func (t *Transaction) Apply(ctx context.Context, req ApplyRequest) (ApplyResult,
 	}
 
 	err = t.Store.LockFile(olsLockName, func() error {
+		if t.IsRecoveryBlocked() {
+			return ErrRecoveryBlocked
+		}
 		// Step 1: read current file & check ETag drift.
 		origBytes, origInfo, rerr := readRegularBoundedRoot(rootDir, relPath, MaxConfigBytes)
 		origETag := ""

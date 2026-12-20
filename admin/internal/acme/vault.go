@@ -1,22 +1,19 @@
 package acme
 
 import (
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/web-casa/litehttpd/admin/internal/config"
 	"github.com/web-casa/litehttpd/admin/internal/netguard"
+	"github.com/web-casa/litehttpd/admin/internal/secrets"
 	"github.com/web-casa/litehttpd/admin/internal/store"
 )
 
@@ -24,6 +21,10 @@ const (
 	ProviderTypeCloudflare = "cloudflare"
 	ProviderTypeAliyun     = "aliyun"
 	ProviderTypeWebhook    = "webhook"
+	ProviderTypeDNSPod     = "dnspod"
+	ProviderTypeRoute53    = "route53"
+	ProviderDNSPod         = ProviderTypeDNSPod
+	ProviderRoute53        = ProviderTypeRoute53
 
 	secretsKeyFile       = "secrets.key"
 	secretsNextKeyFile   = "secrets.key.next"
@@ -31,8 +32,7 @@ const (
 	dnsProvidersFile     = "dns_providers.enc.json"
 	dnsProvidersLockFile = "dns_providers.lock"
 
-	vaultKeyBytes   = 32
-	vaultNonceBytes = 12
+	vaultKeyBytes   = secrets.KeyBytes
 	maxProviderName = 64
 )
 
@@ -68,6 +68,24 @@ type WebhookCredentials struct {
 	HMACSecret    string `json:"hmac_secret,omitempty"`
 }
 
+// DNSPodCredentials holds Tencent Cloud API v3 credentials for DNSPod DNS-01 (TC3-HMAC-SHA256).
+type DNSPodCredentials struct {
+	SecretID     string `json:"secret_id"`
+	SecretKey    string `json:"secret_key"`
+	Region       string `json:"region,omitempty"`
+	DomainName   string `json:"domain_name,omitempty"`
+	RecordLine   string `json:"record_line,omitempty"`
+	RecordLineID string `json:"record_line_id,omitempty"`
+}
+
+// Route53Credentials holds AWS credentials for Route53 DNS-01 (SigV4).
+type Route53Credentials struct {
+	AccessKeyID     string `json:"access_key_id"`
+	SecretAccessKey string `json:"secret_access_key"`
+	SessionToken    string `json:"session_token,omitempty"`
+	HostedZoneID    string `json:"hosted_zone_id,omitempty"`
+}
+
 func boolVal(p *bool) bool {
 	return p != nil && *p
 }
@@ -83,6 +101,8 @@ type DNSProviderInput struct {
 	Cloudflare *CloudflareCredentials `json:"cloudflare,omitempty"`
 	Aliyun     *AliyunCredentials     `json:"aliyun,omitempty"`
 	Webhook    *WebhookCredentials    `json:"webhook,omitempty"`
+	DNSPod     *DNSPodCredentials     `json:"dnspod,omitempty"`
+	Route53    *Route53Credentials    `json:"route53,omitempty"`
 }
 
 // DNSProviderView is a redacted, API-safe view of a stored DNS provider.
@@ -102,6 +122,8 @@ type providerPayload struct {
 	Cloudflare *CloudflareCredentials `json:"cloudflare,omitempty"`
 	Aliyun     *AliyunCredentials     `json:"aliyun,omitempty"`
 	Webhook    *WebhookCredentials    `json:"webhook,omitempty"`
+	DNSPod     *DNSPodCredentials     `json:"dnspod,omitempty"`
+	Route53    *Route53Credentials    `json:"route53,omitempty"`
 }
 
 type vaultFile struct {
@@ -129,16 +151,71 @@ type vaultProvider struct {
 // Lock order invariant: ALWAYS acquire dns_providers.lock BEFORE secrets.lock.
 type Vault struct {
 	store      *store.Store
+	box        *secrets.SealedStore
 	HTTPClient *http.Client // optional test override; nil enforces netguard policies
 }
 
-// NewVault constructs a Vault backed by st.
+func newVaultBox(st *store.Store) *secrets.SealedStore {
+	box, err := secrets.New(secrets.Config{
+		Store:       st,
+		KeyFile:     secretsKeyFile,
+		NextKeyFile: secretsNextKeyFile,
+		KeyLockFile: secretsLockFile,
+		EncFile:     dnsProvidersFile,
+		EncLockFile: dnsProvidersLockFile,
+		AADPrefix:   "",
+	})
+	if err != nil {
+		// All filenames are compile-time valid constants; only nil store can fail.
+		panic(err)
+	}
+	return box
+}
+
+// NewVault constructs a Vault backed by st using a domain-isolated secrets.SealedStore.
 func NewVault(st *store.Store) *Vault {
-	return &Vault{store: st}
+	return &Vault{
+		store: st,
+		box:   newVaultBox(st),
+	}
+}
+
+func (v *Vault) sealedBox() *secrets.SealedStore {
+	if v.box != nil {
+		return v.box
+	}
+	return newVaultBox(v.store)
 }
 
 func vaultAAD(id, typ string) []byte {
-	return []byte(fmt.Sprintf("v1:%d:%s:%d:%s", len(id), id, len(typ), typ))
+	return secrets.FormatAAD("", id, typ)
+}
+
+func toSealedRecords(providers []vaultProvider) []secrets.Record {
+	recs := make([]secrets.Record, len(providers))
+	for i, p := range providers {
+		recs[i] = secrets.Record{
+			ID:         p.ID,
+			Type:       p.Type,
+			KeyVersion: p.KeyVersion,
+			Nonce:      p.Nonce,
+			Ciphertext: p.Ciphertext,
+		}
+	}
+	return recs
+}
+
+func mapVaultKeyErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, secrets.ErrKeyMissing) {
+		return ErrVaultKeyMissing
+	}
+	if errors.Is(err, secrets.ErrKeyCorrupt) {
+		return fmt.Errorf("%w: %w", ErrVaultKeyCorrupt, err)
+	}
+	return err
 }
 
 func newProviderID(existing []vaultProvider) (string, error) {
@@ -190,9 +267,82 @@ func normalizeAndValidatePayload(typ string, p providerPayload) (providerPayload
 		return validateAliyunPayload(p)
 	case ProviderTypeWebhook:
 		return validateWebhookPayload(p)
+	case ProviderTypeDNSPod:
+		return validateDNSPodPayload(p)
+	case ProviderTypeRoute53:
+		return validateRoute53Payload(p)
 	default:
 		return providerPayload{}, fmt.Errorf("%w: unsupported provider type %q", ErrInvalidProvider, typ)
 	}
+}
+
+func validateDNSPodPayload(p providerPayload) (providerPayload, error) {
+	if p.DNSPod == nil {
+		return providerPayload{}, fmt.Errorf("%w: dnspod credentials are required", ErrInvalidProvider)
+	}
+	secretID := strings.TrimSpace(p.DNSPod.SecretID)
+	secretKey := strings.TrimSpace(p.DNSPod.SecretKey)
+	if secretID == "" || hasControlChars(secretID) || strings.ContainsAny(secretID, " \t") {
+		return providerPayload{}, fmt.Errorf("%w: dnspod secret_id is required", ErrInvalidProvider)
+	}
+	if secretKey == "" || hasControlChars(secretKey) {
+		return providerPayload{}, fmt.Errorf("%w: dnspod secret_key is required", ErrInvalidProvider)
+	}
+	rawRegion := strings.ToLower(strings.TrimSpace(p.DNSPod.Region))
+	if rawRegion != "" && rawRegion != DNSPodRegionCN && rawRegion != DNSPodRegionIntl {
+		return providerPayload{}, fmt.Errorf("%w: invalid dnspod region %q (expected cn or intl)", ErrInvalidProvider, rawRegion)
+	}
+	region := normalizeDNSPodRegion(rawRegion)
+	dom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(p.DNSPod.DomainName), "."))
+	if dom != "" {
+		if err := config.ValidateDomain(dom); err != nil {
+			return providerPayload{}, fmt.Errorf("%w: invalid dnspod domain_name: %w", ErrInvalidProvider, err)
+		}
+	}
+	line := strings.TrimSpace(p.DNSPod.RecordLine)
+	lineID := strings.TrimSpace(p.DNSPod.RecordLineID)
+	if hasControlChars(line) || len(line) > 64 {
+		return providerPayload{}, fmt.Errorf("%w: invalid dnspod record_line", ErrInvalidProvider)
+	}
+	if hasControlChars(lineID) || len(lineID) > 32 {
+		return providerPayload{}, fmt.Errorf("%w: invalid dnspod record_line_id", ErrInvalidProvider)
+	}
+	return providerPayload{DNSPod: &DNSPodCredentials{
+		SecretID:     secretID,
+		SecretKey:    secretKey,
+		Region:       region,
+		DomainName:   dom,
+		RecordLine:   line,
+		RecordLineID: lineID,
+	}}, nil
+}
+
+func validateRoute53Payload(p providerPayload) (providerPayload, error) {
+	if p.Route53 == nil {
+		return providerPayload{}, fmt.Errorf("%w: route53 credentials are required", ErrInvalidProvider)
+	}
+	akID := strings.TrimSpace(p.Route53.AccessKeyID)
+	akVal := strings.TrimSpace(p.Route53.SecretAccessKey)
+	tok := strings.TrimSpace(p.Route53.SessionToken)
+	zoneID := normalizeRoute53ZoneID(p.Route53.HostedZoneID)
+	if akID == "" || hasControlChars(akID) || strings.ContainsAny(akID, " \t") {
+		return providerPayload{}, fmt.Errorf("%w: route53 access_key_id is required", ErrInvalidProvider)
+	}
+	if akVal == "" || hasControlChars(akVal) {
+		return providerPayload{}, fmt.Errorf("%w: route53 secret_access_key is required", ErrInvalidProvider)
+	}
+	if hasControlChars(tok) {
+		return providerPayload{}, fmt.Errorf("%w: route53 session_token contains control characters", ErrInvalidProvider)
+	}
+	if zoneID != "" && !route53ZoneIDRE.MatchString(zoneID) {
+		return providerPayload{}, fmt.Errorf("%w: invalid route53 hosted_zone_id", ErrInvalidProvider)
+	}
+	return providerPayload{Route53: &Route53Credentials{
+		AccessKeyID:     akID,
+		SecretAccessKey: akVal,
+		SessionToken:    tok,
+		HostedZoneID:    zoneID,
+	}}, nil
 }
 
 func validateCloudflarePayload(p providerPayload) (providerPayload, error) {
@@ -325,6 +475,72 @@ func mergeProviderPayload(typ string, existing, incoming providerPayload) provid
 			BearerToken:   bearer,
 			HMACSecret:    hmacKey,
 		}}
+	case ProviderTypeDNSPod:
+		if incoming.DNSPod == nil {
+			return existing
+		}
+		secretID := strings.TrimSpace(incoming.DNSPod.SecretID)
+		secretKey := strings.TrimSpace(incoming.DNSPod.SecretKey)
+		region := strings.TrimSpace(incoming.DNSPod.Region)
+		dom := strings.TrimSpace(incoming.DNSPod.DomainName)
+		line := strings.TrimSpace(incoming.DNSPod.RecordLine)
+		lineID := strings.TrimSpace(incoming.DNSPod.RecordLineID)
+		if existing.DNSPod != nil {
+			if secretID == "" {
+				secretID = existing.DNSPod.SecretID
+			}
+			if secretKey == "" {
+				secretKey = existing.DNSPod.SecretKey
+			}
+			if region == "" {
+				region = existing.DNSPod.Region
+			}
+			if dom == "" {
+				dom = existing.DNSPod.DomainName
+			}
+			if line == "" {
+				line = existing.DNSPod.RecordLine
+			}
+			if lineID == "" {
+				lineID = existing.DNSPod.RecordLineID
+			}
+		}
+		return providerPayload{DNSPod: &DNSPodCredentials{
+			SecretID:     secretID,
+			SecretKey:    secretKey,
+			Region:       region,
+			DomainName:   dom,
+			RecordLine:   line,
+			RecordLineID: lineID,
+		}}
+	case ProviderTypeRoute53:
+		if incoming.Route53 == nil {
+			return existing
+		}
+		akID := strings.TrimSpace(incoming.Route53.AccessKeyID)
+		akVal := strings.TrimSpace(incoming.Route53.SecretAccessKey)
+		tok := strings.TrimSpace(incoming.Route53.SessionToken)
+		zoneID := strings.TrimSpace(incoming.Route53.HostedZoneID)
+		if existing.Route53 != nil {
+			if akID == "" {
+				akID = existing.Route53.AccessKeyID
+			}
+			if akVal == "" {
+				akVal = existing.Route53.SecretAccessKey
+			}
+			if tok == "" {
+				tok = existing.Route53.SessionToken
+			}
+			if zoneID == "" {
+				zoneID = existing.Route53.HostedZoneID
+			}
+		}
+		return providerPayload{Route53: &Route53Credentials{
+			AccessKeyID:     akID,
+			SecretAccessKey: akVal,
+			SessionToken:    tok,
+			HostedZoneID:    zoneID,
+		}}
 	default:
 		return incoming
 	}
@@ -368,117 +584,42 @@ func buildProviderView(rec vaultProvider, p providerPayload) DNSProviderView {
 		} else {
 			view.MaskedSummary = "configured (••••)"
 		}
+	case ProviderTypeDNSPod:
+		view.MaskedSummary = "••••"
+		if p.DNSPod != nil {
+			view.ZoneHint = p.DNSPod.DomainName
+			prefix := "••••"
+			if len(p.DNSPod.SecretID) >= 8 {
+				prefix = p.DNSPod.SecretID[:4] + "****"
+			}
+			view.MaskedSummary = prefix + " · " + normalizeDNSPodRegion(p.DNSPod.Region)
+		}
+	case ProviderTypeRoute53:
+		view.MaskedSummary = "••••"
+		if p.Route53 != nil {
+			view.ZoneHint = p.Route53.HostedZoneID
+			if len(p.Route53.AccessKeyID) >= 8 {
+				view.MaskedSummary = p.Route53.AccessKeyID[:4] + "****"
+			}
+		}
 	default:
 		view.MaskedSummary = "configured (••••)"
 	}
 	return view
 }
 
-func loadRawKeyFile(keyPath string, encExists bool) ([]byte, error) {
-	info, err := store.VerifyRegularNoHardlink(keyPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			if encExists {
-				return nil, ErrVaultKeyMissing
-			}
-			return nil, os.ErrNotExist
-		}
-		return nil, fmt.Errorf("%w: %w", ErrVaultKeyCorrupt, err)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		return nil, fmt.Errorf("%w: mode %04o must not be group/world accessible", ErrVaultKeyCorrupt, info.Mode().Perm())
-	}
-	keyBytes, _, rerr := store.ReadRegularBounded(keyPath, vaultKeyBytes+1)
-	if rerr != nil {
-		return nil, fmt.Errorf("%w: %w", ErrVaultKeyCorrupt, rerr)
-	}
-	if len(keyBytes) != vaultKeyBytes {
-		return nil, fmt.Errorf("%w: expected %d bytes, got %d", ErrVaultKeyCorrupt, vaultKeyBytes, len(keyBytes))
-	}
-	return keyBytes, nil
-}
-
-func canDecryptAllProviders(keyBytes []byte, providers []vaultProvider) bool {
-	for _, rec := range providers {
-		if _, err := decryptPayload(keyBytes, rec); err != nil {
-			return false
-		}
-	}
-	return true
-}
-
-func (v *Vault) recoverPendingKeyRotationLocked(vf vaultFile, encExists bool) ([]byte, error) {
-	keyPath := v.store.Path(secretsKeyFile)
-	nextKeyPath := v.store.Path(secretsNextKeyFile)
-	if _, err := store.VerifyRegularNoHardlink(nextKeyPath); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return loadRawKeyFile(keyPath, encExists)
-		}
-		return nil, fmt.Errorf("%w: %s: %w", ErrVaultKeyCorrupt, secretsNextKeyFile, err)
-	}
-
-	nextKey, nextErr := loadRawKeyFile(nextKeyPath, false)
-	curKey, curErr := loadRawKeyFile(keyPath, encExists)
-
-	if encExists && len(vf.Providers) > 0 {
-		if nextErr == nil && canDecryptAllProviders(nextKey, vf.Providers) {
-			if werr := store.AtomicWrite(keyPath, nextKey, 0o600); werr != nil {
-				return nil, fmt.Errorf("finalize rotated %s: %w", secretsKeyFile, werr)
-			}
-			_ = os.Remove(nextKeyPath) //nolint:errcheck // best-effort cleanup after promotion
-			return nextKey, nil
-		}
-		if curErr == nil && canDecryptAllProviders(curKey, vf.Providers) {
-			_ = os.Remove(nextKeyPath) //nolint:errcheck // best-effort cleanup of orphaned next key
-			return curKey, nil
-		}
-		if curErr != nil {
-			return nil, curErr
-		}
-		return nil, fmt.Errorf("%w: pending key rotation could not decrypt vault records", ErrVaultKeyCorrupt)
-	}
-
-	if curErr == nil {
-		_ = os.Remove(nextKeyPath) //nolint:errcheck // best-effort cleanup of orphaned next key
-		return curKey, nil
-	}
-	if encExists && nextErr == nil {
-		if werr := store.AtomicWrite(keyPath, nextKey, 0o600); werr != nil {
-			return nil, fmt.Errorf("finalize rotated %s: %w", secretsKeyFile, werr)
-		}
-		_ = os.Remove(nextKeyPath) //nolint:errcheck // best-effort cleanup after promotion
-		return nextKey, nil
-	}
-	if !encExists && errors.Is(curErr, os.ErrNotExist) {
-		_ = os.Remove(nextKeyPath) //nolint:errcheck // best-effort cleanup of orphaned next key
-	}
-	return nil, curErr
-}
-
 // loadKeyLocked loads and validates secrets.key (recovering any crash-interrupted
-// secrets.key.next rotation) while caller holds dns_providers.lock -> secrets.lock.
-func (v *Vault) loadKeyLocked(vf vaultFile, encExists bool) ([]byte, error) {
-	return v.recoverPendingKeyRotationLocked(vf, encExists)
+// secrets.key.next rotation) for an existing encrypted store while caller holds
+// dns_providers.lock -> secrets.lock.
+func (v *Vault) loadKeyLocked(vf vaultFile) ([]byte, error) {
+	keyBytes, err := v.sealedBox().LoadKeyLocked(true, toSealedRecords(vf.Providers))
+	return keyBytes, mapVaultKeyErr(err)
 }
 
 // loadOrCreateKeyLocked loads an existing master key or creates a fresh one ONLY when neither file exists.
 func (v *Vault) loadOrCreateKeyLocked(vf vaultFile, encExists bool) ([]byte, error) {
-	keyBytes, err := v.loadKeyLocked(vf, encExists)
-	if err == nil {
-		return keyBytes, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	// Neither dns_providers.enc.json nor secrets.key exists on disk.
-	fresh := make([]byte, vaultKeyBytes)
-	if _, rerr := rand.Read(fresh); rerr != nil {
-		return nil, fmt.Errorf("generate vault master key: %w", rerr)
-	}
-	if werr := store.AtomicWrite(v.store.Path(secretsKeyFile), fresh, 0o600); werr != nil {
-		return nil, fmt.Errorf("write %s: %w", secretsKeyFile, werr)
-	}
-	return fresh, nil
+	keyBytes, err := v.sealedBox().LoadOrCreateKeyLocked(encExists, toSealedRecords(vf.Providers))
+	return keyBytes, mapVaultKeyErr(err)
 }
 
 func (v *Vault) readVaultFileLocked() (vf vaultFile, exists bool, err error) {
@@ -503,42 +644,13 @@ func encryptPayload(keyBytes []byte, id, typ string, p providerPayload) (nonceB6
 	if err != nil {
 		return "", "", err
 	}
-	block, err := aes.NewCipher(keyBytes)
-	if err != nil {
-		return "", "", err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", "", err
-	}
-	nonce := make([]byte, vaultNonceBytes)
-	if _, err := rand.Read(nonce); err != nil {
-		return "", "", err
-	}
-	ct := gcm.Seal(nil, nonce, plain, vaultAAD(id, typ))
-	return base64.StdEncoding.EncodeToString(nonce), base64.StdEncoding.EncodeToString(ct), nil
+	return secrets.Seal(keyBytes, vaultAAD(id, typ), plain)
 }
 
 func decryptPayload(keyBytes []byte, rec vaultProvider) (providerPayload, error) {
-	block, err := aes.NewCipher(keyBytes)
+	plain, err := secrets.Open(keyBytes, vaultAAD(rec.ID, rec.Type), rec.Nonce, rec.Ciphertext)
 	if err != nil {
-		return providerPayload{}, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return providerPayload{}, err
-	}
-	nonce, err := base64.StdEncoding.DecodeString(rec.Nonce)
-	if err != nil || len(nonce) != vaultNonceBytes {
-		return providerPayload{}, fmt.Errorf("invalid nonce for provider %s", rec.ID)
-	}
-	ct, err := base64.StdEncoding.DecodeString(rec.Ciphertext)
-	if err != nil {
-		return providerPayload{}, fmt.Errorf("invalid ciphertext encoding for provider %s", rec.ID)
-	}
-	plain, err := gcm.Open(nil, nonce, ct, vaultAAD(rec.ID, rec.Type))
-	if err != nil {
-		return providerPayload{}, fmt.Errorf("decrypt provider %s: authentication failed", rec.ID)
+		return providerPayload{}, fmt.Errorf("decrypt provider %s: %w", rec.ID, err)
 	}
 	var out providerPayload
 	if err := decodeJSON(plain, &out); err != nil {
@@ -559,14 +671,14 @@ func (v *Vault) List() ([]DNSProviderView, error) {
 			if !exists || len(vf.Providers) == 0 {
 				if exists {
 					// Still fail closed if enc file exists without a valid key.
-					if _, kerr := v.loadKeyLocked(vf, true); kerr != nil {
+					if _, kerr := v.loadKeyLocked(vf); kerr != nil {
 						return kerr
 					}
 				}
 				out = []DNSProviderView{}
 				return nil
 			}
-			keyBytes, kerr := v.loadKeyLocked(vf, true)
+			keyBytes, kerr := v.loadKeyLocked(vf)
 			if kerr != nil {
 				return kerr
 			}
@@ -599,7 +711,7 @@ func (v *Vault) Get(id string) (DNSProviderView, error) {
 			if !exists {
 				return ErrProviderNotFound
 			}
-			keyBytes, kerr := v.loadKeyLocked(vf, true)
+			keyBytes, kerr := v.loadKeyLocked(vf)
 			if kerr != nil {
 				return kerr
 			}
@@ -630,6 +742,8 @@ func (v *Vault) Create(in DNSProviderInput) (DNSProviderView, error) {
 		Cloudflare: in.Cloudflare,
 		Aliyun:     in.Aliyun,
 		Webhook:    in.Webhook,
+		DNSPod:     in.DNSPod,
+		Route53:    in.Route53,
 	})
 	if err != nil {
 		return DNSProviderView{}, err
@@ -693,7 +807,7 @@ func (v *Vault) Update(id string, in DNSProviderInput) (DNSProviderView, error) 
 			if !exists {
 				return ErrProviderNotFound
 			}
-			keyBytes, kerr := v.loadKeyLocked(vf, true)
+			keyBytes, kerr := v.loadKeyLocked(vf)
 			if kerr != nil {
 				return kerr
 			}
@@ -727,6 +841,8 @@ func (v *Vault) Update(id string, in DNSProviderInput) (DNSProviderView, error) 
 				Cloudflare: in.Cloudflare,
 				Aliyun:     in.Aliyun,
 				Webhook:    in.Webhook,
+				DNSPod:     in.DNSPod,
+				Route53:    in.Route53,
 			}
 			if strings.TrimSpace(in.Type) != "" {
 				targetType = strings.ToLower(strings.TrimSpace(in.Type))
@@ -789,7 +905,7 @@ func (v *Vault) Delete(id string, force bool) error {
 			if !exists {
 				return ErrProviderNotFound
 			}
-			if _, kerr := v.loadKeyLocked(vf, true); kerr != nil {
+			if _, kerr := v.loadKeyLocked(vf); kerr != nil {
 				return kerr
 			}
 			next := make([]vaultProvider, 0, len(vf.Providers))
@@ -849,7 +965,7 @@ func (v *Vault) ResolveProvider(id string) (DNSProvider, DNSProviderView, error)
 			if !exists {
 				return ErrProviderNotFound
 			}
-			keyBytes, kerr := v.loadKeyLocked(vf, true)
+			keyBytes, kerr := v.loadKeyLocked(vf)
 			if kerr != nil {
 				return kerr
 			}
@@ -907,73 +1023,68 @@ func (v *Vault) buildDNSProvider(typ string, p providerPayload) (DNSProvider, er
 			hmacKey:       p.Webhook.HMACSecret,
 			HTTPClient:    v.HTTPClient,
 		}, nil
+	case ProviderTypeDNSPod:
+		if p.DNSPod == nil {
+			return nil, fmt.Errorf("%w: missing dnspod credentials", ErrInvalidProvider)
+		}
+		return &DNSPodProvider{
+			secretID:     p.DNSPod.SecretID,
+			secretKey:    p.DNSPod.SecretKey,
+			region:       normalizeDNSPodRegion(p.DNSPod.Region),
+			domainName:   p.DNSPod.DomainName,
+			recordLine:   p.DNSPod.RecordLine,
+			recordLineID: p.DNSPod.RecordLineID,
+			HTTPClient:   v.HTTPClient,
+		}, nil
+	case ProviderTypeRoute53:
+		if p.Route53 == nil {
+			return nil, fmt.Errorf("%w: missing route53 credentials", ErrInvalidProvider)
+		}
+		return &Route53Provider{
+			accessKeyID:     p.Route53.AccessKeyID,
+			secretAccessKey: p.Route53.SecretAccessKey,
+			sessionToken:    p.Route53.SessionToken,
+			hostedZoneID:    normalizeRoute53ZoneID(p.Route53.HostedZoneID),
+			Store:           v.store,
+			HTTPClient:      v.HTTPClient,
+		}, nil
 	default:
 		return nil, fmt.Errorf("%w: unsupported provider type %q", ErrInvalidProvider, typ)
 	}
 }
 
 // RotateKey re-encrypts all vault records using a freshly generated 32-byte key
-// and increments key_version in a crash-safe order:
+// and increments key_version in a crash-safe order via secrets.SealedStore:
 //  1. Write secrets.key.next (0600)
 //  2. Atomically write re-encrypted dns_providers.enc.json (key_version+1)
 //  3. Atomically promote secrets.key.next -> secrets.key (0600)
 //  4. Remove secrets.key.next (best-effort; leftovers are recovered on next load)
 func (v *Vault) RotateKey() error {
-	return v.store.LockFile(dnsProvidersLockFile, func() error {
-		return v.store.LockFile(secretsLockFile, func() error {
-			vf, exists, rerr := v.readVaultFileLocked()
+	box := v.sealedBox()
+	var vf vaultFile
+	err := box.RotateKey(
+		func() (int, []secrets.Record, bool, error) {
+			var exists bool
+			var rerr error
+			vf, exists, rerr = v.readVaultFileLocked()
 			if rerr != nil {
-				return rerr
+				return 0, nil, exists, rerr
 			}
-			oldKey, kerr := v.loadKeyLocked(vf, exists)
-			if kerr != nil {
-				return kerr
-			}
-			decrypted := make([]providerPayload, len(vf.Providers))
-			for i, rec := range vf.Providers {
-				p, derr := decryptPayload(oldKey, rec)
-				if derr != nil {
-					return derr
-				}
-				decrypted[i] = p
-			}
-
-			newKey := make([]byte, vaultKeyBytes)
-			if _, rer := rand.Read(newKey); rer != nil {
-				return fmt.Errorf("generate rotated vault key: %w", rer)
-			}
-			newVersion := vf.KeyVersion + 1
+			return vf.KeyVersion, toSealedRecords(vf.Providers), exists, nil
+		},
+		func(newVersion int, rotated []secrets.Record) error {
 			nextProviders := make([]vaultProvider, len(vf.Providers))
 			for i, rec := range vf.Providers {
-				nonceB64, ctB64, eerr := encryptPayload(newKey, rec.ID, rec.Type, decrypted[i])
-				if eerr != nil {
-					return eerr
-				}
 				rec.KeyVersion = newVersion
-				rec.Nonce = nonceB64
-				rec.Ciphertext = ctB64
+				rec.Nonce = rotated[i].Nonce
+				rec.Ciphertext = rotated[i].Ciphertext
 				nextProviders[i] = rec
 			}
-			nextVF := vaultFile{
+			return v.store.WriteJSON(dnsProvidersFile, vaultFile{
 				KeyVersion: newVersion,
 				Providers:  nextProviders,
-			}
-
-			keyPath := v.store.Path(secretsKeyFile)
-			nextKeyPath := v.store.Path(secretsNextKeyFile)
-			if werr := store.AtomicWrite(nextKeyPath, newKey, 0o600); werr != nil {
-				return fmt.Errorf("write rotated %s: %w", secretsNextKeyFile, werr)
-			}
-			if werr := v.store.WriteJSON(dnsProvidersFile, nextVF); werr != nil {
-				_ = os.Remove(nextKeyPath) //nolint:errcheck // best-effort cleanup; secrets.key was never overwritten
-				return fmt.Errorf("persist rotated %s: %w", dnsProvidersFile, werr)
-			}
-			if werr := store.AtomicWrite(keyPath, newKey, 0o600); werr != nil {
-				// Keep secrets.key.next so the next vault load finalizes promotion cleanly.
-				return fmt.Errorf("promote rotated %s (will recover from %s on next load): %w", secretsKeyFile, secretsNextKeyFile, werr)
-			}
-			_ = os.Remove(nextKeyPath) //nolint:errcheck // best-effort cleanup after promotion
-			return nil
-		})
-	})
+			})
+		},
+	)
+	return mapVaultKeyErr(err)
 }

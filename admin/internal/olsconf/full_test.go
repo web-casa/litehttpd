@@ -838,9 +838,15 @@ func TestMultiFileTransactionApplyRollbackAndDecoupledProbe(t *testing.T) {
 	if err == nil || res.RolledBack || !strings.Contains(err.Error(), "rollback FAILED") {
 		t.Fatalf("expected rollback failure report when reload binary fails, got res=%+v err=%v", res, err)
 	}
+	if !tx.IsRecoveryBlocked() {
+		t.Fatal("expected txRecoveryBlocked=true after rollback failure")
+	}
 
-	// 5. Probe failure rolls back cleanly and keeps original bytes.
+	// 5. Recover with healthy control binary, then probe failure rolls back cleanly and keeps original bytes.
 	tx.CLI = cli.NewRunnerWithBins(cli.Binaries{OLSRoot: dir, OLSBin: olsBin, LSWSCtrlBin: ctrlBin, AuditBin: auditBin})
+	if rep, rerr := tx.RecoverPendingMultiTx(); rerr != nil || !rep.Recovered || tx.IsRecoveryBlocked() {
+		t.Fatalf("expected RecoverPendingMultiTx to unblock tx, got rep=%+v err=%v blocked=%v", rep, rerr, tx.IsRecoveryBlocked())
+	}
 	tx.ProbeFn = func(context.Context) error { return errors.New("listener down") }
 	res, err = tx.ApplyMulti(context.Background(), MultiApplyRequest{
 		Changes: []FileChange{
@@ -1131,9 +1137,9 @@ func TestCrossReviewHardening(t *testing.T) {
 	// RollbackMulti skips VerifyRoundTrip and rejects snapshot targeting outside AllowedRoots.
 	badContent := []byte("listener Unclosed {\n")
 	badSnapID := "20261220T000000Z-abcdef01"
-	badBundle := multiSnapshotBundle{
+	badBundle := MultiSnapshotBundle{
 		Meta: MultiSnapshotMeta{ID: badSnapID, CreatedAt: "2026-12-20T00:00:00Z", Files: []string{newFile}},
-		Files: []multiSnapshotFile{{
+		Files: []MultiSnapshotFile{{
 			Path: newFile, Existed: true, Content: badContent, SHA256: store.SHA256Hex(badContent), Perm: 0o640, UID: 1000, GID: 1000,
 		}},
 	}
@@ -1148,9 +1154,9 @@ func TestCrossReviewHardening(t *testing.T) {
 		t.Fatalf("expected rolled-back content verbatim, got %q", string(got))
 	}
 	escSnapID := "20261220T000001Z-abcdef02"
-	escBundle := multiSnapshotBundle{
+	escBundle := MultiSnapshotBundle{
 		Meta:  MultiSnapshotMeta{ID: escSnapID, CreatedAt: "2026-12-20T00:00:01Z", Files: []string{outsideFile}},
-		Files: []multiSnapshotFile{{Path: outsideFile, Existed: true, Content: []byte("x"), SHA256: store.SHA256Hex([]byte("x")), Perm: 0o644, UID: -1, GID: -1}},
+		Files: []MultiSnapshotFile{{Path: outsideFile, Existed: true, Content: []byte("x"), SHA256: store.SHA256Hex([]byte("x")), Perm: 0o644, UID: -1, GID: -1}},
 	}
 	rawEsc, _ := json.Marshal(escBundle)
 	_ = os.WriteFile(filepath.Join(snapDir, escSnapID+".json"), rawEsc, 0o600)
@@ -1158,7 +1164,7 @@ func TestCrossReviewHardening(t *testing.T) {
 		t.Fatalf("expected RollbackMulti to reject outside root path, got %v", rbErr)
 	}
 	// HasOwnership override in resolveWriteOwnership.
-	if _, u, g := resolveWriteOwnership(FileChange{UID: 42, GID: 43, HasOwnership: true}, multiSnapshotFile{UID: -1, GID: -1}); u != 42 || g != 43 {
+	if _, u, g := resolveWriteOwnership(FileChange{UID: 42, GID: 43, HasOwnership: true}, MultiSnapshotFile{UID: -1, GID: -1}); u != 42 || g != 43 {
 		t.Fatalf("expected HasOwnership to apply ch.UID/GID, got %d:%d", u, g)
 	}
 
@@ -1316,5 +1322,382 @@ func TestEnsureListenerDefaultSSL(t *testing.T) {
 	}
 	if strings.Contains(existingRendered, certPath) || strings.Contains(existingRendered, keyPath) {
 		t.Fatalf("existing listener keyFile/certFile should not be overwritten:\n%s", existingRendered)
+	}
+}
+
+func TestExtProcessorAutoStartRoundTrip(t *testing.T) {
+	raw := `extprocessor lsphp83 {
+  type                    lsapi
+  address                 uds://tmp/lshttpd/lsphp83.sock
+  maxConns                20
+  autoStart               1
+  initTimeout             60
+}
+`
+	doc, err := VerifyRoundTrip(raw)
+	if err != nil {
+		t.Fatalf("VerifyRoundTrip failed: %v", err)
+	}
+	eps := doc.ListExtProcessors()
+	if len(eps) != 1 || eps[0].AutoStart != "1" {
+		t.Fatalf("expected AutoStart=1, got %+v", eps)
+	}
+	eps[0].AutoStart = "2"
+	if uerr := doc.UpdateExtProcessor(eps[0]); uerr != nil {
+		t.Fatalf("UpdateExtProcessor failed: %v", uerr)
+	}
+	if !strings.Contains(Render(doc), "autoStart               2") {
+		t.Fatalf("expected updated autoStart in rendered config:\n%s", Render(doc))
+	}
+	if uerr := doc.UpsertExtProcessor(ExtProcessor{
+		Name:      "lsphp84",
+		Type:      "lsapi",
+		Address:   "uds://tmp/lshttpd/lsphp84.sock",
+		AutoStart: "1",
+	}); uerr != nil {
+		t.Fatalf("UpsertExtProcessor failed: %v", uerr)
+	}
+	reParsed, err := Parse(Render(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, ep := range reParsed.ListExtProcessors() {
+		if ep.Name == "lsphp84" && ep.AutoStart == "1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected lsphp84 with AutoStart=1, got %+v", reParsed.ListExtProcessors())
+	}
+}
+
+func TestVHostRealmContextAndHelpersRoundTrip(t *testing.T) {
+	raw := `docRoot $VH_ROOT/html
+
+realm lht_al_abc123 {
+  userDB {
+    location              $SERVER_ROOT/conf/vhosts/$VH_NAME/lht_access.htpasswd
+    maxCacheSize          200
+    cacheTimeout          60
+  }
+}
+
+context /api/ {
+  type                    proxy
+  handler                 api_be
+  realm                   lht_al_abc123
+  authName                "Protected API"
+  accessControl {
+    allow                 10.0.0.0/8, 127.0.0.1
+    deny                  ALL
+  }
+}
+`
+	doc, err := VerifyRoundTrip(raw)
+	if err != nil {
+		t.Fatalf("VerifyRoundTrip failed: %v", err)
+	}
+	detail := ExtractVHostDetail(doc)
+	if len(detail.Realms) != 1 || detail.Realms[0].Name != "lht_al_abc123" || detail.Realms[0].MaxCacheSize != "200" || detail.Realms[0].CacheTimeout != "60" {
+		t.Fatalf("unexpected realms: %+v", detail.Realms)
+	}
+	if len(detail.Contexts) != 1 || detail.Contexts[0].Realm != "lht_al_abc123" || detail.Contexts[0].AuthName != `"Protected API"` {
+		t.Fatalf("unexpected contexts: %+v", detail.Contexts)
+	}
+	if detail.Contexts[0].AccessControl == nil || detail.Contexts[0].AccessControl.Deny != "ALL" {
+		t.Fatalf("unexpected context accessControl: %+v", detail.Contexts[0].AccessControl)
+	}
+	// Lossless ApplyVHostDetail round-trip.
+	if aerr := ApplyVHostDetail(doc, detail); aerr != nil {
+		t.Fatalf("ApplyVHostDetail failed: %v", aerr)
+	}
+	if got := Render(doc); got != raw {
+		t.Fatalf("expected lossless round-trip:\nwant:\n%s\ngot:\n%s", raw, got)
+	}
+
+	// Helpers: UpsertRealm, UpsertContext, injection rejections, DeleteContext, DeleteRealm.
+	if uerr := doc.UpsertRealm(VHostRealm{
+		Name:           "bad name { inject }",
+		UserDBLocation: "/etc/passwd",
+	}); uerr == nil {
+		t.Fatal("expected unsafe realm name rejected")
+	}
+	if uerr := doc.UpsertRealm(VHostRealm{
+		Name:           "lht_al_def456",
+		UserDBLocation: "/tmp/a\ninclude /etc/evil",
+	}); uerr == nil {
+		t.Fatal("expected newline injection in userDB location rejected")
+	}
+	if uerr := doc.UpsertRealm(VHostRealm{
+		Name:           "lht_al_def456",
+		UserDBLocation: "$SERVER_ROOT/conf/vhosts/$VH_NAME/lht_access.htpasswd",
+		MaxCacheSize:   "100",
+		CacheTimeout:   "30",
+	}); uerr != nil {
+		t.Fatalf("UpsertRealm failed: %v", uerr)
+	}
+	if uerr := doc.UpsertContext(VHostContext{
+		URI:           "/admin/",
+		Type:          "proxy",
+		Handler:       "admin_be",
+		Realm:         "lht_al_def456",
+		AuthName:      `"Admin"`,
+		AccessControl: &AccessControl{Allow: "127.0.0.1", Deny: "ALL"},
+	}); uerr != nil {
+		t.Fatalf("UpsertContext failed: %v", uerr)
+	}
+	if uerr := doc.UpsertContext(VHostContext{
+		URI:     "/bad/\n{",
+		Type:    "proxy",
+		Handler: "admin_be",
+	}); uerr == nil {
+		t.Fatal("expected brace/newline injection in context URI rejected")
+	}
+	if uerr := doc.UpsertContext(VHostContext{
+		URI:           "/admin/",
+		AccessControl: &AccessControl{Allow: "192.168.0.0/16"},
+	}); uerr != nil {
+		t.Fatalf("UpsertContext allow-only update failed: %v", uerr)
+	}
+	reparsed, err := Parse(Render(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	det2 := ExtractVHostDetail(reparsed)
+	if len(det2.Realms) != 2 || len(det2.Contexts) != 2 {
+		t.Fatalf("expected 2 realms and 2 contexts, got realms=%d contexts=%d", len(det2.Realms), len(det2.Contexts))
+	}
+	for _, c := range det2.Contexts {
+		if c.URI == "/admin/" && (c.AccessControl == nil || c.AccessControl.Allow != "192.168.0.0/16" || c.AccessControl.Deny != "") {
+			t.Fatalf("expected stale deny removed on /admin/, got %+v", c.AccessControl)
+		}
+	}
+	// Empty non-nil AccessControl removes child block.
+	if uerr := reparsed.UpsertContext(VHostContext{URI: "/admin/", AccessControl: &AccessControl{}}); uerr != nil {
+		t.Fatal(uerr)
+	}
+	det3 := ExtractVHostDetail(reparsed)
+	for _, c := range det3.Contexts {
+		if c.URI == "/admin/" && c.AccessControl != nil {
+			t.Fatalf("expected accessControl block removed, got %+v", c.AccessControl)
+		}
+	}
+	if !reparsed.DeleteContext("/admin/") || reparsed.DeleteContext("/ADMIN/") {
+		t.Fatal("expected exact-case DeleteContext behavior")
+	}
+	if !reparsed.DeleteRealm("lht_al_def456") || reparsed.DeleteRealm("lht_al_def456") {
+		t.Fatal("expected DeleteRealm to succeed once")
+	}
+}
+
+func TestMultiTxJournalCrashRecoveryAndLoadMultiSnapshot(t *testing.T) {
+	olsRoot := t.TempDir()
+	confDir := filepath.Join(olsRoot, "conf")
+	_ = os.MkdirAll(confDir, 0o755)
+	stateDir := t.TempDir()
+	st, err := store.New(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := &Transaction{
+		Store:        st,
+		OLSRoot:      olsRoot,
+		AllowedRoots: []string{confDir},
+		SkipTest:     true,
+		SkipReload:   true,
+	}
+
+	// Empty recovery is a no-op.
+	if rep, rerr := tx.RecoverPendingMultiTx(); rerr != nil || rep.Recovered || rep.Blocked {
+		t.Fatalf("expected clean empty recovery, got rep=%+v err=%v", rep, rerr)
+	}
+
+	fileA := filepath.Join(confDir, "a.conf")
+	fileB := filepath.Join(confDir, "b.conf")
+	origA := []byte("httpdWorkers 2\n")
+	if werr := os.WriteFile(fileA, origA, 0o644); werr != nil {
+		t.Fatal(werr)
+	}
+
+	// Normal ApplyMulti writes journal ending in "done" and LoadMultiSnapshot verifies it.
+	res, err := tx.ApplyMulti(context.Background(), MultiApplyRequest{
+		Changes: []FileChange{
+			{Path: fileA, Content: []byte("httpdWorkers 4\n")},
+			{Path: fileB, Content: []byte("serverName demo\n")},
+		},
+		Note: "journal-test",
+	})
+	if err != nil {
+		t.Fatalf("ApplyMulti failed: %v", err)
+	}
+	var j MultiTxJournal
+	if rerr := st.ReadJSON(multiTxJournalFile, &j); rerr != nil || j.State != txStateDone {
+		t.Fatalf("expected journal state=done, got %+v err=%v", j, rerr)
+	}
+	bundle, err := tx.LoadMultiSnapshot(res.SnapshotID)
+	if err != nil || len(bundle.Files) != 2 {
+		t.Fatalf("LoadMultiSnapshot failed: len=%d err=%v", len(bundle.Files), err)
+	}
+	if _, berr := tx.LoadMultiSnapshot("../evil"); !errors.Is(berr, store.ErrBadID) {
+		t.Fatalf("expected ErrBadID, got %v", berr)
+	}
+
+	// Simulate crash mid-commit: fileA overwritten, fileB newly created, journal left in "committing".
+	snapID := "20261220T120000Z-deadbeef"
+	snap := MultiSnapshotBundle{
+		Meta: MultiSnapshotMeta{ID: snapID, CreatedAt: "2026-12-20T12:00:00Z", Files: []string{fileA, fileB}},
+		Files: []MultiSnapshotFile{
+			{Path: fileA, Existed: true, Content: origA, SHA256: store.SHA256Hex(origA), Perm: 0o644, UID: -1, GID: -1},
+			{Path: fileB, Existed: false, Perm: 0o644, UID: -1, GID: -1},
+		},
+	}
+	if werr := st.WriteJSON(filepath.Join(multiSnapSubdir, snapID+".json"), snap); werr != nil {
+		t.Fatal(werr)
+	}
+	if werr := os.WriteFile(fileA, []byte("httpdWorkers 9\n"), 0o644); werr != nil {
+		t.Fatal(werr)
+	}
+	if werr := os.WriteFile(fileB, []byte("serverName partial\n"), 0o644); werr != nil {
+		t.Fatal(werr)
+	}
+	if werr := tx.writeMultiTxJournal("tx-crash-1", snapID, txStateCommitting, []string{fileA, fileB}); werr != nil {
+		t.Fatal(werr)
+	}
+
+	rep, err := tx.RecoverPendingMultiTx()
+	if err != nil || !rep.Recovered || rep.Blocked || rep.PrevState != txStateCommitting {
+		t.Fatalf("expected committing recovery success, got rep=%+v err=%v", rep, err)
+	}
+	if got, _ := os.ReadFile(fileA); !bytes.Equal(got, origA) {
+		t.Fatalf("expected fileA restored to origA, got %q", got)
+	}
+	if _, serr := os.Stat(fileB); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected newly created fileB removed during recovery, stat err=%v", serr)
+	}
+	if rerr := st.ReadJSON(multiTxJournalFile, &j); rerr != nil || j.State != txStateDone {
+		t.Fatalf("expected journal finalized as done, got %+v err=%v", j, rerr)
+	}
+
+	// Simulate unrecoverable "verifying" journal (missing snapshot) -> fail-closed blocking Apply & ApplyMulti.
+	missingSnap := "20261220T120001Z-bad00001"
+	if werr := tx.writeMultiTxJournal("tx-fail-1", missingSnap, txStateVerifying, []string{fileA}); werr != nil {
+		t.Fatal(werr)
+	}
+	if rep, rerr := tx.RecoverPendingMultiTx(); rerr == nil || !rep.Blocked || !tx.IsRecoveryBlocked() {
+		t.Fatalf("expected blocked recovery on missing snapshot, got rep=%+v err=%v blocked=%v", rep, rerr, tx.IsRecoveryBlocked())
+	}
+	if _, aerr := tx.ApplyMulti(context.Background(), MultiApplyRequest{
+		Changes: []FileChange{{Path: fileA, Content: []byte("httpdWorkers 3\n")}},
+	}); !errors.Is(aerr, ErrRecoveryBlocked) {
+		t.Fatalf("expected ApplyMulti blocked with ErrRecoveryBlocked, got %v", aerr)
+	}
+	if _, aerr := tx.Apply(context.Background(), ApplyRequest{
+		TargetPath: fileA,
+		Candidate:  "httpdWorkers 3\n",
+	}); !errors.Is(aerr, ErrRecoveryBlocked) {
+		t.Fatalf("expected Apply blocked with ErrRecoveryBlocked, got %v", aerr)
+	}
+
+	// Supply valid snapshot and re-run RecoverPendingMultiTx -> unblocks writes.
+	snap2 := MultiSnapshotBundle{
+		Meta:  MultiSnapshotMeta{ID: missingSnap, CreatedAt: "2026-12-20T12:00:01Z", Files: []string{fileA}},
+		Files: []MultiSnapshotFile{{Path: fileA, Existed: true, Content: origA, SHA256: store.SHA256Hex(origA), Perm: 0o644, UID: -1, GID: -1}},
+	}
+	if werr := st.WriteJSON(filepath.Join(multiSnapSubdir, missingSnap+".json"), snap2); werr != nil {
+		t.Fatal(werr)
+	}
+	if rep, rerr := tx.RecoverPendingMultiTx(); rerr != nil || !rep.Recovered || rep.Blocked || tx.IsRecoveryBlocked() {
+		t.Fatalf("expected recovery unblock to succeed, got rep=%+v err=%v blocked=%v", rep, rerr, tx.IsRecoveryBlocked())
+	}
+	if _, aerr := tx.ApplyMulti(context.Background(), MultiApplyRequest{
+		Changes: []FileChange{{Path: fileA, Content: []byte("httpdWorkers 3\n")}},
+	}); aerr != nil {
+		t.Fatalf("expected ApplyMulti allowed after recovery, got %v", aerr)
+	}
+}
+
+func TestMultiTxRollbackInheritsSkipReloadAndKeepsSnapshotOnJournalFail(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.New(filepath.Join(dir, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	confDir := filepath.Join(dir, "conf")
+	_ = os.MkdirAll(confDir, 0o755)
+	fileA := filepath.Join(confDir, "httpd_config.conf")
+	origA := []byte("httpdWorkers 1\n")
+	if werr := os.WriteFile(fileA, origA, 0o644); werr != nil {
+		t.Fatal(werr)
+	}
+
+	binDir := filepath.Join(dir, "bin")
+	_ = os.MkdirAll(binDir, 0o755)
+	// lswsctrl fails unconditionally to prove RollbackMulti honors SkipReload=true.
+	ctrlBin := filepath.Join(binDir, "lswsctrl")
+	olsBin := filepath.Join(binDir, "openlitespeed")
+	_ = os.WriteFile(ctrlBin, []byte("#!/bin/sh\nexit 1\n"), 0o755)
+	_ = os.WriteFile(olsBin, []byte("#!/bin/sh\nexit 0\n"), 0o755)
+
+	tx := &Transaction{
+		Store:      st,
+		OLSRoot:    dir,
+		SkipReload: true,
+		CLI:        cli.NewRunnerWithBins(cli.Binaries{OLSRoot: dir, OLSBin: olsBin, LSWSCtrlBin: ctrlBin}),
+	}
+	res, err := tx.ApplyMulti(context.Background(), MultiApplyRequest{
+		Changes:    []FileChange{{Path: fileA, Content: []byte("httpdWorkers 2\n")}},
+		SkipReload: true,
+	})
+	if err != nil {
+		t.Fatalf("ApplyMulti failed: %v", err)
+	}
+	rbRes, rbErr := tx.RollbackMulti(context.Background(), res.SnapshotID)
+	if rbErr != nil || rbRes.Reloaded {
+		t.Fatalf("expected RollbackMulti to inherit SkipReload=true without invoking lswsctrl, got res=%+v err=%v", rbRes, rbErr)
+	}
+	gotA, _ := os.ReadFile(fileA)
+	if !bytes.Equal(gotA, origA) {
+		t.Fatalf("expected fileA restored, got %q", string(gotA))
+	}
+
+	// Simulate journal write failure during finishMultiRollback: snapshot MUST be preserved
+	// and txRecoveryBlocked MUST be set true.
+	snapID := "20261220T120002Z-deadbeef"
+	snapDir := filepath.Join(st.Dir(), multiSnapSubdir)
+	_ = os.MkdirAll(snapDir, 0o700)
+	snapPath := filepath.Join(snapDir, snapID+".json")
+	if werr := os.WriteFile(snapPath, []byte("{}"), 0o600); werr != nil {
+		t.Fatal(werr)
+	}
+	journalPath := st.Path(multiTxJournalFile)
+	_ = os.Remove(journalPath)
+	if merr := os.Mkdir(journalPath, 0o700); merr != nil {
+		t.Fatal(merr)
+	}
+	defer func() { _ = os.Remove(journalPath) }()
+
+	failRes := MultiApplyResult{SnapshotID: snapID, Files: []string{fileA}}
+	if ferr := tx.finishMultiRollback("tx-rb-jfail", snapID, &failRes, "config_test failed", nil); ferr == nil {
+		t.Fatal("expected finishMultiRollback to return error when txStateDone write fails")
+	}
+	if !tx.IsRecoveryBlocked() {
+		t.Fatal("expected txRecoveryBlocked=true when txStateDone write fails")
+	}
+	if _, serr := os.Stat(snapPath); serr != nil {
+		t.Fatalf("expected snapshot preserved when txStateDone write fails, got %v", serr)
+	}
+
+	// Same contract for finishMultiWriteError (both untouched and rolled back).
+	tx.txRecoveryBlocked.Store(false)
+	failRes2 := MultiApplyResult{SnapshotID: snapID, Files: []string{fileA}}
+	if ferr := tx.finishMultiWriteError("tx-wr-jfail", snapID, &failRes2, errors.New("write boom"), nil, false); ferr == nil {
+		t.Fatal("expected finishMultiWriteError to return error")
+	}
+	if !tx.IsRecoveryBlocked() {
+		t.Fatal("expected txRecoveryBlocked=true after finishMultiWriteError journal failure")
+	}
+	if _, serr := os.Stat(snapPath); serr != nil {
+		t.Fatalf("expected snapshot preserved after finishMultiWriteError journal failure, got %v", serr)
 	}
 }

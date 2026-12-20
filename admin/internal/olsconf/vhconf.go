@@ -48,19 +48,30 @@ type VHostRewrite struct {
 	Rules            string `json:"rules"`
 }
 
+// VHostRealm represents a `realm <name> { userDB { ... } }` block in vhconf.conf.
+type VHostRealm struct {
+	Name           string `json:"name"`
+	UserDBLocation string `json:"user_db_location"`
+	MaxCacheSize   string `json:"max_cache_size,omitempty"`
+	CacheTimeout   string `json:"cache_timeout,omitempty"`
+}
+
 // VHostContext represents a `context <uri> {}` block in vhconf.conf.
 type VHostContext struct {
-	URI               string `json:"uri"`
-	Type              string `json:"type"`
-	Location          string `json:"location,omitempty"`
-	Handler           string `json:"handler,omitempty"`
-	AllowBrowse       string `json:"allow_browse,omitempty"`
-	AddDefaultCharset string `json:"add_default_charset,omitempty"`
-	ExtraHeaders      string `json:"extra_headers,omitempty"`
-	EnableExpires     string `json:"enable_expires,omitempty"`
-	ExpiresDefault    string `json:"expires_default,omitempty"`
-	StatusCode        string `json:"status_code,omitempty"`
-	StripPrefix       bool   `json:"strip_prefix,omitempty"`
+	URI               string         `json:"uri"`
+	Type              string         `json:"type"`
+	Location          string         `json:"location,omitempty"`
+	Handler           string         `json:"handler,omitempty"`
+	AllowBrowse       string         `json:"allow_browse,omitempty"`
+	AddDefaultCharset string         `json:"add_default_charset,omitempty"`
+	ExtraHeaders      string         `json:"extra_headers,omitempty"`
+	EnableExpires     string         `json:"enable_expires,omitempty"`
+	ExpiresDefault    string         `json:"expires_default,omitempty"`
+	StatusCode        string         `json:"status_code,omitempty"`
+	StripPrefix       bool           `json:"strip_prefix,omitempty"`
+	Realm             string         `json:"realm,omitempty"`
+	AuthName          string         `json:"auth_name,omitempty"`
+	AccessControl     *AccessControl `json:"access_control,omitempty"`
 }
 
 // VHostWebSocket represents a `websocket <uri> {}` block in vhconf.conf.
@@ -99,6 +110,7 @@ type VHostLogs struct {
 type VHostDetail struct {
 	General        VHostGeneral     `json:"general"`
 	Rewrite        VHostRewrite     `json:"rewrite"`
+	Realms         []VHostRealm     `json:"realms"`
 	Contexts       []VHostContext   `json:"contexts"`
 	WebSockets     []VHostWebSocket `json:"websockets"`
 	Expires        VHostExpires     `json:"expires"`
@@ -110,11 +122,12 @@ type VHostDetail struct {
 }
 
 var validContextTypes = map[string]bool{
-	"static":   true,
-	"proxy":    true,
-	"redirect": true,
-	"lsapi":    true,
-	"fcgi":     true,
+	"static":       true,
+	"proxy":        true,
+	"loadbalancer": true,
+	"redirect":     true,
+	"lsapi":        true,
+	"fcgi":         true,
 }
 
 // ListVHosts lists all virtualhost blocks.
@@ -297,6 +310,7 @@ func ExtractVHostDetail(doc *Document) VHostDetail {
 			EnableBr:    getTop("enableBr"),
 			EnableZstd:  getTop("enableZstd"),
 		},
+		Realms:         []VHostRealm{},
 		Contexts:       []VHostContext{},
 		WebSockets:     []VHostWebSocket{},
 		ExtProcessors:  listExtProcessorsInNodes(doc.Nodes),
@@ -319,6 +333,8 @@ func ExtractVHostDetail(doc *Document) VHostDetail {
 			continue
 		}
 		switch {
+		case strings.EqualFold(n.Key, "realm"):
+			detail.Realms = append(detail.Realms, extractVHostRealm(n))
 		case strings.EqualFold(n.Key, "context"):
 			detail.Contexts = append(detail.Contexts, extractVHostContext(n))
 		case strings.EqualFold(n.Key, "websocket"):
@@ -358,6 +374,16 @@ func ExtractVHostDetail(doc *Document) VHostDetail {
 	return detail
 }
 
+func extractVHostRealm(n *Node) VHostRealm {
+	r := VHostRealm{Name: n.Value}
+	if db := FindChildBlock(n, "userDB", ""); db != nil {
+		r.UserDBLocation, _ = GetDirective(db.Children, "location")
+		r.MaxCacheSize, _ = GetDirective(db.Children, "maxCacheSize")
+		r.CacheTimeout, _ = GetDirective(db.Children, "cacheTimeout")
+	}
+	return r
+}
+
 func extractVHostContext(n *Node) VHostContext {
 	get := func(k string) string { v, _ := GetDirective(n.Children, k); return v }
 	ctx := VHostContext{
@@ -371,6 +397,13 @@ func extractVHostContext(n *Node) VHostContext {
 		EnableExpires:     get("enableExpires"),
 		ExpiresDefault:    get("expiresDefault"),
 		StatusCode:        get("statusCode"),
+		Realm:             get("realm"),
+		AuthName:          get("authName"),
+	}
+	if ac := FindChildBlock(n, "accessControl", ""); ac != nil {
+		allow, _ := GetDirective(ac.Children, "allow")
+		deny, _ := GetDirective(ac.Children, "deny")
+		ctx.AccessControl = &AccessControl{Allow: allow, Deny: deny}
 	}
 	for _, ch := range n.Children {
 		if ch.Kind == NodeRaw && strings.TrimSpace(ch.Raw) == stripPrefixMetaComment {
@@ -379,6 +412,221 @@ func extractVHostContext(n *Node) VHostContext {
 		}
 	}
 	return ctx
+}
+
+// UpsertRealm validates and creates or updates a `realm <name> { userDB { ... } }` block atomically.
+func (d *Document) UpsertRealm(r VHostRealm) error {
+	if d == nil {
+		return errors.New("vhost document is nil")
+	}
+	name := strings.TrimSpace(r.Name)
+	if !isSafeOLSName(name) {
+		return fmt.Errorf("invalid realm name %q", r.Name)
+	}
+	if strings.TrimSpace(r.UserDBLocation) == "" {
+		return fmt.Errorf("realm %q user_db_location is required", name)
+	}
+	work := d.clone()
+	blk := ensureTopBlock(work, "realm", name)
+	if err := applyVHostRealmToBlock(blk, VHostRealm{
+		Name:           name,
+		UserDBLocation: r.UserDBLocation,
+		MaxCacheSize:   r.MaxCacheSize,
+		CacheTimeout:   r.CacheTimeout,
+	}); err != nil {
+		return err
+	}
+	d.Nodes = work.Nodes
+	return nil
+}
+
+// DeleteRealm removes a `realm <name>` block from the document.
+func (d *Document) DeleteRealm(name string) bool {
+	if d == nil {
+		return false
+	}
+	return removeBlock(&d.Nodes, "realm", strings.TrimSpace(name))
+}
+
+// UpsertContext validates and creates or updates a `context <uri> {}` block atomically.
+// Passing a non-nil AccessControl with empty Allow and Deny removes the child accessControl block.
+func (d *Document) UpsertContext(ctx VHostContext) error {
+	if d == nil {
+		return errors.New("vhost document is nil")
+	}
+	uri := strings.TrimSpace(ctx.URI)
+	if uri == "" {
+		return errors.New("context URI is required")
+	}
+	if err := ValidateDirectiveValue(uri); err != nil {
+		return err
+	}
+	work := d.clone()
+	blk := findTopBlockExact(work, "context", uri)
+	if blk == nil {
+		blk = &Node{
+			Kind:      NodeBlock,
+			Key:       "context",
+			Value:     uri,
+			OpenLine:  "\ncontext " + uri + " {\n",
+			CloseLine: "}\n",
+			Newline:   "\n",
+		}
+		ensureLastNodeNewline(work.Nodes)
+		work.Nodes = append(work.Nodes, blk)
+	}
+	if err := applyVHostContextToBlock(blk, ctx, uri); err != nil {
+		return err
+	}
+	d.Nodes = work.Nodes
+	return nil
+}
+
+// DeleteContext removes the `context <uri>` block matching uri exactly.
+func (d *Document) DeleteContext(uri string) bool {
+	if d == nil {
+		return false
+	}
+	target := strings.TrimSpace(uri)
+	if target == "" {
+		return false
+	}
+	kept := make([]*Node, 0, len(d.Nodes))
+	removed := false
+	for _, n := range d.Nodes {
+		if n.Kind == NodeBlock && strings.EqualFold(n.Key, "context") && n.Value == target {
+			removed = true
+			continue
+		}
+		kept = append(kept, n)
+	}
+	d.Nodes = kept
+	return removed
+}
+
+func findTopBlockExact(d *Document, key, val string) *Node {
+	for _, n := range d.Nodes {
+		if n.Kind == NodeBlock && strings.EqualFold(n.Key, key) && n.Value == val {
+			return n
+		}
+	}
+	return nil
+}
+
+func ensureChildBlock(parent *Node, key, val string) *Node {
+	if blk := FindChildBlock(parent, key, val); blk != nil {
+		return blk
+	}
+	indent := parent.Indent + "  "
+	open := indent + key + " {\n"
+	if val != "" {
+		open = indent + key + " " + val + " {\n"
+	}
+	blk := &Node{
+		Kind:      NodeBlock,
+		Indent:    indent,
+		Key:       key,
+		Value:     val,
+		OpenLine:  open,
+		CloseLine: indent + "}\n",
+		Newline:   "\n",
+	}
+	ensureLastNodeNewline(parent.Children)
+	parent.Children = append(parent.Children, blk)
+	parent.Dirty = true
+	return blk
+}
+
+func removeChildBlock(parent *Node, key string) {
+	kept := make([]*Node, 0, len(parent.Children))
+	removed := false
+	for _, ch := range parent.Children {
+		if ch.Kind == NodeBlock && strings.EqualFold(ch.Key, key) {
+			removed = true
+			continue
+		}
+		kept = append(kept, ch)
+	}
+	if removed {
+		parent.Children = kept
+		parent.Dirty = true
+	}
+}
+
+func removeDirective(nodes *[]*Node, key string) {
+	kept := make([]*Node, 0, len(*nodes))
+	for _, n := range *nodes {
+		if n.Kind == NodeDirective && strings.EqualFold(n.Key, key) {
+			continue
+		}
+		kept = append(kept, n)
+	}
+	*nodes = kept
+}
+
+func setNestedBlockDirectives(blk *Node, pairs [][2]string) error {
+	indent := blk.Indent + "  "
+	for _, kv := range pairs {
+		if kv[1] == "" {
+			continue
+		}
+		if err := SetDirective(&blk.Children, indent, kv[0], kv[1]); err != nil {
+			return err
+		}
+		blk.Dirty = true
+	}
+	return nil
+}
+
+func applyVHostRealmToBlock(blk *Node, r VHostRealm) error {
+	pairs := [][2]string{
+		{"location", r.UserDBLocation},
+		{"maxCacheSize", r.MaxCacheSize},
+		{"cacheTimeout", r.CacheTimeout},
+	}
+	if !anyNonEmpty(pairs) {
+		return nil
+	}
+	db := ensureChildBlock(blk, "userDB", "")
+	if err := setNestedBlockDirectives(db, pairs); err != nil {
+		return err
+	}
+	blk.Dirty = true
+	return nil
+}
+
+func applyVHostRealms(doc *Document, realms []VHostRealm) error {
+	existing := make(map[string]*Node)
+	for _, n := range doc.Nodes {
+		if n.Kind == NodeBlock && strings.EqualFold(n.Key, "realm") {
+			existing[strings.ToLower(n.Value)] = n
+		}
+	}
+	desired := make(map[string]bool, len(realms))
+	for _, r := range realms {
+		name := strings.TrimSpace(r.Name)
+		if !isSafeOLSName(name) {
+			return fmt.Errorf("invalid realm name %q", r.Name)
+		}
+		key := strings.ToLower(name)
+		desired[key] = true
+		blk := existing[key]
+		if blk == nil {
+			blk = ensureTopBlock(doc, "realm", name)
+		}
+		if err := applyVHostRealmToBlock(blk, r); err != nil {
+			return err
+		}
+	}
+	kept := make([]*Node, 0, len(doc.Nodes))
+	for _, n := range doc.Nodes {
+		if n.Kind == NodeBlock && strings.EqualFold(n.Key, "realm") && !desired[strings.ToLower(n.Value)] {
+			continue
+		}
+		kept = append(kept, n)
+	}
+	doc.Nodes = kept
+	return nil
 }
 
 // ApplyVHostDetail updates a vhconf.conf document losslessly and atomically:
@@ -394,6 +642,11 @@ func ApplyVHostDetail(doc *Document, detail VHostDetail) error {
 	}
 	if err := applyVHostRewrite(work, detail.Rewrite); err != nil {
 		return err
+	}
+	if detail.Realms != nil {
+		if err := applyVHostRealms(work, detail.Realms); err != nil {
+			return err
+		}
 	}
 	if detail.Contexts != nil {
 		if err := applyVHostContexts(work, detail.Contexts); err != nil {
@@ -472,6 +725,62 @@ func applyVHostRewrite(doc *Document, rw VHostRewrite) error {
 	return nil
 }
 
+func applyVHostContextToBlock(blk *Node, c VHostContext, uri string) error {
+	if c.Type != "" && !validContextTypes[strings.ToLower(strings.TrimSpace(c.Type))] {
+		return fmt.Errorf("invalid context type %q for %q", c.Type, uri)
+	}
+	if realm := strings.TrimSpace(c.Realm); realm != "" && !isSafeOLSName(realm) {
+		return fmt.Errorf("invalid context realm %q for %q", c.Realm, uri)
+	}
+	if err := setBlockDirectives(blk, [][2]string{
+		{"type", strings.ToLower(strings.TrimSpace(c.Type))},
+		{"location", c.Location},
+		{"handler", c.Handler},
+		{"allowBrowse", c.AllowBrowse},
+		{"addDefaultCharset", c.AddDefaultCharset},
+		{"enableExpires", c.EnableExpires},
+		{"expiresDefault", c.ExpiresDefault},
+		{"statusCode", c.StatusCode},
+		{"realm", strings.TrimSpace(c.Realm)},
+		{"authName", c.AuthName},
+	}); err != nil {
+		return err
+	}
+	if c.AccessControl != nil {
+		if c.AccessControl.Allow == "" && c.AccessControl.Deny == "" {
+			removeChildBlock(blk, "accessControl")
+		} else {
+			if err := ValidateDirectiveValue(c.AccessControl.Allow); err != nil {
+				return err
+			}
+			if err := ValidateDirectiveValue(c.AccessControl.Deny); err != nil {
+				return err
+			}
+			acBlk := ensureChildBlock(blk, "accessControl", "")
+			if c.AccessControl.Allow == "" {
+				removeDirective(&acBlk.Children, "allow")
+			}
+			if c.AccessControl.Deny == "" {
+				removeDirective(&acBlk.Children, "deny")
+			}
+			if err := setNestedBlockDirectives(acBlk, [][2]string{
+				{"allow", c.AccessControl.Allow},
+				{"deny", c.AccessControl.Deny},
+			}); err != nil {
+				return err
+			}
+			blk.Dirty = true
+		}
+	}
+	if c.ExtraHeaders != "" {
+		if err := setBlockMaybeHeredoc(blk, "extraHeaders", "END_extraHeaders", c.ExtraHeaders); err != nil {
+			return err
+		}
+	}
+	syncStripPrefixMeta(blk, c.StripPrefix)
+	return nil
+}
+
 func applyVHostContexts(doc *Document, contexts []VHostContext) error {
 	existing := make(map[string]*Node)
 	for _, n := range doc.Nodes {
@@ -488,32 +797,14 @@ func applyVHostContexts(doc *Document, contexts []VHostContext) error {
 		if err := ValidateDirectiveValue(uri); err != nil {
 			return err
 		}
-		if c.Type != "" && !validContextTypes[strings.ToLower(strings.TrimSpace(c.Type))] {
-			return fmt.Errorf("invalid context type %q for %q", c.Type, uri)
-		}
 		desired[uri] = true
 		blk := existing[uri]
 		if blk == nil {
 			blk = ensureTopBlock(doc, "context", uri)
 		}
-		if err := setBlockDirectives(blk, [][2]string{
-			{"type", strings.ToLower(strings.TrimSpace(c.Type))},
-			{"location", c.Location},
-			{"handler", c.Handler},
-			{"allowBrowse", c.AllowBrowse},
-			{"addDefaultCharset", c.AddDefaultCharset},
-			{"enableExpires", c.EnableExpires},
-			{"expiresDefault", c.ExpiresDefault},
-			{"statusCode", c.StatusCode},
-		}); err != nil {
+		if err := applyVHostContextToBlock(blk, c, uri); err != nil {
 			return err
 		}
-		if c.ExtraHeaders != "" {
-			if err := setBlockMaybeHeredoc(blk, "extraHeaders", "END_extraHeaders", c.ExtraHeaders); err != nil {
-				return err
-			}
-		}
-		syncStripPrefixMeta(blk, c.StripPrefix)
 	}
 	kept := make([]*Node, 0, len(doc.Nodes))
 	for _, n := range doc.Nodes {

@@ -1,10 +1,13 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestAtomicWriteSnapshotAndAudit(t *testing.T) {
@@ -126,5 +129,76 @@ func TestOpenReadOnlyDoesNotCreateDir(t *testing.T) {
 	}
 	if _, err := os.Stat(missingDir); !os.IsNotExist(err) {
 		t.Fatalf("OpenReadOnly must not create directory %s (stat err=%v)", missingDir, err)
+	}
+}
+
+func TestLockFileWithContext(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Nil context and invalid lock name rejected.
+	if lerr := st.LockFileWithContext(nil, "ctx.lock", func() error { return nil }); lerr == nil { //nolint:staticcheck // intentional nil-context guard test
+		t.Fatal("expected nil context rejected")
+	}
+	if lerr := st.LockFileWithContext(context.Background(), "..", func() error { return nil }); lerr == nil {
+		t.Fatal("expected invalid lock name rejected")
+	}
+
+	// Pre-canceled context returns immediately without executing fn.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ran := false
+	if lerr := st.LockFileWithContext(canceledCtx, "ctx.lock", func() error {
+		ran = true
+		return nil
+	}); !errors.Is(lerr, context.Canceled) || ran {
+		t.Fatalf("expected context.Canceled without running fn, got err=%v ran=%v", lerr, ran)
+	}
+
+	// Happy path acquires and releases lock.
+	if lerr := st.LockFileWithContext(context.Background(), "ctx.lock", func() error {
+		ran = true
+		return nil
+	}); lerr != nil || !ran {
+		t.Fatalf("expected LockFileWithContext success, got err=%v ran=%v", lerr, ran)
+	}
+
+	// Contended lock times out instead of blocking indefinitely.
+	holder, err := os.OpenFile(st.Path("ctx.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close()
+	if ferr := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX); ferr != nil {
+		t.Fatal(ferr)
+	}
+
+	timeoutCtx, tcancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer tcancel()
+	start := time.Now()
+	ran = false
+	err = st.LockFileWithContext(timeoutCtx, "ctx.lock", func() error {
+		ran = true
+		return nil
+	})
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) || ran {
+		t.Fatalf("expected context.DeadlineExceeded while lock held, got err=%v ran=%v", err, ran)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("LockFileWithContext blocked too long: %v", elapsed)
+	}
+
+	// Once released, LockFileWithContext succeeds promptly.
+	if ferr := syscall.Flock(int(holder.Fd()), syscall.LOCK_UN); ferr != nil {
+		t.Fatal(ferr)
+	}
+	if lerr := st.LockFileWithContext(context.Background(), "ctx.lock", func() error {
+		ran = true
+		return nil
+	}); lerr != nil || !ran {
+		t.Fatalf("expected LockFileWithContext to succeed after unlock, got err=%v ran=%v", lerr, ran)
 	}
 }

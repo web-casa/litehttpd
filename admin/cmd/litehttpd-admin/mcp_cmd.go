@@ -24,6 +24,7 @@ import (
 	"github.com/web-casa/litehttpd/admin/internal/config"
 	"github.com/web-casa/litehttpd/admin/internal/defense"
 	"github.com/web-casa/litehttpd/admin/internal/diag"
+	"github.com/web-casa/litehttpd/admin/internal/diff"
 	"github.com/web-casa/litehttpd/admin/internal/discover"
 	"github.com/web-casa/litehttpd/admin/internal/mcp"
 	"github.com/web-casa/litehttpd/admin/internal/netguard"
@@ -54,7 +55,7 @@ func cmdMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	cfgPath := fs.String("config", "", "path to admin.json")
-	readOnlyFlag := fs.Bool("read-only", true, "run in read-only mode (default true)")
+	readOnlyFlag := fs.Bool("read-only", true, "run in read-only mode (default true; write mode requires explicit --allow-write)")
 	allowWrite := fs.Bool("allow-write", false, "explicitly enable write MCP tools")
 	udsPath := fs.String("uds", "", "connect to litehttpd-admin UDS socket")
 	baseURL := fs.String("url", "", "connect to litehttpd-admin HTTPS URL")
@@ -75,6 +76,9 @@ func cmdMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	})
 	if *allowWrite && readOnlyExplicit && *readOnlyFlag {
 		return errors.New("cannot combine --allow-write with --read-only=true")
+	}
+	if readOnlyExplicit && !*readOnlyFlag && !*allowWrite {
+		return errors.New("write mode requires explicit --allow-write (cannot use --read-only=false alone)")
 	}
 
 	backend, err := selectMCPBackend(*cfgPath, strings.TrimSpace(*udsPath), strings.TrimSpace(*baseURL), strings.TrimSpace(*tokenFile), *direct, stderr)
@@ -216,17 +220,22 @@ type apiMCPBackend struct {
 }
 
 func (b *apiMCPBackend) doRaw(ctx context.Context, method, path string, body any) ([]byte, error) {
+	data, _, err := b.doRawStatus(ctx, method, path, body)
+	return data, err
+}
+
+func (b *apiMCPBackend) doRawStatus(ctx context.Context, method, path string, body any) (data []byte, status int, err error) {
 	var reader io.Reader = http.NoBody
 	if body != nil {
-		raw, err := json.Marshal(body)
-		if err != nil {
-			return nil, err
+		raw, merr := json.Marshal(body)
+		if merr != nil {
+			return nil, 0, merr
 		}
 		reader = bytes.NewReader(raw)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, b.baseURL+path, reader)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -236,23 +245,34 @@ func (b *apiMCPBackend) doRaw(ctx context.Context, method, path string, body any
 	}
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer func() { _ = resp.Body.Close() }() //nolint:errcheck // best-effort close after bounded read
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxMCPAPIResponseBytes+1))
+	data, err = io.ReadAll(io.LimitReader(resp.Body, maxMCPAPIResponseBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, resp.StatusCode, err
 	}
 	if len(data) > maxMCPAPIResponseBytes {
-		return nil, errors.New("API response exceeded maximum size")
+		return nil, resp.StatusCode, errors.New("API response exceeded maximum size")
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
-		return nil, errors.New("API returned 401 Unauthorized (supply a valid Bearer token via --token-file or LITEHTTPD_ADMIN_TOKEN)")
+		return nil, resp.StatusCode, errors.New("API returned 401 Unauthorized (supply a valid Bearer token via --token-file or LITEHTTPD_ADMIN_TOKEN)")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("API %s %s returned HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(data)))
+		return nil, resp.StatusCode, fmt.Errorf("API %s %s returned HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(data)))
 	}
-	return data, nil
+	return data, resp.StatusCode, nil
+}
+
+func (b *apiMCPBackend) doJSONStatus(ctx context.Context, method, path string, body any) (out any, status int, err error) {
+	raw, status, err := b.doRawStatus(ctx, method, path, body)
+	if err != nil {
+		return nil, status, err
+	}
+	if uerr := json.Unmarshal(raw, &out); uerr != nil {
+		return nil, status, fmt.Errorf("decode API response from %s %s: %w", method, path, uerr)
+	}
+	return out, status, nil
 }
 
 func (b *apiMCPBackend) doJSON(ctx context.Context, method, path string, body any) (any, error) {
@@ -302,6 +322,7 @@ func (b *apiMCPBackend) AuditTLS(ctx context.Context, args map[string]any) (any,
 		"local_addr": argString(args, "local_addr"),
 		"cert_path":  argString(args, "cert_path"),
 		"check_hsts": argBool(args, "check_hsts"),
+		"check_ocsp": argBool(args, "check_ocsp"),
 		"probe_pqc":  true,
 	}
 	if p := argInt(args, "port"); p > 0 {
@@ -310,8 +331,17 @@ func (b *apiMCPBackend) AuditTLS(ctx context.Context, args map[string]any) (any,
 	return b.doJSON(ctx, http.MethodPost, "/api/v1/diag/tls", payload)
 }
 
+func withOptionalTimeout(ctx context.Context, args map[string]any) (context.Context, context.CancelFunc) {
+	if ms := argInt(args, "timeout_ms"); ms > 0 {
+		return context.WithTimeout(ctx, time.Duration(ms)*time.Millisecond)
+	}
+	return ctx, func() {}
+}
+
 func (b *apiMCPBackend) ProbeUpstream(ctx context.Context, args map[string]any) (any, error) {
-	return b.doJSON(ctx, http.MethodPost, "/api/v1/diag/probe", map[string]any{"target": argString(args, "url")})
+	reqCtx, cancel := withOptionalTimeout(ctx, args)
+	defer cancel()
+	return b.doJSON(reqCtx, http.MethodPost, "/api/v1/diag/probe", map[string]any{"target": argString(args, "url")})
 }
 
 func (b *apiMCPBackend) TestSSE(ctx context.Context, args map[string]any) (any, error) {
@@ -326,11 +356,26 @@ func (b *apiMCPBackend) TestSSE(ctx context.Context, args map[string]any) (any, 
 }
 
 func (b *apiMCPBackend) TestWS(ctx context.Context, args map[string]any) (any, error) {
-	return b.doJSON(ctx, http.MethodPost, "/api/v1/diag/ws", map[string]any{"url": argString(args, "url")})
+	reqCtx, cancel := withOptionalTimeout(ctx, args)
+	defer cancel()
+	return b.doJSON(reqCtx, http.MethodPost, "/api/v1/diag/ws", map[string]any{"url": argString(args, "url")})
 }
 
 func (b *apiMCPBackend) AuditHtaccess(ctx context.Context, args map[string]any) (any, error) {
 	return b.doJSON(ctx, http.MethodPost, "/api/v1/htaccess/audit", map[string]any{"site": argString(args, "site")})
+}
+
+func normalizeMCPLogFile(kind string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "", "error", "error.log":
+		return "error.log", nil
+	case "access", "access.log":
+		return "access.log", nil
+	case "stderr", "stderr.log":
+		return "stderr.log", nil
+	default:
+		return "", fmt.Errorf("unsupported log kind %q (expected error, access, or stderr)", kind)
+	}
 }
 
 func (b *apiMCPBackend) TailLogs(ctx context.Context, args map[string]any) (any, error) {
@@ -338,14 +383,12 @@ func (b *apiMCPBackend) TailLogs(ctx context.Context, args map[string]any) (any,
 	if lines <= 0 {
 		lines = 100
 	}
-	kind := strings.ToLower(argString(args, "kind"))
-	if kind == "audit" {
-		return b.doJSON(ctx, http.MethodGet, fmt.Sprintf("/api/v1/audit-log?limit=%d", lines), nil)
+	fileName, err := normalizeMCPLogFile(argString(args, "kind"))
+	if err != nil {
+		return nil, err
 	}
 	q := url.Values{}
-	if kind != "" && kind != "admin" {
-		q.Set("file", kind)
-	}
+	q.Set("file", fileName)
 	q.Set("lines", fmt.Sprintf("%d", lines))
 	return b.doJSON(ctx, http.MethodGet, "/api/v1/logs?"+q.Encode(), nil)
 }
@@ -365,7 +408,82 @@ func (b *apiMCPBackend) CreateProxy(ctx context.Context, args map[string]any) (a
 		v := argBool(args, "force_https")
 		payload["force_https"] = v
 	}
+	routes, rerr := buildAPIProxyRoutes(args)
+	if rerr != nil {
+		return nil, rerr
+	}
+	if len(routes) > 0 {
+		payload["routes"] = routes
+	}
 	return b.doJSON(ctx, http.MethodPost, "/api/v1/proxies", payload)
+}
+
+func buildAPIProxyRoutes(args map[string]any) ([]map[string]any, error) {
+	var out []map[string]any
+	if raw, ok := args["routes"]; ok && raw != nil {
+		switch typed := raw.(type) {
+		case []any:
+			for i, item := range typed {
+				obj, objOK := item.(map[string]any)
+				if !objOK {
+					return nil, fmt.Errorf("routes[%d] must be an object", i)
+				}
+				cp := make(map[string]any, len(obj))
+				for k, v := range obj {
+					cp[k] = v
+				}
+				out = append(out, cp)
+			}
+		case []map[string]any:
+			for _, obj := range typed {
+				cp := make(map[string]any, len(obj))
+				for k, v := range obj {
+					cp[k] = v
+				}
+				out = append(out, cp)
+			}
+		default:
+			return nil, errors.New("routes must be an array of route objects")
+		}
+	}
+	sp := strings.TrimSpace(argString(args, "strip_prefix"))
+	if sp == "" {
+		return out, nil
+	}
+	if len(out) == 0 {
+		routePath := sp
+		if !strings.HasSuffix(routePath, "/") {
+			routePath += "/"
+		}
+		return []map[string]any{{
+			"id":           "mcp-strip-prefix",
+			"match_type":   "prefix",
+			"path":         routePath,
+			"action":       "proxy",
+			"target":       argString(args, "upstream"),
+			"strip_prefix": true,
+		}}, nil
+	}
+	normSP := strings.TrimRight(sp, "/")
+	if normSP == "" {
+		normSP = "/"
+	}
+	matched := false
+	for _, rt := range out {
+		rp, _ := rt["path"].(string)
+		normRP := strings.TrimRight(strings.TrimSpace(rp), "/")
+		if normRP == "" {
+			normRP = "/"
+		}
+		if normRP == normSP {
+			rt["strip_prefix"] = true
+			matched = true
+		}
+	}
+	if !matched {
+		return nil, fmt.Errorf("strip_prefix %q does not match any provided route path", sp)
+	}
+	return out, nil
 }
 
 func (b *apiMCPBackend) IssueCert(ctx context.Context, args map[string]any) (any, error) {
@@ -380,14 +498,33 @@ func (b *apiMCPBackend) IssueCert(ctx context.Context, args map[string]any) (any
 		}
 	}
 	if argBool(args, "dry_run") {
-		return b.preflightIssueCert(ctx, domains, ch, providerID)
+		res, err := b.preflightIssueCert(ctx, domains, ch, providerID)
+		if err != nil {
+			return nil, err
+		}
+		if out, ok := res.(map[string]any); ok {
+			if _, hasStaging := args["staging"]; hasStaging {
+				out["staging"] = argBool(args, "staging")
+			}
+			if email := argString(args, "email"); email != "" {
+				out["email"] = email
+			}
+		}
+		return res, nil
 	}
-	return b.doJSON(ctx, http.MethodPost, "/api/v1/certs/issue", map[string]any{
+	payload := map[string]any{
 		"domains":         domains,
 		"challenge":       ch,
 		"dns_provider_id": providerID,
 		"site":            argString(args, "site"),
-	})
+	}
+	if _, hasStaging := args["staging"]; hasStaging {
+		payload["staging"] = argBool(args, "staging")
+	}
+	if email := argString(args, "email"); email != "" {
+		payload["email"] = email
+	}
+	return b.doJSON(ctx, http.MethodPost, "/api/v1/certs/issue", payload)
 }
 
 func (b *apiMCPBackend) preflightIssueCert(ctx context.Context, domains []string, ch, providerID string) (any, error) {
@@ -412,19 +549,26 @@ func (b *apiMCPBackend) preflightIssueCert(ctx context.Context, domains []string
 		if providerID == "" {
 			return nil, errors.New("dns_provider_id is required for dns-01")
 		}
-		provs, perr := b.doJSON(ctx, http.MethodGet, "/api/v1/dns-providers", nil)
+		provs, status, perr := b.doJSONStatus(ctx, http.MethodGet, "/api/v1/dns-providers", nil)
 		if perr != nil {
-			return nil, perr
+			if status == http.StatusForbidden {
+				out["dns_provider_id"] = providerID
+				out["providers_checked"] = false
+				out["provider_preflight_skipped"] = "insufficient_scope"
+			} else {
+				return nil, perr
+			}
+		} else {
+			matched, merr := matchDNSProviderID(provs, providerID)
+			if merr != nil {
+				return nil, merr
+			}
+			if !matched {
+				return nil, fmt.Errorf("dns_provider_id %q not found", providerID)
+			}
+			out["dns_provider_id"] = providerID
+			out["providers_checked"] = true
 		}
-		matched, merr := matchDNSProviderID(provs, providerID)
-		if merr != nil {
-			return nil, merr
-		}
-		if !matched {
-			return nil, fmt.Errorf("dns_provider_id %q not found", providerID)
-		}
-		out["dns_provider_id"] = providerID
-		out["providers_checked"] = true
 	}
 	if certs, cerr := b.doJSON(ctx, http.MethodGet, "/api/v1/certs", nil); cerr == nil {
 		out["existing_certs_checked"] = certs != nil
@@ -473,6 +617,30 @@ func (b *apiMCPBackend) UpdateDefense(ctx context.Context, args map[string]any) 
 
 func (b *apiMCPBackend) OpenAPISpec(ctx context.Context) ([]byte, error) {
 	return b.doRaw(ctx, http.MethodGet, "/api/v1/openapi.json", nil)
+}
+
+func (b *apiMCPBackend) RTReport(ctx context.Context) (any, error) {
+	return b.doJSON(ctx, http.MethodGet, "/api/v1/telemetry/rtreport", nil)
+}
+
+func (b *apiMCPBackend) HealthStatus(ctx context.Context) (any, error) {
+	return b.doJSON(ctx, http.MethodGet, "/api/v1/healthmon/status", nil)
+}
+
+func (b *apiMCPBackend) ListSnapshots(ctx context.Context) (any, error) {
+	return b.doJSON(ctx, http.MethodGet, "/api/v1/ols/snapshots", nil)
+}
+
+func (b *apiMCPBackend) DiffSnapshot(ctx context.Context, args map[string]any) (any, error) {
+	id := argString(args, "id")
+	if id == "" || strings.ContainsAny(id, "/\\\x00") || strings.Contains(id, "..") {
+		return nil, errors.New("invalid snapshot id")
+	}
+	return b.doJSON(ctx, http.MethodGet, "/api/v1/ols/snapshots/"+url.PathEscape(id)+"/diff", nil)
+}
+
+func (b *apiMCPBackend) ListAlerts(ctx context.Context) (any, error) {
+	return b.doJSON(ctx, http.MethodGet, "/api/v1/alerts/history", nil)
 }
 
 func (b *apiMCPBackend) AuditToolCall(tool string, readOnly, allowed bool, result, detail string) {
@@ -609,12 +777,15 @@ func (b *directMCPBackend) AuditTLS(ctx context.Context, args map[string]any) (a
 		LocalAddr:  argString(args, "local_addr"),
 		PublicPort: argInt(args, "port"),
 		CheckHSTS:  argBool(args, "check_hsts"),
+		CheckOCSP:  argBool(args, "check_ocsp"),
 		ProbePQC:   true,
 	}), nil
 }
 
 func (b *directMCPBackend) ProbeUpstream(ctx context.Context, args map[string]any) (any, error) {
-	return diag.ProbeUpstream(ctx, argString(args, "url")), nil
+	reqCtx, cancel := withOptionalTimeout(ctx, args)
+	defer cancel()
+	return diag.ProbeUpstream(reqCtx, argString(args, "url")), nil
 }
 
 func (b *directMCPBackend) TestSSE(ctx context.Context, args map[string]any) (any, error) {
@@ -626,7 +797,9 @@ func (b *directMCPBackend) TestSSE(ctx context.Context, args map[string]any) (an
 }
 
 func (b *directMCPBackend) TestWS(ctx context.Context, args map[string]any) (any, error) {
-	return diag.TestWebSocket(ctx, argString(args, "url")), nil
+	reqCtx, cancel := withOptionalTimeout(ctx, args)
+	defer cancel()
+	return diag.TestWebSocket(reqCtx, argString(args, "url")), nil
 }
 
 func (b *directMCPBackend) AuditHtaccess(ctx context.Context, args map[string]any) (any, error) {
@@ -659,17 +832,9 @@ func (b *directMCPBackend) TailLogs(_ context.Context, args map[string]any) (any
 	if lines <= 0 {
 		lines = 100
 	}
-	kind := strings.ToLower(argString(args, "kind"))
-	if kind == "audit" {
-		evs, err := b.st.ReadAudit(lines)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"events": evs}, nil
-	}
-	fileName := "error.log"
-	if kind == "access" {
-		fileName = "access.log"
+	fileName, err := normalizeMCPLogFile(argString(args, "kind"))
+	if err != nil {
+		return nil, err
 	}
 	return diag.ReadLogs(b.cfg.OLSRoot, diag.LogQuery{File: fileName, Limit: lines})
 }
@@ -687,11 +852,30 @@ func (b *directMCPBackend) CreateProxy(ctx context.Context, args map[string]any)
 		v := argBool(args, "force_https")
 		forceHTTPS = &v
 	}
+	routes, rerr := parseMCPRoutes(args)
+	if rerr != nil {
+		return nil, rerr
+	}
+	if sp := argString(args, "strip_prefix"); sp != "" && len(routes) == 0 {
+		routePath := sp
+		if !strings.HasSuffix(routePath, "/") {
+			routePath += "/"
+		}
+		routes = append(routes, site.Route{
+			ID:          "mcp-strip-prefix",
+			MatchType:   "prefix",
+			Path:        routePath,
+			Action:      "proxy",
+			Target:      argString(args, "upstream"),
+			StripPrefix: true,
+		})
+	}
 	created, warnings, err := mgr.CreateQuickProxy(ctx, site.QuickProxyRequest{
 		Name:       argString(args, "name"),
 		Domain:     argString(args, "domain"),
 		Target:     argString(args, "upstream"),
 		Profile:    argString(args, "profile"),
+		Routes:     routes,
 		ForceHTTPS: forceHTTPS,
 		AutoSSL:    argBool(args, "enable_ssl"),
 	})
@@ -717,8 +901,38 @@ func (b *directMCPBackend) IssueCert(ctx context.Context, args map[string]any) (
 		}
 	}
 	acmeClient, vault := newACMEClientWithVault(b.cfg, b.st)
+	dirOverride := ""
+	if _, hasStaging := args["staging"]; hasStaging {
+		if argBool(args, "staging") {
+			dirOverride = acme.StagingDirectoryURL
+		} else {
+			dirOverride = acme.ProductionDirectoryURL
+		}
+	}
+	emailOverride := argString(args, "email")
+	if dirOverride != "" || emailOverride != "" {
+		nextEmail := emailOverride
+		if nextEmail == "" {
+			nextEmail = acmeClient.Email
+		}
+		if serr := acmeClient.SetConfig(dirOverride, nextEmail); serr != nil {
+			return nil, serr
+		}
+	}
 	if argBool(args, "dry_run") {
-		return directPreflightIssueCert(acmeClient, vault, certID, norm, ch, providerID)
+		res, perr := directPreflightIssueCert(acmeClient, vault, certID, norm, ch, providerID)
+		if perr != nil {
+			return nil, perr
+		}
+		if out, ok := res.(map[string]any); ok {
+			if _, hasStaging := args["staging"]; hasStaging {
+				out["staging"] = argBool(args, "staging")
+			}
+			if emailOverride != "" {
+				out["email"] = emailOverride
+			}
+		}
+		return res, nil
 	}
 	var issued acme.IssuedCert
 	switch ch {
@@ -845,6 +1059,80 @@ func (b *directMCPBackend) OpenAPISpec(_ context.Context) ([]byte, error) {
 	return openapi.MarshalJSON(version, server.DefaultRouteDescriptors())
 }
 
+func (b *directMCPBackend) RTReport(_ context.Context) (any, error) {
+	return nil, errors.New("litehttpd_rtreport requires API mode (--uds or --url) connected to a running litehttpd-admin daemon")
+}
+
+func (b *directMCPBackend) HealthStatus(_ context.Context) (any, error) {
+	return nil, errors.New("litehttpd_health_status requires API mode (--uds or --url) connected to a running litehttpd-admin daemon")
+}
+
+func (b *directMCPBackend) ListSnapshots(_ context.Context) (any, error) {
+	metas, err := b.st.ListSnapshots()
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"snapshots": metas}, nil
+}
+
+func (b *directMCPBackend) DiffSnapshot(ctx context.Context, args map[string]any) (any, error) {
+	id := argString(args, "id")
+	snap, err := b.st.LoadSnapshot(id)
+	if err != nil {
+		return nil, err
+	}
+	target, cerr := confineDirectOLSConfPath(b.cfg.OLSRoot, snap.Meta.TargetPath)
+	if cerr != nil {
+		return nil, cerr
+	}
+	cur, _, rerr := store.ReadRegularBounded(target, store.MaxSnapshotBytes)
+	if rerr != nil {
+		return nil, rerr
+	}
+	return diff.UnifiedContext(ctx, target+"@"+id, target, string(snap.Content), string(cur), diff.Options{}), nil
+}
+
+func (b *directMCPBackend) ListAlerts(_ context.Context) (any, error) {
+	return nil, errors.New("litehttpd_list_alerts requires API mode (--uds or --url) connected to a running litehttpd-admin daemon")
+}
+
+func confineDirectOLSConfPath(olsRoot, targetPath string) (string, error) {
+	if !filepath.IsAbs(olsRoot) || !filepath.IsAbs(targetPath) || strings.ContainsRune(targetPath, 0) {
+		return "", errors.New("snapshot target path must be absolute")
+	}
+	confRoot := filepath.Join(filepath.Clean(olsRoot), "conf")
+	cleanTarget := filepath.Clean(targetPath)
+	rel, err := filepath.Rel(confRoot, cleanTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return "", errors.New("snapshot target path is outside allowed OLS conf directory")
+	}
+	if realRoot, rerr := filepath.EvalSymlinks(confRoot); rerr == nil {
+		if realTarget, terr := filepath.EvalSymlinks(cleanTarget); terr == nil {
+			rrel, relErr := filepath.Rel(realRoot, realTarget)
+			if relErr != nil || rrel == "." || rrel == ".." || strings.HasPrefix(rrel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rrel) {
+				return "", errors.New("snapshot target path escapes allowed OLS conf directory via symlink")
+			}
+		}
+	}
+	return cleanTarget, nil
+}
+
+func parseMCPRoutes(args map[string]any) ([]site.Route, error) {
+	raw, exists := args["routes"]
+	if !exists || raw == nil {
+		return nil, nil
+	}
+	data, err := json.Marshal(raw)
+	if err != nil {
+		return nil, err
+	}
+	var routes []site.Route
+	if err := json.Unmarshal(data, &routes); err != nil {
+		return nil, fmt.Errorf("invalid routes: %w", err)
+	}
+	return routes, nil
+}
+
 func previewProxyArgs(args map[string]any) (any, error) {
 	domain := strings.ToLower(argString(args, "domain"))
 	if err := config.ValidateDomain(domain); err != nil {
@@ -861,13 +1149,20 @@ func previewProxyArgs(args map[string]any) (any, error) {
 	if _, perr := site.ValidateProfile(prof); perr != nil {
 		return nil, perr
 	}
-	return map[string]any{
+	out := map[string]any{
 		"dry_run":  true,
 		"name":     argString(args, "name"),
 		"domain":   domain,
 		"upstream": site.FormatBackendURL(be),
 		"profile":  prof,
-	}, nil
+	}
+	if sp := argString(args, "strip_prefix"); sp != "" {
+		out["strip_prefix"] = sp
+	}
+	if routes, ok := args["routes"]; ok && routes != nil {
+		out["routes"] = routes
+	}
+	return out, nil
 }
 
 func parseDefensePolicyArgs(args map[string]any) (defense.SitePolicy, error) {

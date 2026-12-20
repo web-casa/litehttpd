@@ -20,10 +20,16 @@ import (
 
 const (
 	multiSnapSubdir      = "snapshots/multi"
+	multiTxJournalFile   = "olsconf_tx_journal.json"
 	maxMultiSnaps        = 64
 	maxMultiFiles        = 32
 	maxMultiBytes        = 64 * 1024 * 1024
 	multiSnapMetaReserve = 256 * 1024
+
+	txStateStaging    = "staging"
+	txStateCommitting = "committing"
+	txStateVerifying  = "verifying"
+	txStateDone       = "done"
 )
 
 var multiSnapIDRE = regexp.MustCompile(`^\d{8}T\d{6}Z-[a-f0-9]{8}$`)
@@ -76,7 +82,8 @@ type MultiSnapshotMeta struct {
 	Files     []string `json:"files"`
 }
 
-type multiSnapshotFile struct {
+// MultiSnapshotFile describes one file captured in a multi-file snapshot bundle.
+type MultiSnapshotFile struct {
 	Path    string      `json:"path"`
 	Existed bool        `json:"existed"`
 	Content []byte      `json:"content,omitempty"`
@@ -86,9 +93,30 @@ type multiSnapshotFile struct {
 	GID     int         `json:"gid"`
 }
 
-type multiSnapshotBundle struct {
+// MultiSnapshotBundle holds metadata and full file contents of a multi-file snapshot.
+type MultiSnapshotBundle struct {
 	Meta  MultiSnapshotMeta   `json:"meta"`
-	Files []multiSnapshotFile `json:"files"`
+	Files []MultiSnapshotFile `json:"files"`
+}
+
+// MultiTxJournal records persistent crash-recovery state for an ApplyMulti transaction.
+type MultiTxJournal struct {
+	TxID       string   `json:"tx_id"`
+	SnapshotID string   `json:"snapshot_id"`
+	State      string   `json:"state"` // staging | committing | verifying | done
+	Files      []string `json:"files"`
+	UpdatedAt  string   `json:"updated_at"`
+}
+
+// RecoveryReport summarizes the outcome of Transaction.RecoverPendingMultiTx.
+type RecoveryReport struct {
+	Recovered  bool     `json:"recovered"`
+	TxID       string   `json:"tx_id,omitempty"`
+	SnapshotID string   `json:"snapshot_id,omitempty"`
+	PrevState  string   `json:"prev_state,omitempty"`
+	Files      []string `json:"files,omitempty"`
+	Blocked    bool     `json:"blocked"`
+	Error      string   `json:"error,omitempty"`
 }
 
 type confinedTarget struct {
@@ -101,7 +129,7 @@ type stagedMultiFile struct {
 	root   *os.Root
 	rel    string
 	tmpRel string
-	snap   multiSnapshotFile
+	snap   MultiSnapshotFile
 }
 
 // ApplyMulti atomically snapshots, validates, writes, tests, reloads, and probes
@@ -127,6 +155,9 @@ func (t *Transaction) ApplyMulti(ctx context.Context, req MultiApplyRequest) (Mu
 	}
 
 	err = t.Store.LockFile(olsLockName, func() error {
+		if t.IsRecoveryBlocked() {
+			return ErrRecoveryBlocked
+		}
 		return t.applyMultiLocked(ctx, req, targets, &res)
 	})
 	if err != nil {
@@ -137,7 +168,7 @@ func (t *Transaction) ApplyMulti(ctx context.Context, req MultiApplyRequest) (Mu
 
 // RollbackMulti restores every file captured in a multi-file snapshot bundle.
 func (t *Transaction) RollbackMulti(ctx context.Context, snapshotID string) (MultiApplyResult, error) {
-	bundle, err := t.loadMultiSnapshot(snapshotID)
+	bundle, err := t.LoadMultiSnapshot(snapshotID)
 	if err != nil {
 		return MultiApplyResult{Error: err.Error()}, err
 	}
@@ -159,6 +190,7 @@ func (t *Transaction) RollbackMulti(ctx context.Context, snapshotID string) (Mul
 	return t.ApplyMulti(ctx, MultiApplyRequest{
 		Changes:    changes,
 		Note:       "rollback multi snapshot " + snapshotID,
+		SkipReload: t.SkipReload,
 		IsRollback: true,
 	})
 }
@@ -187,7 +219,7 @@ func (t *Transaction) ListMultiSnapshots() ([]MultiSnapshotMeta, error) {
 		if rerr != nil {
 			continue
 		}
-		var b multiSnapshotBundle
+		var b MultiSnapshotBundle
 		if json.Unmarshal(data, &b) == nil {
 			metas = append(metas, b.Meta)
 		}
@@ -277,6 +309,16 @@ func (t *Transaction) applyMultiLocked(ctx context.Context, req MultiApplyReques
 	res.SnapshotID = snapID
 	res.CheckSteps = append(res.CheckSteps, CheckStep{Name: "snapshot", OK: true, Message: snapID})
 
+	txID, err := newMultiID()
+	if err != nil {
+		t.cleanupMultiSnapshot(res)
+		return fmt.Errorf("generate multi-tx id: %w", err)
+	}
+	if jerr := t.writeMultiTxJournal(txID, snapID, txStateStaging, res.Files); jerr != nil {
+		t.cleanupMultiSnapshot(res)
+		return fmt.Errorf("write tx journal staging: %w", jerr)
+	}
+
 	changes := make([]FileChange, len(targets))
 	for i, tg := range targets {
 		changes[i] = tg.change
@@ -284,23 +326,35 @@ func (t *Transaction) applyMultiLocked(ctx context.Context, req MultiApplyReques
 
 	// Step 3: optional litehttpd-audit on staged .conf copies.
 	if err := t.auditMultiChanges(ctx, changes, req.StrictAudit, res); err != nil {
+		if jerr := t.writeMultiTxJournal(txID, snapID, txStateDone, res.Files); jerr != nil {
+			t.txRecoveryBlocked.Store(true)
+			return fmt.Errorf("%w (also failed to finalize tx journal: %w)", err, jerr)
+		}
 		t.cleanupMultiSnapshot(res)
 		return err
 	}
 
 	errLogOffset := fileSize(t.ErrorLog)
 
-	// Step 4: stage and Sync() all temp files before executing any rename/delete.
-	applied, werr := installMultiTargets(targets, snaps, req.IsRollback)
+	// Step 4: stage and Sync() all temp files, persist committing journal, then execute rename/delete.
+	applied, werr := installMultiTargets(targets, snaps, req.IsRollback, func() error {
+		return t.writeMultiTxJournal(txID, snapID, txStateCommitting, res.Files)
+	})
 	if werr != nil {
 		var rbErr error
 		if len(applied) > 0 {
 			rbErr = rollbackMultiFiles(ctx, nil, applied, targets, false)
 		}
 		res.CheckSteps = append(res.CheckSteps, CheckStep{Name: "write", OK: false, Message: werr.Error()})
-		return finishMultiWriteError(t, res, werr, rbErr, len(applied) > 0)
+		return t.finishMultiWriteError(txID, snapID, res, werr, rbErr, len(applied) > 0)
 	}
 	res.CheckSteps = append(res.CheckSteps, CheckStep{Name: "write", OK: true, Message: fmt.Sprintf("%d file(s)", len(targets))})
+
+	if jerr := t.writeMultiTxJournal(txID, snapID, txStateVerifying, res.Files); jerr != nil {
+		rbErr := rollbackMultiFiles(ctx, nil, applied, targets, false)
+		res.CheckSteps = append(res.CheckSteps, CheckStep{Name: "write", OK: false, Message: jerr.Error()})
+		return t.finishMultiWriteError(txID, snapID, res, fmt.Errorf("write tx journal verifying: %w", jerr), rbErr, true)
+	}
 
 	// Step 5: openlitespeed -t (tolerating [WARN]-only exit 1).
 	if !t.SkipTest && t.CLI != nil {
@@ -312,7 +366,7 @@ func (t *Transaction) applyMultiLocked(ctx context.Context, req MultiApplyReques
 			msg := formatConfigTestFailure(testRes, terr)
 			res.CheckSteps = append(res.CheckSteps, CheckStep{Name: "config_test", OK: false, Message: msg})
 			rbErr := rollbackMultiFiles(ctx, t.CLI, applied, targets, false)
-			return finishMultiRollback(t, res, msg, rbErr)
+			return t.finishMultiRollback(txID, snapID, res, msg, rbErr)
 		}
 		res.CheckSteps = append(res.CheckSteps, CheckStep{Name: "config_test", OK: true})
 	} else {
@@ -324,7 +378,7 @@ func (t *Transaction) applyMultiLocked(ctx context.Context, req MultiApplyReques
 		if _, rerr := t.CLI.ReloadOLS(ctx); rerr != nil {
 			res.CheckSteps = append(res.CheckSteps, CheckStep{Name: "reload", OK: false, Message: rerr.Error()})
 			rbErr := rollbackMultiFiles(ctx, t.CLI, applied, targets, true)
-			return finishMultiRollback(t, res, "lswsctrl reload failed: "+rerr.Error(), rbErr)
+			return t.finishMultiRollback(txID, snapID, res, "lswsctrl reload failed: "+rerr.Error(), rbErr)
 		}
 		res.CheckSteps = append(res.CheckSteps, CheckStep{Name: "reload", OK: true})
 		res.Reloaded = true
@@ -333,13 +387,17 @@ func (t *Transaction) applyMultiLocked(ctx context.Context, req MultiApplyReques
 			res.CheckSteps = append(res.CheckSteps, CheckStep{Name: "health_probe", OK: false, Message: perr.Error()})
 			res.Reloaded = false
 			rbErr := rollbackMultiFiles(ctx, t.CLI, applied, targets, true)
-			return finishMultiRollback(t, res, "post-reload health probe failed: "+perr.Error(), rbErr)
+			return t.finishMultiRollback(txID, snapID, res, "post-reload health probe failed: "+perr.Error(), rbErr)
 		}
 		res.CheckSteps = append(res.CheckSteps, CheckStep{Name: "health_probe", OK: true})
 	} else {
 		res.CheckSteps = append(res.CheckSteps, CheckStep{Name: "reload", OK: true, Message: "skipped"})
 	}
 
+	if jerr := t.writeMultiTxJournal(txID, snapID, txStateDone, res.Files); jerr != nil {
+		t.txRecoveryBlocked.Store(true)
+		return fmt.Errorf("config applied and verified, but failed to finalize tx journal: %w", jerr)
+	}
 	if t.MetricsSHM != "" {
 		_, _ = shm.BumpPolicyEpoch(t.MetricsSHM) //nolint:errcheck // best-effort CL9 epoch bump
 	}
@@ -422,8 +480,8 @@ func (t *Transaction) auditMultiChanges(ctx context.Context, changes []FileChang
 	return nil
 }
 
-func captureAndCheckMultiSnapshots(targets []confinedTarget) ([]multiSnapshotFile, error) {
-	snaps := make([]multiSnapshotFile, len(targets))
+func captureAndCheckMultiSnapshots(targets []confinedTarget) ([]MultiSnapshotFile, error) {
+	snaps := make([]MultiSnapshotFile, len(targets))
 	roots := make(map[string]*os.Root)
 	defer func() {
 		for _, r := range roots {
@@ -443,7 +501,7 @@ func captureAndCheckMultiSnapshots(targets []confinedTarget) ([]multiSnapshotFil
 					if ch.ExpectedSHA256 != "" {
 						return nil, fmt.Errorf("%w: %s does not exist (expected %s)", ErrETagConflict, ch.Path, ch.ExpectedSHA256)
 					}
-					snaps[i] = multiSnapshotFile{Path: ch.Path, Existed: false, Perm: 0o644, UID: -1, GID: -1}
+					snaps[i] = MultiSnapshotFile{Path: ch.Path, Existed: false, Perm: 0o644, UID: -1, GID: -1}
 					continue
 				}
 				return nil, fmt.Errorf("open root %s: %w", tg.rootDir, oerr)
@@ -457,7 +515,7 @@ func captureAndCheckMultiSnapshots(targets []confinedTarget) ([]multiSnapshotFil
 				if ch.ExpectedSHA256 != "" {
 					return nil, fmt.Errorf("%w: %s does not exist (expected %s)", ErrETagConflict, ch.Path, ch.ExpectedSHA256)
 				}
-				snaps[i] = multiSnapshotFile{Path: ch.Path, Existed: false, Perm: 0o644, UID: -1, GID: -1}
+				snaps[i] = MultiSnapshotFile{Path: ch.Path, Existed: false, Perm: 0o644, UID: -1, GID: -1}
 				continue
 			}
 			return nil, fmt.Errorf("snapshot %s: %w", ch.Path, err)
@@ -474,7 +532,7 @@ func captureAndCheckMultiSnapshots(targets []confinedTarget) ([]multiSnapshotFil
 			return nil, fmt.Errorf("snapshot bundle exceeds max encoded size %d", maxMultiBytes)
 		}
 		perm, uid, gid := fileOwnership(info, 0o644)
-		snaps[i] = multiSnapshotFile{
+		snaps[i] = MultiSnapshotFile{
 			Path:    ch.Path,
 			Existed: true,
 			Content: data,
@@ -487,7 +545,7 @@ func captureAndCheckMultiSnapshots(targets []confinedTarget) ([]multiSnapshotFil
 	return snaps, nil
 }
 
-func installMultiTargets(targets []confinedTarget, snaps []multiSnapshotFile, isRollback bool) (applied []multiSnapshotFile, err error) {
+func installMultiTargets(targets []confinedTarget, snaps []MultiSnapshotFile, isRollback bool, beforeCommit func() error) (applied []MultiSnapshotFile, err error) {
 	roots := make(map[string]*os.Root)
 	defer func() {
 		for _, r := range roots {
@@ -554,13 +612,20 @@ func installMultiTargets(targets []confinedTarget, snaps []multiSnapshotFile, is
 		})
 	}
 
+	if beforeCommit != nil {
+		if berr := beforeCommit(); berr != nil {
+			cleanupStaged(0)
+			return nil, fmt.Errorf("persist committing journal: %w", berr)
+		}
+	}
+
 	// Phase B: rename all staged temp files, then execute deletions, then fsync touched dirs.
 	type dirKey struct {
 		root *os.Root
 		dir  string
 	}
 	dirsToSync := make(map[dirKey]bool)
-	applied = make([]multiSnapshotFile, 0, len(targets))
+	applied = make([]MultiSnapshotFile, 0, len(targets))
 
 	for idx, sf := range staged {
 		if rerr := sf.root.Rename(sf.tmpRel, sf.rel); rerr != nil {
@@ -594,7 +659,7 @@ func installMultiTargets(targets []confinedTarget, snaps []multiSnapshotFile, is
 	return applied, nil
 }
 
-func resolveWriteOwnership(ch FileChange, snap multiSnapshotFile) (perm os.FileMode, uid, gid int) {
+func resolveWriteOwnership(ch FileChange, snap MultiSnapshotFile) (perm os.FileMode, uid, gid int) {
 	perm = ch.Perm
 	if perm == 0 {
 		perm = snap.Perm
@@ -610,7 +675,7 @@ func resolveWriteOwnership(ch FileChange, snap multiSnapshotFile) (perm os.FileM
 
 func rollbackMultiFiles(ctx context.Context, runner interface {
 	ReloadOLS(context.Context) (string, error)
-}, applied []multiSnapshotFile, targets []confinedTarget, needReload bool) error {
+}, applied []MultiSnapshotFile, targets []confinedTarget, needReload bool) error {
 	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), takeoverRollbackWait)
 	defer cancel()
 
@@ -648,29 +713,166 @@ func rollbackMultiFiles(ctx context.Context, runner interface {
 	return nil
 }
 
-func finishMultiWriteError(t *Transaction, res *MultiApplyResult, cause, rbErr error, touched bool) error {
+func (t *Transaction) finishMultiWriteError(txID, snapID string, res *MultiApplyResult, cause, rbErr error, touched bool) error {
 	if !touched {
 		res.RolledBack = false
+		if jerr := t.writeMultiTxJournal(txID, snapID, txStateDone, res.Files); jerr != nil {
+			t.txRecoveryBlocked.Store(true)
+			return fmt.Errorf("%w (also failed to finalize tx journal: %w)", cause, jerr)
+		}
 		t.cleanupMultiSnapshot(res)
 		return cause
 	}
 	if rbErr != nil {
 		res.RolledBack = false
+		t.txRecoveryBlocked.Store(true)
 		return fmt.Errorf("%w; rollback FAILED: %w", cause, rbErr)
 	}
 	res.RolledBack = true
+	if jerr := t.writeMultiTxJournal(txID, snapID, txStateDone, res.Files); jerr != nil {
+		t.txRecoveryBlocked.Store(true)
+		return fmt.Errorf("%w (rolled back, but failed to finalize tx journal: %w)", cause, jerr)
+	}
 	t.cleanupMultiSnapshot(res)
 	return cause
 }
 
-func finishMultiRollback(t *Transaction, res *MultiApplyResult, cause string, rbErr error) error {
+func (t *Transaction) finishMultiRollback(txID, snapID string, res *MultiApplyResult, cause string, rbErr error) error {
 	if rbErr != nil {
 		res.RolledBack = false
+		t.txRecoveryBlocked.Store(true)
 		return fmt.Errorf("%s; rollback FAILED: %w", cause, rbErr)
 	}
 	res.RolledBack = true
+	if jerr := t.writeMultiTxJournal(txID, snapID, txStateDone, res.Files); jerr != nil {
+		t.txRecoveryBlocked.Store(true)
+		return fmt.Errorf("%s (rolled back, but failed to finalize tx journal: %w)", cause, jerr)
+	}
 	t.cleanupMultiSnapshot(res)
 	return fmt.Errorf("%s (rolled back)", cause)
+}
+
+func newMultiID() (string, error) {
+	var randBytes [4]byte
+	if _, err := rand.Read(randBytes[:]); err != nil {
+		return "", err
+	}
+	return time.Now().UTC().Format("20060102T150405Z") + "-" + hex.EncodeToString(randBytes[:]), nil
+}
+
+func (t *Transaction) writeMultiTxJournal(txID, snapID, state string, files []string) error {
+	j := MultiTxJournal{
+		TxID:       txID,
+		SnapshotID: snapID,
+		State:      state,
+		Files:      append([]string(nil), files...),
+		UpdatedAt:  time.Now().UTC().Format(time.RFC3339),
+	}
+	return t.Store.WriteJSON(multiTxJournalFile, j)
+}
+
+// RecoverPendingMultiTx inspects olsconf_tx_journal.json on startup under olsconf.lock.
+// Any transaction left in "committing" or "verifying" is rolled back from its snapshot
+// bundle and marked "done". If recovery fails, writes are blocked fail-closed until
+// a subsequent RecoverPendingMultiTx succeeds.
+func (t *Transaction) RecoverPendingMultiTx() (RecoveryReport, error) {
+	var rep RecoveryReport
+	err := t.Store.LockFile(olsLockName, func() error {
+		var j MultiTxJournal
+		rerr := t.Store.ReadJSON(multiTxJournalFile, &j)
+		if rerr != nil {
+			if errors.Is(rerr, store.ErrNotFound) {
+				t.txRecoveryBlocked.Store(false)
+				return nil
+			}
+			t.txRecoveryBlocked.Store(true)
+			rep.Blocked = true
+			rep.Error = rerr.Error()
+			return fmt.Errorf("read multi-tx journal: %w", rerr)
+		}
+
+		rep.TxID = j.TxID
+		rep.SnapshotID = j.SnapshotID
+		rep.PrevState = j.State
+		rep.Files = append([]string(nil), j.Files...)
+
+		switch j.State {
+		case txStateDone:
+			t.txRecoveryBlocked.Store(false)
+			return nil
+		case txStateStaging:
+			if werr := t.writeMultiTxJournal(j.TxID, j.SnapshotID, txStateDone, j.Files); werr != nil {
+				t.txRecoveryBlocked.Store(true)
+				rep.Blocked = true
+				rep.Error = werr.Error()
+				return fmt.Errorf("finalize staging multi-tx journal: %w", werr)
+			}
+			res := MultiApplyResult{SnapshotID: j.SnapshotID}
+			t.cleanupMultiSnapshot(&res)
+			t.txRecoveryBlocked.Store(false)
+			rep.Recovered = true
+			return nil
+		case txStateCommitting, txStateVerifying:
+			return t.recoverCommittedOrVerifyingLocked(j, &rep)
+		default:
+			err := fmt.Errorf("unknown multi-tx journal state %q", j.State)
+			t.txRecoveryBlocked.Store(true)
+			rep.Blocked = true
+			rep.Error = err.Error()
+			return err
+		}
+	})
+	return rep, err
+}
+
+func (t *Transaction) recoverCommittedOrVerifyingLocked(j MultiTxJournal, rep *RecoveryReport) error {
+	roots, err := t.allowedRoots()
+	if err != nil {
+		t.txRecoveryBlocked.Store(true)
+		rep.Blocked = true
+		rep.Error = err.Error()
+		return err
+	}
+	bundle, err := t.LoadMultiSnapshot(j.SnapshotID)
+	if err != nil {
+		t.txRecoveryBlocked.Store(true)
+		rep.Blocked = true
+		rep.Error = err.Error()
+		return fmt.Errorf("recover multi-tx %s load snapshot %s: %w", j.TxID, j.SnapshotID, err)
+	}
+	targets := make([]confinedTarget, len(bundle.Files))
+	for i, f := range bundle.Files {
+		rootDir, relPath, rerr := resolveConfinedTarget(f.Path, roots)
+		if rerr != nil {
+			t.txRecoveryBlocked.Store(true)
+			rep.Blocked = true
+			rep.Error = rerr.Error()
+			return rerr
+		}
+		targets[i] = confinedTarget{
+			change:  FileChange{Path: f.Path},
+			rootDir: rootDir,
+			relPath: relPath,
+		}
+	}
+	needReload := t.CLI != nil && !t.SkipReload
+	if rbErr := rollbackMultiFiles(context.Background(), t.CLI, bundle.Files, targets, needReload); rbErr != nil {
+		t.txRecoveryBlocked.Store(true)
+		rep.Blocked = true
+		rep.Error = rbErr.Error()
+		return fmt.Errorf("recover multi-tx %s rollback failed: %w", j.TxID, rbErr)
+	}
+	if werr := t.writeMultiTxJournal(j.TxID, j.SnapshotID, txStateDone, j.Files); werr != nil {
+		t.txRecoveryBlocked.Store(true)
+		rep.Blocked = true
+		rep.Error = werr.Error()
+		return fmt.Errorf("recover multi-tx %s finalize journal failed: %w", j.TxID, werr)
+	}
+	res := MultiApplyResult{SnapshotID: j.SnapshotID}
+	t.cleanupMultiSnapshot(&res)
+	t.txRecoveryBlocked.Store(false)
+	rep.Recovered = true
+	return nil
 }
 
 func (t *Transaction) probeMultiHealth(ctx context.Context, errLogOffset int64, changes []FileChange) error {
@@ -722,21 +924,20 @@ func (t *Transaction) httpdConfigForProbe(changes []FileChange) string {
 	return ""
 }
 
-func (t *Transaction) saveMultiSnapshot(files []multiSnapshotFile, note string) (string, error) {
+func (t *Transaction) saveMultiSnapshot(files []MultiSnapshotFile, note string) (string, error) {
 	if len(files) > maxMultiFiles {
 		return "", fmt.Errorf("too many files in multi snapshot: %d (max %d)", len(files), maxMultiFiles)
 	}
-	var randBytes [4]byte
-	if _, err := rand.Read(randBytes[:]); err != nil {
+	now := time.Now().UTC()
+	id, err := newMultiID()
+	if err != nil {
 		return "", err
 	}
-	now := time.Now().UTC()
-	id := now.Format("20060102T150405Z") + "-" + hex.EncodeToString(randBytes[:])
 	paths := make([]string, len(files))
 	for i, f := range files {
 		paths[i] = f.Path
 	}
-	bundle := multiSnapshotBundle{
+	bundle := MultiSnapshotBundle{
 		Meta: MultiSnapshotMeta{
 			ID:        id,
 			CreatedAt: now.Format(time.RFC3339),
@@ -763,43 +964,45 @@ func (t *Transaction) saveMultiSnapshot(files []multiSnapshotFile, note string) 
 	return id, nil
 }
 
-func (t *Transaction) loadMultiSnapshot(id string) (multiSnapshotBundle, error) {
+// LoadMultiSnapshot loads and verifies a multi-file snapshot bundle by ID,
+// enforcing allowed-root confinement, duplicate rejection, and SHA-256 checksums.
+func (t *Transaction) LoadMultiSnapshot(id string) (MultiSnapshotBundle, error) {
 	if !multiSnapIDRE.MatchString(id) {
-		return multiSnapshotBundle{}, store.ErrBadID
+		return MultiSnapshotBundle{}, store.ErrBadID
 	}
 	roots, err := t.allowedRoots()
 	if err != nil {
-		return multiSnapshotBundle{}, err
+		return MultiSnapshotBundle{}, err
 	}
 	path := filepath.Join(t.Store.Dir(), multiSnapSubdir, id+".json")
 	data, _, err := store.ReadRegularBounded(path, maxMultiBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return multiSnapshotBundle{}, store.ErrNotFound
+			return MultiSnapshotBundle{}, store.ErrNotFound
 		}
-		return multiSnapshotBundle{}, err
+		return MultiSnapshotBundle{}, err
 	}
-	var b multiSnapshotBundle
+	var b MultiSnapshotBundle
 	if uerr := json.Unmarshal(data, &b); uerr != nil {
-		return multiSnapshotBundle{}, uerr
+		return MultiSnapshotBundle{}, uerr
 	}
 	if len(b.Files) == 0 || len(b.Files) > maxMultiFiles {
-		return multiSnapshotBundle{}, fmt.Errorf("multi snapshot %s has invalid file count %d", id, len(b.Files))
+		return MultiSnapshotBundle{}, fmt.Errorf("multi snapshot %s has invalid file count %d", id, len(b.Files))
 	}
 	seen := make(map[string]bool, len(b.Files))
 	for i := range b.Files {
 		f := &b.Files[i]
 		if _, _, rerr := resolveConfinedTarget(f.Path, roots); rerr != nil {
-			return multiSnapshotBundle{}, fmt.Errorf("multi snapshot %s rejected path %s: %w", id, f.Path, rerr)
+			return MultiSnapshotBundle{}, fmt.Errorf("multi snapshot %s rejected path %s: %w", id, f.Path, rerr)
 		}
 		clean := filepath.Clean(f.Path)
 		if seen[clean] {
-			return multiSnapshotBundle{}, fmt.Errorf("multi snapshot %s contains duplicate path %s", id, clean)
+			return MultiSnapshotBundle{}, fmt.Errorf("multi snapshot %s contains duplicate path %s", id, clean)
 		}
 		seen[clean] = true
 		f.Path = clean
 		if f.Existed && store.SHA256Hex(f.Content) != f.SHA256 {
-			return multiSnapshotBundle{}, fmt.Errorf("multi snapshot %s checksum mismatch on %s", id, f.Path)
+			return MultiSnapshotBundle{}, fmt.Errorf("multi snapshot %s checksum mismatch on %s", id, f.Path)
 		}
 	}
 	return b, nil

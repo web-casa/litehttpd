@@ -217,6 +217,7 @@ func equalExtProcessors(a, b []olsconf.ExtProcessor) bool {
 			x.PersistConn != y.PersistConn || x.Backlog != y.Backlog ||
 			x.ChildrenEnv != y.ChildrenEnv || x.RespBuffer != y.RespBuffer ||
 			x.InitTimeout != y.InitTimeout || x.RetryTimeout != y.RetryTimeout ||
+			x.AutoStart != y.AutoStart ||
 			x.Path != y.Path || x.Workers != y.Workers ||
 			x.MemSoftLimit != y.MemSoftLimit || x.MemHardLimit != y.MemHardLimit ||
 			x.ProcSoftLimit != y.ProcSoftLimit || x.ProcHardLimit != y.ProcHardLimit ||

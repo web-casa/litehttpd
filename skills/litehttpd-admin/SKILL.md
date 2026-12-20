@@ -69,22 +69,27 @@ Write-enabled HTTPS configuration using a scoped token file (avoid committing to
 
 ### Exposed MCP Tools & Resources
 
-**Read-only tools (11 — always available):**
+**Read-only tools (16 — always available):**
 - `litehttpd_doctor` — Environment and health diagnostics
 - `litehttpd_list_sites` — Managed, imported, and external sites
 - `litehttpd_list_proxies` — Reverse proxy sites and upstream mappings
 - `litehttpd_discover_ports` — Local listening ports with systemd cgroup unit correlation
 - `litehttpd_discover_containers` — Opt-in Docker/Podman port discovery (default OFF)
-- `litehttpd_audit_tls` — Three-way TLS & PQC (`X25519MLKEM768`) consistency audit
+- `litehttpd_audit_tls` — Three-way TLS & PQC (`X25519MLKEM768`) consistency audit (supports `check_ocsp` for online RFC 6960 verification)
 - `litehttpd_probe_upstream` — Upstream reachability probe (`HEAD 501` falls back to `GET`)
 - `litehttpd_test_sse` — Verify incremental SSE streaming without buffering
 - `litehttpd_test_ws` — RFC 6455 WebSocket upgrade verification
 - `litehttpd_audit_htaccess` — Audit a site's `.htaccess` compatibility
 - `litehttpd_tail_logs` — Tail `error`, `access`, `admin`, or `audit` logs
+- `litehttpd_rtreport` — Read aggregated OLS native `RTReport` telemetry across active workers
+- `litehttpd_health_status` — Read active upstream health monitor status and 24-hour (`288 × 5m`) availability metrics
+- `litehttpd_list_snapshots` — List stored OpenLiteSpeed configuration snapshots
+- `litehttpd_diff_snapshot` — Compute a bounded Myers unified diff between a stored snapshot and disk
+- `litehttpd_list_alerts` — List recent redacted alert delivery history entries
 
 **Write tools (3 — require `--allow-write`):**
-- `litehttpd_create_proxy` — Create a reverse proxy (`dry_run: true` previews with zero state mutation)
-- `litehttpd_issue_cert` — Issue/renew HTTP-01 or DNS-01 certs (`dry_run: true` runs `preflight_only` checks)
+- `litehttpd_create_proxy` — Create a reverse proxy (supports route-level `strip_prefix`; `dry_run: true` previews with zero state mutation)
+- `litehttpd_issue_cert` — Issue/renew HTTP-01 or DNS-01 certs (supports `staging` and `email` overrides; `dry_run: true` runs `preflight_only` checks)
 - `litehttpd_update_defense` — Update 5D edge defense policy (`dry_run: true` previews with zero state mutation)
 
 **MCP resources (3):**
@@ -109,7 +114,7 @@ Tokens have the format `lht_<8hex_id>_<43char_base64url>` (256-bit random body, 
 
 - `POST /api/v1/auth/password` and `POST /api/v1/auth/logout` strictly require an interactive browser session cookie (`litehttpd_admin_session`) plus `X-CSRF-Token` and reject every Bearer token (including `admin`).
 - Whenever an `Authorization` header is present on a request, authentication **never** falls back to the session cookie; invalid, expired, or revoked Bearer tokens always fail closed with `401 Unauthorized`.
-- All scopes are **instance-wide** in LiteHTTPD Admin v3.2.0 (per-site ACLs are not yet included). Issue separate, short-lived tokens with the narrowest scope each agent needs.
+- All scopes are **instance-wide** in LiteHTTPD Admin v3.3.0 (per-site ACLs are not yet included). Issue separate, short-lived tokens with the narrowest scope each agent needs.
 
 ## 4. End-to-End Recipes
 
@@ -177,4 +182,19 @@ For wildcard certificates, pass an explicit concrete `"sni"` hostname (e.g., `"a
 - **Container socket threat model (default OFF)**: Connecting directly to a raw Docker or Podman socket grants engine-equivalent kernel privilege. Although LiteHTTPD Admin restricts requests at the application layer to read-only `GET /containers/json` (2s timeout, 2 MiB cap, no `Env`/`Mounts`), this does not replace a dedicated read-only socket proxy. Keep `container_discovery: false` unless explicitly needed.
 - **`dry_run` semantics**: `litehttpd_create_proxy` and `litehttpd_update_defense` with `dry_run: true` guarantee zero business configuration mutations and no OLS reloads (while still appending structured audit entries). `litehttpd_issue_cert` with `dry_run: true` returns `preflight_only` after checking parameters, provider existence, and current cert metadata — it never creates an ACME order or modifies DNS records (while still appending structured audit entries).
 - **MCP audit trail**: In `--uds` / `--url` API mode, MCP emits structured JSON audit events (without secrets) to `stderr` (`actor: "mcp-api"`), complementing server-side HTTP API audit entries in `audit.ndjson`. In `--direct` mode, MCP writes audit events directly to `audit.ndjson` (`actor: "mcp-local-uid:<uid>"`).
-- **Outbound SSRF protections**: DNS provider APIs, public webhooks, and public TLS audits enforce global-unicast public-only IP dialing (`PolicyPublicOnly`), disable environment proxies, and forbid redirects. Internal webhooks require explicit `allow_loopback: true` and are restricted to `127.0.0.1` / `::1`.
+- **Outbound SSRF protections**: DNS provider APIs, public webhooks, alert channels (`webhook`/`slack`/`discord`/`telegram`/`smtp`), and public TLS/OCSP audits enforce global-unicast public-only IP dialing (`PolicyPublicOnly`), disable environment proxies, and forbid redirects. Internal webhooks require explicit `allow_loopback: true` and are restricted to `127.0.0.1` / `::1`.
+
+## 6. v3.3.0 CLI Subcommands & Security Contracts
+
+### New CLI Commands
+- `litehttpd-admin config export [--config ...] [--out <path>]` — Export a sanitized, typed `BundleV1` JSON file (no raw OLS configs, executable paths, includes, or secrets).
+- `litehttpd-admin config import --file <path> [--config ...] [--dry-run] [--credential-policy keep_existing|require_reenter|clear] [--overwrite <site1,site2>] [--json]` — Strictly validates `BundleV1` (rejecting unknown fields such as raw `ols_configs`), previews diffs with a token bound to `{bundle_sha256, target_etags, overwrite_sites, expires_at}`, and applies under strict lock order `access_lists.lock -> sites.lock -> olsconf.lock -> alerts.lock`.
+- `litehttpd-admin php list [--config ...] [--json]` — Safely probes compile-time allowlisted LSPHP binaries under `ols_root` (`os.OpenRoot`, non-symlink, trusted owner, non-world-writable) and lists global LSAPI pools.
+
+### New v3.3.0 Security Contracts
+- **OLS-Native Access Lists**: Enforced via `vhconf.conf` `realm` + `context` `accessControl` (works across `proxy`/`static`/`lsapi`/`fcgi` contexts with zero C11 changes). Authentication files live outside web roots at `<olsRoot>/conf/vhosts/<site>/lht_access.htpasswd` (`0:<workerGID> 0640`, parent `0750`), hashed with pure-stdlib SHA-512 crypt (`$6$`). Strict modes: `IP Only`, `Auth-or-API-Key Only`, or `IP AND Auth`; sub-path prefixes normalize to trailing `/`.
+- **Domain-Isolated Alerts Vault**: Alert channel credentials (`webhook`, `telegram`, `slack`, `discord`, `smtp`) are sealed in `alerts.enc.json` using an isolated master key `alerts.key` and AAD prefix `alert:` — completely separated from DNS-01's `secrets.key` / `dns_providers.enc.json` to prevent cross-file rotation tearing.
+- **DNSPod & Route53 DNS-01 Providers**: `dnspod` supports Tencent Cloud API v3 (`TC3-HMAC-SHA256`) with explicit `region: "cn" | "intl"` (read-only auth check). `route53` uses AWS SigV4 (`AWS4-HMAC-SHA256`), serializes local writes with `route53_rrset.lock`, paginates `ListResourceRecordSets`, preserves TTL/sibling TXT values, and fails closed on non-Simple routing policies.
+- **RFC 6960 OCSP Verification**: Stapled OCSP responses are verified locally when present; enabling `check_ocsp: true` triggers bounded online OCSP checks via `netguard.ValidateOCSPURL` (`PolicyPublicOnly`, pinned IP, no proxy/redirects, 3s timeout, 256 KiB cap) with full `ResponderID`, delegated `id-kp-OCSPSigning` EKU, signature, and freshness validation.
+- **Authenticated Prometheus Endpoint**: The sole Prometheus exposition endpoint is `GET /api/v1/metrics/prometheus` (requires `ScopeRead`; no unauthenticated `/metrics` is exposed). Cardinality caps (`VHost ≤ 128`, `ExtApp ≤ 128`, `Backend ≤ 256`, `Cert ≤ 256`, label `≤ 128B`, body `≤ 1 MiB`) omit high-cardinality URI/client-IP labels.
+- **Crash-Recovery Journal**: `olsconf.ApplyMulti` persists `olsconf_tx_journal.json` (`staging -> committing -> verifying -> done`). On startup, `RecoverPendingMultiTx()` rolls back interrupted commits or fails closed (`recovery_blocked: true` in `GET /api/v1/health`).

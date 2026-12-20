@@ -63,6 +63,11 @@ type Backend interface {
 	IssueCert(ctx context.Context, args map[string]any) (any, error)
 	UpdateDefense(ctx context.Context, args map[string]any) (any, error)
 	OpenAPISpec(ctx context.Context) ([]byte, error)
+	RTReport(ctx context.Context) (any, error)
+	HealthStatus(ctx context.Context) (any, error)
+	ListSnapshots(ctx context.Context) (any, error)
+	DiffSnapshot(ctx context.Context, args map[string]any) (any, error)
+	ListAlerts(ctx context.Context) (any, error)
 	AuditToolCall(tool string, readOnly bool, allowed bool, result string, detail string)
 }
 

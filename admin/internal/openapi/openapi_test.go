@@ -200,7 +200,7 @@ func TestMarshalJSONAndValidateParity(t *testing.T) {
 		t.Errorf("Site must use domains, not aliases")
 	}
 	qpProps := schemas["QuickProxyRequest"].(map[string]any)["properties"].(map[string]any)
-	for _, f := range []string{"domain", "target", "name", "profile", "auto_ssl", "streaming_mode", "websocket", "force_https", "backends", "routes", "listeners", "defense_preset", "clear_defense_preset", "enabled"} {
+	for _, f := range []string{"domain", "target", "name", "profile", "auto_ssl", "streaming_mode", "websocket", "force_https", "backends", "routes", "listeners", "defense_preset", "clear_defense_preset", "header_preset", "clear_header_preset", "enabled"} {
 		if _, ok := qpProps[f]; !ok {
 			t.Errorf("QuickProxyRequest missing field %q", f)
 		}
@@ -211,9 +211,19 @@ func TestMarshalJSONAndValidateParity(t *testing.T) {
 		}
 	}
 	dnsInProps := schemas["DNSProviderInput"].(map[string]any)["properties"].(map[string]any)
-	for _, nested := range []string{"cloudflare", "aliyun", "webhook"} {
+	for _, nested := range []string{"cloudflare", "aliyun", "webhook", "dnspod", "route53"} {
 		if _, ok := dnsInProps[nested]; !ok {
 			t.Errorf("DNSProviderInput missing nested field %q", nested)
+		}
+	}
+	dnsViewTypeEnum := schemas["DNSProviderView"].(map[string]any)["properties"].(map[string]any)["type"].(map[string]any)["enum"].([]any)
+	dnsTypeSet := make(map[string]bool, len(dnsViewTypeEnum))
+	for _, v := range dnsViewTypeEnum {
+		dnsTypeSet[v.(string)] = true
+	}
+	for _, want := range []string{"cloudflare", "aliyun", "webhook", "dnspod", "route53"} {
+		if !dnsTypeSet[want] {
+			t.Errorf("DNSProviderView.type enum missing %q", want)
 		}
 	}
 	dnsViewProps := schemas["DNSProviderView"].(map[string]any)["properties"].(map[string]any)
@@ -223,15 +233,50 @@ func TestMarshalJSONAndValidateParity(t *testing.T) {
 		}
 	}
 	certProps := schemas["CertIssueRequest"].(map[string]any)["properties"].(map[string]any)
-	for _, bad := range []string{"email", "staging", "dry_run"} {
-		if _, exists := certProps[bad]; exists {
-			t.Errorf("CertIssueRequest must not include unsupported field %q", bad)
+	for _, want := range []string{"email", "staging"} {
+		if _, exists := certProps[want]; !exists {
+			t.Errorf("CertIssueRequest missing field %q", want)
 		}
 	}
+	if _, exists := certProps["dry_run"]; exists {
+		t.Errorf("CertIssueRequest must not include unsupported field %q", "dry_run")
+	}
 	tlsReqProps := schemas["TLSAuditRequest"].(map[string]any)["properties"].(map[string]any)
-	for _, f := range []string{"site", "domain", "sni", "cert_path", "local_addr", "public_port", "skip_public", "check_hsts", "probe_pqc"} {
+	for _, f := range []string{"site", "domain", "sni", "cert_path", "local_addr", "public_port", "skip_public", "check_hsts", "check_ocsp", "probe_pqc"} {
 		if _, ok := tlsReqProps[f]; !ok {
 			t.Errorf("TLSAuditRequest missing field %q", f)
+		}
+	}
+	tlsEpProps := schemas["TLSProbeEndpoint"].(map[string]any)["properties"].(map[string]any)
+	if _, ok := tlsEpProps["ocsp"]; !ok {
+		t.Errorf("TLSProbeEndpoint missing ocsp field")
+	}
+	for _, v33Schema := range []string{
+		"OCSPAuditResult",
+		"AccessList",
+		"AccessListCreateRequest",
+		"AccessListUpdateRequest",
+		"HealthMonSiteConfig",
+		"RTReportSnapshot",
+		"TelemetryPoint",
+		"TelemetrySeriesResponse",
+		"WhitelistStatus",
+		"AlertChannelInput",
+		"AlertChannelView",
+		"AlertRule",
+		"AlertHistoryResponse",
+		"SnapshotDiffResponse",
+		"MultiSnapshotDiffResponse",
+		"ConfigBundleV1",
+		"ConfigImportPreviewRequest",
+		"ConfigImportApplyRequest",
+		"ConfigImportApplyResponse",
+		"PHPInventory",
+		"PHPPoolRequest",
+		"SitePHPUpdateRequest",
+	} {
+		if _, ok := schemas[v33Schema]; !ok {
+			t.Errorf("missing v3.3.0 schema %q", v33Schema)
 		}
 	}
 	tlsRepProps := schemas["TLSAuditReport"].(map[string]any)["properties"].(map[string]any)
@@ -324,6 +369,21 @@ func TestBuildDefaultsAndDuplicatePathParams(t *testing.T) {
 			Method: "",
 			Path:   "/ignored",
 		},
+		{
+			Method:              "GET",
+			Path:                "/api/v1/metrics/prometheus",
+			AuthMode:            AuthAny,
+			Scope:               "read",
+			ResponseContentType: "text/plain; version=0.0.4; charset=utf-8",
+		},
+		{
+			Method:        "POST",
+			Path:          "/api/v1/access-lists",
+			AuthMode:      AuthAny,
+			Scope:         "defense:write",
+			CSRF:          true,
+			SuccessStatus: 201,
+		},
 	}
 	doc := Build("", routes)
 	info := doc["info"].(map[string]any)
@@ -331,6 +391,15 @@ func TestBuildDefaultsAndDuplicatePathParams(t *testing.T) {
 		t.Fatalf("empty version defaulted to %v, want dev", info["version"])
 	}
 	paths := doc["paths"].(map[string]map[string]any)
+	promOp := paths["/api/v1/metrics/prometheus"]["get"].(map[string]any)
+	promContent := promOp["responses"].(map[string]any)["200"].(map[string]any)["content"].(map[string]any)
+	if _, ok := promContent["text/plain; version=0.0.4; charset=utf-8"]; !ok {
+		t.Fatalf("prometheus route missing text/plain media type: %#v", promContent)
+	}
+	alOp := paths["/api/v1/access-lists"]["post"].(map[string]any)
+	if _, ok := alOp["responses"].(map[string]any)["201"]; !ok {
+		t.Fatalf("access-lists create route missing 201 response: %#v", alOp["responses"])
+	}
 	if _, exists := paths["/ignored"]; exists {
 		t.Fatalf("expected empty-method route to be skipped")
 	}

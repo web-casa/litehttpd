@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::protocol::{json_escape, read_bounded_line, CONN_IO_TIMEOUT};
 use crate::state::{is_known_source, KNOWN_SOURCES, MAX_TTL_SECS};
-use crate::{cidr, metrics};
+use crate::{cidr, metrics, persist};
 
 pub(crate) const DEFAULT_SOCK_PATH: &str = "/run/litehttpd-firewalld/firewall.sock";
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -231,6 +231,66 @@ fn query_uds_line(sock_path: &Path, cmd: &[u8]) -> Result<String, String> {
     query_uds_line_timeout(sock_path, cmd, CONN_IO_TIMEOUT)
 }
 
+fn query_uds_whitelist_text(sock_path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut stream = UnixStream::connect(sock_path)
+        .map_err(|e| format!("cannot connect to {}: {}", sock_path.display(), e))?;
+    let _ = stream.set_read_timeout(Some(CONN_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CONN_IO_TIMEOUT));
+    stream
+        .write_all(b"wl\nq\n")
+        .map_err(|e| format!("write error on {}: {}", sock_path.display(), e))?;
+    let mut buf = Vec::new();
+    let n = stream
+        .take((MAX_STATUS_RESPONSE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read error on {}: {}", sock_path.display(), e))?;
+    if n == 0 {
+        return Err("daemon closed connection without response".to_string());
+    }
+    if n > MAX_STATUS_RESPONSE_BYTES {
+        return Err("whitelist response exceeded size limit".to_string());
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let trimmed = text.strip_suffix("ok q\n").unwrap_or(&text);
+    if trimmed.starts_with("err ") {
+        return Err(trimmed.trim().to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn render_whitelist_table(wl_text: &str) -> Result<String, String> {
+    let mut lines = wl_text.lines();
+    let header = lines
+        .next()
+        .ok_or_else(|| "empty whitelist response".to_string())?;
+    if !header.starts_with("ok wl ") {
+        return Err(format!("unexpected whitelist header: {}", header));
+    }
+    let mut out = String::new();
+    out.push_str("LiteHTTPD Firewalld Whitelist\n");
+    out.push_str(&format!("  {}\n", header.trim_start_matches("ok wl ")));
+    out.push_str(&format!(
+        "\n{:<43} {:<10} {:<12} {}\n",
+        "TARGET", "ORIGIN", "ADDED_AT", "NOTE"
+    ));
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut cols = line.splitn(4, '\t');
+        let target = cols.next().unwrap_or("-");
+        let origin = cols.next().unwrap_or("-");
+        let added_at = cols.next().unwrap_or("0");
+        let note = cols.next().unwrap_or("");
+        out.push_str(&format!(
+            "{:<43} {:<10} {:<12} {}\n",
+            target, origin, added_at, note
+        ));
+    }
+    Ok(out)
+}
+
 fn query_status_json(sock_path: &Path) -> Result<String, String> {
     query_uds_line(sock_path, b"sj\n")
 }
@@ -301,8 +361,12 @@ fn query_aggregate_snapshot(sock_path: &Path) -> metrics::FirewalldAggregateSnap
 
 pub(crate) fn print_usage() {
     eprintln!(
-        "litehttpd-firewalld {}\n\nUsage:\n  litehttpd-firewalld                                         Run firewall daemon\n  litehttpd-firewalld status [OPTIONS]                        Query active bans and source totals\n  litehttpd-firewalld metrics [OPTIONS]                       Read OLS SHM & firewalld aggregate metrics\n  litehttpd-firewalld ban <IP|CIDR> [TTL] [OPTIONS]           Block an IPv4/IPv6 address or canonical CIDR (CIDR: admin only)\n  litehttpd-firewalld unban <IP|CIDR> [OPTIONS]               Unblock an IPv4/IPv6 address or canonical CIDR (admin only)\n  litehttpd-firewalld flush (--source <SRC> | --all --yes)    Flush bans by source or all (admin only)\n\nStatus options:\n  --source <SRC>          Filter displayed entries by source tag\n  --json                  Emit raw JSON status from daemon (UDS 'sj' command)\n  --sock <PATH>           Override Unix domain socket path (default: $LITEHTTPD_FW_SOCK or {})\n\nMetrics options:\n  --prometheus            Emit Prometheus text format (default)\n  --json                  Emit JSON metrics (no IP lists)\n  --metrics-shm <PATH>    Override OLS SHM metrics path (default: $LITEHTTPD_METRICS_PATH or {})\n  --sock <PATH>           Override Unix domain socket path\n\nBan / Unban / Flush options:\n  --source <SRC>          Source tag: bot-challenge, brute-force, manual, rate-limit\n  --ttl <SECS>            Optional ban duration in seconds (1..={}, omit for permanent)\n  --all                   Flush all active bans (requires --yes)\n  --yes                   Confirm destructive 'flush --all'\n  --sock <PATH>           Override Unix domain socket path\n\nGeneral options:\n  -V, --version           Print version\n  -h, --help              Show this help message",
-        VERSION, DEFAULT_SOCK_PATH, metrics::DEFAULT_METRICS_SHM_PATH, MAX_TTL_SECS
+        "litehttpd-firewalld {}\n\nUsage:\n  litehttpd-firewalld                                         Run firewall daemon\n  litehttpd-firewalld status [OPTIONS]                        Query active bans and source totals\n  litehttpd-firewalld metrics [OPTIONS]                       Read OLS SHM & firewalld aggregate metrics\n  litehttpd-firewalld ban <IP|CIDR> [TTL] [OPTIONS]           Block an IPv4/IPv6 address or canonical CIDR (CIDR: admin only)\n  litehttpd-firewalld unban <IP|CIDR> [OPTIONS]               Unblock an IPv4/IPv6 address or canonical CIDR (admin only)\n  litehttpd-firewalld allow <IP|CIDR> [OPTIONS]               Add IP/CIDR to dynamic whitelist (admin only)\n  litehttpd-firewalld unallow <IP|CIDR> [OPTIONS]             Remove IP/CIDR from dynamic whitelist (admin only)\n  litehttpd-firewalld whitelist [OPTIONS]                     List static and dynamic whitelist entries (admin only)\n  litehttpd-firewalld flush (--source <SRC> | --all --yes)    Flush bans by source or all (admin only)\n\nStatus options:\n  --source <SRC>          Filter displayed entries by source tag\n  --json                  Emit raw JSON status from daemon (UDS 'sj' command)\n  --sock <PATH>           Override Unix domain socket path (default: $LITEHTTPD_FW_SOCK or {})\n\nMetrics options:\n  --prometheus            Emit Prometheus text format (default)\n  --json                  Emit JSON metrics (no IP lists)\n  --metrics-shm <PATH>    Override OLS SHM metrics path (default: $LITEHTTPD_METRICS_PATH or {})\n  --sock <PATH>           Override Unix domain socket path\n\nBan / Unban / Allow / Unallow / Whitelist / Flush options:\n  --source <SRC>          Source tag: bot-challenge, brute-force, manual, rate-limit\n  --ttl <SECS>            Optional ban duration in seconds (1..={}, omit for permanent)\n  --note <TEXT>           Optional whitelist note (no commas/control chars, max {} bytes)\n  --force                 Allow 'allow' to unban a broader parent CIDR ban\n  --json                  Emit raw JSON whitelist from daemon (UDS 'wlj' command)\n  --all                   Flush all active bans (requires --yes)\n  --yes                   Confirm destructive 'flush --all'\n  --sock <PATH>           Override Unix domain socket path\n\nGeneral options:\n  -V, --version           Print version\n  -h, --help              Show this help message",
+        VERSION,
+        DEFAULT_SOCK_PATH,
+        metrics::DEFAULT_METRICS_SHM_PATH,
+        MAX_TTL_SECS,
+        persist::MAX_WHITELIST_NOTE_BYTES
     );
 }
 
@@ -592,6 +656,323 @@ pub(crate) fn run_unban_cli(args: &[String]) -> i32 {
         Err(e) => {
             eprintln!("error: {}", e);
             1
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct AllowCliArgs {
+    target: String,
+    note: String,
+    force: bool,
+    sock_override: Option<String>,
+}
+
+fn validate_cli_whitelist_note(raw: &str) -> Result<String, CliParseError> {
+    let trimmed = raw.trim();
+    if trimmed.len() > persist::MAX_WHITELIST_NOTE_BYTES {
+        return Err(CliParseError::Error(format!(
+            "whitelist note exceeds {} bytes",
+            persist::MAX_WHITELIST_NOTE_BYTES
+        )));
+    }
+    if trimmed.contains(',') {
+        return Err(CliParseError::Error(
+            "whitelist note must not contain ','".to_string(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(CliParseError::Error(
+            "whitelist note must not contain control characters".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_allow_args(args: &[String]) -> Result<AllowCliArgs, CliParseError> {
+    let mut target_raw: Option<String> = None;
+    let mut note = String::new();
+    let mut force = false;
+    let mut sock_override: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--note" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(CliParseError::Error(
+                        "--note requires a text argument".to_string(),
+                    ));
+                }
+                note = validate_cli_whitelist_note(&args[i])?;
+            }
+            s if s.starts_with("--note=") => {
+                note = validate_cli_whitelist_note(&s["--note=".len()..])?;
+            }
+            "--force" => force = true,
+            "--sock" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(CliParseError::Error(
+                        "--sock requires a path argument".to_string(),
+                    ));
+                }
+                sock_override = Some(args[i].clone());
+            }
+            s if s.starts_with("--sock=") => {
+                sock_override = Some(s["--sock=".len()..].to_string());
+            }
+            "-h" | "--help" => return Err(CliParseError::Help),
+            other if other.starts_with('-') => {
+                return Err(CliParseError::Error(format!(
+                    "unknown allow option '{}'",
+                    other
+                )));
+            }
+            pos => {
+                if target_raw.is_none() {
+                    target_raw = Some(pos.trim().to_string());
+                } else {
+                    return Err(CliParseError::Error(format!(
+                        "unexpected extra argument '{}'",
+                        pos
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let raw = target_raw
+        .ok_or_else(|| CliParseError::Error("allow requires an IP or CIDR address".to_string()))?;
+    let parsed = cidr::parse_target(&raw, 1, 1).map_err(CliParseError::Error)?;
+    Ok(AllowCliArgs {
+        target: parsed.to_string(),
+        note,
+        force,
+        sock_override,
+    })
+}
+
+fn format_allow_wire_cmd(args: &AllowCliArgs) -> String {
+    if args.force {
+        format!("wa,{},{},force\n", args.target, args.note)
+    } else if args.note == "force" {
+        // Trailing empty 4th field disambiguates literal note "force" from force flag.
+        format!("wa,{},{},\n", args.target, args.note)
+    } else if !args.note.is_empty() {
+        format!("wa,{},{}\n", args.target, args.note)
+    } else {
+        format!("wa,{}\n", args.target)
+    }
+}
+
+pub(crate) fn run_allow_cli(args: &[String]) -> i32 {
+    let parsed = match parse_allow_args(args) {
+        Ok(v) => v,
+        Err(CliParseError::Help) => {
+            print_usage();
+            return 0;
+        }
+        Err(CliParseError::Error(msg)) => {
+            eprintln!("error: {}", msg);
+            return 1;
+        }
+    };
+    let sock_path_str = parsed.sock_override.clone().unwrap_or_else(|| {
+        std::env::var("LITEHTTPD_FW_SOCK").unwrap_or_else(|_| DEFAULT_SOCK_PATH.to_string())
+    });
+    let wire = format_allow_wire_cmd(&parsed);
+    match query_uds_line_timeout(
+        Path::new(&sock_path_str),
+        wire.as_bytes(),
+        CLI_MUTATION_TIMEOUT,
+    ) {
+        Ok(resp) if resp.starts_with("ok wa ") => {
+            print!("{}", resp);
+            0
+        }
+        Ok(resp) => {
+            eprintln!("error: unexpected allow response '{}'", resp.trim());
+            1
+        }
+        Err(e) => {
+            eprintln!("error: {}", e);
+            1
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct UnallowCliArgs {
+    target: String,
+    sock_override: Option<String>,
+}
+
+fn parse_unallow_args(args: &[String]) -> Result<UnallowCliArgs, CliParseError> {
+    let mut target_raw: Option<String> = None;
+    let mut sock_override: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sock" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(CliParseError::Error(
+                        "--sock requires a path argument".to_string(),
+                    ));
+                }
+                sock_override = Some(args[i].clone());
+            }
+            s if s.starts_with("--sock=") => {
+                sock_override = Some(s["--sock=".len()..].to_string());
+            }
+            "-h" | "--help" => return Err(CliParseError::Help),
+            other if other.starts_with('-') => {
+                return Err(CliParseError::Error(format!(
+                    "unknown unallow option '{}'",
+                    other
+                )));
+            }
+            pos => {
+                if target_raw.is_none() {
+                    target_raw = Some(pos.trim().to_string());
+                } else {
+                    return Err(CliParseError::Error(format!(
+                        "unexpected extra argument '{}'",
+                        pos
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let raw = target_raw.ok_or_else(|| {
+        CliParseError::Error("unallow requires an IP or CIDR address".to_string())
+    })?;
+    let parsed = cidr::parse_target(&raw, 1, 1).map_err(CliParseError::Error)?;
+    Ok(UnallowCliArgs {
+        target: parsed.to_string(),
+        sock_override,
+    })
+}
+
+pub(crate) fn run_unallow_cli(args: &[String]) -> i32 {
+    let parsed = match parse_unallow_args(args) {
+        Ok(v) => v,
+        Err(CliParseError::Help) => {
+            print_usage();
+            return 0;
+        }
+        Err(CliParseError::Error(msg)) => {
+            eprintln!("error: {}", msg);
+            return 1;
+        }
+    };
+    let sock_path_str = parsed.sock_override.clone().unwrap_or_else(|| {
+        std::env::var("LITEHTTPD_FW_SOCK").unwrap_or_else(|_| DEFAULT_SOCK_PATH.to_string())
+    });
+    let wire = format!("wd,{}\n", parsed.target);
+    match query_uds_line_timeout(
+        Path::new(&sock_path_str),
+        wire.as_bytes(),
+        CLI_MUTATION_TIMEOUT,
+    ) {
+        Ok(resp) if resp.starts_with("ok wd ") => {
+            print!("{}", resp);
+            0
+        }
+        Ok(resp) => {
+            eprintln!("error: unexpected unallow response '{}'", resp.trim());
+            1
+        }
+        Err(e) => {
+            eprintln!("error: {}", e);
+            1
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct WhitelistCliArgs {
+    json_mode: bool,
+    sock_override: Option<String>,
+}
+
+fn parse_whitelist_args(args: &[String]) -> Result<WhitelistCliArgs, CliParseError> {
+    let mut json_mode = false;
+    let mut sock_override: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json_mode = true,
+            "--sock" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(CliParseError::Error(
+                        "--sock requires a path argument".to_string(),
+                    ));
+                }
+                sock_override = Some(args[i].clone());
+            }
+            s if s.starts_with("--sock=") => {
+                sock_override = Some(s["--sock=".len()..].to_string());
+            }
+            "-h" | "--help" => return Err(CliParseError::Help),
+            other => {
+                return Err(CliParseError::Error(format!(
+                    "unknown whitelist option '{}'",
+                    other
+                )));
+            }
+        }
+        i += 1;
+    }
+    Ok(WhitelistCliArgs {
+        json_mode,
+        sock_override,
+    })
+}
+
+pub(crate) fn run_whitelist_cli(args: &[String]) -> i32 {
+    let parsed = match parse_whitelist_args(args) {
+        Ok(v) => v,
+        Err(CliParseError::Help) => {
+            print_usage();
+            return 0;
+        }
+        Err(CliParseError::Error(msg)) => {
+            eprintln!("error: {}", msg);
+            return 1;
+        }
+    };
+    let sock_path_str = parsed.sock_override.clone().unwrap_or_else(|| {
+        std::env::var("LITEHTTPD_FW_SOCK").unwrap_or_else(|_| DEFAULT_SOCK_PATH.to_string())
+    });
+    if parsed.json_mode {
+        match query_uds_line(Path::new(&sock_path_str), b"wlj\n") {
+            Ok(line) => {
+                print!("{}", line);
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {}", e);
+                1
+            }
+        }
+    } else {
+        match query_uds_whitelist_text(Path::new(&sock_path_str))
+            .and_then(|txt| render_whitelist_table(&txt))
+        {
+            Ok(table) => {
+                print!("{}", table);
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {}", e);
+                1
+            }
         }
     }
 }
@@ -1258,5 +1639,67 @@ mod tests {
         assert!(
             json_empty.contains("\"filtered_count\":0,\"filtered_cidr_count\":0,\"entries\":[]}")
         );
+    }
+
+    #[test]
+    fn allow_unallow_whitelist_cli_parsers_and_uds_roundtrip() {
+        let s = |vals: &[&str]| -> Vec<String> { vals.iter().map(|x| (*x).to_string()).collect() };
+
+        let a1 = parse_allow_args(&s(&["203.0.113.5"])).unwrap();
+        assert_eq!(format_allow_wire_cmd(&a1), "wa,203.0.113.5\n");
+        let a2 = parse_allow_args(&s(&["203.0.113.0/24", "--note", "office"])).unwrap();
+        assert_eq!(format_allow_wire_cmd(&a2), "wa,203.0.113.0/24,office\n");
+        let a3 = parse_allow_args(&s(&["203.0.113.5", "--force"])).unwrap();
+        assert_eq!(format_allow_wire_cmd(&a3), "wa,203.0.113.5,,force\n");
+        let a4 = parse_allow_args(&s(&["10.0.0.0/8", "--note=rfc1918", "--force"])).unwrap();
+        assert_eq!(format_allow_wire_cmd(&a4), "wa,10.0.0.0/8,rfc1918,force\n");
+
+        // Reject comma, control char, oversized note, and non-canonical CIDR
+        assert!(parse_allow_args(&s(&["203.0.113.5", "--note", "bad,note"])).is_err());
+        assert!(parse_allow_args(&s(&["203.0.113.5", "--note", "bad\nnote"])).is_err());
+        let big = "x".repeat(persist::MAX_WHITELIST_NOTE_BYTES + 1);
+        assert!(parse_allow_args(&s(&["203.0.113.5", "--note", &big])).is_err());
+        assert!(parse_allow_args(&s(&["203.0.113.5/24"])).is_err());
+
+        let ua = parse_unallow_args(&s(&["::ffff:203.0.113.5"])).unwrap();
+        assert_eq!(ua.target, "203.0.113.5");
+        assert!(parse_unallow_args(&s(&[])).is_err());
+
+        let w1 = parse_whitelist_args(&s(&["--json", "--sock=/tmp/fw.sock"])).unwrap();
+        assert!(w1.json_mode);
+        assert_eq!(w1.sock_override.as_deref(), Some("/tmp/fw.sock"));
+
+        // Live UDS roundtrip for allow, whitelist, whitelist --json, unallow
+        let base = std::env::temp_dir().join(format!("litehttpd-fw-wl-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = base.join("firewall.sock");
+        let sock_str = sock.to_string_lossy().to_string();
+
+        let listener = bind_secure_socket(&sock, None).expect("bind should succeed");
+        let be = MockBackend::new();
+        let ctx = make_test_ctx(be);
+        let srv_ctx = ctx.clone();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                handle_conn(stream.unwrap(), &srv_ctx);
+            }
+        });
+
+        assert_eq!(
+            run_allow_cli(&s(&["203.0.113.40", "--note", "vpn", "--sock", &sock_str])),
+            0
+        );
+        assert_eq!(run_whitelist_cli(&s(&["--sock", &sock_str])), 0);
+        assert_eq!(run_whitelist_cli(&s(&["--json", "--sock", &sock_str])), 0);
+        assert_eq!(
+            run_unallow_cli(&s(&["203.0.113.40", "--sock", &sock_str])),
+            0
+        );
+        server.join().unwrap();
+        assert!(ctx.state.lock().unwrap().dynamic_whitelist.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

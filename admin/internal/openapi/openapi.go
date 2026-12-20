@@ -32,18 +32,19 @@ const (
 // RouteDescriptor describes a single HTTP API route for OpenAPI generation and
 // bidirectional auth/scope parity checking.
 type RouteDescriptor struct {
-	Method         string   // "GET", "POST", "PUT", "DELETE"
-	Path           string   // e.g. "/api/v1/sites/{name}"
-	AuthMode       string   // AuthPublic | AuthSessionOnly | AuthAny
-	Scope          string   // required Bearer scope, e.g. "read", "diag:read", "proxy:write", "cert:write", "defense:write", "admin"
-	CSRF           bool     // true if cookie-authenticated requests must supply X-CSRF-Token
-	Summary        string   // short human-readable summary
-	OperationID    string   // stable OpenAPI operationId
-	Tags           []string // OpenAPI tag groupings
-	RequestSchema  string   // optional schema name under components/schemas
-	ResponseSchema string   // optional schema name under components/schemas
-	Streaming      bool     // true for SSE endpoints (text/event-stream)
-	SuccessStatus  int      // optional HTTP success status code (defaults to 201 for known create routes, else 200)
+	Method              string   // "GET", "POST", "PUT", "DELETE"
+	Path                string   // e.g. "/api/v1/sites/{name}"
+	AuthMode            string   // AuthPublic | AuthSessionOnly | AuthAny
+	Scope               string   // required Bearer scope, e.g. "read", "diag:read", "proxy:write", "cert:write", "defense:write", "admin"
+	CSRF                bool     // true if cookie-authenticated requests must supply X-CSRF-Token
+	Summary             string   // short human-readable summary
+	OperationID         string   // stable OpenAPI operationId
+	Tags                []string // OpenAPI tag groupings
+	RequestSchema       string   // optional schema name under components/schemas
+	ResponseSchema      string   // optional schema name under components/schemas
+	Streaming           bool     // true for SSE endpoints (text/event-stream)
+	SuccessStatus       int      // optional HTTP success status code (defaults to 201 for known create routes, else 200)
+	ResponseContentType string   // optional non-JSON response media type (e.g. Prometheus text/plain)
 }
 
 var httpOperationMethods = map[string]bool{
@@ -188,7 +189,8 @@ func buildResponses(r RouteDescriptor) map[string]any {
 		okDesc = "Created"
 	}
 	var okResponse map[string]any
-	if r.Streaming {
+	switch {
+	case r.Streaming:
 		streamSchema := map[string]any{"type": "string"}
 		if r.ResponseSchema != "" {
 			streamSchema = schemaRef(r.ResponseSchema)
@@ -201,7 +203,16 @@ func buildResponses(r RouteDescriptor) map[string]any {
 				},
 			},
 		}
-	} else {
+	case r.ResponseContentType != "":
+		okResponse = map[string]any{
+			"description": okDesc,
+			"content": map[string]any{
+				r.ResponseContentType: map[string]any{
+					"schema": map[string]any{"type": "string"},
+				},
+			},
+		}
+	default:
 		respName := r.ResponseSchema
 		if respName == "" {
 			respName = "GenericObject"
@@ -303,6 +314,7 @@ func buildSchemas() map[string]any {
 				"release_ui":         map[string]any{"type": "boolean"},
 				"ols_running":        map[string]any{"type": "boolean"},
 				"shm_available":      map[string]any{"type": "boolean"},
+				"recovery_blocked":   map[string]any{"type": "boolean"},
 				"tls_expires_at":     map[string]any{"type": "string", "format": "date-time"},
 				"audit_write_errors": map[string]any{"type": "integer"},
 			},
@@ -364,6 +376,10 @@ func buildSchemas() map[string]any {
 				"websocket_path": map[string]any{"type": "string"},
 				"force_https":    map[string]any{"type": "boolean"},
 				"defense_preset": map[string]any{"type": "string"},
+				"access_list_id": map[string]any{"type": "string"},
+				"header_preset":  map[string]any{"type": "string"},
+				"php_version":    map[string]any{"type": "string"},
+				"generation":     map[string]any{"type": "integer"},
 				"doc_root":       map[string]any{"type": "string"},
 				"vh_root":        map[string]any{"type": "string"},
 				"vh_conf_path":   map[string]any{"type": "string"},
@@ -393,6 +409,8 @@ func buildSchemas() map[string]any {
 				"listeners":            stringArraySchema(),
 				"defense_preset":       map[string]any{"type": "string"},
 				"clear_defense_preset": map[string]any{"type": "boolean"},
+				"header_preset":        map[string]any{"type": "string"},
+				"clear_header_preset":  map[string]any{"type": "boolean"},
 				"auto_ssl":             map[string]any{"type": "boolean"},
 				"enabled":              map[string]any{"type": "boolean"},
 			},
@@ -402,7 +420,7 @@ func buildSchemas() map[string]any {
 			"required": []string{"name", "type"},
 			"properties": map[string]any{
 				"name": map[string]any{"type": "string"},
-				"type": map[string]any{"type": "string", "enum": []string{"cloudflare", "aliyun", "webhook"}},
+				"type": map[string]any{"type": "string", "enum": []string{"cloudflare", "aliyun", "webhook", "dnspod", "route53"}},
 				"cloudflare": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -427,6 +445,26 @@ func buildSchemas() map[string]any {
 						"hmac_secret":    map[string]any{"type": "string", "writeOnly": true},
 					},
 				},
+				"dnspod": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"secret_id":      map[string]any{"type": "string", "writeOnly": true},
+						"secret_key":     map[string]any{"type": "string", "writeOnly": true},
+						"region":         map[string]any{"type": "string", "enum": []string{"cn", "intl"}},
+						"domain_name":    map[string]any{"type": "string"},
+						"record_line":    map[string]any{"type": "string"},
+						"record_line_id": map[string]any{"type": "string"},
+					},
+				},
+				"route53": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"access_key_id":     map[string]any{"type": "string", "writeOnly": true},
+						"secret_access_key": map[string]any{"type": "string", "writeOnly": true},
+						"session_token":     map[string]any{"type": "string", "writeOnly": true},
+						"hosted_zone_id":    map[string]any{"type": "string"},
+					},
+				},
 			},
 		},
 		"DNSProviderView": map[string]any{
@@ -435,7 +473,7 @@ func buildSchemas() map[string]any {
 			"properties": map[string]any{
 				"id":             map[string]any{"type": "string"},
 				"name":           map[string]any{"type": "string"},
-				"type":           map[string]any{"type": "string", "enum": []string{"cloudflare", "aliyun", "webhook"}},
+				"type":           map[string]any{"type": "string", "enum": []string{"cloudflare", "aliyun", "webhook", "dnspod", "route53"}},
 				"zone_hint":      map[string]any{"type": "string"},
 				"masked_summary": map[string]any{"type": "string"},
 				"allow_loopback": map[string]any{"type": "boolean"},
@@ -456,6 +494,8 @@ func buildSchemas() map[string]any {
 				"dns_provider_id": map[string]any{"type": "string"},
 				"force":           map[string]any{"type": "boolean"},
 				"site":            map[string]any{"type": "string"},
+				"staging":         map[string]any{"type": "boolean"},
+				"email":           map[string]any{"type": "string", "format": "email"},
 			},
 		},
 		"TLSAuditRequest": map[string]any{
@@ -473,6 +513,7 @@ func buildSchemas() map[string]any {
 				"public_port": map[string]any{"type": "integer", "minimum": 1, "maximum": 65535},
 				"skip_public": map[string]any{"type": "boolean"},
 				"check_hsts":  map[string]any{"type": "boolean"},
+				"check_ocsp":  map[string]any{"type": "boolean"},
 				"probe_pqc":   map[string]any{"type": "boolean"},
 			},
 		},
@@ -709,6 +750,354 @@ func buildSchemas() map[string]any {
 			"type":                 "object",
 			"additionalProperties": true,
 		},
+		"OCSPAuditResult": map[string]any{
+			"type":     "object",
+			"required": []string{"status", "source"},
+			"properties": map[string]any{
+				"status":      map[string]any{"type": "string", "enum": []string{"good", "revoked", "unknown", "not_applicable"}},
+				"source":      map[string]any{"type": "string", "enum": []string{"stapled", "online", "none"}},
+				"responder":   map[string]any{"type": "string"},
+				"this_update": map[string]any{"type": "string"},
+				"next_update": map[string]any{"type": "string"},
+				"produced_at": map[string]any{"type": "string"},
+				"revoked_at":  map[string]any{"type": "string"},
+				"reason":      map[string]any{"type": "string"},
+				"error":       map[string]any{"type": "string"},
+			},
+		},
+		"AccessListBasicUserInput": map[string]any{
+			"type":     "object",
+			"required": []string{"username"},
+			"properties": map[string]any{
+				"username": map[string]any{"type": "string"},
+				"password": map[string]any{"type": "string", "writeOnly": true},
+				"enabled":  map[string]any{"type": "boolean"},
+				"note":     map[string]any{"type": "string"},
+			},
+		},
+		"AccessList": map[string]any{
+			"type":     "object",
+			"required": []string{"id", "name", "ip_mode", "updated_at"},
+			"properties": map[string]any{
+				"id":               map[string]any{"type": "string"},
+				"name":             map[string]any{"type": "string"},
+				"description":      map[string]any{"type": "string"},
+				"ip_mode":          map[string]any{"type": "string", "enum": []string{"off", "allow", "deny"}},
+				"ip_cidrs":         stringArraySchema(),
+				"presets":          stringArraySchema(),
+				"basic_users":      map[string]any{"type": "array", "items": schemaRef("GenericObject")},
+				"api_keys":         map[string]any{"type": "array", "items": schemaRef("GenericObject")},
+				"path_prefixes":    stringArraySchema(),
+				"auth_realm_title": map[string]any{"type": "string"},
+				"updated_at":       map[string]any{"type": "string", "format": "date-time"},
+			},
+		},
+		"AccessListCreateRequest": map[string]any{
+			"type":     "object",
+			"required": []string{"name"},
+			"properties": map[string]any{
+				"name":             map[string]any{"type": "string"},
+				"description":      map[string]any{"type": "string"},
+				"ip_mode":          map[string]any{"type": "string", "enum": []string{"off", "allow", "deny"}},
+				"ip_cidrs":         stringArraySchema(),
+				"presets":          stringArraySchema(),
+				"basic_users":      map[string]any{"type": "array", "items": schemaRef("AccessListBasicUserInput")},
+				"api_key_labels":   stringArraySchema(),
+				"path_prefixes":    stringArraySchema(),
+				"auth_realm_title": map[string]any{"type": "string"},
+			},
+		},
+		"AccessListUpdateRequest": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name":             map[string]any{"type": "string"},
+				"description":      map[string]any{"type": "string"},
+				"ip_mode":          map[string]any{"type": "string", "enum": []string{"off", "allow", "deny"}},
+				"ip_cidrs":         stringArraySchema(),
+				"presets":          stringArraySchema(),
+				"basic_users":      map[string]any{"type": "array", "items": schemaRef("AccessListBasicUserInput")},
+				"path_prefixes":    stringArraySchema(),
+				"auth_realm_title": map[string]any{"type": "string"},
+			},
+		},
+		"AccessListKeyCreateRequest": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"label": map[string]any{"type": "string"},
+			},
+		},
+		"SiteAccessListBindRequest": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"access_list_id": map[string]any{"type": "string"},
+			},
+		},
+		"HealthMonSiteConfig": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"enabled":           map[string]any{"type": "boolean"},
+				"interval_sec":      map[string]any{"type": "integer", "minimum": 10, "maximum": 300},
+				"health_path":       map[string]any{"type": "string"},
+				"expected_min":      map[string]any{"type": "integer", "minimum": 100, "maximum": 599},
+				"expected_max":      map[string]any{"type": "integer", "minimum": 100, "maximum": 599},
+				"auto_eject":        map[string]any{"type": "boolean"},
+				"fail_threshold":    map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
+				"recover_threshold": map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
+				"cooldown_sec":      map[string]any{"type": "integer", "minimum": 120, "maximum": 3600},
+			},
+		},
+		"RTReportSnapshot": map[string]any{
+			"type":     "object",
+			"required": []string{"sampled", "worker_files", "stale_files", "incomplete_files", "collected_at", "vhost_rates", "ext_apps"},
+			"properties": map[string]any{
+				"sampled":          map[string]any{"type": "boolean"},
+				"worker_files":     map[string]any{"type": "integer"},
+				"stale_files":      map[string]any{"type": "integer"},
+				"incomplete_files": map[string]any{"type": "integer"},
+				"collected_at":     map[string]any{"type": "string", "format": "date-time"},
+				"version":          map[string]any{"type": "string"},
+				"uptime":           map[string]any{"type": "string"},
+				"bps_in":           map[string]any{"type": "integer"},
+				"bps_out":          map[string]any{"type": "integer"},
+				"ssl_bps_in":       map[string]any{"type": "integer"},
+				"ssl_bps_out":      map[string]any{"type": "integer"},
+				"global_req_rate":  schemaRef("GenericObject"),
+				"vhost_rates":      map[string]any{"type": "array", "items": schemaRef("GenericObject")},
+				"ext_apps":         map[string]any{"type": "array", "items": schemaRef("GenericObject")},
+			},
+		},
+		"TelemetryPoint": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"ts":                    map[string]any{"type": "integer"},
+				"rps":                   map[string]any{"type": "number"},
+				"cache_hit_rate":        map[string]any{"type": "number"},
+				"defense_blocked_delta": map[string]any{"type": "integer"},
+				"bps_in":                map[string]any{"type": "integer"},
+				"bps_out":               map[string]any{"type": "integer"},
+				"active_conn":           map[string]any{"type": "integer"},
+				"cpu_percent":           map[string]any{"type": "number"},
+				"mem_percent":           map[string]any{"type": "number"},
+				"max_waitq":             map[string]any{"type": "integer"},
+			},
+		},
+		"TelemetrySeriesResponse": map[string]any{
+			"type":     "object",
+			"required": []string{"tier", "points"},
+			"properties": map[string]any{
+				"tier":   map[string]any{"type": "string", "enum": []string{"1h", "24h", "7d"}},
+				"points": map[string]any{"type": "array", "items": schemaRef("TelemetryPoint")},
+				"latest": map[string]any{"anyOf": []map[string]any{schemaRef("TelemetryPoint"), {"type": "null"}}},
+			},
+		},
+		"WhitelistEntry": map[string]any{
+			"type":     "object",
+			"required": []string{"target", "origin"},
+			"properties": map[string]any{
+				"target":   map[string]any{"type": "string"},
+				"origin":   map[string]any{"type": "string"},
+				"added_at": map[string]any{"type": "integer"},
+				"note":     map[string]any{"type": "string"},
+			},
+		},
+		"WhitelistStatus": map[string]any{
+			"type":     "object",
+			"required": []string{"entries", "dynamic_count", "static_count"},
+			"properties": map[string]any{
+				"entries":       map[string]any{"type": "array", "items": schemaRef("WhitelistEntry")},
+				"dynamic_count": map[string]any{"type": "integer"},
+				"static_count":  map[string]any{"type": "integer"},
+			},
+		},
+		"WhitelistAddRequest": map[string]any{
+			"type":     "object",
+			"required": []string{"target"},
+			"properties": map[string]any{
+				"target": map[string]any{"type": "string"},
+				"note":   map[string]any{"type": "string"},
+				"force":  map[string]any{"type": "boolean"},
+			},
+		},
+		"WhitelistDeleteRequest": map[string]any{
+			"type":     "object",
+			"required": []string{"target"},
+			"properties": map[string]any{
+				"target": map[string]any{"type": "string"},
+			},
+		},
+		"AlertChannelInput": map[string]any{
+			"type":     "object",
+			"required": []string{"name", "type"},
+			"properties": map[string]any{
+				"name":     map[string]any{"type": "string"},
+				"type":     map[string]any{"type": "string", "enum": []string{"webhook", "telegram", "slack", "discord", "smtp"}},
+				"enabled":  map[string]any{"type": "boolean"},
+				"webhook":  schemaRef("GenericObject"),
+				"telegram": schemaRef("GenericObject"),
+				"slack":    schemaRef("GenericObject"),
+				"discord":  schemaRef("GenericObject"),
+				"smtp":     schemaRef("GenericObject"),
+			},
+		},
+		"AlertChannelView": map[string]any{
+			"type":     "object",
+			"required": []string{"id", "name", "type", "enabled", "masked_summary", "created_at", "updated_at"},
+			"properties": map[string]any{
+				"id":             map[string]any{"type": "string"},
+				"name":           map[string]any{"type": "string"},
+				"type":           map[string]any{"type": "string", "enum": []string{"webhook", "telegram", "slack", "discord", "smtp"}},
+				"enabled":        map[string]any{"type": "boolean"},
+				"masked_summary": map[string]any{"type": "string"},
+				"allow_loopback": map[string]any{"type": "boolean"},
+				"created_at":     map[string]any{"type": "string", "format": "date-time"},
+				"updated_at":     map[string]any{"type": "string", "format": "date-time"},
+			},
+		},
+		"AlertRule": map[string]any{
+			"type":     "object",
+			"required": []string{"id", "enabled", "severity", "threshold", "cooldown_minutes"},
+			"properties": map[string]any{
+				"id":                   map[string]any{"type": "string", "enum": []string{"cert_expiring", "upstream_down", "ols_unhealthy", "defense_spike", "extapp_waitq"}},
+				"enabled":              map[string]any{"type": "boolean"},
+				"severity":             map[string]any{"type": "string"},
+				"threshold":            map[string]any{"type": "number"},
+				"critical_below":       map[string]any{"type": "number"},
+				"consecutive_required": map[string]any{"type": "integer"},
+				"cooldown_minutes":     map[string]any{"type": "integer"},
+				"channels":             stringArraySchema(),
+			},
+		},
+		"AlertRulesUpdateRequest": map[string]any{
+			"type":     "object",
+			"required": []string{"items"},
+			"properties": map[string]any{
+				"items": map[string]any{"type": "array", "items": schemaRef("AlertRule")},
+			},
+		},
+		"AlertHistoryResponse": map[string]any{
+			"type":     "object",
+			"required": []string{"items", "stats"},
+			"properties": map[string]any{
+				"items": map[string]any{"type": "array", "items": schemaRef("GenericObject")},
+				"stats": schemaRef("GenericObject"),
+			},
+		},
+		"DiffResult": map[string]any{
+			"type":     "object",
+			"required": []string{"unified_text", "added_lines", "removed_lines", "changed", "truncated", "summary"},
+			"properties": map[string]any{
+				"unified_text":  map[string]any{"type": "string"},
+				"added_lines":   map[string]any{"type": "integer"},
+				"removed_lines": map[string]any{"type": "integer"},
+				"changed":       map[string]any{"type": "boolean"},
+				"truncated":     map[string]any{"type": "boolean"},
+				"summary":       map[string]any{"type": "string"},
+			},
+		},
+		"SnapshotDiffResponse": map[string]any{
+			"type":     "object",
+			"required": []string{"id", "target_path", "diff"},
+			"properties": map[string]any{
+				"id":          map[string]any{"type": "string"},
+				"target_path": map[string]any{"type": "string"},
+				"diff":        schemaRef("DiffResult"),
+			},
+		},
+		"MultiSnapshotDiffResponse": map[string]any{
+			"type":     "object",
+			"required": []string{"id", "files"},
+			"properties": map[string]any{
+				"id": map[string]any{"type": "string"},
+				"files": map[string]any{
+					"type": "array",
+					"items": map[string]any{
+						"type":     "object",
+						"required": []string{"path", "status", "diff"},
+						"properties": map[string]any{
+							"path":   map[string]any{"type": "string"},
+							"status": map[string]any{"type": "string", "enum": []string{"unchanged", "modified", "added", "deleted"}},
+							"diff":   schemaRef("DiffResult"),
+						},
+					},
+				},
+			},
+		},
+		"ConfigBundleV1": map[string]any{
+			"type":     "object",
+			"required": []string{"schema_version", "panel_version", "exported_at", "sites", "access_lists", "defense_policies", "alert_rules", "placeholders"},
+			"properties": map[string]any{
+				"schema_version":     map[string]any{"type": "integer", "enum": []int{1}},
+				"panel_version":      map[string]any{"type": "string"},
+				"exported_at":        map[string]any{"type": "string", "format": "date-time"},
+				"sites":              map[string]any{"type": "array", "items": schemaRef("GenericObject")},
+				"access_lists":       map[string]any{"type": "array", "items": schemaRef("GenericObject")},
+				"defense_policies":   map[string]any{"type": "array", "items": schemaRef("GenericObject")},
+				"alert_rules":        map[string]any{"type": "array", "items": schemaRef("GenericObject")},
+				"server_tuning_safe": schemaRef("GenericObject"),
+				"placeholders":       schemaRef("GenericObject"),
+			},
+		},
+		"ConfigImportPreviewRequest": map[string]any{
+			"type":     "object",
+			"required": []string{"bundle"},
+			"properties": map[string]any{
+				"bundle":            schemaRef("ConfigBundleV1"),
+				"credential_policy": map[string]any{"type": "string", "enum": []string{"keep_existing", "require_reenter", "clear"}},
+				"overwrite_sites":   stringArraySchema(),
+			},
+		},
+		"ConfigImportApplyRequest": map[string]any{
+			"type":     "object",
+			"required": []string{"bundle", "preview_token"},
+			"properties": map[string]any{
+				"bundle":            schemaRef("ConfigBundleV1"),
+				"preview_token":     schemaRef("GenericObject"),
+				"credential_policy": map[string]any{"type": "string", "enum": []string{"keep_existing", "require_reenter", "clear"}},
+				"overwrite_sites":   stringArraySchema(),
+			},
+		},
+		"ConfigImportApplyResponse": map[string]any{
+			"type":     "object",
+			"required": []string{"applied", "sites_applied", "access_lists_applied"},
+			"properties": map[string]any{
+				"applied":              map[string]any{"type": "boolean"},
+				"sites_applied":        map[string]any{"type": "integer"},
+				"access_lists_applied": map[string]any{"type": "integer"},
+			},
+		},
+		"PHPInventory": map[string]any{
+			"type":     "object",
+			"required": []string{"ols_root", "versions", "pools"},
+			"properties": map[string]any{
+				"ols_root": map[string]any{"type": "string"},
+				"versions": map[string]any{"type": "array", "items": schemaRef("GenericObject")},
+				"pools":    map[string]any{"type": "array", "items": schemaRef("GenericObject")},
+			},
+		},
+		"PHPPoolRequest": map[string]any{
+			"type":     "object",
+			"required": []string{"name", "version_key"},
+			"properties": map[string]any{
+				"name":               map[string]any{"type": "string"},
+				"version_key":        map[string]any{"type": "string"},
+				"socket_path":        map[string]any{"type": "string"},
+				"max_conns":          map[string]any{"type": "integer"},
+				"instances":          map[string]any{"type": "integer"},
+				"persist_conn":       map[string]any{"type": "boolean"},
+				"php_lsapi_children": map[string]any{"type": "integer"},
+				"mem_soft_limit":     map[string]any{"type": "string"},
+				"mem_hard_limit":     map[string]any{"type": "string"},
+				"proc_soft_limit":    map[string]any{"type": "string"},
+				"proc_hard_limit":    map[string]any{"type": "string"},
+			},
+		},
+		"SitePHPUpdateRequest": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"version_key": map[string]any{"type": "string"},
+				"custom_pool": map[string]any{"type": "string"},
+			},
+		},
 	}
 }
 
@@ -753,6 +1142,7 @@ func tlsEndpointSchema() map[string]any {
 			"pqc_negotiated": map[string]any{"type": "boolean"},
 			"pqc_support":    map[string]any{"type": "string", "enum": []string{"negotiated", "supported", "unsupported", "unknown"}},
 			"hsts":           map[string]any{"type": "string"},
+			"ocsp":           schemaRef("OCSPAuditResult"),
 			"dial_ms":        map[string]any{"type": "integer"},
 			"error":          map[string]any{"type": "string"},
 			"cert":           schemaRef("TLSCertSnapshot"),

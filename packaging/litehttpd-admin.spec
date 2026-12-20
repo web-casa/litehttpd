@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           litehttpd-admin
-Version:        3.2.0
+Version:        3.3.0
 Release:        1%{?dist}
 Summary:        Standalone zero-PHP HTTPS/UDS control panel for LiteHTTPD
 
@@ -132,6 +132,15 @@ echo ""
 %dir %attr(0700,root,root) /var/lib/litehttpd-admin
 
 %changelog
+* Mon Dec 21 2026 LiteHTTPD <noreply@litehttpd.com> - 3.3.0-1
+- Release litehttpd-admin 3.3.0: Proxy Gateway Pro (weighted load balancing,
+  header presets, Edge Access Lists, active upstream health monitoring), OLS
+  .rtreport live telemetry + 3-tier ring series + Prometheus exporter, Access
+  Log Live Tail SSE, multi-channel Alerts Center (isolated alerts.key vault),
+  multi-file snapshot unified Myers diff & crash-safe tx journal, zero-secret
+  sanitized config export/import, multi-version LSPHP switching, DNSPod &
+  Route53 DNS-01, RFC 6960 OCSP stapling/verification, 119 OpenAPI 3.1.0 routes,
+  and 19 MCP tools
 * Sun Dec 20 2026 LiteHTTPD <noreply@litehttpd.com> - 3.2.0-1
 - Release litehttpd-admin 3.2.0: ACME DNS-01 wildcard/multi-SAN certificates
   (Cloudflare, Aliyun, Generic Signed Webhook + AES-256-GCM vault), 3-way

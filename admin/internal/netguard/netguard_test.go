@@ -287,3 +287,58 @@ func TestSafeDialContextAndHTTPClient(t *testing.T) {
 		t.Fatal("expected IPv4-mapped metadata blocked")
 	}
 }
+
+func TestValidateOCSPURL(t *testing.T) {
+	okCases := []string{
+		"http://ocsp.digicert.com",
+		"http://ocsp.example.com/status",
+		"https://ocsp.example.com/status",
+		"http://93.184.216.34:80/ocsp",
+		"https://93.184.216.34:443/ocsp",
+		"http://ocsp.example.com:8080/ocsp",
+		"http://[2606:2800:220:1:248:1893:25c8:1946]/ocsp",
+	}
+	for _, raw := range okCases {
+		if u, err := ValidateOCSPURL(raw); err != nil || u == nil {
+			t.Errorf("expected OCSP URL %q allowed, got u=%v err=%v", raw, u, err)
+		}
+	}
+
+	badCases := []struct {
+		name string
+		raw  string
+	}{
+		{"empty", "   "},
+		{"ftp scheme", "ftp://ocsp.example.com/"},
+		{"file scheme", "file:///etc/passwd"},
+		{"userinfo", "http://user:pass@ocsp.example.com/"},
+		{"fragment", "http://ocsp.example.com/#frag"},
+		{"empty fragment", "http://ocsp.example.com/#"},
+		{"missing host", "http:///ocsp"},
+		{"port only", "http://:80/ocsp"},
+		{"empty port", "http://ocsp.example.com:/ocsp"},
+		{"port zero", "http://ocsp.example.com:0/ocsp"},
+		{"port overflow", "http://ocsp.example.com:65536/ocsp"},
+		{"port alpha", "http://ocsp.example.com:abc/ocsp"},
+		{"loopback v4", "http://127.0.0.1/ocsp"},
+		{"loopback v6", "http://[::1]/ocsp"},
+		{"mapped loopback", "http://[::ffff:127.0.0.1]/ocsp"},
+		{"private rfc1918", "http://10.0.0.1/ocsp"},
+		{"private 192.168", "https://192.168.1.1/ocsp"},
+		{"link-local imds", "http://169.254.169.254/latest/meta-data/"},
+		{"aws ipv6 imds", "http://[fd00:ec2::254]/ocsp"},
+		{"test-net", "http://192.0.2.1/ocsp"},
+		{"parse error", "http://[::1"},
+	}
+	for _, tc := range badCases {
+		if _, err := ValidateOCSPURL(tc.raw); err == nil {
+			t.Errorf("%s: expected error for %q", tc.name, tc.raw)
+		}
+	}
+
+	if _, err := ValidateOCSPURL("http://user:secretpass@ocsp.example.com/%zz"); err == nil {
+		t.Fatal("expected parse error")
+	} else if err.Error() != "invalid URL syntax" || strings.Contains(err.Error(), "secretpass") {
+		t.Fatalf("expected sanitized parse error, got %q", err.Error())
+	}
+}

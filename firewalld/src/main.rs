@@ -17,13 +17,14 @@ use std::time::{Duration, SystemTime};
 
 use crate::auth::{allowed_peer_uid, bind_secure_socket, sock_group_gid};
 use crate::cli::{
-    print_usage, run_ban_cli, run_flush_cli, run_metrics_cli, run_status_cli, run_unban_cli,
-    DEFAULT_SOCK_PATH, VERSION,
+    print_usage, run_allow_cli, run_ban_cli, run_flush_cli, run_metrics_cli, run_status_cli,
+    run_unallow_cli, run_unban_cli, run_whitelist_cli, DEFAULT_SOCK_PATH, VERSION,
 };
 use crate::protocol::handle_conn;
 use crate::state::{
     build_aggregate_snapshot, lock_state, new_totals, parse_max_entries_env,
-    publish_aggregate_snapshot, restore_entries, sweep_expired_and_save, DaemonCtx, State,
+    publish_aggregate_snapshot, restore_entries, restore_whitelist, snapshot_whitelist,
+    sweep_expired_and_save, DaemonCtx, State,
 };
 
 const MAX_CONCURRENT_CONNS: usize = 64;
@@ -46,6 +47,9 @@ fn main() {
             "metrics" => std::process::exit(run_metrics_cli(&args[1..])),
             "ban" => std::process::exit(run_ban_cli(&args[1..])),
             "unban" => std::process::exit(run_unban_cli(&args[1..])),
+            "allow" => std::process::exit(run_allow_cli(&args[1..])),
+            "unallow" => std::process::exit(run_unallow_cli(&args[1..])),
+            "whitelist" => std::process::exit(run_whitelist_cli(&args[1..])),
             "flush" => std::process::exit(run_flush_cli(&args[1..])),
             "-V" | "--version" => {
                 println!("litehttpd-firewalld {}", VERSION);
@@ -103,11 +107,17 @@ fn main() {
     }
 
     let now = SystemTime::now();
+    let wl_db_path = persist::whitelist_db_path();
+    let (dynamic_whitelist, wl_dirty) = restore_whitelist(
+        persist::load_whitelist_from_path(&wl_db_path),
+        &protected_targets,
+    );
     let (restored, restored_dirty) = restore_entries(
         persist::load(),
         now,
         fw_backend.as_ref(),
         &protected_targets,
+        &dynamic_whitelist,
         min_cidr_v4,
         min_cidr_v6,
     );
@@ -119,9 +129,20 @@ fn main() {
     let op_lock = Arc::new(Mutex::new(()));
     let initial_state = State {
         blocked: restored,
+        dynamic_whitelist,
         totals: initial_totals,
         dirty: restored_dirty,
     };
+    if wl_dirty {
+        let wl_snap = snapshot_whitelist(&initial_state);
+        if let Err(e) = persist::save_whitelist_to_path(&wl_db_path, &wl_snap) {
+            eprintln!(
+                "warn: failed to persist reconciled whitelist {}: {}",
+                wl_db_path.display(),
+                e
+            );
+        }
+    }
     let initial_agg = build_aggregate_snapshot(&initial_state, fw_backend.name(), now, now);
     let state = Arc::new(Mutex::new(initial_state));
     let agg_snapshot = Arc::new(RwLock::new(initial_agg));
@@ -137,6 +158,7 @@ fn main() {
         min_cidr_v4,
         min_cidr_v6,
         db_path: Some(persist::db_path()),
+        whitelist_db_path: Some(wl_db_path),
         max_entries,
         started_at: now,
     };

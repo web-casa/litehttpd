@@ -23,8 +23,8 @@ import (
 	"github.com/web-casa/litehttpd/admin/internal/webui"
 )
 
-// version is injected at build time via -ldflags "-X main.version=3.2.0".
-var version = "3.2.0-dev"
+// version is injected at build time via -ldflags "-X main.version=3.3.0".
+var version = "3.3.0-dev"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -58,6 +58,10 @@ func main() {
 		err = cmdCert(args, os.Stdout)
 	case "token":
 		err = cmdToken(args, os.Stdout)
+	case "config":
+		err = cmdConfig(args, os.Stdout)
+	case "php":
+		err = cmdPHP(args, os.Stdout)
 	case "openapi":
 		err = cmdOpenAPI(args, os.Stdout)
 	case "mcp":
@@ -104,6 +108,9 @@ Usage:
   litehttpd-admin token create --name <name> --scopes <s1,s2> [--ttl 90d] [--config ...] [--json]
   litehttpd-admin token list [--config ...] [--json]
   litehttpd-admin token revoke <id> [--config ...]
+  litehttpd-admin config export [--config ...] [--out <path>]
+  litehttpd-admin config import --file <path> [--config ...] [--dry-run] [--credential-policy keep_existing|require_reenter|clear] [--overwrite <site1,site2>] [--json]
+  litehttpd-admin php list [--config ...] [--json]
   litehttpd-admin openapi [--out <file>]
   litehttpd-admin mcp [--config ...] [--read-only=true] [--allow-write] [--uds <path> | --url <https> --token-file <path> | --direct]
   litehttpd-admin version

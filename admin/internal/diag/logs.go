@@ -21,10 +21,13 @@ var (
 		"stderr.log": "logs/stderr.log",
 		"access.log": "logs/access.log",
 	}
-	levelPattern      = regexp.MustCompile(`\[(ERROR|WARN|WARNING|NOTICE|INFO|DEBUG)\]`)
-	jsonSecretPattern = regexp.MustCompile(`(?i)"(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|api_key|apikey|api-key|token|access_token|refresh_token|password|passwd|secret|client_secret)"\s*:\s*"(?:\\.|[^"\\])*"`)
-	headerSecretPat   = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n"]+`)
-	kvSecretPattern   = regexp.MustCompile(`(?i)\b(api_key|apikey|api-key|token|access_token|refresh_token|password|passwd|secret|client_secret)=([^&\s"',;]+)`)
+	levelPattern          = regexp.MustCompile(`\[(ERROR|WARN|WARNING|NOTICE|INFO|DEBUG)\]`)
+	jsonSecretPattern     = regexp.MustCompile(`(?i)"(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|api_key|apikey|api-key|token|access_token|refresh_token|password|passwd|secret|client_secret)"\s*:\s*"(?:\\.|[^"\\])*"`)
+	jsonSecretUnclosedPat = regexp.MustCompile(`(?i)"(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|api_key|apikey|api-key|token|access_token|refresh_token|password|passwd|secret|client_secret)"\s*:\s*"(?:\\.|[^"\\])*\\?$`)
+	headerSecretPat       = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n"]+`)
+	kvSecretPattern       = regexp.MustCompile(`(?i)\b(api_key|apikey|api-key|token|access_token|refresh_token|password|passwd|secret|client_secret)=([^&\s"',;]+)`)
+	bearerSecretPat       = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}`)
+	prefixSecretPat       = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{12,}|AIza[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})`)
 )
 
 // LogQuery configures bounded, filtered log reading.
@@ -181,6 +184,13 @@ func redactLine(line string) string {
 		}
 		return name + `: "[REDACTED]"`
 	})
+	out = jsonSecretUnclosedPat.ReplaceAllStringFunc(out, func(m string) string {
+		name, _, ok := strings.Cut(m, ":")
+		if !ok {
+			return "[REDACTED]"
+		}
+		return name + `: "[REDACTED]"`
+	})
 	out = headerSecretPat.ReplaceAllStringFunc(out, func(m string) string {
 		name, _, ok := strings.Cut(m, ":")
 		if !ok {
@@ -195,6 +205,8 @@ func redactLine(line string) string {
 		}
 		return name + "=[REDACTED]"
 	})
+	out = bearerSecretPat.ReplaceAllString(out, "Bearer [REDACTED]")
+	out = prefixSecretPat.ReplaceAllString(out, "[REDACTED]")
 	return out
 }
 

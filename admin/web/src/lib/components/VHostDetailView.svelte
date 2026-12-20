@@ -2,10 +2,12 @@
   import { api, ApiError } from '../api';
   import { appState } from '../state.svelte';
   import type {
+    AccessList,
     DNSProviderView,
     ListenerBinding,
     ListenerConfig,
     MultiApplyResult,
+    PHPInventory,
     RoutePreview,
     Site,
     TLSAuditReport,
@@ -66,6 +68,13 @@
   let sslIncludeWildcard = $state(false);
   let sslForce = $state(false);
   let dnsProviders = $state.raw<DNSProviderView[]>([]);
+  let accessLists = $state.raw<AccessList[]>([]);
+  let selectedAccessListId = $state('');
+  let accessListSaving = $state(false);
+  let phpInventory = $state.raw<PHPInventory | null>(null);
+  let selectedPhpVersion = $state('');
+  let phpSaving = $state(false);
+  let phpWarnings = $state<string[]>([]);
   let tlsAuditBusy = $state(false);
   let tlsAuditErr = $state('');
   let tlsAuditReport = $state.raw<TLSAuditReport | null>(null);
@@ -174,6 +183,8 @@
     allListeners: ListenerConfig[],
   ) {
     site = det.site;
+    selectedAccessListId = det.site.access_list_id ?? '';
+    selectedPhpVersion = det.site.php_version ?? '';
     detail = cloneDetail(det.detail);
     vhconfRaw = det.vhconf_raw ?? '';
     vhconfETag = det.vhconf_etag ?? '';
@@ -207,10 +218,12 @@
     loading = true;
     loadError = '';
     try {
-      const [detRes, lisRes, dnsRes] = await Promise.allSettled([
+      const [detRes, lisRes, dnsRes, alRes, phpRes] = await Promise.allSettled([
         api.sitesDetailGet(targetName),
         api.olsListenersList(),
         api.dnsProvidersList(),
+        api.accessListsList(),
+        api.phpVersions(),
       ]);
       if (seq !== loadSeq) return;
       if (detRes.status !== 'fulfilled') {
@@ -222,6 +235,12 @@
         if (!sslProviderId && list.length > 0) {
           sslProviderId = list[0].id;
         }
+      }
+      if (alRes.status === 'fulfilled') {
+        accessLists = alRes.value.items ?? [];
+      }
+      if (phpRes.status === 'fulfilled') {
+        phpInventory = phpRes.value;
       }
       if (lisRes.status === 'fulfilled') {
         listenersLoaded = true;
@@ -247,6 +266,54 @@
     sslForce = false;
     void loadAll(target);
   });
+
+  let boundAccessList = $derived(
+    accessLists.find((a) => a.id === (site?.access_list_id || selectedAccessListId)) ?? null,
+  );
+
+  let installedPhpVersions = $derived(
+    (phpInventory?.versions ?? []).filter((v) => v.installed),
+  );
+
+  async function handleSaveAccessList() {
+    if (!site || accessListSaving) return;
+    accessListSaving = true;
+    try {
+      const res = await api.siteSetAccessList(site.name, selectedAccessListId);
+      site = res.site;
+      appState.toast(
+        'ok',
+        selectedAccessListId
+          ? isZh ? '已绑定 Access List 边缘门禁' : 'Access List bound to site'
+          : isZh ? '已解除 Access List 绑定' : 'Access List unbound',
+      );
+    } catch (err) {
+      appState.toast('err', err instanceof ApiError ? err.message : String(err));
+    } finally {
+      accessListSaving = false;
+    }
+  }
+
+  async function handleSavePHPVersion() {
+    if (!site || phpSaving) return;
+    phpSaving = true;
+    phpWarnings = [];
+    try {
+      const res = await api.siteSetPHP(site.name, selectedPhpVersion);
+      site = res.site;
+      phpWarnings = res.warnings ?? [];
+      appState.toast(
+        'ok',
+        isZh
+          ? `已切换 PHP 运行时为 ${selectedPhpVersion || '默认'}`
+          : `Switched PHP runtime to ${selectedPhpVersion || 'default'}`,
+      );
+    } catch (err) {
+      appState.toast('err', err instanceof ApiError ? err.message : String(err));
+    } finally {
+      phpSaving = false;
+    }
+  }
 
   function buildListenerBindings(): ListenerBinding[] {
     const out: ListenerBinding[] = [];
@@ -851,6 +918,111 @@
               </select>
             </div>
           </div>
+        </section>
+
+        <!-- v3.3.0: Edge Protection / Access List Binding -->
+        <section class="pg-surface stack" style="gap:12px">
+          <div class="pg-section-head">
+            <div>
+              <h2 class="pg-section-title">
+                <Icon name="shield" size={15} />
+                {isZh ? '边缘保护 / Access List 门禁绑定' : 'Edge Protection / Access List'}
+              </h2>
+              <p class="dim" style="margin:3px 0 0; font-size:12.5px">
+                {isZh
+                  ? '凭据文件存放于 web 根目录之外：conf/vhosts/' + (site?.name ?? '<site>') + '/lht_access.htpasswd（仅存储 $6$ 哈希）。'
+                  : 'Credentials live outside web root at conf/vhosts/' + (site?.name ?? '<site>') + '/lht_access.htpasswd ($6$ hashes only).'}
+              </p>
+            </div>
+            <button type="button" class="pg-btn ghost sm" onclick={() => appState.openSiteDefense(site?.name ?? '')}>
+              {isZh ? '管理 Access Lists' : 'Manage Lists'}
+            </button>
+          </div>
+          <div class="row" style="gap:10px; align-items:flex-end; flex-wrap:wrap">
+            <div class="pg-field" style="flex:1; min-width:240px">
+              <label class="pg-field-label" for="vh-access-list">{isZh ? '绑定的 Access List' : 'Bound Access List'}</label>
+              <select id="vh-access-list" class="pg-select mono" bind:value={selectedAccessListId}>
+                <option value="">{isZh ? '未绑定（开放访问）' : 'None (public)'}</option>
+                {#each accessLists as al (al.id)}
+                  <option value={al.id}>
+                    {al.name} ({al.ip_mode}{((al.basic_users?.length ?? 0) + (al.api_keys?.length ?? 0)) > 0 ? ' + auth' : ''})
+                  </option>
+                {/each}
+              </select>
+            </div>
+            <button type="button" class="pg-btn primary sm" style="min-height:36px" disabled={accessListSaving} onclick={() => void handleSaveAccessList()}>
+              <Icon name="check" size={13} />
+              {accessListSaving ? appState.t.common.saving : isZh ? '应用绑定' : 'Bind'}
+            </button>
+          </div>
+          {#if boundAccessList}
+            <div class="row" style="gap:6px; flex-wrap:wrap">
+              <span class="pg-badge neutral mono">IP: {boundAccessList.ip_mode}</span>
+              <span class="pg-badge neutral mono tabular">
+                {boundAccessList.ip_cidrs?.length ?? 0} CIDR · {boundAccessList.presets?.length ?? 0} preset
+              </span>
+              <span class="pg-badge accent mono tabular">
+                {boundAccessList.basic_users?.length ?? 0} users · {boundAccessList.api_keys?.length ?? 0} keys
+              </span>
+              {#if boundAccessList.path_prefixes?.length}
+                <span class="pg-badge neutral mono">{boundAccessList.path_prefixes.join(', ')}</span>
+              {/if}
+            </div>
+          {/if}
+        </section>
+
+        <!-- v3.3.0: PHP Runtime / LSPHP Version Switcher -->
+        <section class="pg-surface stack" style="gap:12px">
+          <div class="pg-section-head">
+            <div>
+              <h2 class="pg-section-title">
+                <Icon name="code" size={15} />
+                {isZh ? 'PHP 运行时版本 (LSPHP)' : 'PHP Runtime Version (LSPHP)'}
+              </h2>
+              <p class="dim" style="margin:3px 0 0; font-size:12.5px">
+                {isZh
+                  ? '一键切换本站点使用的已安装 lsphp74..85 版本；切换后将自动检验 LSAPI 池并提醒 LHT-OLS-001 并发风险。'
+                  : 'Switch between installed lsphp74..85 runtimes for this site with LHT-OLS-001 advisory checks.'}
+              </p>
+            </div>
+            {#if site?.php_version}
+              <span class="pg-badge accent mono">{site.php_version}</span>
+            {/if}
+          </div>
+
+          <div class="row" style="gap:10px; align-items:flex-end; flex-wrap:wrap">
+            <div class="pg-field" style="flex:1; min-width:240px">
+              <label class="pg-field-label" for="vh-php-ver">{isZh ? '选择 LSPHP 版本' : 'Select LSPHP Version'}</label>
+              <select id="vh-php-ver" class="pg-select mono" bind:value={selectedPhpVersion}>
+                <option value="">{isZh ? '默认 / 继承全局 scriptHandler' : 'Default / Inherit global handler'}</option>
+                {#each installedPhpVersions as ver (ver.key)}
+                  <option value={ver.key} disabled={!ver.safe}>
+                    {ver.key}{ver.exact_version ? ` (${ver.exact_version})` : ''}{ver.safe ? '' : ` — unsafe: ${ver.unsafe_reason ?? ''}`}
+                  </option>
+                {/each}
+              </select>
+            </div>
+            <button type="button" class="pg-btn primary sm" style="min-height:36px" disabled={phpSaving} onclick={() => void handleSavePHPVersion()}>
+              <Icon name="check" size={13} />
+              {phpSaving ? appState.t.common.saving : isZh ? '切换 PHP' : 'Switch PHP'}
+            </button>
+          </div>
+
+          {#if phpWarnings.length > 0}
+            <div class="pg-alert warn" style="font-size:12px">
+              <Icon name="warn" size={14} />
+              <div class="mono">
+                {#each phpWarnings as w, i (i)}
+                  <div>{w}</div>
+                {/each}
+              </div>
+            </div>
+          {/if}
+          {#if installedPhpVersions.length === 0 && phpInventory}
+            <div class="dim" style="font-size:12.5px">
+              {isZh ? '当前 OLS 目录下未检测到已安装的 lsphp74..85 二进制。' : 'No installed lsphp74..85 binaries detected under OLS root.'}
+            </div>
+          {/if}
         </section>
 
         <div class="pg-alert info">

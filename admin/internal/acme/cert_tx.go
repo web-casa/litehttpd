@@ -526,14 +526,26 @@ func (c *Client) isManagedCertPath(p string) bool {
 // not yet recorded in cert_meta.json. Custom certificates outside state_dir/acme/
 // are never touched.
 func (c *Client) RenewManagedCerts(ctx context.Context, vault *Vault, legacyDomains []string) {
+	if ctx.Err() != nil {
+		return
+	}
 	c.cfgMu.RLock()
 	defer c.cfgMu.RUnlock()
 
+	if ctx.Err() != nil {
+		return
+	}
 	if rerr := c.RecoverPendingTransactions(); rerr != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "acme: tx recovery error: %v\n", rerr) //nolint:errcheck // best-effort diagnostic log
 	}
+	if ctx.Err() != nil {
+		return
+	}
 	c.RecoverPendingDNSCleanups(ctx, vault)
 
+	if ctx.Err() != nil {
+		return
+	}
 	metas, err := c.ListCertMeta()
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "acme: list cert_meta failed: %v\n", err) //nolint:errcheck // best-effort diagnostic log

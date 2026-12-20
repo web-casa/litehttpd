@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/mail"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -54,6 +55,7 @@ type diagTLSRequest struct {
 	PublicPort int    `json:"public_port"`
 	SkipPublic bool   `json:"skip_public"`
 	CheckHSTS  bool   `json:"check_hsts"`
+	CheckOCSP  bool   `json:"check_ocsp"`
 	ProbePQC   *bool  `json:"probe_pqc"`
 }
 
@@ -75,6 +77,7 @@ func (s *Server) handleDiagTLS(w http.ResponseWriter, r *http.Request, principal
 		PublicPort: req.PublicPort,
 		SkipPublic: req.SkipPublic,
 		CheckHSTS:  req.CheckHSTS,
+		CheckOCSP:  req.CheckOCSP,
 		ProbePQC:   probePQC,
 	}
 	if callerCertPath != "" {
@@ -352,6 +355,8 @@ func (s *Server) handleCertsIssue(w http.ResponseWriter, r *http.Request, princi
 		DNSProviderID string   `json:"dns_provider_id"`
 		Force         bool     `json:"force"`
 		Site          string   `json:"site"`
+		Staging       *bool    `json:"staging,omitempty"`
+		Email         string   `json:"email,omitempty"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -372,7 +377,13 @@ func (s *Server) handleCertsIssue(w http.ResponseWriter, r *http.Request, princi
 			challenge = acme.ChallengeHTTP01
 		}
 	}
-	issued, status, err := s.issueCertificateByChallenge(r, domains, challenge, strings.TrimSpace(req.DNSProviderID), req.Force)
+	acmeClient, cerr := s.resolveACMEClientForRequest(req.Staging, req.Email)
+	if cerr != nil {
+		s.audit(principal.AuditActor(), "cert_issue", strings.Join(domains, ","), "failed", clientIP(r), cerr.Error())
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": cerr.Error()})
+		return
+	}
+	issued, status, err := s.issueCertificateByChallengeWithClient(r, acmeClient, domains, challenge, strings.TrimSpace(req.DNSProviderID), req.Force)
 	if err != nil {
 		s.audit(principal.AuditActor(), "cert_issue", strings.Join(domains, ","), "failed", clientIP(r), "challenge="+challenge+" "+err.Error())
 		writeJSON(w, status, map[string]string{"error": err.Error()})
@@ -393,7 +404,56 @@ func (s *Server) handleCertsIssue(w http.ResponseWriter, r *http.Request, princi
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func (s *Server) resolveACMEClientForRequest(staging *bool, rawEmail string) (*acme.Client, error) {
+	email := strings.TrimSpace(rawEmail)
+	if email != "" {
+		addr, err := mail.ParseAddress(email)
+		if err != nil || addr.Address != email {
+			return nil, fmt.Errorf("invalid ACME contact email %q", email)
+		}
+	}
+	if staging == nil && email == "" {
+		return s.ACME, nil
+	}
+	dirURL := s.ACME.DirectoryURL
+	if staging != nil {
+		if *staging {
+			dirURL = acme.StagingDirectoryURL
+		} else {
+			dirURL = acme.ProductionDirectoryURL
+		}
+	}
+	nextEmail := s.ACME.Email
+	if email != "" {
+		nextEmail = email
+	}
+	if dirURL == s.ACME.DirectoryURL && nextEmail == s.ACME.Email {
+		return s.ACME, nil
+	}
+	// Clone per-request ACME client so staging/email overrides never mutate global settings or race concurrent requests.
+	clone := &acme.Client{
+		Store:             s.ACME.Store,
+		DirectoryURL:      dirURL,
+		Email:             nextEmail,
+		ChallengeDir:      s.ACME.ChallengeDir,
+		HTTPClient:        s.ACME.HTTPClient,
+		PollInterval:      s.ACME.PollInterval,
+		PollTimeout:       s.ACME.PollTimeout,
+		DNSPollInterval:   s.ACME.DNSPollInterval,
+		DNSPollTimeout:    s.ACME.DNSPollTimeout,
+		TXTResolver:       s.ACME.TXTResolver,
+		Vault:             s.ACME.Vault,
+		OnCertUpdated:     s.ACME.OnCertUpdated,
+		OnSiteCertUpdated: s.ACME.OnSiteCertUpdated,
+	}
+	return clone, nil
+}
+
 func (s *Server) issueCertificateByChallenge(r *http.Request, domains []string, challenge, providerID string, force bool) (acme.IssuedCert, int, error) {
+	return s.issueCertificateByChallengeWithClient(r, s.ACME, domains, challenge, providerID, force)
+}
+
+func (s *Server) issueCertificateByChallengeWithClient(r *http.Request, client *acme.Client, domains []string, challenge, providerID string, force bool) (acme.IssuedCert, int, error) {
 	switch challenge {
 	case acme.ChallengeDNS01:
 		if providerID == "" {
@@ -406,7 +466,7 @@ func (s *Server) issueCertificateByChallenge(r *http.Request, domains []string, 
 		if perr != nil {
 			return acme.IssuedCert{}, classifyVaultError(perr), perr
 		}
-		ic, ierr := s.ACME.IssueDNS01(r.Context(), domains, providerID, prov, force)
+		ic, ierr := client.IssueDNS01(r.Context(), domains, providerID, prov, force)
 		if ierr != nil {
 			return acme.IssuedCert{}, http.StatusBadGateway, ierr
 		}
@@ -415,7 +475,7 @@ func (s *Server) issueCertificateByChallenge(r *http.Request, domains []string, 
 		if len(domains) > 1 || hasWildcardDomain(domains) {
 			return acme.IssuedCert{}, http.StatusBadRequest, errors.New("http-01 supports a single non-wildcard domain; use dns-01 for wildcard or multi-SAN certificates")
 		}
-		ic, ierr := s.ACME.EnsureCertificate(r.Context(), domains[0], force)
+		ic, ierr := client.EnsureCertificate(r.Context(), domains[0], force)
 		if ierr != nil {
 			return acme.IssuedCert{}, http.StatusBadGateway, ierr
 		}

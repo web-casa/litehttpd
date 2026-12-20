@@ -2,6 +2,27 @@
 
 All notable changes to litehttpd will be documented in this file.
 
+## [3.3.0] - 2026-12-21
+
+Major control-plane, observability, DNS-01, and firewall operations release for **`litehttpd-admin`** and **`litehttpd-firewalld`**, with **zero C11 hot-path or OLS patch changes** (all 132 Apache directives, `dir_plan_t` L1/L2 cache, and 5D edge defense remain untouched for zero performance regression).
+
+### Proxy Gateway Pro
+- **Weighted Multi-Backend Load Balancing & Header Presets**: Added `proxy::<worker>` + `type loadbalancer` with GCD weight normalization (`<= 32` slots, minimum 1 enabled backend) and response header presets (`strict_security`, `cors_api`, `hide_server`).
+- **OLS-Native Edge Access Lists**: Managed `vhconf.conf` `realm` + `context` `accessControl` rules with CIDR presets + custom CIDRs, HTTP Basic Auth using pure-stdlib SHA-512 `$6$` / `$apr1$` crypt, and hashed API keys (`lhtk_<8hex>`, plaintext shown once). `lht_access.htpasswd` is written strictly outside the web docroot at `<olsRoot>/conf/vhosts/<site>/lht_access.htpasswd` (`0:workerGID`, mode `0640`).
+- **Active Upstream Health Monitoring**: Added active probes with `HEAD -> GET` fallback on `405`/`501`, true 24-hour (`288 x 5m`) time-bucket history, read-only default behavior, and per-site opt-in `auto_eject` with last-surviving-backend guardrail, saved ETag/generation conflict checks, anti-flap cooldowns, and startup reconciliation.
+
+### Observability, Operations & Migration
+- **Zero-Patch OLS `.rtreport` Live Telemetry & Prometheus Export**: Added an `os.OpenRoot`-confined `.rtreport` reader (`/dev/shm/ols/status` & `/tmp/lshttpd`) with pre/post `(ino, size, mtime)` + `EOF` verification, 3-tier ring time series (`1h` / `24h` / `7d`), and a canonical Prometheus exporter at `GET /api/v1/metrics/prometheus` (`ScopeRead`, 1 MiB response cap).
+- **Access Log Live Tail SSE**: Added `/api/v1/diag/access-log/stream` with `redact-before-truncate`, query-string stripping, logrotate FD drain handling, and global/per-principal stream caps.
+- **Multi-Channel Alerts Center**: Added an isolated `alerts.key` AES-256-GCM secret vault powering HMAC-SHA256 Webhook, Telegram, Slack, Discord, and mandatory TLS/STARTTLS SMTP delivery across 5 built-in rules (`Cert Expiring`, `Upstream Down`, `OLS Unhealthy`, `Defense Block Spike`, `ExtApp WAITQ Backlog`).
+- **Multi-File Snapshot Diff, Tx Journal & Sanitized Config Export/Import**: Added unified Myers diff across multi-file snapshots, crash-safe multi-file transaction journaling (`olsconf_tx_journal.json`), and zero-secret sanitized config bundle export/import (`litehttpd-admin config export|import`) with two-phase server-HMAC `PreviewToken`, fail-closed `keep_existing` default credential policy, and zero raw OLS config import.
+
+### Runtime, DNS-01, Firewalld & AI Ecosystem
+- **Multi-Version LSPHP Safe Detection & Targeted Site Switching**: Added `os.OpenRoot` + `lsphp -v` probing (`litehttpd-admin php list`), global pool creation with `autoStart 1`, and targeted per-site switching (`PUT /api/v1/sites/{name}/php`) that preserves existing proxy extprocessors.
+- **Tencent Cloud DNSPod & AWS Route53 DNS-01 + RFC 6960 OCSP**: Added pure-stdlib **DNSPod (`TC3-HMAC-SHA256`)** and **AWS Route53 (`SigV4`)** DNS-01 providers alongside **RFC 6960 OCSP** stapling and online certificate revocation verification.
+- **`litehttpd-firewalld` Dynamic Whitelist**: Added persisted dynamic IP/CIDR allowlisting (`whitelist.db`, mode `0600`, `nftables` + `iptables` fallback), immutable `builtin`/`env` static protection, bidirectional CIDR overlap and `parent_ban_conflict` guards with `--force` override, and admin CLI subcommands (`allow`, `unallow`, `whitelist [--json]`).
+- **119 OpenAPI 3.1.0 Routes & 19 MCP Tools**: Expanded the authoritative OpenAPI 3.1.0 specification from 80 to **119 routes** and `litehttpd-admin mcp` from 14 to **19 tools** (16 read-only by default + 3 opt-in write), adding `litehttpd_rtreport`, `litehttpd_health_status`, `litehttpd_list_snapshots`, `litehttpd_diff_snapshot`, and `litehttpd_list_alerts`.
+
 ## [3.2.0] - 2026-12-20
 
 Major TLS automation, observability, and AI-agent automation release for **`litehttpd-admin`**, adding pure-stdlib **ACME DNS-01 wildcard & multi-SAN certificates**, **3-way TLS & Post-Quantum (`X25519MLKEM768` / `SecP256r1MLKEM768` / `SecP384r1MLKEM1024` / `MLKEM1024`) consistency auditing**, **Systemd unit & opt-in container discovery**, **6-scope least-privilege Bearer API tokens**, an authoritative **80-route OpenAPI 3.1.0 spec**, a pure-stdlib **MCP JSON-RPC 2.0 stdio server**, and the official **`litehttpd-admin` Agent Skill**.
@@ -130,7 +151,7 @@ Engineering modularization, expanded live Apache 2.4 conformance (`76/76`), end-
 
 ### Post-Quantum Cryptography (`X25519MLKEM768`) Gates & Docs (P1 / P2)
 - Added build-time `X25519MLKEM768` binary symbol verification across all 6 packaging & CI checkpoints (`openlitespeed-litehttpd.spec`, `build-ols-deb.sh`, `build-release-ols-artifacts.sh`, `release.yml`, `Dockerfile.custom-ols`, `check-release-matrix.sh`).
-- Upgraded `private-packaging/debian/verify-deb-in-container.sh` to verify live TLS 1.3 `X25519MLKEM768` negotiation AND classical `X25519` fallback on **both** `:7080` (WebAdmin) and `:8443` (frontend `SslContext`), verified in `debian:13` (`OpenSSL 3.5.10`) and `ubuntu:26.04` (`OpenSSL 3.5.5`).
+- Upgraded DEB container verification harness to verify live TLS 1.3 `X25519MLKEM768` negotiation AND classical `X25519` fallback on **both** `:7080` (WebAdmin) and `:8443` (frontend `SslContext`), verified in `debian:13` (`OpenSSL 3.5.10`) and `ubuntu:26.04` (`OpenSSL 3.5.5`).
 - Added EN/ZH Post-Quantum TLS 1.3 & HTTP/3 documentation (`ols/ssl.md`, `ols/security-overview.md`) with honest classical-certificate boundaries, one-liner verification commands, and measured handshake overhead.
 
 ### Hot-Path Regex Cache Fix & OLS `1.9.6` Benchmark Refresh (D3)

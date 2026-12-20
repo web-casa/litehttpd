@@ -14,14 +14,17 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/web-casa/litehttpd/admin/internal/shm"
 )
 
 const (
-	MaxOutputBytes = 256 * 1024
-	DefaultTimeout = 20 * time.Second
+	MaxOutputBytes    = 256 * 1024
+	DefaultTimeout    = 20 * time.Second
+	LSPHPProbeTimeout = 2 * time.Second
+	LSPHPMaxOutput    = 4096
 )
 
 // Fixed compile-time candidate paths (no PATH lookup!).
@@ -29,6 +32,17 @@ var (
 	auditCandidates   = []string{"/usr/local/bin/litehttpd-audit", "/usr/bin/litehttpd-audit", "/usr/local/lsws/bin/litehttpd-audit"}
 	explainCandidates = []string{"/usr/local/bin/litehttpd-explain", "/usr/bin/litehttpd-explain", "/usr/local/lsws/bin/litehttpd-explain"}
 	policyCandidates  = []string{"/usr/local/bin/litehttpd-policy", "/usr/bin/litehttpd-policy", "/usr/local/lsws/bin/litehttpd-policy"}
+
+	allowedLSPHPRelPaths = map[string]bool{
+		"lsphp74/bin/lsphp": true,
+		"lsphp80/bin/lsphp": true,
+		"lsphp81/bin/lsphp": true,
+		"lsphp82/bin/lsphp": true,
+		"lsphp83/bin/lsphp": true,
+		"lsphp84/bin/lsphp": true,
+		"lsphp85/bin/lsphp": true,
+		"fcgi-bin/lsphp":    true,
+	}
 )
 
 // Binaries allows deterministic path overrides in tests while defaulting to fixed allowlists.
@@ -469,4 +483,81 @@ func (r *Runner) ReloadOLS(ctx context.Context) (string, error) {
 		return combined, fmt.Errorf("lswsctrl reload failed (exit %d): %s", code, combined)
 	}
 	return combined, nil
+}
+
+// ProbeLSPHPVersion safely invokes `<olsRoot>/<relPath> -v` strictly for
+// compile-time allowlisted LSPHP relative paths after verifying no symlinks,
+// safe ownership, regular file mode, and non-world-writable permissions via os.OpenRoot.
+func (r *Runner) ProbeLSPHPVersion(ctx context.Context, relPath string) (string, error) {
+	if !allowedLSPHPRelPaths[relPath] {
+		return "", fmt.Errorf("lsphp relative path %q is not allowlisted", relPath)
+	}
+	olsRoot := strings.TrimSpace(r.bins.OLSRoot)
+	if olsRoot == "" || !filepath.IsAbs(olsRoot) {
+		return "", errors.New("OLS root must be an absolute path")
+	}
+	root, err := os.OpenRoot(olsRoot)
+	if err != nil {
+		return "", fmt.Errorf("open OLS root: %w", err)
+	}
+	defer func() { _ = root.Close() }() //nolint:errcheck // best-effort dir handle close
+
+	// Reject symlinks along every path component as well as the final binary.
+	parts := strings.Split(relPath, "/")
+	cur := ""
+	var leafInfo os.FileInfo
+	for i, part := range parts {
+		if cur == "" {
+			cur = part
+		} else {
+			cur = cur + "/" + part
+		}
+		info, lerr := root.Lstat(cur)
+		if lerr != nil {
+			return "", lerr
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("lsphp path component %q must not be a symlink", cur)
+		}
+		if info.Mode().Perm()&0o002 != 0 {
+			return "", fmt.Errorf("lsphp path component %q must not be world-writable", cur)
+		}
+		if i == len(parts)-1 {
+			leafInfo = info
+		} else if !info.IsDir() {
+			return "", fmt.Errorf("lsphp path component %q is not a directory", cur)
+		}
+	}
+	if !leafInfo.Mode().IsRegular() {
+		return "", fmt.Errorf("lsphp binary %q is not a regular file", relPath)
+	}
+	if leafInfo.Mode().Perm()&0o111 == 0 {
+		return "", fmt.Errorf("lsphp binary %q is not executable", relPath)
+	}
+	if st, ok := leafInfo.Sys().(*syscall.Stat_t); ok {
+		euid := os.Geteuid()
+		if st.Uid != 0 && int(st.Uid) != euid {
+			return "", fmt.Errorf("lsphp binary %q has untrusted owner uid %d", relPath, st.Uid)
+		}
+	}
+
+	fullPath := filepath.Join(filepath.Clean(olsRoot), filepath.FromSlash(relPath))
+	tctx, cancel := context.WithTimeout(ctx, LSPHPProbeTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(tctx, fullPath, "-v") //nolint:gosec // G204: relPath is strictly checked against compile-time allowlist map under verified OLSRoot
+	cmd.Env = []string{
+		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"LC_ALL=C",
+		"LANG=C",
+	}
+	outBuf := &limitedBuffer{max: LSPHPMaxOutput}
+	errBuf := &limitedBuffer{max: LSPHPMaxOutput}
+	cmd.Stdout = outBuf
+	cmd.Stderr = errBuf
+
+	if runErr := cmd.Run(); runErr != nil {
+		return "", fmt.Errorf("run %s -v: %w (%s)", relPath, runErr, strings.TrimSpace(errBuf.buf.String()))
+	}
+	return strings.TrimSpace(outBuf.buf.String()), nil
 }

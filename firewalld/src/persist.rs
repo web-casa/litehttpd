@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -8,8 +8,32 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+pub const MAX_WHITELIST_NOTE_BYTES: usize = 128;
+/// Maximum persisted database file size (8 MiB) to prevent OOM DoS on load.
+pub const MAX_DB_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Persisted block entry: `(ip, blocked_at_unix_secs, ttl_secs, source)`.
 pub type PersistRecord = (String, u64, Option<u64>, String);
+
+/// Persisted dynamic whitelist entry: `(target, added_at_unix_secs, note)`.
+pub type WhitelistRecord = (String, u64, String);
+
+/// Strip `\t`, `\r`, `\n`, and all control characters from a whitelist note,
+/// and truncate cleanly on a UTF-8 char boundary to at most `MAX_WHITELIST_NOTE_BYTES`.
+pub fn sanitize_note(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if ch == '\t' || ch == '\r' || ch == '\n' || ch.is_control() {
+            continue;
+        }
+        let next_len = out.len() + ch.len_utf8();
+        if next_len > MAX_WHITELIST_NOTE_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
 
 pub fn normalize_source(raw: Option<&str>) -> &'static str {
     match raw.map(str::trim) {
@@ -27,9 +51,37 @@ pub fn db_path() -> PathBuf {
         .into()
 }
 
-/// Atomically save blocked IPs to `path` with mode 0600.
-/// Each entry: (ip, blocked_at_unix_secs, ttl_secs, source).
-pub fn save_to_path(path: &Path, entries: &[PersistRecord]) -> std::io::Result<()> {
+pub fn resolve_whitelist_db_path(wl_env: Option<&str>, fw_env: Option<&str>) -> PathBuf {
+    if let Some(raw) = wl_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return PathBuf::from(raw);
+    }
+    match fw_env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(fw_db) => {
+            let p = Path::new(fw_db);
+            match p.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => dir.join("whitelist.db"),
+                _ => PathBuf::from("whitelist.db"),
+            }
+        }
+        None => PathBuf::from("/var/lib/litehttpd/whitelist.db"),
+    }
+}
+
+pub fn whitelist_db_path() -> PathBuf {
+    let wl_env = std::env::var("LITEHTTPD_FW_WHITELIST_DB").ok();
+    let fw_env = std::env::var("LITEHTTPD_FW_DB").ok();
+    resolve_whitelist_db_path(wl_env.as_deref(), fw_env.as_deref())
+}
+
+fn atomic_write_0600(path: &Path, content: &str, default_base: &str) -> std::io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write symlink db",
+            ));
+        }
+    }
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() {
             let existed = dir.exists();
@@ -45,22 +97,12 @@ pub fn save_to_path(path: &Path, entries: &[PersistRecord]) -> std::io::Result<(
         }
     }
 
-    let mut content = String::new();
-    for (ip, ts, ttl, source) in entries {
-        let ttl_str = match ttl {
-            Some(t) => t.to_string(),
-            None => String::new(),
-        };
-        let src = normalize_source(Some(source.as_str()));
-        content.push_str(&format!("{}\t{}\t{}\t{}\n", ip, ts, ttl_str, src));
-    }
-
     let pid = std::process::id();
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let base = path
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("firewall.db");
+        .unwrap_or(default_base);
 
     // Create a unique sibling temp file with O_CREAT|O_EXCL and mode 0600,
     // fsync it, then atomically rename over the target path.
@@ -116,6 +158,32 @@ pub fn save_to_path(path: &Path, entries: &[PersistRecord]) -> std::io::Result<(
     Ok(())
 }
 
+/// Atomically save blocked IPs to `path` with mode 0600.
+/// Each entry: (ip, blocked_at_unix_secs, ttl_secs, source).
+pub fn save_to_path(path: &Path, entries: &[PersistRecord]) -> std::io::Result<()> {
+    let mut content = String::new();
+    for (ip, ts, ttl, source) in entries {
+        let ttl_str = match ttl {
+            Some(t) => t.to_string(),
+            None => String::new(),
+        };
+        let src = normalize_source(Some(source.as_str()));
+        content.push_str(&format!("{}\t{}\t{}\t{}\n", ip, ts, ttl_str, src));
+    }
+    atomic_write_0600(path, &content, "firewall.db")
+}
+
+/// Atomically save dynamic whitelist entries to `path` with mode 0600.
+/// Format: `target\tadded_at\tnote\n`.
+pub fn save_whitelist_to_path(path: &Path, entries: &[WhitelistRecord]) -> std::io::Result<()> {
+    let mut content = String::new();
+    for (target, added_at, note) in entries {
+        let clean_note = sanitize_note(note);
+        content.push_str(&format!("{}\t{}\t{}\n", target, added_at, clean_note));
+    }
+    atomic_write_0600(path, &content, "whitelist.db")
+}
+
 /// Save blocked IPs to the configured database path. Returns true on success.
 pub fn save(entries: &[PersistRecord]) -> bool {
     let path = db_path();
@@ -126,57 +194,160 @@ pub fn save(entries: &[PersistRecord]) -> bool {
     true
 }
 
-/// Load blocked IPs from a given path. Refuses symlinks and returns Vec of
-/// (ip, timestamp_secs, ttl_secs, source). Backward compatible with legacy
+fn read_bounded_utf8(path: &Path, max_bytes: u64, label: &str) -> std::io::Result<Option<String>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to load symlink {}", label),
+        ));
+    }
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to load non-regular {}", label),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds maximum size of {} bytes", label, max_bytes),
+        ));
+    }
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds maximum size of {} bytes", label, max_bytes),
+        ));
+    }
+    let content = String::from_utf8(buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(Some(content))
+}
+
+/// Load blocked IPs from a given path, returning an explicit error on symlinks,
+/// non-regular files, invalid UTF-8, or files exceeding `MAX_DB_FILE_BYTES` (8 MiB).
+pub fn try_load_from_path(path: &Path) -> std::io::Result<Vec<PersistRecord>> {
+    let mut out = Vec::new();
+    let content = match read_bounded_utf8(path, MAX_DB_FILE_BYTES, "db")? {
+        Some(c) => c,
+        None => return Ok(out),
+    };
+    for line in content.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() >= 2 {
+            let ip = parts[0].trim().to_string();
+            let ts: u64 = match parts[1].trim().parse() {
+                Ok(v) => v,
+                Err(_) => {
+                    eprintln!(
+                        "warn: skipping corrupt timestamp in {}: {}",
+                        path.display(),
+                        line
+                    );
+                    continue;
+                }
+            };
+            let ttl: Option<u64> = match parts.get(2).map(|s| s.trim()) {
+                None | Some("") => None,
+                Some(s) => match s.parse::<u64>() {
+                    Ok(v) => Some(v),
+                    Err(_) => {
+                        eprintln!("warn: skipping corrupt TTL in {}: {}", path.display(), line);
+                        continue; // skip corrupt TTL line
+                    }
+                },
+            };
+            let source = normalize_source(parts.get(3).copied()).to_string();
+            out.push((ip, ts, ttl, source));
+        }
+    }
+    Ok(out)
+}
+
+/// Load blocked IPs from a given path. Refuses symlinks and files > 8 MiB, returning
+/// Vec of (ip, timestamp_secs, ttl_secs, source). Backward compatible with legacy
 /// 2- or 3-column files (defaulting source to "manual").
 pub fn load_from_path(path: &Path) -> Vec<PersistRecord> {
-    let mut out = Vec::new();
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            eprintln!("warn: refusing to load symlink db {}", path.display());
-            return out;
-        }
-        Ok(meta) if !meta.is_file() => return out,
-        Err(_) => return out,
-        Ok(_) => {}
-    }
-    if let Ok(content) = fs::read_to_string(path) {
-        for line in content.lines() {
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() >= 2 {
-                let ip = parts[0].trim().to_string();
-                let ts: u64 = match parts[1].trim().parse() {
-                    Ok(v) => v,
-                    Err(_) => {
-                        eprintln!(
-                            "warn: skipping corrupt timestamp in {}: {}",
-                            path.display(),
-                            line
-                        );
-                        continue;
-                    }
-                };
-                let ttl: Option<u64> = match parts.get(2).map(|s| s.trim()) {
-                    None | Some("") => None,
-                    Some(s) => match s.parse::<u64>() {
-                        Ok(v) => Some(v),
-                        Err(_) => {
-                            eprintln!("warn: skipping corrupt TTL in {}: {}", path.display(), line);
-                            continue; // skip corrupt TTL line
-                        }
-                    },
-                };
-                let source = normalize_source(parts.get(3).copied()).to_string();
-                out.push((ip, ts, ttl, source));
-            }
+    match try_load_from_path(path) {
+        Ok(records) => records,
+        Err(e) => {
+            eprintln!("warn: failed to load db {}: {}", path.display(), e);
+            Vec::new()
         }
     }
-    out
 }
 
 /// Load blocked IPs from the configured database path.
 pub fn load() -> Vec<PersistRecord> {
     load_from_path(&db_path())
+}
+
+/// Load dynamic whitelist entries from `path`, returning an explicit error on symlinks,
+/// non-regular files, invalid UTF-8, or files exceeding `MAX_DB_FILE_BYTES` (8 MiB).
+pub fn try_load_whitelist_from_path(path: &Path) -> std::io::Result<Vec<WhitelistRecord>> {
+    let mut out = Vec::new();
+    let content = match read_bounded_utf8(path, MAX_DB_FILE_BYTES, "whitelist db")? {
+        Some(c) => c,
+        None => return Ok(out),
+    };
+    for line in content.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(3, '\t');
+        let target = match parts.next() {
+            Some(t) => t.trim().to_string(),
+            None => continue,
+        };
+        let added_at: u64 = match parts.next().map(str::trim) {
+            Some(s) => match s.parse() {
+                Ok(v) => v,
+                Err(_) => {
+                    eprintln!(
+                        "warn: skipping corrupt timestamp in {}: {}",
+                        path.display(),
+                        line
+                    );
+                    continue;
+                }
+            },
+            None => {
+                eprintln!(
+                    "warn: skipping malformed whitelist line in {}: {}",
+                    path.display(),
+                    line
+                );
+                continue;
+            }
+        };
+        let note = sanitize_note(parts.next().unwrap_or(""));
+        out.push((target, added_at, note));
+    }
+    Ok(out)
+}
+
+/// Load dynamic whitelist entries from `path`. Refuses symlinks, non-regular files,
+/// and files > 8 MiB. Format: `target\tadded_at\tnote\n`.
+pub fn load_whitelist_from_path(path: &Path) -> Vec<WhitelistRecord> {
+    match try_load_whitelist_from_path(path) {
+        Ok(records) => records,
+        Err(e) => {
+            eprintln!(
+                "warn: failed to load whitelist db {}: {}",
+                path.display(),
+                e
+            );
+            Vec::new()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -398,6 +569,105 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
         assert!(load_from_path(&link).is_empty());
+        assert!(save_to_path(&link, &[]).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn whitelist_atomic_save_load_sanitize_and_symlink_guard() {
+        let dir =
+            std::env::temp_dir().join(format!("litehttpd-wl-persist-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let db = dir.join("whitelist.db");
+
+        // sanitize_note strips tabs/newlines/control chars and truncates on UTF-8 boundary
+        assert_eq!(
+            resolve_whitelist_db_path(Some("/custom/wl.db"), Some("/other/fw.db")),
+            PathBuf::from("/custom/wl.db")
+        );
+        assert_eq!(
+            resolve_whitelist_db_path(None, Some("/var/tmp/fw/firewall.db")),
+            PathBuf::from("/var/tmp/fw/whitelist.db")
+        );
+        assert_eq!(
+            resolve_whitelist_db_path(Some("   "), Some("firewall.db")),
+            PathBuf::from("whitelist.db")
+        );
+        assert_eq!(
+            resolve_whitelist_db_path(None, None),
+            PathBuf::from("/var/lib/litehttpd/whitelist.db")
+        );
+        assert_eq!(sanitize_note("  office\tvpn\r\n\x07ok  "), "officevpnok");
+        let long_ascii = "a".repeat(200);
+        assert_eq!(sanitize_note(&long_ascii).len(), MAX_WHITELIST_NOTE_BYTES);
+        let long_utf8 = "中".repeat(60); // 180 bytes (3 bytes each)
+        let trunc = sanitize_note(&long_utf8);
+        assert!(trunc.len() <= MAX_WHITELIST_NOTE_BYTES);
+        assert_eq!(trunc.len() % 3, 0);
+
+        let entries = vec![
+            (
+                "203.0.113.10".to_string(),
+                1700000000,
+                "office\tvpn\nmain".to_string(),
+            ),
+            ("198.51.100.0/24".to_string(), 1700000100, "".to_string()),
+        ];
+        save_whitelist_to_path(&db, &entries).expect("save whitelist should succeed");
+
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&db).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = load_whitelist_from_path(&db);
+        assert_eq!(
+            loaded,
+            vec![
+                (
+                    "203.0.113.10".to_string(),
+                    1700000000,
+                    "officevpnmain".to_string()
+                ),
+                ("198.51.100.0/24".to_string(), 1700000100, "".to_string()),
+            ]
+        );
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("wl_link.db");
+            std::os::unix::fs::symlink(&db, &link).unwrap();
+            assert!(load_whitelist_from_path(&link).is_empty());
+            assert!(save_whitelist_to_path(&link, &entries).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_rejects_oversized_db_and_whitelist_files() {
+        let dir =
+            std::env::temp_dir().join(format!("litehttpd-persist-oversize-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fw_big = dir.join("firewall.db");
+        let wl_big = dir.join("whitelist.db");
+        let oversized = vec![b'a'; (MAX_DB_FILE_BYTES + 1) as usize];
+        fs::write(&fw_big, &oversized).unwrap();
+        fs::write(&wl_big, &oversized).unwrap();
+
+        let fw_err = try_load_from_path(&fw_big).unwrap_err();
+        assert_eq!(fw_err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(fw_err.to_string().contains("maximum size"));
+        assert!(load_from_path(&fw_big).is_empty());
+
+        let wl_err = try_load_whitelist_from_path(&wl_big).unwrap_err();
+        assert_eq!(wl_err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(wl_err.to_string().contains("maximum size"));
+        assert!(load_whitelist_from_path(&wl_big).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

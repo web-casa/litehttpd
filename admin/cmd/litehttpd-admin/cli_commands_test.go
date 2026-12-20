@@ -98,9 +98,81 @@ func TestAgentCLISubcommands(t *testing.T) {
 	if !strings.Contains(buf.String(), "app.example.test") {
 		t.Fatalf("sites list JSON missing domain:\n%s", buf.String())
 	}
+
+	// php list --json and text.
+	phpBin := filepath.Join(olsRoot, "lsphp83", "bin", "lsphp")
+	if err := os.MkdirAll(filepath.Dir(phpBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(phpBin, []byte("#!/bin/sh\necho 'PHP 8.3.14 (litespeed)'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	buf.Reset()
-	if err := cmdSites([]string{"list", "--config", cfgPath}, &buf); err != nil {
-		t.Fatalf("sites list text failed: %v", err)
+	if err := cmdPHP([]string{"list", "--config", cfgPath, "--json"}, &buf); err != nil {
+		t.Fatalf("php list --json failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), "8.3.14") {
+		t.Fatalf("php list JSON missing version:\n%s", buf.String())
+	}
+	buf.Reset()
+	if err := cmdPHP([]string{"list", "--config", cfgPath}, &buf); err != nil {
+		t.Fatalf("php list text failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), "lsphp83") || !strings.Contains(buf.String(), "installed") {
+		t.Fatalf("php list text unexpected:\n%s", buf.String())
+	}
+
+	// config export --out.
+	bundlePath := filepath.Join(dir, "bundle.json")
+	buf.Reset()
+	if err := cmdConfig([]string{"export", "--config", cfgPath, "--out", bundlePath}, &buf); err != nil {
+		t.Fatalf("config export failed: %v", err)
+	}
+	bRaw, err := os.ReadFile(bundlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(bRaw), "app.example.test") || strings.Contains(string(bRaw), "ols_configs") {
+		t.Fatalf("unexpected exported bundle:\n%s", string(bRaw))
+	}
+
+	// config import --dry-run without --overwrite returns exit code 1 (unauthorized conflict).
+	buf.Reset()
+	err = cmdConfig([]string{"import", "--file", bundlePath, "--config", cfgPath, "--dry-run", "--json"}, &buf)
+	var exitErr exitCodeError
+	if !errors.As(err, &exitErr) || exitErr.code != 1 {
+		t.Fatalf("expected exitCodeError(1) without --overwrite, got %v", err)
+	}
+
+	// config import --dry-run with --overwrite succeeds.
+	buf.Reset()
+	if ierr := cmdConfig([]string{"import", "--file", bundlePath, "--config", cfgPath, "--dry-run", "--overwrite", "app-example-test", "--json"}, &buf); ierr != nil {
+		t.Fatalf("config import dry-run with --overwrite failed: %v", ierr)
+	}
+	if !strings.Contains(buf.String(), `"can_apply": true`) {
+		t.Fatalf("expected can_apply true:\n%s", buf.String())
+	}
+
+	// Reject raw ols_configs in bundle file.
+	badBundlePath := filepath.Join(dir, "bad-bundle.json")
+	if werr := os.WriteFile(badBundlePath, []byte(`{"schema_version":1,"ols_configs":{"httpd_config.conf":"evil"}}`), 0o600); werr != nil {
+		t.Fatal(werr)
+	}
+	if berr := cmdConfig([]string{"import", "--file", badBundlePath, "--config", cfgPath, "--dry-run"}, &buf); berr == nil {
+		t.Fatal("expected error rejecting raw ols_configs")
+	}
+
+	// Real apply with --overwrite succeeds.
+	buf.Reset()
+	if aerr := cmdConfig([]string{"import", "--file", bundlePath, "--config", cfgPath, "--credential-policy", "keep_existing", "--overwrite", "app-example-test", "--json"}, &buf); aerr != nil {
+		t.Fatalf("config import apply failed: %v", aerr)
+	}
+	if !strings.Contains(buf.String(), `"applied": true`) {
+		t.Fatalf("expected applied: true:\n%s", buf.String())
+	}
+	buf.Reset()
+	if serr := cmdSites([]string{"list", "--config", cfgPath}, &buf); serr != nil {
+		t.Fatalf("sites list text failed: %v", serr)
 	}
 
 	// proxy test HTTP probe & SSE against local test server.
@@ -111,12 +183,12 @@ func TestAgentCLISubcommands(t *testing.T) {
 	defer ts.Close()
 
 	buf.Reset()
-	if err := cmdProxy([]string{"test", ts.URL, "--config", cfgPath, "--json"}, &buf); err != nil {
-		t.Fatalf("proxy test probe failed: %v", err)
+	if perr := cmdProxy([]string{"test", ts.URL, "--config", cfgPath, "--json"}, &buf); perr != nil {
+		t.Fatalf("proxy test probe failed: %v", perr)
 	}
 	buf.Reset()
-	if err := cmdProxy([]string{"test", ts.URL, "--config", cfgPath, "--sse", "--json"}, &buf); err != nil {
-		t.Fatalf("proxy test --sse failed: %v", err)
+	if serr := cmdProxy([]string{"test", ts.URL, "--config", cfgPath, "--sse", "--json"}, &buf); serr != nil {
+		t.Fatalf("proxy test --sse failed: %v", serr)
 	}
 
 	// proxy test --ws against raw RFC 6455 mock server.
@@ -668,5 +740,111 @@ func TestMCPBoolFlagsFailClosedAndAPIAuditAndPreflight(t *testing.T) {
 	}
 	if auditEv["actor"] != "mcp-api" || auditEv["tool"] != "litehttpd_create_proxy" || auditEv["allowed"] != false || auditEv["result"] != "denied" {
 		t.Fatalf("unexpected stderr audit event: %#v", auditEv)
+	}
+}
+
+func TestMCPV33FlagsStripPrefixTailLogsAndPreflight403(t *testing.T) {
+	var out, errBuf bytes.Buffer
+
+	// 1. --read-only=false without --allow-write and --read-only=true + --allow-write MUST fail.
+	for _, args := range [][]string{
+		{"--read-only=false", "--direct"},
+		{"--read-only=true", "--allow-write", "--direct"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if err := cmdMCP(args, strings.NewReader(""), &out, &errBuf); err == nil {
+			t.Errorf("cmdMCP(%v) succeeded, want error", args)
+		}
+	}
+
+	// 2. apiMCPBackend.CreateProxy maps top-level strip_prefix into routes[] (never unknown top-level field).
+	dir := t.TempDir()
+	olsRoot := filepath.Join(dir, "lsws")
+	_ = os.MkdirAll(filepath.Join(olsRoot, "conf", "vhosts"), 0o755)
+	_ = os.MkdirAll(filepath.Join(olsRoot, "logs"), 0o755)
+	_ = os.WriteFile(filepath.Join(olsRoot, "conf", "httpd_config.conf"), []byte("httpdWorkers 2\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(olsRoot, "logs", "stderr.log"), []byte("stderr line\n"), 0o644)
+	cfg := config.Default()
+	cfg.ListenAddr = ""
+	cfg.ListenUDS = ""
+	cfg.StateDir = filepath.Join(dir, "state")
+	cfg.OLSRoot = olsRoot
+	cfg.SitesRoot = filepath.Join(dir, "www")
+	cfg.MetricsSHMPath = filepath.Join(dir, "metrics.shm")
+	cfg.FirewalldSock = filepath.Join(dir, "fw.sock")
+	srv, err := server.New(cfg, "3.3.0-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.OLS.SkipTest = true
+	srv.OLS.SkipReload = true
+	_, adminTok, err := srv.Auth.CreateAPIToken("mcp-admin", []string{auth.ScopeAdmin}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpSrv := httptest.NewServer(srv.Handler())
+	defer httpSrv.Close()
+
+	apiBackend := &apiMCPBackend{
+		baseURL: httpSrv.URL,
+		bearer:  adminTok,
+		client:  httpSrv.Client(),
+	}
+	ctx := context.Background()
+	if _, perr := apiBackend.CreateProxy(ctx, map[string]any{
+		"name":         "sp-px",
+		"domain":       "sp.example.test",
+		"upstream":     "http://127.0.0.1:8080",
+		"strip_prefix": "/api",
+	}); perr != nil {
+		t.Fatalf("apiMCPBackend.CreateProxy with strip_prefix failed: %v", perr)
+	}
+
+	// 3. TailLogs rejects admin/audit and supports stderr.
+	st, err := store.New(cfg.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directBackend := &directMCPBackend{cfg: cfg, st: st}
+	for _, bad := range []string{"admin", "audit", "bogus"} {
+		if _, terr := apiBackend.TailLogs(ctx, map[string]any{"kind": bad}); terr == nil {
+			t.Errorf("apiBackend.TailLogs(%q) succeeded, want error", bad)
+		}
+		if _, terr := directBackend.TailLogs(ctx, map[string]any{"kind": bad}); terr == nil {
+			t.Errorf("directBackend.TailLogs(%q) succeeded, want error", bad)
+		}
+	}
+	if res, terr := apiBackend.TailLogs(ctx, map[string]any{"kind": "stderr", "lines": 10}); terr != nil || !strings.Contains(fmt.Sprint(res), "stderr line") {
+		t.Fatalf("apiBackend.TailLogs(stderr) failed: res=%v err=%v", res, terr)
+	}
+	if res, terr := directBackend.TailLogs(ctx, map[string]any{"kind": "stderr", "lines": 10}); terr != nil || !strings.Contains(fmt.Sprint(res), "stderr line") {
+		t.Fatalf("directBackend.TailLogs(stderr) failed: res=%v err=%v", res, terr)
+	}
+
+	// 4. dry_run=true preflight degrades gracefully when GET /api/v1/dns-providers returns 403.
+	forbiddenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/dns-providers" {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"forbidden"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"certificates":[]}`))
+	}))
+	defer forbiddenSrv.Close()
+	fb := &apiMCPBackend{baseURL: forbiddenSrv.URL, bearer: "tok", client: forbiddenSrv.Client()}
+	res, ferr := fb.IssueCert(ctx, map[string]any{
+		"domains":         []any{"*.example.test"},
+		"challenge":       "dns-01",
+		"dns_provider_id": "dp_0123456789abcdef",
+		"dry_run":         true,
+	})
+	if ferr != nil {
+		t.Fatalf("expected 403 graceful degradation in dry_run preflight, got err=%v", ferr)
+	}
+	resMap := res.(map[string]any)
+	if resMap["providers_checked"] != false || resMap["provider_preflight_skipped"] != "insufficient_scope" {
+		t.Fatalf("unexpected degraded preflight payload: %#v", resMap)
 	}
 }

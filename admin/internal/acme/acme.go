@@ -497,18 +497,27 @@ func (c *Client) ensureCertificateLocked(ctx context.Context, domain string, for
 
 // StartRenewalLoop runs one immediate renewal pass at startup, then periodic checks
 // for all managed cert_meta.json entries and legacy domains returned by domainsFn.
-func (c *Client) StartRenewalLoop(ctx context.Context, interval time.Duration, domainsFn func() []string) {
+// The returned channel is closed when the background goroutine exits.
+func (c *Client) StartRenewalLoop(ctx context.Context, interval time.Duration, domainsFn func() []string) <-chan struct{} {
+	done := make(chan struct{})
 	if interval <= 0 {
 		interval = 24 * time.Hour
 	}
 	runOnce := func() {
+		if ctx.Err() != nil {
+			return
+		}
 		var legacy []string
 		if domainsFn != nil {
 			legacy = domainsFn()
 		}
+		if ctx.Err() != nil {
+			return
+		}
 		c.RenewManagedCerts(ctx, c.Vault, legacy)
 	}
 	go func() {
+		defer close(done)
 		if ctx.Err() != nil {
 			return
 		}
@@ -524,6 +533,7 @@ func (c *Client) StartRenewalLoop(ctx context.Context, interval time.Duration, d
 			}
 		}
 	}()
+	return done
 }
 
 func (c *Client) issueHTTP01(ctx context.Context, domain string) (certPEM, keyPEM []byte, notAfter time.Time, err error) {

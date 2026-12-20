@@ -148,6 +148,31 @@ func (f *fakeBackend) OpenAPISpec(ctx context.Context) ([]byte, error) {
 	return []byte(`{"openapi":"3.1.0"}`), nil
 }
 
+func (f *fakeBackend) RTReport(_ context.Context) (any, error) {
+	f.record("rtreport", nil)
+	return map[string]any{"workers": 2, "req_per_sec": 12.5}, nil
+}
+
+func (f *fakeBackend) HealthStatus(_ context.Context) (any, error) {
+	f.record("health_status", nil)
+	return map[string]any{"sites": []any{}}, nil
+}
+
+func (f *fakeBackend) ListSnapshots(_ context.Context) (any, error) {
+	f.record("list_snapshots", nil)
+	return map[string]any{"snapshots": []any{}}, nil
+}
+
+func (f *fakeBackend) DiffSnapshot(_ context.Context, args map[string]any) (any, error) {
+	f.record("diff_snapshot", args)
+	return map[string]any{"id": args["id"], "changed": true}, nil
+}
+
+func (f *fakeBackend) ListAlerts(_ context.Context) (any, error) {
+	f.record("list_alerts", nil)
+	return map[string]any{"history": []any{}}, nil
+}
+
 func (f *fakeBackend) AuditToolCall(tool string, readOnly, allowed bool, result, detail string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -327,8 +352,8 @@ func TestReadOnlyDefaultAndWriteBlockAudited(t *testing.T) {
 	}
 
 	toolsList := decodeObj(t, lines[1])["result"].(map[string]any)["tools"].([]any)
-	if len(toolsList) != 11 {
-		t.Fatalf("read-only tools/list count = %d, want 11", len(toolsList))
+	if len(toolsList) != 16 {
+		t.Fatalf("read-only tools/list count = %d, want 16", len(toolsList))
 	}
 	for _, raw := range toolsList {
 		tool := raw.(map[string]any)
@@ -462,8 +487,8 @@ func TestWriteModeAllToolsAndDryRun(t *testing.T) {
 	}
 
 	toolsList := decodeObj(t, lines[1])["result"].(map[string]any)["tools"].([]any)
-	if len(toolsList) != 14 {
-		t.Fatalf("write-mode tools/list count = %d, want 14", len(toolsList))
+	if len(toolsList) != 19 {
+		t.Fatalf("write-mode tools/list count = %d, want 19", len(toolsList))
 	}
 
 	byID := make(map[int]map[string]any, len(lines))
@@ -810,40 +835,57 @@ func TestGenerationalInflightMapPreservesNewerCancel(t *testing.T) {
 	}
 }
 
-func TestUnsupportedWriteToolArgsRejected(t *testing.T) {
+func TestV33ExtendedArgsAndReadOnlyTools(t *testing.T) {
 	fb := newFakeBackend()
-	srv := NewServer(fb, Options{Version: "3.2.0", AllowWrite: true})
+	srv := NewServer(fb, Options{Version: "3.3.0", AllowWrite: true})
 
-	lines := runSession(t, srv,
+	lines := runSequentialSession(t, srv,
 		initLine(1, "2025-03-26"),
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"litehttpd_issue_cert","arguments":{"domains":["example.com"],"staging":true}}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"litehttpd_issue_cert","arguments":{"domains":["example.com"],"email":"a@example.com"}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"litehttpd_create_proxy","arguments":{"name":"p","domain":"p.example.com","upstream":"http://127.0.0.1:8080","strip_prefix":"/api"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"litehttpd_issue_cert","arguments":{"domains":["example.com"],"staging":true,"email":"ops@example.com","dry_run":true}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"litehttpd_create_proxy","arguments":{"name":"p","domain":"p.example.com","upstream":"http://127.0.0.1:8080","strip_prefix":"/api","routes":[{"path":"/api/","action":"proxy","strip_prefix":true}],"dry_run":true}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"litehttpd_audit_tls","arguments":{"domain":"example.com","check_ocsp":true}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"litehttpd_rtreport"}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"litehttpd_health_status"}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"litehttpd_list_snapshots"}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"litehttpd_diff_snapshot","arguments":{"id":"20261220T000000Z-deadbeef"}}}`,
+		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"litehttpd_list_alerts"}}`,
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"litehttpd_create_proxy","arguments":{"name":"p","domain":"p.example.com","upstream":"http://127.0.0.1:8080","strip_prefix":"../bad"}}}`,
+		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"litehttpd_create_proxy","arguments":{"name":"p","domain":"p.example.com","upstream":"http://127.0.0.1:8080","routes":[{"path":"/api/","strip_prefix":"yes"}]}}}`,
+		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"litehttpd_diff_snapshot","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"litehttpd_audit_tls","arguments":{"domain":"example.com","check_ocsp":"yes"}}}`,
+		`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"litehttpd_issue_cert","arguments":{"domains":["example.com"],"staging":"yes"}}}`,
 	)
-	if len(lines) != 4 {
-		t.Fatalf("expected 4 responses, got %d", len(lines))
+	if len(lines) != 14 {
+		t.Fatalf("expected 14 responses, got %d", len(lines))
 	}
 	byID := make(map[int]map[string]any, len(lines))
 	for _, ln := range lines {
 		obj := decodeObj(t, ln)
 		byID[int(obj["id"].(float64))] = obj
 	}
-	for _, tc := range []struct {
-		id   int
-		want string
-	}{
-		{2, "staging and email overrides are not supported"},
-		{3, "staging and email overrides are not supported"},
-		{4, "strip_prefix is not supported"},
-	} {
-		resp := byID[tc.id]
-		errObj, ok := resp["error"].(map[string]any)
-		if !ok || int(errObj["code"].(float64)) != -32602 || !strings.Contains(errObj["message"].(string), tc.want) {
-			t.Errorf("id=%d resp = %#v, want -32602 containing %q", tc.id, resp, tc.want)
+	for id := 2; id <= 9; id++ {
+		res, ok := byID[id]["result"].(map[string]any)
+		if !ok || res["isError"] != false {
+			t.Errorf("id=%d expected success, got %#v", id, byID[id])
 		}
 	}
-	if fb.calls["issue_cert"] != 0 || fb.calls["create_proxy"] != 0 {
-		t.Fatalf("rejected args must never invoke backend: %#v", fb.calls)
+	for id := 10; id <= 14; id++ {
+		errObj, ok := byID[id]["error"].(map[string]any)
+		if !ok || int(errObj["code"].(float64)) != -32602 {
+			t.Errorf("id=%d expected -32602, got %#v", id, byID[id])
+		}
+	}
+	if fb.lastArgs["issue_cert"]["staging"] != true || fb.lastArgs["issue_cert"]["email"] != "ops@example.com" {
+		t.Errorf("issue_cert args not forwarded: %#v", fb.lastArgs["issue_cert"])
+	}
+	if fb.lastArgs["create_proxy"]["strip_prefix"] != "/api" || fb.lastArgs["create_proxy"]["routes"] == nil {
+		t.Errorf("create_proxy args not forwarded: %#v", fb.lastArgs["create_proxy"])
+	}
+	if fb.lastArgs["audit_tls"]["check_ocsp"] != true {
+		t.Errorf("audit_tls check_ocsp not forwarded: %#v", fb.lastArgs["audit_tls"])
+	}
+	if fb.calls["rtreport"] != 1 || fb.calls["health_status"] != 1 || fb.calls["list_snapshots"] != 1 || fb.calls["diff_snapshot"] != 1 || fb.calls["list_alerts"] != 1 {
+		t.Errorf("expected all 5 new read-only tools invoked once: %#v", fb.calls)
 	}
 }
 
@@ -855,5 +897,35 @@ func TestTruncateOutputUTF8Boundary(t *testing.T) {
 	}
 	if len(out) > 50 {
 		t.Fatalf("truncated len = %d, exceeds 50", len(out))
+	}
+}
+
+func TestTailLogsAndTimeoutValidation(t *testing.T) {
+	fb := newFakeBackend()
+	srv := NewServer(fb, Options{Version: "3.3.0"})
+	lines := runSequentialSession(t, srv,
+		initLine(1, "2025-03-26"),
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"litehttpd_tail_logs","arguments":{"kind":"stderr","lines":10}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"litehttpd_tail_logs","arguments":{"kind":"admin"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"litehttpd_tail_logs","arguments":{"kind":"audit"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"litehttpd_probe_upstream","arguments":{"url":"http://127.0.0.1:8080","timeout_ms":50}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"litehttpd_test_ws","arguments":{"url":"ws://127.0.0.1:8080/ws","timeout_ms":99999}}}`,
+	)
+	if len(lines) != 6 {
+		t.Fatalf("expected 6 responses, got %d", len(lines))
+	}
+	byID := make(map[int]map[string]any, len(lines))
+	for _, ln := range lines {
+		obj := decodeObj(t, ln)
+		byID[int(obj["id"].(float64))] = obj
+	}
+	if res, ok := byID[2]["result"].(map[string]any); !ok || res["isError"] != false {
+		t.Fatalf("expected kind=stderr to succeed, got %#v", byID[2])
+	}
+	for id := 3; id <= 6; id++ {
+		errObj, ok := byID[id]["error"].(map[string]any)
+		if !ok || int(errObj["code"].(float64)) != -32602 {
+			t.Errorf("id=%d expected -32602, got %#v", id, byID[id])
+		}
 	}
 }

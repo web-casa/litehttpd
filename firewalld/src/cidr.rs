@@ -229,16 +229,30 @@ impl BanTarget {
         false
     }
 
-    /// Check whether this target overlaps any built-in reserved/loopback range
-    /// or any operator-configured protected IP/CIDR. Returns the conflicting
-    /// protected range/IP string if blocked.
-    pub fn protected_conflict(&self, extra_protected: &[BanTarget]) -> Option<String> {
-        for prot in extra_protected {
-            if self.overlaps(prot) {
-                return Some(prot.to_string());
+    /// Returns `true` if `self` is a superset of (or equal to) `other`,
+    /// i.e. every address covered by `other` is also covered by `self`.
+    /// Covers IP↔IP, CIDR↔IP, and CIDR↔CIDR uniformly.
+    pub fn contains(&self, other: &BanTarget) -> bool {
+        if let (Some((a, ap)), Some((b, bp))) = (self.as_v4_net(), other.as_v4_net()) {
+            if ap > bp {
+                return false;
             }
+            let mask = ipv4_mask(ap);
+            return (a & mask) == (b & mask);
         }
+        if let (Some((a, ap)), Some((b, bp))) = (self.as_v6_net(), other.as_v6_net()) {
+            if ap > bp {
+                return false;
+            }
+            let mask = ipv6_mask(ap);
+            return (a & mask) == (b & mask);
+        }
+        false
+    }
 
+    /// Returns the built-in reserved/loopback/multicast protected targets
+    /// that can never be banned or dynamically removed.
+    pub fn builtin_protected_targets() -> Vec<BanTarget> {
         const BUILTIN_PROTECTED_V4: [(Ipv4Addr, u8); 6] = [
             (Ipv4Addr::new(127, 0, 0, 0), 8),
             (Ipv4Addr::new(0, 0, 0, 0), 8),
@@ -256,27 +270,36 @@ impl BanTarget {
             (Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96),
         ];
 
-        if self.is_ipv4() {
-            for (net, prefix) in BUILTIN_PROTECTED_V4 {
-                let builtin = if prefix == 32 {
-                    BanTarget::Ip(IpAddr::V4(net))
-                } else {
-                    BanTarget::Cidr4(net, prefix)
-                };
-                if self.overlaps(&builtin) {
-                    return Some(builtin.to_string());
-                }
+        let mut out = Vec::with_capacity(BUILTIN_PROTECTED_V4.len() + BUILTIN_PROTECTED_V6.len());
+        for (net, prefix) in BUILTIN_PROTECTED_V4 {
+            out.push(if prefix == 32 {
+                BanTarget::Ip(IpAddr::V4(net))
+            } else {
+                BanTarget::Cidr4(net, prefix)
+            });
+        }
+        for (net, prefix) in BUILTIN_PROTECTED_V6 {
+            out.push(if prefix == 128 {
+                BanTarget::Ip(IpAddr::V6(net))
+            } else {
+                BanTarget::Cidr6(net, prefix)
+            });
+        }
+        out
+    }
+
+    /// Check whether this target overlaps any built-in reserved/loopback range
+    /// or any operator-configured protected IP/CIDR. Returns the conflicting
+    /// protected range/IP string if blocked.
+    pub fn protected_conflict(&self, extra_protected: &[BanTarget]) -> Option<String> {
+        for prot in extra_protected {
+            if self.overlaps(prot) {
+                return Some(prot.to_string());
             }
-        } else {
-            for (net, prefix) in BUILTIN_PROTECTED_V6 {
-                let builtin = if prefix == 128 {
-                    BanTarget::Ip(IpAddr::V6(net))
-                } else {
-                    BanTarget::Cidr6(net, prefix)
-                };
-                if self.overlaps(&builtin) {
-                    return Some(builtin.to_string());
-                }
+        }
+        for builtin in Self::builtin_protected_targets() {
+            if self.overlaps(&builtin) {
+                return Some(builtin.to_string());
             }
         }
         None
@@ -489,6 +512,51 @@ mod tests {
         assert!(v6.overlaps(&v6_sub));
         assert!(v6_sub.overlaps(&v6_ip));
         assert!(v6.overlaps(&v6_ip));
+    }
+
+    #[test]
+    fn contains_distinguishes_parent_subset_and_exact_match() {
+        let ip_in = parse_target("203.0.113.42", 16, 32).unwrap();
+        let ip_same = parse_target("::ffff:203.0.113.42/128", 16, 32).unwrap();
+        let ip_out = parse_target("203.0.114.42", 16, 32).unwrap();
+        let net24 = parse_target("203.0.113.0/24", 16, 32).unwrap();
+        let net25 = parse_target("203.0.113.0/25", 16, 32).unwrap();
+        let net25_hi = parse_target("203.0.113.128/25", 16, 32).unwrap();
+        let net16 = parse_target("203.0.0.0/16", 16, 32).unwrap();
+        let v6_32 = parse_target("2001:db8::/32", 16, 32).unwrap();
+        let v6_48 = parse_target("2001:db8:1::/48", 16, 32).unwrap();
+        let v6_ip = parse_target("2001:db8:1::9", 16, 32).unwrap();
+
+        // Exact matches (including unwrapped IPv4-mapped IPv6)
+        assert!(ip_in.contains(&ip_same));
+        assert!(ip_same.contains(&ip_in));
+        assert!(net24.contains(&net24));
+        assert!(v6_48.contains(&v6_48));
+
+        // Strict parent contains child, child does NOT contain parent
+        assert!(net24.contains(&ip_in));
+        assert!(!ip_in.contains(&net24));
+        assert!(net24.contains(&net25));
+        assert!(!net25.contains(&net24));
+        assert!(net16.contains(&net24));
+        assert!(!net24.contains(&net16));
+        assert!(net16.contains(&ip_in));
+        assert!(!ip_in.contains(&net16));
+
+        // Disjoint and cross-family never contain
+        assert!(!net24.contains(&ip_out));
+        assert!(!net25.contains(&net25_hi));
+        assert!(!net25_hi.contains(&net25));
+        assert!(!net24.contains(&v6_32));
+        assert!(!v6_32.contains(&net24));
+
+        // IPv6 hierarchy
+        assert!(v6_32.contains(&v6_48));
+        assert!(!v6_48.contains(&v6_32));
+        assert!(v6_48.contains(&v6_ip));
+        assert!(!v6_ip.contains(&v6_48));
+        assert!(v6_32.contains(&v6_ip));
+        assert!(!v6_ip.contains(&v6_32));
     }
 
     #[test]

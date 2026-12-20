@@ -19,6 +19,7 @@ type ExtProcessor struct {
 	RespBuffer    string   `json:"resp_buffer,omitempty"`
 	InitTimeout   string   `json:"init_timeout,omitempty"`
 	RetryTimeout  string   `json:"retry_timeout,omitempty"`
+	AutoStart     string   `json:"auto_start,omitempty"`
 	Path          string   `json:"path,omitempty"`
 	Env           []string `json:"env,omitempty"`
 	Workers       string   `json:"workers,omitempty"`
@@ -67,6 +68,7 @@ func listExtProcessorsInNodes(nodes []*Node) []ExtProcessor {
 			RespBuffer:    get("respBuffer"),
 			InitTimeout:   get("initTimeout"),
 			RetryTimeout:  get("retryTimeout"),
+			AutoStart:     get("autoStart"),
 			Path:          get("path"),
 			Workers:       get("workers"),
 			MemSoftLimit:  get("memSoftLimit"),
@@ -184,6 +186,7 @@ func applyExtProcessorToBlock(blk *Node, ep ExtProcessor, includeTypeAndAddr boo
 		{"respBuffer", ep.RespBuffer},
 		{"initTimeout", ep.InitTimeout},
 		{"retryTimeout", ep.RetryTimeout},
+		{"autoStart", ep.AutoStart},
 		{"path", ep.Path},
 		{"workers", ep.Workers},
 		{"memSoftLimit", ep.MemSoftLimit},

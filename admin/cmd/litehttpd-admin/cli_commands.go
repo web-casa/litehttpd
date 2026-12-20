@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"github.com/web-casa/litehttpd/admin/internal/acme"
+	"github.com/web-casa/litehttpd/admin/internal/alerts"
 	"github.com/web-casa/litehttpd/admin/internal/auth"
+	"github.com/web-casa/litehttpd/admin/internal/bundle"
 	"github.com/web-casa/litehttpd/admin/internal/cli"
 	"github.com/web-casa/litehttpd/admin/internal/config"
 	"github.com/web-casa/litehttpd/admin/internal/diag"
@@ -1073,4 +1075,199 @@ func cmdOpenAPI(args []string, out io.Writer) error {
 	}
 	_, err = out.Write(data)
 	return err
+}
+
+func cmdConfig(args []string, out io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("usage: litehttpd-admin config <export|import> [options]")
+	}
+	switch args[0] {
+	case "export":
+		return cmdConfigExport(args[1:], out)
+	case "import":
+		return cmdConfigImport(args[1:], out)
+	default:
+		return fmt.Errorf("unknown config subcommand %q (expected export or import)", args[0])
+	}
+}
+
+func cmdConfigExport(args []string, out io.Writer) error {
+	reordered := reorderFlags(args, nil)
+	fs := flag.NewFlagSet("config export", flag.ContinueOnError)
+	fs.SetOutput(out)
+	cfgPath := fs.String("config", "", "path to admin.json")
+	outPath := fs.String("out", "", "write exported BundleV1 JSON to file instead of stdout")
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	_, data, err := server.ExportConfigBundle(context.Background(), cfg, version)
+	if err != nil {
+		return err
+	}
+	if target := strings.TrimSpace(*outPath); target != "" {
+		if werr := store.AtomicWrite(target, data, 0o600); werr != nil {
+			return werr
+		}
+		_, werr := fmt.Fprintf(out, "Exported sanitized config bundle v1 to %s (%d bytes)\n", target, len(data))
+		return werr
+	}
+	_, err = out.Write(data)
+	return err
+}
+
+func cmdConfigImport(args []string, out io.Writer) error {
+	reordered := reorderFlags(args, map[string]bool{"dry-run": true, "json": true})
+	fs := flag.NewFlagSet("config import", flag.ContinueOnError)
+	fs.SetOutput(out)
+	cfgPath := fs.String("config", "", "path to admin.json")
+	filePath := fs.String("file", "", "path to BundleV1 JSON file")
+	dryRun := fs.Bool("dry-run", false, "validate and preview without modifying state")
+	credPolicy := fs.String("credential-policy", bundle.CredentialKeepExisting, "credential policy (keep_existing|require_reenter|clear)")
+	overwriteRaw := fs.String("overwrite", "", "comma-separated existing site names authorized for overwrite")
+	asJSON := fs.Bool("json", false, "emit JSON output")
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+	target := strings.TrimSpace(*filePath)
+	if target == "" {
+		return errors.New("usage: litehttpd-admin config import --file <path> [--config ...] [--dry-run] [--credential-policy keep_existing|require_reenter|clear] [--overwrite <site1,site2>] [--json]")
+	}
+	raw, _, err := store.ReadRegularBounded(target, bundle.MaxBundleBytes)
+	if err != nil {
+		return fmt.Errorf("read bundle %s: %w", target, err)
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	overwrite := splitCommaList(*overwriteRaw)
+	ctx := context.Background()
+	var signingKey []byte
+	var st *store.Store
+	if *dryRun {
+		var kerr error
+		signingKey, kerr = server.LoadBundleSigningKeyOrEphemeral(cfg.StateDir)
+		if kerr != nil {
+			return kerr
+		}
+	} else {
+		var serr error
+		st, serr = store.New(cfg.StateDir)
+		if serr != nil {
+			return serr
+		}
+		var kerr error
+		signingKey, kerr = server.LoadOrCreateBundleSigningKey(st)
+		if kerr != nil {
+			return kerr
+		}
+	}
+	preview, err := server.PreviewConfigBundle(ctx, cfg, raw, bundle.PreviewOptions{
+		CredentialPolicy: *credPolicy,
+		OverwriteSites:   overwrite,
+		SigningKey:       signingKey,
+	})
+	if err != nil {
+		return err
+	}
+	if *dryRun {
+		if *asJSON {
+			if werr := writeJSONOut(out, preview); werr != nil {
+				return werr
+			}
+		} else {
+			if _, werr := fmt.Fprintf(out, "DRY-RUN config import: can_apply=%v policy=%s conflicts=%v unauthorized=%v requires_reentry=%v\n%s\n",
+				preview.CanApply, preview.CredentialPolicy, preview.Conflicts, preview.UnauthorizedConflicts, preview.RequiresCredentialReentry, preview.Diff.Summary); werr != nil {
+				return werr
+			}
+		}
+		if !preview.CanApply {
+			return exitCodeError{code: 1}
+		}
+		return nil
+	}
+	if !preview.CanApply {
+		return fmt.Errorf("config import blocked (unauthorized_conflicts=%v, requires_credential_reentry=%v)", preview.UnauthorizedConflicts, preview.RequiresCredentialReentry)
+	}
+	mgr, _, err := newSiteManager(cfg)
+	if err != nil {
+		return err
+	}
+	alertsEng := alerts.NewEngine(st, alerts.NewVault(st), nil)
+	summary, err := server.ApplyConfigBundle(ctx, st, cfg, mgr.Tx, alertsEng, raw, bundle.ApplyOptions{
+		CredentialPolicy: *credPolicy,
+		OverwriteSites:   overwrite,
+		PreviewToken:     preview.PreviewToken,
+		SigningKey:       signingKey,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeJSONOut(out, summary)
+	}
+	_, werr := fmt.Fprintf(out, "Applied config bundle v1: sites=%d access_lists=%d\n", summary.SitesApplied, summary.AccessListsApplied)
+	return werr
+}
+
+func cmdPHP(args []string, out io.Writer) error {
+	if len(args) == 0 || args[0] != "list" {
+		return errors.New("usage: litehttpd-admin php list [--config ...] [--json]")
+	}
+	reordered := reorderFlags(args[1:], map[string]bool{"json": true})
+	fs := flag.NewFlagSet("php list", flag.ContinueOnError)
+	fs.SetOutput(out)
+	cfgPath := fs.String("config", "", "path to admin.json")
+	asJSON := fs.Bool("json", false, "emit JSON output")
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	inv, err := site.DetectPHPVersions(context.Background(), cfg.OLSRoot)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return writeJSONOut(out, inv)
+	}
+	if _, werr := fmt.Fprintf(out, "OLS Root: %s\nVersions:\n", inv.OLSRoot); werr != nil {
+		return werr
+	}
+	for _, v := range inv.Versions {
+		state := "missing"
+		if v.Installed {
+			if v.Safe {
+				state = "installed"
+			} else {
+				state = "unsafe"
+			}
+		}
+		extra := v.ExactVersion
+		if extra == "" && v.UnsafeReason != "" {
+			extra = v.UnsafeReason
+		} else if extra == "" && v.ProbeError != "" {
+			extra = v.ProbeError
+		}
+		if _, werr := fmt.Fprintf(out, "  %-10s %-10s %-22s %s\n", v.Key, state, v.RelPath, extra); werr != nil {
+			return werr
+		}
+	}
+	if len(inv.Pools) > 0 {
+		if _, werr := fmt.Fprintln(out, "Global LSAPI Pools:"); werr != nil {
+			return werr
+		}
+		for _, p := range inv.Pools {
+			if _, werr := fmt.Fprintf(out, "  %-16s %s (%s)\n", p.Name, p.Address, p.Path); werr != nil {
+				return werr
+			}
+		}
+	}
+	return nil
 }

@@ -56,6 +56,24 @@
     if (days <= 30) return 'warn';
     return 'ok';
   }
+
+  function ocspBadge(ep: TLSProbeEndpoint): { tone: string; label: string } | null {
+    const ocsp = ep.ocsp;
+    if (!ocsp) return null;
+    const src =
+      ocsp.source === 'stapled'
+        ? t.ocspStapled
+        : ocsp.source === 'online'
+          ? t.ocspOnline
+          : '';
+    const suffix = src ? ` · ${src}` : '';
+    if (ocsp.status === 'good') return { tone: 'ok', label: `${t.ocspGood}${suffix}` };
+    if (ocsp.status === 'revoked') return { tone: 'err', label: `${t.ocspRevoked}${suffix}` };
+    if (ocsp.status === 'not_applicable') return { tone: 'neutral', label: t.ocspNotApplicable };
+    return { tone: 'warn', label: `${t.ocspUnknown}${suffix}` };
+  }
+  let localOcsp = $derived(ocspBadge(report.local));
+  let publicOcsp = $derived(ocspBadge(report.public));
 </script>
 
 <div class="tls-audit-panel pg-surface bordered">
@@ -191,7 +209,15 @@
           {#if report.local.handshake_ok && !report.local.hostname_ok}
             <span class="pg-badge warn">{t.hostnameMismatch}</span>
           {/if}
+          {#if localOcsp}
+            <span class={['pg-badge mono', localOcsp.tone]} title={report.local.ocsp?.error || report.local.ocsp?.responder || ''}>
+              {localOcsp.label}
+            </span>
+          {/if}
         </div>
+        {#if report.local.ocsp?.status === 'revoked' && report.local.ocsp?.reason}
+          <div class="audit-err mono">{t.ocspReason}: {report.local.ocsp.reason}</div>
+        {/if}
 
         {#if report.local.error}
           <div class="audit-err mono">{report.local.error}</div>
@@ -266,7 +292,15 @@
           {#if report.public.self_signed}
             <span class="pg-badge warn">{t.selfSigned}</span>
           {/if}
+          {#if publicOcsp}
+            <span class={['pg-badge mono', publicOcsp.tone]} title={report.public.ocsp?.error || report.public.ocsp?.responder || ''}>
+              {publicOcsp.label}
+            </span>
+          {/if}
         </div>
+        {#if report.public.ocsp?.status === 'revoked' && report.public.ocsp?.reason}
+          <div class="audit-err mono">{t.ocspReason}: {report.public.ocsp.reason}</div>
+        {/if}
 
         {#if report.public.error}
           <div class="audit-err mono">{report.public.error}</div>

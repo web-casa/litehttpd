@@ -3,10 +3,16 @@
   import { fmtDuration, fmtEpochSec, fmtNum, shortHash } from '../format';
   import { appState } from '../state.svelte';
   import type {
+    AccessList,
+    AccessListCreatedAPIKey,
+    AccessListIPMode,
+    AccessListPreset,
     ApplyResult,
     DefenseConfig,
     DefenseSiteSaveResponse,
     FirewalldStatus,
+    FirewalldWhitelistEntry,
+    FirewalldWhitelistStatus,
     PolicyStatusInfo,
     Site,
     SitePolicy,
@@ -293,6 +299,7 @@
   let isZh = $derived(appState.locale === 'zh');
 
   let sites = $state.raw<Site[]>([]);
+  let defenseTab = $state<'policy' | 'access-lists'>('policy');
   let scope = $state<string>('global');
   let activePreset = $state<PresetId | ''>('');
   let loading = $state(true);
@@ -333,6 +340,49 @@
   let banSource = $state<BanSource>('manual');
   let banning = $state(false);
   let unbanningIp = $state('');
+
+  // v3.3.0: Firewalld Whitelist state
+  let wlStatus = $state.raw<FirewalldWhitelistStatus | null>(null);
+  let wlError = $state('');
+  let wlTarget = $state('');
+  let wlNote = $state('');
+  let wlAdding = $state(false);
+  let wlDeletingTarget = $state('');
+  let wlConflict = $state<{ target: string; note: string; message: string } | null>(null);
+
+  // v3.3.0: Access Lists state
+  const AL_PRESETS: Array<{ id: AccessListPreset; zh: string; en: string }> = [
+    { id: 'private_rfc1918', zh: '内网 RFC1918', en: 'RFC1918 Private' },
+    { id: 'loopback', zh: '本机回环', en: 'Loopback' },
+    { id: 'cloudflare_ipv4', zh: 'Cloudflare IPv4', en: 'Cloudflare IPv4' },
+    { id: 'cloudflare_ipv6', zh: 'Cloudflare IPv6', en: 'Cloudflare IPv6' },
+  ];
+  let accessLists = $state.raw<AccessList[]>([]);
+  let alLoading = $state(false);
+  let alError = $state('');
+  let alModalOpen = $state(false);
+  let alEditingId = $state<string | null>(null);
+  let alFormName = $state('');
+  let alFormDesc = $state('');
+  let alFormIPMode = $state<AccessListIPMode>('allow');
+  let alFormPresets = $state<AccessListPreset[]>([]);
+  let alFormCidrs = $state('');
+  let alFormPaths = $state('');
+  let alFormRealm = $state('');
+  let alSaving = $state(false);
+  let alFormErr = $state('');
+  let alDeleteTarget = $state.raw<AccessList | null>(null);
+  let alDeleting = $state(false);
+
+  // Access List User & API Key management
+  let alSelected = $state.raw<AccessList | null>(null);
+  let alNewUser = $state('');
+  let alNewPass = $state('');
+  let alNewUserNote = $state('');
+  let alUserBusy = $state(false);
+  let alNewKeyLabel = $state('');
+  let alKeyBusy = $state(false);
+  let alRevealedKey = $state.raw<AccessListCreatedAPIKey | null>(null);
   let banSourceFilter = $state<'all' | BanSource>('all');
   let banQuery = $state('');
   let flushModalScope = $state<string | null>(null);
@@ -760,15 +810,262 @@
   async function loadFirewalld() {
     fwdLoading = true;
     fwdError = '';
-    try {
-      const res = await api.firewalldBans();
-      fwdStatus = res;
-      appState.banCount = (res.active_count ?? 0) + (res.active_cidr_count ?? 0);
-    } catch (err) {
+    wlError = '';
+    const [bRes, wRes] = await Promise.allSettled([
+      api.firewalldBans(),
+      api.firewalldWhitelistList(),
+    ]);
+    if (bRes.status === 'fulfilled') {
+      fwdStatus = bRes.value;
+      appState.banCount = (bRes.value.active_count ?? 0) + (bRes.value.active_cidr_count ?? 0);
+    } else {
       fwdStatus = null;
-      fwdError = err instanceof ApiError ? err.message : String(err);
+      fwdError = bRes.reason instanceof ApiError ? bRes.reason.message : String(bRes.reason);
+    }
+    if (wRes.status === 'fulfilled') {
+      wlStatus = wRes.value;
+    } else {
+      wlStatus = null;
+      wlError = wRes.reason instanceof ApiError ? wRes.reason.message : String(wRes.reason);
+    }
+    fwdLoading = false;
+  }
+
+  async function handleWhitelistAdd(e?: SubmitEvent, force = false) {
+    e?.preventDefault();
+    const target = force && wlConflict ? wlConflict.target : wlTarget.trim();
+    const note = force && wlConflict ? wlConflict.note : wlNote.trim();
+    if (!target || wlAdding) return;
+    wlAdding = true;
+    try {
+      await api.firewalldWhitelistAdd(target, note, force);
+      wlConflict = null;
+      if (!force) {
+        wlTarget = '';
+        wlNote = '';
+      }
+      appState.toast('ok', isZh ? `已添加白名单 ${target}` : `Whitelisted ${target}`);
+      await loadFirewalld();
+    } catch (err) {
+      if (!force && err instanceof ApiError && (err.status === 409 || /ban|conflict/i.test(err.message))) {
+        wlConflict = { target, note, message: err.message };
+      } else {
+        appState.toast('err', err instanceof ApiError ? err.message : String(err));
+      }
     } finally {
-      fwdLoading = false;
+      wlAdding = false;
+    }
+  }
+
+  async function handleWhitelistDelete(entry: FirewalldWhitelistEntry) {
+    if (wlDeletingTarget) return;
+    wlDeletingTarget = entry.target;
+    try {
+      await api.firewalldWhitelistDelete(entry.target);
+      appState.toast('ok', isZh ? `已移除白名单 ${entry.target}` : `Removed ${entry.target} from whitelist`);
+      await loadFirewalld();
+    } catch (err) {
+      appState.toast('err', err instanceof ApiError ? err.message : String(err));
+    } finally {
+      wlDeletingTarget = '';
+    }
+  }
+
+  async function loadAccessLists() {
+    alLoading = true;
+    alError = '';
+    try {
+      const res = await api.accessListsList();
+      const list = res.items ?? [];
+      accessLists = list;
+      if (alSelected) {
+        alSelected = list.find((item) => item.id === alSelected?.id) ?? null;
+      }
+    } catch (err) {
+      alError = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      alLoading = false;
+    }
+  }
+
+  function openALCreate() {
+    alEditingId = null;
+    alFormName = '';
+    alFormDesc = '';
+    alFormIPMode = 'allow';
+    alFormPresets = ['private_rfc1918', 'loopback'];
+    alFormCidrs = '';
+    alFormPaths = '';
+    alFormRealm = '';
+    alFormErr = '';
+    alModalOpen = true;
+  }
+
+  function openALEdit(al: AccessList) {
+    alEditingId = al.id;
+    alFormName = al.name;
+    alFormDesc = al.description ?? '';
+    alFormIPMode = al.ip_mode;
+    alFormPresets = [...(al.presets ?? [])];
+    alFormCidrs = (al.ip_cidrs ?? []).join('\n');
+    alFormPaths = (al.path_prefixes ?? []).join('\n');
+    alFormRealm = al.auth_realm_title ?? '';
+    alFormErr = '';
+    alModalOpen = true;
+  }
+
+  function toggleALPreset(p: AccessListPreset) {
+    if (alFormPresets.includes(p)) {
+      alFormPresets = alFormPresets.filter((x) => x !== p);
+    } else {
+      alFormPresets = [...alFormPresets, p];
+    }
+  }
+
+  async function handleSaveAL(e: SubmitEvent) {
+    e.preventDefault();
+    if (alSaving) return;
+    alFormErr = '';
+    const name = alFormName.trim();
+    if (!name) {
+      alFormErr = isZh ? '请输入 Access List 名称。' : 'Name is required.';
+      return;
+    }
+    const ip_cidrs = alFormCidrs
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const path_prefixes = alFormPaths
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    alSaving = true;
+    try {
+      const savedRes = alEditingId
+        ? await api.accessListUpdate(alEditingId, {
+            name,
+            description: alFormDesc.trim(),
+            ip_mode: alFormIPMode,
+            presets: alFormPresets,
+            ip_cidrs,
+            path_prefixes,
+            auth_realm_title: alFormRealm.trim(),
+          })
+        : await api.accessListCreate({
+            name,
+            description: alFormDesc.trim(),
+            ip_mode: alFormIPMode,
+            presets: alFormPresets,
+            ip_cidrs,
+            path_prefixes,
+            auth_realm_title: alFormRealm.trim(),
+          });
+      alModalOpen = false;
+      alSelected = savedRes.item;
+      appState.toast('ok', isZh ? 'Access List 已保存' : 'Access List saved');
+      await loadAccessLists();
+    } catch (err) {
+      alFormErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      alSaving = false;
+    }
+  }
+
+  async function handleDeleteAL() {
+    if (!alDeleteTarget || alDeleting) return;
+    alDeleting = true;
+    try {
+      await api.accessListDelete(alDeleteTarget.id);
+      if (alSelected?.id === alDeleteTarget.id) alSelected = null;
+      alDeleteTarget = null;
+      appState.toast('ok', isZh ? 'Access List 已删除' : 'Access List deleted');
+      await loadAccessLists();
+    } catch (err) {
+      appState.toast('err', err instanceof ApiError ? err.message : String(err));
+    } finally {
+      alDeleting = false;
+    }
+  }
+
+  async function handleALAddUser(e: SubmitEvent) {
+    e.preventDefault();
+    if (!alSelected || alUserBusy) return;
+    if (!alNewUser.trim() || !alNewPass) return;
+    alUserBusy = true;
+    try {
+      const updated = await api.accessListAddUser(alSelected.id, {
+        username: alNewUser.trim(),
+        password: alNewPass,
+        enabled: true,
+        note: alNewUserNote.trim(),
+      });
+      alSelected = updated.item;
+      alNewUser = '';
+      alNewPass = '';
+      alNewUserNote = '';
+      appState.toast('ok', isZh ? '已添加 Basic Auth 用户（仅存 $6$ 哈希）' : 'User added ($6$ hash stored)');
+      await loadAccessLists();
+    } catch (err) {
+      appState.toast('err', err instanceof ApiError ? err.message : String(err));
+    } finally {
+      alUserBusy = false;
+    }
+  }
+
+  async function handleALDeleteUser(username: string) {
+    if (!alSelected || alUserBusy) return;
+    alUserBusy = true;
+    try {
+      const updated = await api.accessListDeleteUser(alSelected.id, username);
+      alSelected = updated.item;
+      appState.toast('ok', isZh ? `已删除用户 ${username}` : `Deleted user ${username}`);
+      await loadAccessLists();
+    } catch (err) {
+      appState.toast('err', err instanceof ApiError ? err.message : String(err));
+    } finally {
+      alUserBusy = false;
+    }
+  }
+
+  async function handleALCreateKey(e: SubmitEvent) {
+    e.preventDefault();
+    if (!alSelected || alKeyBusy) return;
+    alKeyBusy = true;
+    try {
+      const res = await api.accessListCreateKey(alSelected.id, alNewKeyLabel.trim() || 'api-key');
+      alSelected = res.item;
+      alRevealedKey = res.created_key;
+      alNewKeyLabel = '';
+      await loadAccessLists();
+    } catch (err) {
+      appState.toast('err', err instanceof ApiError ? err.message : String(err));
+    } finally {
+      alKeyBusy = false;
+    }
+  }
+
+  async function handleALDeleteKey(keyId: string) {
+    if (!alSelected || alKeyBusy) return;
+    alKeyBusy = true;
+    try {
+      const updated = await api.accessListDeleteKey(alSelected.id, keyId);
+      alSelected = updated.item;
+      appState.toast('ok', isZh ? `已吊销 Key ${keyId}` : `Revoked key ${keyId}`);
+      await loadAccessLists();
+    } catch (err) {
+      appState.toast('err', err instanceof ApiError ? err.message : String(err));
+    } finally {
+      alKeyBusy = false;
+    }
+  }
+
+  async function copyPlain(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      appState.toast('ok', appState.t.common.copied);
+    } catch {
+      // ignore
     }
   }
 
@@ -985,7 +1282,13 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key === 'Escape' && flushModalScope && !flushing) flushModalScope = null;
+    if (e.key === 'Escape') {
+      if (alModalOpen) alModalOpen = false;
+      else if (alDeleteTarget && !alDeleting) alDeleteTarget = null;
+      else if (alRevealedKey) alRevealedKey = null;
+      else if (wlConflict) wlConflict = null;
+      else if (flushModalScope && !flushing) flushModalScope = null;
+    }
   }}
 />
 
@@ -996,7 +1299,32 @@
       <p class="pg-subtitle">{appState.t.defense.subtitle}</p>
     </div>
     <div class="pg-actions">
-      {#if policyStatus}
+      <div class="pg-tabs" role="tablist" aria-label={appState.t.defense.title}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={defenseTab === 'policy'}
+          class={['pg-tab', { active: defenseTab === 'policy' }]}
+          onclick={() => (defenseTab = 'policy')}
+        >
+          <Icon name="shield" size={14} />
+          {isZh ? '5D 策略 & Firewalld' : '5D & Firewalld'}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={defenseTab === 'access-lists'}
+          class={['pg-tab', { active: defenseTab === 'access-lists' }]}
+          onclick={() => {
+            defenseTab = 'access-lists';
+            void loadAccessLists();
+          }}
+        >
+          <Icon name="lock" size={14} />
+          {isZh ? 'Access Lists / 边缘门禁' : 'Access Lists'}
+        </button>
+      </div>
+      {#if policyStatus && defenseTab === 'policy'}
         <span class={['pg-badge', policyStatus.binary_installed ? 'ok' : 'neutral']}>
           {appState.t.defense.policyBinary}:
           {policyStatus.binary_installed ? appState.t.defense.installed : appState.t.defense.notInstalled}
@@ -1006,9 +1334,13 @@
         type="button"
         class="pg-btn subtle sm"
         onclick={() => {
-          void loadSites();
-          void loadScope(scope);
-          void loadFirewalld();
+          if (defenseTab === 'access-lists') {
+            void loadAccessLists();
+          } else {
+            void loadSites();
+            void loadScope(scope);
+            void loadFirewalld();
+          }
         }}
       >
         <Icon name="refresh" size={14} />
@@ -1016,6 +1348,165 @@
       </button>
     </div>
   </header>
+
+  {#if defenseTab === 'access-lists'}
+    <div class="pg-split" style="margin-top:4px">
+      <section class="pg-surface stack" style="gap:14px">
+        <div class="pg-section-head">
+          <div>
+            <h2 class="pg-section-title">{isZh ? '边缘门禁列表 (Access Lists)' : 'Edge Access Lists'}</h2>
+            <p class="panel-lead">
+              {isZh
+                ? '复用 OLS 原生 Realm 与 accessControl，支持内网/Cloudflare CIDR 预设、Basic Auth 与哈希 API Key（仅存 $6$ 哈希，不保存明文）。'
+                : 'OLS-native Realm & accessControl templates with CIDR presets, Basic Auth, and hashed API keys ($6$ hashes only).'}
+            </p>
+          </div>
+          <button type="button" class="pg-btn primary sm" onclick={openALCreate}>
+            <Icon name="plus" size={13} />
+            {isZh ? '新建门禁' : 'New Access List'}
+          </button>
+        </div>
+
+        {#if alError}
+          <div class="pg-alert err">
+            <Icon name="error" size={15} />
+            <span class="mono">{alError}</span>
+          </div>
+        {/if}
+
+        {#if alLoading && accessLists.length === 0}
+          <div class="pg-empty">{appState.t.common.loading}</div>
+        {:else if accessLists.length === 0}
+          <div class="pg-empty">
+            {isZh ? '尚未创建 Access List，点击右上角「新建门禁」开始。' : 'No Access Lists yet.'}
+          </div>
+        {:else}
+          <div class="pg-table-wrap">
+            <table class="pg-table">
+              <thead>
+                <tr>
+                  <th>{isZh ? '名称 / ID' : 'Name / ID'}</th>
+                  <th>{isZh ? 'IP 模式' : 'IP Mode'}</th>
+                  <th>{isZh ? '凭据' : 'Auth'}</th>
+                  <th class="col-right">{appState.t.common.actions}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each accessLists as al (al.id)}
+                  <tr class={{ 'al-row-selected': alSelected?.id === al.id }}>
+                    <td>
+                      <button
+                        type="button"
+                        class="al-pick-btn"
+                        onclick={() => (alSelected = al)}
+                      >
+                        <strong style="color:var(--ink)">{al.name}</strong>
+                        <span class="dim mono" style="font-size:11.5px">{al.id}</span>
+                      </button>
+                    </td>
+                    <td>
+                      <span class={['pg-badge mono', al.ip_mode === 'off' ? 'neutral' : al.ip_mode === 'allow' ? 'accent' : 'warn']}>
+                        {al.ip_mode}
+                      </span>
+                      <div class="dim mono" style="font-size:11px">
+                        {al.presets?.length ?? 0} preset · {al.ip_cidrs?.length ?? 0} cidr
+                      </div>
+                    </td>
+                    <td class="mono tabular">
+                      {al.basic_users?.length ?? 0} user · {al.api_keys?.length ?? 0} key
+                    </td>
+                    <td class="col-right">
+                      <div class="row" style="gap:4px; justify-content:flex-end">
+                        <button type="button" class="pg-btn ghost sm" onclick={() => (alSelected = al)}>
+                          {isZh ? '凭据' : 'Keys'}
+                        </button>
+                        <button type="button" class="pg-btn ghost sm" onclick={() => openALEdit(al)}>
+                          {appState.t.common.edit}
+                        </button>
+                        <button type="button" class="pg-btn danger sm" onclick={() => (alDeleteTarget = al)}>
+                          <Icon name="trash" size={12} />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {/if}
+      </section>
+
+      <aside class="pg-surface stack" style="gap:16px">
+        {#if !alSelected}
+          <div class="pg-empty">
+            {isZh ? '在左侧选择一个 Access List 以管理 Basic Auth 用户与 Hashed API Key。' : 'Select an Access List to manage Basic Auth users and hashed API keys.'}
+          </div>
+        {:else}
+          <div class="pg-section-head">
+            <div>
+              <h2 class="pg-section-title">{alSelected.name}</h2>
+              <div class="dim mono" style="font-size:11.5px">{alSelected.id}</div>
+            </div>
+            <button type="button" class="pg-btn subtle sm" onclick={() => alSelected && openALEdit(alSelected)}>
+              {appState.t.common.edit}
+            </button>
+          </div>
+
+          <!-- Basic Auth Users -->
+          <div class="stack" style="gap:8px; padding-top:8px; border-top:1px solid var(--line)">
+            <div class="pg-field-label">{isZh ? 'Basic Auth 用户（仅存储 $6$ 哈希）' : 'Basic Auth Users ($6$ hash only)'}</div>
+            <form class="al-inline-form" onsubmit={handleALAddUser}>
+              <input class="pg-input mono" bind:value={alNewUser} placeholder="username" required />
+              <input class="pg-input mono" type="password" bind:value={alNewPass} placeholder="password" required />
+              <input class="pg-input" bind:value={alNewUserNote} placeholder={isZh ? '备注' : 'note'} />
+              <button type="submit" class="pg-btn primary sm" disabled={alUserBusy}>
+                <Icon name="plus" size={12} />
+                {isZh ? '添加' : 'Add'}
+              </button>
+            </form>
+            {#if alSelected.basic_users?.length}
+              <div class="al-list">
+                {#each alSelected.basic_users as u (u.username)}
+                  <div class="al-list-row mono">
+                    <span>{u.username}</span>
+                    <span class="dim" style="font-size:11.5px;flex:1">{u.note || ''}</span>
+                    <button type="button" class="pg-btn ghost sm" disabled={alUserBusy} onclick={() => void handleALDeleteUser(u.username)}>
+                      <Icon name="trash" size={12} />
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
+
+          <!-- Hashed API Keys -->
+          <div class="stack" style="gap:8px; padding-top:12px; border-top:1px solid var(--line)">
+            <div class="pg-field-label">{isZh ? 'Hashed API Keys（Basic Auth 机器凭据）' : 'Hashed API Keys'}</div>
+            <form class="row" style="gap:8px" onsubmit={handleALCreateKey}>
+              <input class="pg-input" style="flex:1" bind:value={alNewKeyLabel} placeholder={isZh ? 'Key 标签，如 ci-probe' : 'Key label (e.g. ci-probe)'} />
+              <button type="submit" class="pg-btn primary sm" disabled={alKeyBusy}>
+                <Icon name="key" size={12} />
+                {isZh ? '签发 Key' : 'Issue Key'}
+              </button>
+            </form>
+            {#if alSelected.api_keys?.length}
+              <div class="al-list">
+                {#each alSelected.api_keys as k (k.id)}
+                  <div class="al-list-row mono">
+                    <span class="pg-badge neutral">{k.id}</span>
+                    <span style="flex:1;font-size:12px">{k.label || '—'}</span>
+                    <button type="button" class="pg-btn danger sm" disabled={alKeyBusy} onclick={() => void handleALDeleteKey(k.id)}>
+                      {isZh ? '吊销' : 'Revoke'}
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </aside>
+    </div>
+  {:else}
 
   <!-- Scope Switcher Bar -->
   <section class="pg-surface scope-bar">
@@ -1895,6 +2386,101 @@
             </tbody>
           </table>
         </div>
+
+        <!-- v3.3.0: Firewalld Dynamic Whitelist -->
+        <div class="stack wl-section" style="gap:10px; padding-top:16px; border-top:1px solid var(--line)">
+          <div class="pg-section-head">
+            <div>
+              <h3 class="pg-section-title" style="font-size:14.5px">
+                {isZh ? '动态白名单 (Whitelist)' : 'Firewalld Whitelist'}
+              </h3>
+              <p class="dim" style="margin:2px 0 0; font-size:12px">
+                {isZh
+                  ? 'builtin / env 条目受系统保护不可删除，仅 dynamic 条目支持在线移除。'
+                  : 'builtin and env entries are read-only; only dynamic entries can be deleted here.'}
+              </p>
+            </div>
+            {#if wlStatus}
+              <span class="pg-badge neutral mono tabular">
+                static {wlStatus.static_count} · dynamic {wlStatus.dynamic_count}
+              </span>
+            {/if}
+          </div>
+
+          {#if wlError}
+            <div class="pg-alert warn" style="font-size:12px">
+              <Icon name="warn" size={14} />
+              <span class="mono">{wlError}</span>
+            </div>
+          {/if}
+
+          <form class="wl-form" onsubmit={(e) => void handleWhitelistAdd(e, false)}>
+            <input class="pg-input mono" bind:value={wlTarget} placeholder="203.0.113.10 or 10.0.0.0/8" required />
+            <input class="pg-input" bind:value={wlNote} placeholder={isZh ? '备注（不含逗号，≤128字节）' : 'Note (no commas)'} maxlength="128" />
+            <button type="submit" class="pg-btn primary sm" disabled={wlAdding || !wlTarget.trim()}>
+              <Icon name="plus" size={13} />
+              {isZh ? '加入白名单' : 'Add'}
+            </button>
+          </form>
+
+          <div class="pg-table-wrap">
+            <table class="pg-table">
+              <thead>
+                <tr>
+                  <th>{isZh ? '目标 IP / CIDR' : 'Target'}</th>
+                  <th>{isZh ? '来源' : 'Origin'}</th>
+                  <th>{isZh ? '备注' : 'Note'}</th>
+                  <th class="col-right">{appState.t.common.actions}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#if !wlStatus?.entries?.length}
+                  <tr>
+                    <td colspan="4" class="dim" style="text-align:center;padding:16px">
+                      {isZh ? '暂无白名单记录。' : 'No whitelist entries.'}
+                    </td>
+                  </tr>
+                {:else}
+                  {#each wlStatus.entries as item (`${item.origin}:${item.target}`)}
+                    <tr>
+                      <td class="mono">{item.target}</td>
+                      <td>
+                        <span
+                          class={[
+                            'pg-badge mono',
+                            item.origin === 'dynamic'
+                              ? 'accent'
+                              : item.origin === 'env'
+                                ? 'warn'
+                                : 'neutral',
+                          ]}
+                        >
+                          {item.origin}
+                        </span>
+                      </td>
+                      <td class="dim">{item.note || '—'}</td>
+                      <td class="col-right">
+                        {#if item.origin === 'dynamic'}
+                          <button
+                            type="button"
+                            class="pg-btn danger sm"
+                            disabled={wlDeletingTarget === item.target}
+                            onclick={() => void handleWhitelistDelete(item)}
+                          >
+                            <Icon name="trash" size={12} />
+                            {appState.t.common.delete}
+                          </button>
+                        {:else}
+                          <span class="dim mono" style="font-size:11px">{isZh ? '只读' : 'read-only'}</span>
+                        {/if}
+                      </td>
+                    </tr>
+                  {/each}
+                {/if}
+              </tbody>
+            </table>
+          </div>
+        </div>
       </section>
     </div>
 
@@ -2005,7 +2591,183 @@
       </div>
     </aside>
   </div>
+  {/if}
 </div>
+
+<!-- v3.3.0: Access List Create / Edit Modal -->
+{#if alModalOpen}
+  <div class="pg-modal-backdrop" role="presentation">
+    <div class="pg-modal" role="dialog" aria-modal="true" aria-labelledby="al-modal-title">
+      <div class="pg-modal-head">
+        <h3 id="al-modal-title" class="pg-modal-title">
+          {alEditingId ? (isZh ? '编辑 Access List' : 'Edit Access List') : (isZh ? '新建 Access List' : 'New Access List')}
+        </h3>
+        <button type="button" class="pg-btn ghost sm" onclick={() => (alModalOpen = false)}>
+          <Icon name="x" size={15} />
+        </button>
+      </div>
+      <form onsubmit={handleSaveAL}>
+        <div class="pg-modal-body stack" style="gap:12px">
+          {#if alFormErr}
+            <div class="pg-alert err">
+              <Icon name="error" size={14} />
+              <span>{alFormErr}</span>
+            </div>
+          {/if}
+          <div class="grid-2">
+            <div class="pg-field">
+              <label class="pg-field-label" for="al-name">{isZh ? '名称' : 'Name'}</label>
+              <input id="al-name" class="pg-input" bind:value={alFormName} placeholder="Internal Admin Only" required />
+            </div>
+            <div class="pg-field">
+              <label class="pg-field-label" for="al-ipmode">{isZh ? 'IP 访问模式' : 'IP Mode'}</label>
+              <select id="al-ipmode" class="pg-select mono" bind:value={alFormIPMode}>
+                <option value="off">off</option>
+                <option value="allow">allow</option>
+                <option value="deny">deny</option>
+              </select>
+            </div>
+          </div>
+          <div class="pg-field">
+            <label class="pg-field-label" for="al-desc">{isZh ? '说明（可选）' : 'Description'}</label>
+            <input id="al-desc" class="pg-input" bind:value={alFormDesc} />
+          </div>
+          <div class="pg-field">
+            <span class="pg-field-label">{isZh ? '一键勾选 CIDR 预设' : 'Built-in CIDR Presets'}</span>
+            <div class="row" style="gap:6px; flex-wrap:wrap">
+              {#each AL_PRESETS as pr (pr.id)}
+                <button
+                  type="button"
+                  class={['pg-chip mono', { active: alFormPresets.includes(pr.id) }]}
+                  aria-pressed={alFormPresets.includes(pr.id)}
+                  onclick={() => toggleALPreset(pr.id)}
+                >
+                  {isZh ? pr.zh : pr.en}
+                </button>
+              {/each}
+            </div>
+          </div>
+          <div class="pg-field">
+            <label class="pg-field-label" for="al-cidrs">{isZh ? '自定义 IP / CIDR（每行或逗号分隔）' : 'Custom IP / CIDRs'}</label>
+            <textarea id="al-cidrs" class="pg-input mono" rows="3" bind:value={alFormCidrs} placeholder="203.0.113.0/24"></textarea>
+          </div>
+          <div class="grid-2">
+            <div class="pg-field">
+              <label class="pg-field-label" for="al-paths">{isZh ? '受保护路径前缀（默认 /）' : 'Protected Path Prefixes'}</label>
+              <input id="al-paths" class="pg-input mono" bind:value={alFormPaths} placeholder="/admin/, /internal/" />
+            </div>
+            <div class="pg-field">
+              <label class="pg-field-label" for="al-realm">{isZh ? '认证提示标题 (Realm)' : 'Auth Realm Title'}</label>
+              <input id="al-realm" class="pg-input" bind:value={alFormRealm} placeholder="Restricted Area" />
+            </div>
+          </div>
+        </div>
+        <div class="pg-modal-foot">
+          <button type="button" class="pg-btn subtle" onclick={() => (alModalOpen = false)}>{appState.t.common.cancel}</button>
+          <button type="submit" class="pg-btn primary" disabled={alSaving}>
+            {alSaving ? appState.t.common.saving : appState.t.common.save}
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+{/if}
+
+<!-- v3.3.0: Access List Delete Confirm Modal -->
+{#if alDeleteTarget}
+  <div class="pg-modal-backdrop" role="presentation">
+    <div class="pg-modal" role="dialog" aria-modal="true" aria-labelledby="al-del-title">
+      <div class="pg-modal-head">
+        <h3 id="al-del-title" class="pg-modal-title">{isZh ? '删除 Access List' : 'Delete Access List'}</h3>
+        <button type="button" class="pg-btn ghost sm" onclick={() => (alDeleteTarget = null)}>
+          <Icon name="x" size={15} />
+        </button>
+      </div>
+      <div class="pg-modal-body">
+        <p style="margin:0">{isZh ? `确认删除门禁列表「${alDeleteTarget.name}」？若仍有站点引用该列表，后端将拒绝删除。` : `Delete Access List "${alDeleteTarget.name}"? Referenced lists cannot be deleted.`}</p>
+      </div>
+      <div class="pg-modal-foot">
+        <button type="button" class="pg-btn subtle" onclick={() => (alDeleteTarget = null)}>{appState.t.common.cancel}</button>
+        <button type="button" class="pg-btn danger" disabled={alDeleting} onclick={() => void handleDeleteAL()}>
+          {alDeleting ? appState.t.common.saving : appState.t.common.delete}
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+<!-- v3.3.0: One-Time Revealed Hashed API Key Modal -->
+{#if alRevealedKey}
+  <div class="pg-modal-backdrop" role="presentation">
+    <div class="pg-modal" role="dialog" aria-modal="true" aria-labelledby="al-key-title">
+      <div class="pg-modal-head">
+        <h3 id="al-key-title" class="pg-modal-title">{isZh ? 'API Key 已签发（仅展示一次）' : 'API Key Issued (Shown Once)'}</h3>
+        <button type="button" class="pg-btn ghost sm" onclick={() => (alRevealedKey = null)}>
+          <Icon name="x" size={15} />
+        </button>
+      </div>
+      <div class="pg-modal-body stack" style="gap:10px">
+        <div class="pg-alert warn" style="font-size:12.5px">
+          <Icon name="warn" size={15} />
+          <span>
+            {isZh
+              ? '明文 Key 仅此次返回，服务器只持久化 $6$ SHA-512 哈希。关闭后无法找回！'
+              : 'Shown once only. Only a $6$ SHA-512 hash is persisted on disk.'}
+          </span>
+        </div>
+        <div class="pg-field">
+          <span class="pg-field-label">Secret ({alRevealedKey.entry.id})</span>
+          <div class="row" style="gap:8px">
+            <code class="pg-code mono" style="flex:1;overflow-wrap:anywhere;user-select:all">{alRevealedKey.secret}</code>
+            <button type="button" class="pg-btn subtle sm" onclick={() => alRevealedKey && void copyPlain(alRevealedKey.secret)}>
+              <Icon name="copy" size={12} />
+            </button>
+          </div>
+        </div>
+        <div class="pg-field">
+          <span class="pg-field-label">curl -u {isZh ? '示例' : 'example'}</span>
+          <pre class="pg-code mono" style="font-size:12px">curl -u "{alRevealedKey.entry.id}:{alRevealedKey.secret}" https://example.com/</pre>
+        </div>
+        <div class="pg-field">
+          <span class="pg-field-label">Authorization: Basic {isZh ? '请求头' : 'header'}</span>
+          <pre class="pg-code mono" style="font-size:12px;overflow-wrap:anywhere">Authorization: {alRevealedKey.basic_auth}</pre>
+        </div>
+      </div>
+      <div class="pg-modal-foot">
+        <button type="button" class="pg-btn primary" onclick={() => (alRevealedKey = null)}>
+          {isZh ? '我已妥善保存' : 'I have copied it'}
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+<!-- v3.3.0: Whitelist Parent-Ban Conflict Force Confirm Modal -->
+{#if wlConflict}
+  <div class="pg-modal-backdrop" role="presentation">
+    <div class="pg-modal" role="dialog" aria-modal="true" aria-labelledby="wl-force-title">
+      <div class="pg-modal-head">
+        <h3 id="wl-force-title" class="pg-modal-title">{isZh ? '白名单与活跃封禁冲突' : 'Whitelist Conflicts with Active Ban'}</h3>
+        <button type="button" class="pg-btn ghost sm" onclick={() => (wlConflict = null)}>
+          <Icon name="x" size={15} />
+        </button>
+      </div>
+      <div class="pg-modal-body stack" style="gap:10px">
+        <p style="margin:0">{isZh ? `添加白名单 ${wlConflict.target} 时检测到父级或精确封禁冲突：` : `Adding ${wlConflict.target} conflicted with an existing ban:`}</p>
+        <div class="pg-alert warn mono" style="font-size:12px">{wlConflict.message}</div>
+        <p style="margin:0; font-size:12.5px" class="dim">
+          {isZh ? '是否以 force=true 强制写入白名单？' : 'Retry with force=true to override the conflict?'}
+        </p>
+      </div>
+      <div class="pg-modal-foot">
+        <button type="button" class="pg-btn subtle" onclick={() => (wlConflict = null)}>{appState.t.common.cancel}</button>
+        <button type="button" class="pg-btn amber" disabled={wlAdding} onclick={() => void handleWhitelistAdd(undefined, true)}>
+          {isZh ? '强制加入白名单 (force)' : 'Force Whitelist'}
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
 
 <!-- Flush Confirmation Modal -->
 {#if flushModalScope}
@@ -2450,6 +3212,62 @@
     .ban-stat:nth-child(odd) {
       padding-left: 0;
       border-left: none;
+    }
+  }
+
+  .al-row-selected td {
+    background: var(--accent-soft);
+  }
+
+  .al-pick-btn {
+    border: none;
+    background: transparent;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    text-align: left;
+    gap: 2px;
+  }
+
+  .al-inline-form {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr auto;
+    gap: 6px;
+  }
+
+  @media (max-width: 900px) {
+    .al-inline-form {
+      grid-template-columns: 1fr 1fr;
+    }
+  }
+
+  .al-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .al-list-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 8px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    font-size: 12px;
+  }
+
+  .wl-form {
+    display: grid;
+    grid-template-columns: 200px minmax(0, 1fr) auto;
+    gap: 8px;
+  }
+
+  @media (max-width: 680px) {
+    .wl-form {
+      grid-template-columns: 1fr;
     }
   }
 </style>

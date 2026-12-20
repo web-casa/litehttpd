@@ -200,7 +200,7 @@ func TestQuickProxyMultiBackendUpdateAndProfiles(t *testing.T) {
 	}
 	vhAfterBytes, _ := os.ReadFile(updated.VHConfPath)
 	vhAfter := string(vhAfterBytes)
-	for _, want := range []string{"type                    loadbalancer", "proxy:proxy_ai-example-test_b1,proxy:proxy_ai-example-test_b1,proxy:proxy_ai-example-test_b2", "websocket /", "# litehttpd:stripPrefix 1", "type                    redirect", "statusCode              302"} {
+	for _, want := range []string{"type                    loadbalancer", "proxy::proxy_ai-example-test_b1,proxy::proxy_ai-example-test_b1,proxy::proxy_ai-example-test_b2", "websocket /", "# litehttpd:stripPrefix 1", "type                    redirect", "statusCode              302"} {
 		if !strings.Contains(vhAfter, want) {
 			t.Fatalf("updated vhconf missing %q:\n%s", want, vhAfter)
 		}

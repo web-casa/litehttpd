@@ -5,7 +5,7 @@
 //! `op_lock` while holding `state`, and always release the `state` guard before
 //! calling `publish_aggregate_snapshot` on `DaemonCtx::agg_snapshot`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -16,6 +16,8 @@ use crate::{backend, cidr, metrics, persist};
 
 pub(crate) const MAX_TTL_SECS: u64 = 30 * 86_400; // 30 days hard cap (prevents SystemTime overflow)
 pub(crate) const DEFAULT_MAX_BLOCKED_ENTRIES: usize = 100_000;
+pub(crate) const MAX_WHITELIST_ENTRIES: usize = 4096;
+pub(crate) const MAX_WA_UNBAN_CONFLICTS: usize = 128;
 pub(crate) const KNOWN_SOURCES: [&str; 4] =
     ["bot-challenge", "brute-force", "manual", "rate-limit"];
 
@@ -36,6 +38,7 @@ pub(crate) fn parse_max_entries_env() -> usize {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct BlockEntry {
     pub(crate) ip: String,
     pub(crate) target: cidr::BanTarget,
@@ -45,8 +48,16 @@ pub(crate) struct BlockEntry {
     pub(crate) source: String,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct WhitelistEntry {
+    pub(crate) target: cidr::BanTarget,
+    pub(crate) added_at: u64,
+    pub(crate) note: String,
+}
+
 pub(crate) struct State {
     pub(crate) blocked: HashMap<String, BlockEntry>,
+    pub(crate) dynamic_whitelist: BTreeMap<String, WhitelistEntry>,
     pub(crate) totals: HashMap<String, u64>,
     pub(crate) dirty: bool,
 }
@@ -73,6 +84,7 @@ pub(crate) struct DaemonCtx {
     pub(crate) min_cidr_v4: u8,
     pub(crate) min_cidr_v6: u8,
     pub(crate) db_path: Option<PathBuf>,
+    pub(crate) whitelist_db_path: Option<PathBuf>,
     pub(crate) max_entries: usize,
     pub(crate) started_at: SystemTime,
 }
@@ -174,6 +186,95 @@ pub(crate) fn snapshot_entries(state: &State) -> Vec<PersistEntry> {
         .collect()
 }
 
+pub(crate) fn snapshot_whitelist(state: &State) -> Vec<persist::WhitelistRecord> {
+    state
+        .dynamic_whitelist
+        .iter()
+        .map(|(k, e)| (k.clone(), e.added_at, e.note.clone()))
+        .collect()
+}
+
+pub(crate) fn dynamic_whitelist_conflict(
+    wl: &BTreeMap<String, WhitelistEntry>,
+    target: &cidr::BanTarget,
+) -> Option<String> {
+    for (k, entry) in wl {
+        if entry.target.overlaps(target) {
+            return Some(k.clone());
+        }
+    }
+    None
+}
+
+/// Restore persisted dynamic whitelist entries, canonicalizing targets,
+/// sanitizing notes, dropping invalid/static-overlapping entries, and enforcing
+/// `MAX_WHITELIST_ENTRIES`.
+pub(crate) fn restore_whitelist(
+    saved: Vec<persist::WhitelistRecord>,
+    protected_targets: &[cidr::BanTarget],
+) -> (BTreeMap<String, WhitelistEntry>, bool) {
+    let mut restored: BTreeMap<String, WhitelistEntry> = BTreeMap::new();
+    let mut dirty = false;
+
+    for (raw_target, added_at, raw_note) in saved {
+        let target = match cidr::parse_target(&raw_target, 1, 1) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!(
+                    "warn: dropping invalid persisted whitelist entry '{}': {}",
+                    raw_target, e
+                );
+                dirty = true;
+                continue;
+            }
+        };
+        if let Some(conflict) = target.protected_conflict(protected_targets) {
+            eprintln!(
+                "warn: dropping persisted whitelist entry '{}' overlapping static protected target {}",
+                raw_target, conflict
+            );
+            dirty = true;
+            continue;
+        }
+        let canonical = target.to_string();
+        if canonical != raw_target {
+            dirty = true;
+        }
+        let note = persist::sanitize_note(&raw_note);
+        if note != raw_note {
+            dirty = true;
+        }
+        if !restored.contains_key(&canonical) {
+            if let Some(conflict) = dynamic_whitelist_conflict(&restored, &target) {
+                eprintln!(
+                    "warn: dropping overlapping persisted whitelist entry '{}' (overlaps '{}')",
+                    canonical, conflict
+                );
+                dirty = true;
+                continue;
+            }
+            if restored.len() >= MAX_WHITELIST_ENTRIES {
+                eprintln!(
+                    "warn: dropping persisted whitelist entry '{}' (exceeds limit {})",
+                    canonical, MAX_WHITELIST_ENTRIES
+                );
+                dirty = true;
+                continue;
+            }
+        }
+        restored.insert(
+            canonical,
+            WhitelistEntry {
+                target,
+                added_at,
+                note,
+            },
+        );
+    }
+
+    (restored, dirty)
+}
+
 struct RestorableCandidate {
     canonical: String,
     target: cidr::BanTarget,
@@ -185,12 +286,14 @@ struct RestorableCandidate {
 }
 
 /// Restore non-expired persisted entries deterministically and apply them with
-/// their remaining TTL while preserving the global non-overlap invariant.
+/// their remaining TTL while preserving the global non-overlap invariant and
+/// skipping any entry overlapping static protected targets or dynamic whitelist.
 pub(crate) fn restore_entries(
     saved: Vec<PersistEntry>,
     now: SystemTime,
     backend: &dyn backend::FirewallBackend,
     protected_targets: &[cidr::BanTarget],
+    dynamic_whitelist: &BTreeMap<String, WhitelistEntry>,
     min_cidr_v4: u8,
     min_cidr_v6: u8,
 ) -> (HashMap<String, BlockEntry>, bool) {
@@ -215,6 +318,46 @@ pub(crate) fn restore_entries(
             eprintln!(
                 "warn: dropping persisted ban '{}' overlapping protected target {}",
                 raw_target, conflict
+            );
+            dirty = true;
+            continue;
+        }
+        if let Some(wl) = dynamic_whitelist_conflict(dynamic_whitelist, &target) {
+            if let Err(e) = backend.unblock(&target) {
+                eprintln!(
+                    "warn: failed to unblock persisted ban '{}' overlapping dynamic whitelist {} (retaining in memory and DB for retry): {}",
+                    raw_target, wl, e
+                );
+                had_backend_failure = true;
+                let canonical = target.to_string();
+                let source = persist::normalize_source(Some(raw_source.as_str())).to_string();
+                if let Some(mut blocked_at) = UNIX_EPOCH.checked_add(Duration::from_secs(ts)) {
+                    if blocked_at > now {
+                        blocked_at = now;
+                    }
+                    let (valid_ttl, expires_at) = match ttl {
+                        Some(t) if t > 0 && t <= MAX_TTL_SECS => {
+                            (Some(t), blocked_at.checked_add(Duration::from_secs(t)))
+                        }
+                        _ => (None, None),
+                    };
+                    restored.insert(
+                        canonical.clone(),
+                        BlockEntry {
+                            ip: canonical,
+                            target,
+                            blocked_at,
+                            ttl: valid_ttl,
+                            expires_at,
+                            source,
+                        },
+                    );
+                }
+                continue;
+            }
+            eprintln!(
+                "warn: dropping persisted ban '{}' overlapping dynamic whitelist {}",
+                raw_target, wl
             );
             dirty = true;
             continue;
@@ -482,6 +625,7 @@ pub(crate) mod test_support {
             op_lock: Arc::new(Mutex::new(())),
             state: Arc::new(Mutex::new(State {
                 blocked: HashMap::new(),
+                dynamic_whitelist: BTreeMap::new(),
                 totals: new_totals(),
                 dirty: false,
             })),
@@ -493,6 +637,7 @@ pub(crate) mod test_support {
             min_cidr_v4: cidr::DEFAULT_MIN_CIDR_V4,
             min_cidr_v6: cidr::DEFAULT_MIN_CIDR_V6,
             db_path: None,
+            whitelist_db_path: None,
             max_entries: DEFAULT_MAX_BLOCKED_ENTRIES,
             started_at: SystemTime::now(),
         }
@@ -538,11 +683,13 @@ mod tests {
                 "manual".to_string(),
             ),
         ];
+        let empty_wl = BTreeMap::new();
         let (restored, dirty) = restore_entries(
             saved,
             now,
             be.as_ref(),
             &[],
+            &empty_wl,
             cidr::DEFAULT_MIN_CIDR_V4,
             cidr::DEFAULT_MIN_CIDR_V6,
         );
@@ -710,11 +857,13 @@ mod tests {
                 "manual".to_string(),
             ),
         ];
+        let empty_wl = BTreeMap::new();
         let (restored, dirty) = restore_entries(
             saved,
             now,
             be.as_ref(),
             &[],
+            &empty_wl,
             cidr::DEFAULT_MIN_CIDR_V4,
             cidr::DEFAULT_MIN_CIDR_V6,
         );
@@ -768,11 +917,13 @@ mod tests {
         ];
 
         let be = MockBackend::new();
+        let empty_wl = BTreeMap::new();
         let (restored, dirty) = restore_entries(
             saved,
             now,
             be.as_ref(),
             &[],
+            &empty_wl,
             cidr::DEFAULT_MIN_CIDR_V4,
             cidr::DEFAULT_MIN_CIDR_V6,
         );
@@ -850,5 +1001,120 @@ mod tests {
         assert!(ctx.state.lock().unwrap().dirty);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_reconciles_whitelist_before_bans_and_clears_stale_kernel_rules() {
+        let protected = vec![cidr::parse_target("198.51.100.1", 1, 1).unwrap()];
+        let saved_wl = vec![
+            (
+                "203.0.113.0/24".to_string(),
+                1_700_000_000,
+                "office\tnet".to_string(),
+            ),
+            (
+                "198.51.100.1".to_string(),
+                1_700_000_010,
+                "static overlap".to_string(),
+            ),
+            (
+                "127.0.0.1".to_string(),
+                1_700_000_020,
+                "loopback".to_string(),
+            ),
+            ("not-an-ip".to_string(), 1_700_000_030, "bad".to_string()),
+        ];
+        let (wl, wl_dirty) = restore_whitelist(saved_wl, &protected);
+        assert!(wl_dirty);
+        assert_eq!(wl.len(), 1);
+        assert!(wl.contains_key("203.0.113.0/24"));
+        assert_eq!(wl["203.0.113.0/24"].note, "officenet");
+
+        let be = MockBackend::new();
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_500);
+        let saved_bans = vec![
+            // Covered by dynamic whitelist /24 -> must be skipped and unblocked in kernel
+            (
+                "203.0.113.42".to_string(),
+                1_700_000_400,
+                Some(300),
+                "manual".to_string(),
+            ),
+            // Exact match with dynamic whitelist -> skipped and unblocked
+            (
+                "203.0.113.0/24".to_string(),
+                1_700_000_400,
+                None,
+                "rate-limit".to_string(),
+            ),
+            // Disjoint IP -> restored
+            (
+                "192.0.2.5".to_string(),
+                1_700_000_400,
+                Some(300),
+                "brute-force".to_string(),
+            ),
+        ];
+        let (restored, bans_dirty) = restore_entries(
+            saved_bans,
+            now,
+            be.as_ref(),
+            &protected,
+            &wl,
+            cidr::DEFAULT_MIN_CIDR_V4,
+            cidr::DEFAULT_MIN_CIDR_V6,
+        );
+        assert!(bans_dirty);
+        assert_eq!(restored.len(), 1);
+        assert!(restored.contains_key("192.0.2.5"));
+        let calls = be.calls.lock().unwrap();
+        assert_eq!(
+            calls.as_slice(),
+            &[
+                ("u:203.0.113.42".to_string(), None),
+                ("u:203.0.113.0/24".to_string(), None),
+                ("b:192.0.2.5".to_string(), Some(200)),
+            ]
+        );
+    }
+
+    #[test]
+    fn restore_drops_overlapping_whitelist_and_retains_ban_when_unblock_fails() {
+        let saved_wl = vec![
+            (
+                "203.0.113.0/24".to_string(),
+                1_700_000_000,
+                "parent".to_string(),
+            ),
+            (
+                "203.0.113.10".to_string(),
+                1_700_000_001,
+                "child-overlap".to_string(),
+            ),
+        ];
+        let (wl, wl_dirty) = restore_whitelist(saved_wl, &[]);
+        assert!(wl_dirty);
+        assert_eq!(wl.len(), 1);
+        assert!(wl.contains_key("203.0.113.0/24"));
+
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_500);
+        let saved_bans = vec![(
+            "203.0.113.42".to_string(),
+            1_700_000_400,
+            Some(300),
+            "manual".to_string(),
+        )];
+        let (restored, bans_dirty) = restore_entries(
+            saved_bans,
+            now,
+            &FailingBackend,
+            &[],
+            &wl,
+            cidr::DEFAULT_MIN_CIDR_V4,
+            cidr::DEFAULT_MIN_CIDR_V6,
+        );
+        // Must retain entry in memory and keep dirty=false so firewall.db is preserved.
+        assert!(!bans_dirty);
+        assert!(restored.contains_key("203.0.113.42"));
     }
 }

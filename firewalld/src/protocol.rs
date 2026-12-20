@@ -6,8 +6,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::auth::peer_auth;
 use crate::state::{
-    build_aggregate_snapshot, is_known_source, lock_op, lock_state, parse_ttl,
-    publish_aggregate_snapshot, snapshot_entries, BlockEntry, DaemonCtx, KNOWN_SOURCES,
+    build_aggregate_snapshot, dynamic_whitelist_conflict, is_known_source, lock_op, lock_state,
+    parse_ttl, publish_aggregate_snapshot, snapshot_entries, snapshot_whitelist, BlockEntry,
+    DaemonCtx, WhitelistEntry, KNOWN_SOURCES, MAX_WA_UNBAN_CONFLICTS, MAX_WHITELIST_ENTRIES,
 };
 use crate::{cidr, persist};
 
@@ -197,6 +198,134 @@ enum FlushTarget<'a> {
     Source(&'a str),
 }
 
+struct CollectedWhitelistRow {
+    target: String,
+    origin: &'static str,
+    added_at: u64,
+    note: String,
+}
+
+fn collect_whitelist_rows(ctx: &DaemonCtx) -> (Vec<CollectedWhitelistRow>, usize, usize) {
+    let dynamic_snapshot: Vec<(String, u64, String)> = {
+        let st = lock_state(&ctx.state);
+        st.dynamic_whitelist
+            .iter()
+            .map(|(k, e)| (k.clone(), e.added_at, e.note.clone()))
+            .collect()
+    };
+
+    let mut builtins: Vec<String> = cidr::BanTarget::builtin_protected_targets()
+        .into_iter()
+        .map(|t| t.to_string())
+        .collect();
+    builtins.sort();
+
+    let mut env_targets: Vec<String> = ctx
+        .protected_targets
+        .iter()
+        .map(|t| t.to_string())
+        .collect();
+    env_targets.sort();
+
+    let static_count = builtins.len() + env_targets.len();
+    let dynamic_count = dynamic_snapshot.len();
+
+    let mut rows = Vec::with_capacity(static_count + dynamic_count);
+    for target in builtins {
+        rows.push(CollectedWhitelistRow {
+            target,
+            origin: "builtin",
+            added_at: 0,
+            note: String::new(),
+        });
+    }
+    for target in env_targets {
+        rows.push(CollectedWhitelistRow {
+            target,
+            origin: "env",
+            added_at: 0,
+            note: String::new(),
+        });
+    }
+    for (target, added_at, note) in dynamic_snapshot {
+        rows.push(CollectedWhitelistRow {
+            target,
+            origin: "dynamic",
+            added_at,
+            note,
+        });
+    }
+    (rows, dynamic_count, static_count)
+}
+
+pub(crate) fn build_whitelist_text(ctx: &DaemonCtx) -> String {
+    let (rows, dynamic_count, static_count) = collect_whitelist_rows(ctx);
+    let mut out = format!(
+        "ok wl {} entries (dynamic={} static={})\n",
+        rows.len(),
+        dynamic_count,
+        static_count
+    );
+    for r in rows {
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            r.target, r.origin, r.added_at, r.note
+        ));
+    }
+    out
+}
+
+pub(crate) fn build_whitelist_json(ctx: &DaemonCtx) -> String {
+    let (rows, dynamic_count, static_count) = collect_whitelist_rows(ctx);
+    let mut out = String::from("{\"entries\":[");
+    for (idx, r) in rows.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"target\":\"{}\",\"origin\":\"{}\",\"added_at\":{},\"note\":\"{}\"}}",
+            json_escape(&r.target),
+            r.origin,
+            r.added_at,
+            json_escape(&r.note)
+        ));
+    }
+    out.push_str(&format!(
+        "],\"dynamic_count\":{},\"static_count\":{}}}\n",
+        dynamic_count, static_count
+    ));
+    out
+}
+
+fn parse_wa_args<'a>(parts: &[&'a str]) -> Result<(&'a str, String, bool), &'static str> {
+    if parts.len() < 2 || parts.len() > 4 {
+        return Err("invalid arguments");
+    }
+    let raw_target = parts[1].trim();
+    match parts.len() {
+        2 => Ok((raw_target, String::new(), false)),
+        3 => {
+            let third = parts[2].trim();
+            if third == "force" {
+                Ok((raw_target, String::new(), true))
+            } else {
+                Ok((raw_target, persist::sanitize_note(third), false))
+            }
+        }
+        4 => {
+            let note = persist::sanitize_note(parts[2]);
+            let flag = parts[3].trim();
+            let force = match flag {
+                "force" => true,
+                "" => false,
+                _ => return Err("invalid flag (expected 'force')"),
+            };
+            Ok((raw_target, note, force))
+        }
+        _ => unreachable!(),
+    }
+}
+
 pub(crate) fn process_command_with_auth(cmd: &str, ctx: &DaemonCtx, is_admin: bool) -> String {
     let parts: Vec<&str> = cmd.split(',').collect();
     match parts[0] {
@@ -247,10 +376,29 @@ pub(crate) fn process_command_with_auth(cmd: &str, ctx: &DaemonCtx, is_admin: bo
 
             let canonical = target.to_string();
 
-            // Serialize capacity check + overlap check + kernel mutation + state update against concurrent b/u/f/sweep.
+            // Serialize whitelist conflict check + capacity check + overlap check +
+            // kernel mutation + state update against concurrent b/u/f/wa/wd/sweep.
             let _op_guard = lock_op(&ctx.op_lock);
             {
                 let st = lock_state(&ctx.state);
+                if let Some(conflict) = target.protected_conflict(&ctx.protected_targets) {
+                    if target.is_cidr() {
+                        return format!(
+                            "err b {}: protected range conflict ({})\n",
+                            target, conflict
+                        );
+                    }
+                    return format!(
+                        "err b {}: protected IP address (overlaps {})\n",
+                        ip_str, conflict
+                    );
+                }
+                if let Some(wl) = dynamic_whitelist_conflict(&st.dynamic_whitelist, &target) {
+                    return format!(
+                        "err b {}: whitelisted target (overlaps {})\n",
+                        canonical, wl
+                    );
+                }
                 if !st.blocked.contains_key(&canonical) && st.blocked.len() >= ctx.max_entries {
                     return format!(
                         "err b {}: ban table full (limit {})\n",
@@ -458,6 +606,324 @@ pub(crate) fn process_command_with_auth(cmd: &str, ctx: &DaemonCtx, is_admin: bo
                 format!("ok f removed={} failed={}\n", removed, failed)
             }
         }
+        "wa" if !is_admin => "err forbidden: admin privileges required\n".to_string(),
+        "wa" => {
+            let (raw_target, note, force) = match parse_wa_args(&parts) {
+                Ok(v) => v,
+                Err(msg) => return format!("err wa: {}\n", msg),
+            };
+            let target = match cidr::parse_target(raw_target, 1, 1) {
+                Ok(t) => t,
+                Err(msg) => return format!("err wa {}: {}\n", raw_target, msg),
+            };
+            let canonical = target.to_string();
+            if let Some(conflict) = target.protected_conflict(&ctx.protected_targets) {
+                return format!(
+                    "err wa {}: overlaps static protected target {}\n",
+                    canonical, conflict
+                );
+            }
+
+            let now = SystemTime::now();
+            let now_secs = now
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+
+            let _op_guard = lock_op(&ctx.op_lock);
+            let conflicts: Vec<(String, cidr::BanTarget)> = {
+                let st = lock_state(&ctx.state);
+                if !st.dynamic_whitelist.contains_key(&canonical) {
+                    if let Some(existing_wl) =
+                        dynamic_whitelist_conflict(&st.dynamic_whitelist, &target)
+                    {
+                        return format!(
+                            "err wa {}: overlaps existing dynamic whitelist {}\n",
+                            canonical, existing_wl
+                        );
+                    }
+                    if st.dynamic_whitelist.len() >= MAX_WHITELIST_ENTRIES {
+                        return format!(
+                            "err wa {}: whitelist full (limit {})\n",
+                            canonical, MAX_WHITELIST_ENTRIES
+                        );
+                    }
+                }
+
+                let mut parent_bans: Vec<(String, cidr::BanTarget)> = Vec::new();
+                let mut exact_or_sub: Vec<(String, cidr::BanTarget)> = Vec::new();
+                for entry in st.blocked.values() {
+                    if !entry.target.overlaps(&target) {
+                        continue;
+                    }
+                    if entry.target.contains(&target) && entry.target != target {
+                        parent_bans.push((entry.ip.clone(), entry.target));
+                    } else {
+                        exact_or_sub.push((entry.ip.clone(), entry.target));
+                    }
+                }
+                parent_bans.sort_by(|a, b| a.0.cmp(&b.0));
+                if !parent_bans.is_empty() && !force {
+                    return format!("err parent_ban_conflict {}\n", parent_bans[0].0);
+                }
+
+                let mut all = exact_or_sub;
+                all.extend(parent_bans);
+                all.sort_by(|a, b| a.0.cmp(&b.0));
+                if all.len() > MAX_WA_UNBAN_CONFLICTS {
+                    return format!(
+                        "err wa {}: too many overlapping bans ({} > limit {}); unban or flush first\n",
+                        canonical,
+                        all.len(),
+                        MAX_WA_UNBAN_CONFLICTS
+                    );
+                }
+                all
+            };
+
+            // Release `state` mutex before invoking kernel backend I/O.
+            let mut unblocked: Vec<String> = Vec::new();
+            let mut failed: Vec<(String, String)> = Vec::new();
+            for (ip, ban_target) in conflicts {
+                match ctx.backend.unblock(&ban_target) {
+                    Ok(()) => unblocked.push(ip),
+                    Err(e) => {
+                        eprintln!(
+                            "warn: wa {} unblock of conflicting ban {} failed: {}",
+                            canonical, ip, e
+                        );
+                        failed.push((ip, e));
+                    }
+                }
+            }
+
+            if !failed.is_empty() {
+                let (snap, fw_to_save) = {
+                    let mut st = lock_state(&ctx.state);
+                    for ip in &unblocked {
+                        if st.blocked.remove(ip).is_some() {
+                            st.dirty = true;
+                        }
+                    }
+                    let snap = build_aggregate_snapshot(
+                        &st,
+                        ctx.backend.name(),
+                        ctx.started_at,
+                        SystemTime::now(),
+                    );
+                    let fw_to_save = if !unblocked.is_empty() && ctx.db_path.is_some() {
+                        Some(snapshot_entries(&st))
+                    } else {
+                        None
+                    };
+                    (snap, fw_to_save)
+                };
+                publish_aggregate_snapshot(&ctx.agg_snapshot, snap);
+                if let (Some(ref path), Some(ref entries)) = (&ctx.db_path, &fw_to_save) {
+                    match persist::save_to_path(path, entries) {
+                        Ok(()) => lock_state(&ctx.state).dirty = false,
+                        Err(e) => {
+                            eprintln!(
+                                "warn: failed to persist {} after partial wa unblock: {}",
+                                path.display(),
+                                e
+                            );
+                            lock_state(&ctx.state).dirty = true;
+                        }
+                    }
+                }
+                return format!(
+                    "err wa {}: failed to unblock {} conflicting ban(s) (unbanned={}, first_failed={}: {})\n",
+                    canonical,
+                    failed.len(),
+                    unblocked.len(),
+                    failed[0].0,
+                    failed[0].1
+                );
+            }
+
+            let (prev_entry, prev_dirty, removed_bans, snap, wl_to_save, fw_to_save) = {
+                let mut st = lock_state(&ctx.state);
+                let prev_dirty = st.dirty;
+                let mut removed_bans: Vec<(String, BlockEntry)> = Vec::new();
+                for ip in &unblocked {
+                    if let Some(entry) = st.blocked.remove(ip) {
+                        removed_bans.push((ip.clone(), entry));
+                        st.dirty = true;
+                    }
+                }
+                let prev = st.dynamic_whitelist.get(&canonical).cloned();
+                let added_at = prev.as_ref().map(|e| e.added_at).unwrap_or(now_secs);
+                st.dynamic_whitelist.insert(
+                    canonical.clone(),
+                    WhitelistEntry {
+                        target,
+                        added_at,
+                        note,
+                    },
+                );
+                let snap = build_aggregate_snapshot(
+                    &st,
+                    ctx.backend.name(),
+                    ctx.started_at,
+                    SystemTime::now(),
+                );
+                let wl_to_save = if ctx.whitelist_db_path.is_some() {
+                    Some(snapshot_whitelist(&st))
+                } else {
+                    None
+                };
+                let fw_to_save = if !unblocked.is_empty() && ctx.db_path.is_some() {
+                    Some(snapshot_entries(&st))
+                } else {
+                    None
+                };
+                (prev, prev_dirty, removed_bans, snap, wl_to_save, fw_to_save)
+            };
+
+            // Persist whitelist.db BEFORE overwriting firewall.db or publishing the
+            // aggregate snapshot; on failure, compensate by re-blocking removed bans
+            // and restoring state.blocked, dynamic_whitelist, firewall.db, and snapshot.
+            if let (Some(ref path), Some(ref wl_entries)) = (&ctx.whitelist_db_path, &wl_to_save) {
+                if let Err(e) = persist::save_whitelist_to_path(path, wl_entries) {
+                    eprintln!(
+                        "warn: failed to persist whitelist {}: {}",
+                        path.display(),
+                        e
+                    );
+                    let rb_now = SystemTime::now();
+                    let mut restored_bans: Vec<(String, BlockEntry)> = Vec::new();
+                    let mut reblock_failed = false;
+                    for (ip, entry) in removed_bans {
+                        let rem_ttl = match entry.expires_at {
+                            Some(exp) => match exp.duration_since(rb_now) {
+                                Ok(rem) if rem.as_secs() > 0 => Some(rem.as_secs()),
+                                Ok(rem) if !rem.is_zero() => Some(1),
+                                _ => {
+                                    // Expired in flight; do not resurrect.
+                                    reblock_failed = true;
+                                    continue;
+                                }
+                            },
+                            None => None,
+                        };
+                        match ctx.backend.block(&entry.target, rem_ttl) {
+                            Ok(()) => restored_bans.push((ip, entry)),
+                            Err(be_err) => {
+                                eprintln!(
+                                    "warn: wa {} compensating re-block of {} failed: {}",
+                                    canonical, ip, be_err
+                                );
+                                reblock_failed = true;
+                            }
+                        }
+                    }
+                    let (rb_snap, rb_fw_to_save) = {
+                        let mut st = lock_state(&ctx.state);
+                        match prev_entry {
+                            Some(prev) => {
+                                st.dynamic_whitelist.insert(canonical.clone(), prev);
+                            }
+                            None => {
+                                st.dynamic_whitelist.remove(&canonical);
+                            }
+                        }
+                        for (ip, entry) in restored_bans {
+                            st.blocked.insert(ip, entry);
+                        }
+                        st.dirty = prev_dirty || reblock_failed;
+                        let rb_snap = build_aggregate_snapshot(
+                            &st,
+                            ctx.backend.name(),
+                            ctx.started_at,
+                            SystemTime::now(),
+                        );
+                        let rb_fw_to_save = if reblock_failed && ctx.db_path.is_some() {
+                            Some(snapshot_entries(&st))
+                        } else {
+                            None
+                        };
+                        (rb_snap, rb_fw_to_save)
+                    };
+                    publish_aggregate_snapshot(&ctx.agg_snapshot, rb_snap);
+                    if let (Some(ref fw_path), Some(ref entries)) = (&ctx.db_path, &rb_fw_to_save) {
+                        match persist::save_to_path(fw_path, entries) {
+                            Ok(()) => lock_state(&ctx.state).dirty = false,
+                            Err(fw_err) => {
+                                eprintln!(
+                                    "warn: failed to persist {} after wa rollback: {}",
+                                    fw_path.display(),
+                                    fw_err
+                                );
+                                lock_state(&ctx.state).dirty = true;
+                            }
+                        }
+                    }
+                    return format!("err wa {}: failed to persist whitelist: {}\n", canonical, e);
+                }
+            }
+
+            publish_aggregate_snapshot(&ctx.agg_snapshot, snap);
+
+            // Persist firewall.db if any conflicting bans were removed from the kernel.
+            if let (Some(ref path), Some(ref entries)) = (&ctx.db_path, &fw_to_save) {
+                match persist::save_to_path(path, entries) {
+                    Ok(()) => lock_state(&ctx.state).dirty = false,
+                    Err(e) => {
+                        eprintln!("warn: failed to persist {} after wa: {}", path.display(), e);
+                        lock_state(&ctx.state).dirty = true;
+                    }
+                }
+            }
+
+            format!("ok wa {} unbanned={}\n", canonical, unblocked.len())
+        }
+        "wd" if !is_admin => "err forbidden: admin privileges required\n".to_string(),
+        "wd" if parts.len() == 2 => {
+            let raw_target = parts[1].trim();
+            let target = match cidr::parse_target(raw_target, 1, 1) {
+                Ok(t) => t,
+                Err(msg) => return format!("err wd {}: {}\n", raw_target, msg),
+            };
+            if target.protected_conflict(&ctx.protected_targets).is_some() {
+                return "err protected\n".to_string();
+            }
+            let canonical = target.to_string();
+
+            let _op_guard = lock_op(&ctx.op_lock);
+            let (removed, wl_to_save) = {
+                let mut st = lock_state(&ctx.state);
+                let removed = match st.dynamic_whitelist.remove(&canonical) {
+                    Some(e) => e,
+                    None => return "err not_found\n".to_string(),
+                };
+                let wl_to_save = if ctx.whitelist_db_path.is_some() {
+                    Some(snapshot_whitelist(&st))
+                } else {
+                    None
+                };
+                (removed, wl_to_save)
+            };
+
+            if let (Some(ref path), Some(ref wl_entries)) = (&ctx.whitelist_db_path, &wl_to_save) {
+                if let Err(e) = persist::save_whitelist_to_path(path, wl_entries) {
+                    eprintln!(
+                        "warn: failed to persist whitelist {}: {}",
+                        path.display(),
+                        e
+                    );
+                    let mut st = lock_state(&ctx.state);
+                    st.dynamic_whitelist.insert(canonical.clone(), removed);
+                    return format!("err wd {}: failed to persist whitelist: {}\n", canonical, e);
+                }
+            }
+
+            format!("ok wd {}\n", canonical)
+        }
+        "wl" if !is_admin => "err forbidden: admin privileges required\n".to_string(),
+        "wl" if parts.len() == 1 => build_whitelist_text(ctx),
+        "wlj" if !is_admin => "err forbidden: admin privileges required\n".to_string(),
+        "wlj" if parts.len() == 1 => build_whitelist_json(ctx),
         "s" if parts.len() == 1 => {
             let st = lock_state(&ctx.state);
             let mut lines = Vec::new();
@@ -478,14 +944,14 @@ pub(crate) fn process_command_with_auth(cmd: &str, ctx: &DaemonCtx, is_admin: bo
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::sync::{Arc, Mutex, RwLock};
 
     use super::*;
     use crate::auth::{classify_peer_cred, PeerAuth};
     use crate::cli::parse_aggregate_from_json;
     use crate::state::test_support::{make_test_ctx, FailingBackend, MockBackend};
-    use crate::state::{new_totals, restore_entries, State};
+    use crate::state::{new_totals, restore_entries, restore_whitelist, State};
     #[cfg(unix)]
     use crate::sys;
     use crate::{backend, metrics};
@@ -588,6 +1054,7 @@ mod tests {
             op_lock: Arc::new(Mutex::new(())),
             state: Arc::new(Mutex::new(State {
                 blocked: HashMap::new(),
+                dynamic_whitelist: BTreeMap::new(),
                 totals: new_totals(),
                 dirty: false,
             })),
@@ -599,6 +1066,7 @@ mod tests {
             min_cidr_v4: cidr::DEFAULT_MIN_CIDR_V4,
             min_cidr_v6: cidr::DEFAULT_MIN_CIDR_V6,
             db_path: None,
+            whitelist_db_path: None,
             max_entries: crate::state::DEFAULT_MAX_BLOCKED_ENTRIES,
             started_at: SystemTime::now(),
         };
@@ -645,6 +1113,7 @@ mod tests {
 
         // restore_entries does not insert when backend.block fails and preserves
         // persisted DB (dirty=false) so transient boot errors do not wipe firewall.db.
+        let empty_wl = BTreeMap::new();
         let (restored, dirty) = restore_entries(
             vec![(
                 "203.0.113.31".to_string(),
@@ -655,6 +1124,7 @@ mod tests {
             now,
             &FailingBackend,
             &[],
+            &empty_wl,
             cidr::DEFAULT_MIN_CIDR_V4,
             cidr::DEFAULT_MIN_CIDR_V6,
         );
@@ -757,6 +1227,7 @@ mod tests {
         let now = SystemTime::now();
         let now_secs = now.duration_since(UNIX_EPOCH).unwrap().as_secs();
         let be2 = MockBackend::new();
+        let empty_wl = BTreeMap::new();
         let (restored, dirty) = restore_entries(
             vec![(
                 "::ffff:203.0.113.10".to_string(),
@@ -767,6 +1238,7 @@ mod tests {
             now,
             be2.as_ref(),
             &[],
+            &empty_wl,
             cidr::DEFAULT_MIN_CIDR_V4,
             cidr::DEFAULT_MIN_CIDR_V6,
         );
@@ -926,6 +1398,7 @@ mod tests {
             op_lock: Arc::new(Mutex::new(())),
             state: Arc::new(Mutex::new(State {
                 blocked: HashMap::new(),
+                dynamic_whitelist: BTreeMap::new(),
                 totals: new_totals(),
                 dirty: false,
             })),
@@ -939,6 +1412,7 @@ mod tests {
             min_cidr_v4: cidr::DEFAULT_MIN_CIDR_V4,
             min_cidr_v6: cidr::DEFAULT_MIN_CIDR_V6,
             db_path: Some(db_file.clone()),
+            whitelist_db_path: None,
             max_entries: crate::state::DEFAULT_MAX_BLOCKED_ENTRIES,
             started_at: SystemTime::now(),
         };
@@ -1130,5 +1604,412 @@ mod tests {
             "ok b 203.0.113.42\n"
         );
         assert_eq!(ctx.agg_snapshot.read().unwrap().active_cidr_bans, Some(1));
+    }
+
+    #[test]
+    fn whitelist_auth_parent_conflict_force_and_crud() {
+        let base =
+            std::env::temp_dir().join(format!("litehttpd-fw-wl-crud-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let fw_db = base.join("firewall.db");
+        let wl_db = base.join("whitelist.db");
+
+        let be = MockBackend::new();
+        let mut ctx = make_test_ctx(be.clone());
+        ctx.db_path = Some(fw_db.clone());
+        ctx.whitelist_db_path = Some(wl_db.clone());
+
+        // Non-admin workers are forbidden from all whitelist commands
+        for cmd in ["wa,203.0.113.5", "wd,203.0.113.5", "wl", "wlj"] {
+            assert_eq!(
+                process_command_with_auth(cmd, &ctx, false),
+                "err forbidden: admin privileges required\n",
+                "expected forbidden for {}",
+                cmd
+            );
+        }
+
+        // Static/builtin protected targets cannot be added or deleted dynamically
+        assert!(process_command("wa,127.0.0.1,loopback", &ctx).contains("protected"));
+        assert!(process_command("wa,198.51.100.1,env", &ctx).contains("protected"));
+        assert_eq!(process_command("wd,127.0.0.1", &ctx), "err protected\n");
+        assert_eq!(process_command("wd,198.51.100.1", &ctx), "err protected\n");
+        assert_eq!(process_command("wd,203.0.113.99", &ctx), "err not_found\n");
+
+        // Ban a /24 parent network, then attempt to whitelist /32 inside it
+        assert_eq!(
+            process_command("b,203.0.113.0/24,600,manual", &ctx),
+            "ok b 203.0.113.0/24\n"
+        );
+        // Without force -> refused, ban remains, whitelist unchanged
+        assert_eq!(
+            process_command("wa,203.0.113.5,office", &ctx),
+            "err parent_ban_conflict 203.0.113.0/24\n"
+        );
+        assert!(ctx
+            .state
+            .lock()
+            .unwrap()
+            .blocked
+            .contains_key("203.0.113.0/24"));
+        assert!(ctx.state.lock().unwrap().dynamic_whitelist.is_empty());
+
+        // With `,,force` -> unbans parent /24 and adds /32
+        assert_eq!(
+            process_command("wa,203.0.113.5,,force", &ctx),
+            "ok wa 203.0.113.5 unbanned=1\n"
+        );
+        assert!(!ctx
+            .state
+            .lock()
+            .unwrap()
+            .blocked
+            .contains_key("203.0.113.0/24"));
+        assert!(ctx
+            .state
+            .lock()
+            .unwrap()
+            .dynamic_whitelist
+            .contains_key("203.0.113.5"));
+
+        // Update note idempotently on existing dynamic entry
+        let orig_added_at = ctx.state.lock().unwrap().dynamic_whitelist["203.0.113.5"].added_at;
+        assert_eq!(
+            process_command("wa,203.0.113.5,hq-vpn", &ctx),
+            "ok wa 203.0.113.5 unbanned=0\n"
+        );
+        {
+            let st = ctx.state.lock().unwrap();
+            assert_eq!(st.dynamic_whitelist["203.0.113.5"].note, "hq-vpn");
+            assert_eq!(st.dynamic_whitelist["203.0.113.5"].added_at, orig_added_at);
+        }
+
+        // Exact and subset bans are automatically unbanned WITHOUT force
+        assert_eq!(
+            process_command("b,192.0.2.10,300,rate-limit", &ctx),
+            "ok b 192.0.2.10\n"
+        );
+        assert_eq!(
+            process_command("b,192.0.2.20,300,brute-force", &ctx),
+            "ok b 192.0.2.20\n"
+        );
+        assert_eq!(
+            process_command("wa,192.0.2.0/24,partner-net", &ctx),
+            "ok wa 192.0.2.0/24 unbanned=2\n"
+        );
+        assert!(ctx.state.lock().unwrap().blocked.is_empty());
+
+        // `wa,ip,note` with single IP exact ban also unbans without force
+        assert_eq!(
+            process_command("b,2001:db8::9,300,manual", &ctx),
+            "ok b 2001:db8::9\n"
+        );
+        assert_eq!(
+            process_command("wa,2001:0db8::0009,ipv6-allow", &ctx),
+            "ok wa 2001:db8::9 unbanned=1\n"
+        );
+
+        // `b` command must reject IP overlapping dynamic whitelist (exact & subnet)
+        assert!(process_command("b,203.0.113.5,60,manual", &ctx).contains("whitelisted"));
+        assert!(process_command("b,192.0.2.55,60,rate-limit", &ctx).contains("whitelisted"));
+        assert!(process_command("b,203.0.113.0/24,60,manual", &ctx).contains("whitelisted"));
+
+        // Verify `wl` and `wlj` output
+        let wl_txt = process_command("wl", &ctx);
+        assert!(
+            wl_txt.starts_with("ok wl 15 entries (dynamic=3 static=12)\n"),
+            "got: {}",
+            wl_txt
+        );
+        assert!(wl_txt.contains("127.0.0.0/8\tbuiltin\t0\t"));
+        assert!(wl_txt.contains("198.51.100.1\tenv\t0\t"));
+        assert!(wl_txt.contains("203.0.113.5\tdynamic\t"));
+        assert!(wl_txt.contains("hq-vpn"));
+
+        let wl_json = process_command("wlj", &ctx);
+        assert!(wl_json.contains("\"dynamic_count\":3"), "got: {}", wl_json);
+        assert!(wl_json.contains("\"static_count\":12"), "got: {}", wl_json);
+        assert!(wl_json.contains("\"origin\":\"builtin\""));
+        assert!(wl_json.contains("\"origin\":\"env\""));
+        assert!(wl_json.contains("\"origin\":\"dynamic\""));
+        assert!(wl_json.contains("\"target\":\"192.0.2.0/24\""));
+
+        // Simulate restart: load whitelist.db first, then reconcile firewall.db with stale ban
+        persist::save_to_path(
+            &fw_db,
+            &[
+                (
+                    "192.0.2.77".to_string(),
+                    1_700_000_000,
+                    None,
+                    "manual".to_string(),
+                ),
+                (
+                    "198.51.100.99".to_string(),
+                    1_700_000_000,
+                    None,
+                    "manual".to_string(),
+                ),
+            ],
+        )
+        .unwrap();
+        let (reloaded_wl, wl_dirty) = restore_whitelist(
+            persist::load_whitelist_from_path(&wl_db),
+            &ctx.protected_targets,
+        );
+        assert!(!wl_dirty);
+        assert_eq!(reloaded_wl.len(), 3);
+        let be_reboot = MockBackend::new();
+        let (reloaded_bans, bans_dirty) = restore_entries(
+            persist::load_from_path(&fw_db),
+            SystemTime::now(),
+            be_reboot.as_ref(),
+            &ctx.protected_targets,
+            &reloaded_wl,
+            cidr::DEFAULT_MIN_CIDR_V4,
+            cidr::DEFAULT_MIN_CIDR_V6,
+        );
+        assert!(bans_dirty);
+        assert_eq!(reloaded_bans.len(), 1);
+        assert!(reloaded_bans.contains_key("198.51.100.99"));
+        assert!(!reloaded_bans.contains_key("192.0.2.77"));
+
+        // Delete dynamic whitelist entry -> now banning it is allowed again
+        assert_eq!(
+            process_command("wd,203.0.113.5", &ctx),
+            "ok wd 203.0.113.5\n"
+        );
+        assert_eq!(process_command("wd,203.0.113.5", &ctx), "err not_found\n");
+        assert_eq!(
+            process_command("b,203.0.113.5,60,manual", &ctx),
+            "ok b 203.0.113.5\n"
+        );
+        assert_eq!(persist::load_whitelist_from_path(&wl_db).len(), 2);
+
+        // `wa,target,force` 3-part shorthand works cleanly
+        assert_eq!(
+            process_command("wa,203.0.113.5,force", &ctx),
+            "ok wa 203.0.113.5 unbanned=1\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn whitelist_handles_backend_and_persist_failures_truthfully() {
+        let base =
+            std::env::temp_dir().join(format!("litehttpd-fw-wl-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let fw_db = base.join("firewall.db");
+        let wl_db = base.join("whitelist.db");
+
+        // 1. Selective unblock failure on .82 inside /24 whitelist:
+        //    .81 is actually unblocked & removed from state/db; .82 remains blocked;
+        //    whitelist MUST NOT falsely report success or insert /24.
+        let ctx = DaemonCtx {
+            op_lock: Arc::new(Mutex::new(())),
+            state: Arc::new(Mutex::new(State {
+                blocked: HashMap::new(),
+                dynamic_whitelist: BTreeMap::new(),
+                totals: new_totals(),
+                dirty: false,
+            })),
+            agg_snapshot: Arc::new(RwLock::new(metrics::FirewalldAggregateSnapshot::default())),
+            backend: Arc::new(SelectiveUnblockFailBackend {
+                fail_ip: "203.0.113.82".to_string(),
+            }),
+            allowed_gid: None,
+            allowed_uid: None,
+            protected_targets: Arc::new(Vec::new()),
+            min_cidr_v4: cidr::DEFAULT_MIN_CIDR_V4,
+            min_cidr_v6: cidr::DEFAULT_MIN_CIDR_V6,
+            db_path: Some(fw_db.clone()),
+            whitelist_db_path: Some(wl_db.clone()),
+            max_entries: crate::state::DEFAULT_MAX_BLOCKED_ENTRIES,
+            started_at: SystemTime::now(),
+        };
+        assert_eq!(
+            process_command("b,203.0.113.81,300,manual", &ctx),
+            "ok b 203.0.113.81\n"
+        );
+        assert_eq!(
+            process_command("b,203.0.113.82,300,manual", &ctx),
+            "ok b 203.0.113.82\n"
+        );
+        let resp = process_command("wa,203.0.113.0/24,ops", &ctx);
+        assert!(
+            resp.starts_with("err wa 203.0.113.0/24: failed to unblock 1"),
+            "got: {}",
+            resp
+        );
+        {
+            let st = ctx.state.lock().unwrap();
+            assert!(!st.blocked.contains_key("203.0.113.81"));
+            assert!(st.blocked.contains_key("203.0.113.82"));
+            assert!(st.dynamic_whitelist.is_empty());
+        }
+        let saved_fw = persist::load_from_path(&fw_db);
+        assert_eq!(saved_fw.len(), 1);
+        assert_eq!(saved_fw[0].0, "203.0.113.82");
+
+        // 2. Whitelist persist failure rolls back in-memory mutation for both wa & wd
+        let bad_wl_dir = base.join("wl_is_dir");
+        std::fs::create_dir(&bad_wl_dir).unwrap();
+        let be = MockBackend::new();
+        let mut ctx2 = make_test_ctx(be);
+        ctx2.whitelist_db_path = Some(bad_wl_dir);
+        let wa_err = process_command("wa,192.0.2.50,test", &ctx2);
+        assert!(
+            wa_err.contains("failed to persist whitelist"),
+            "got: {}",
+            wa_err
+        );
+        assert!(ctx2.state.lock().unwrap().dynamic_whitelist.is_empty());
+
+        // Pre-seed a dynamic entry, then fail wd persistence -> entry must be restored
+        ctx2.state.lock().unwrap().dynamic_whitelist.insert(
+            "192.0.2.50".to_string(),
+            WhitelistEntry {
+                target: cidr::parse_target("192.0.2.50", 1, 1).unwrap(),
+                added_at: 1_700_000_000,
+                note: "keep".to_string(),
+            },
+        );
+        let wd_err = process_command("wd,192.0.2.50", &ctx2);
+        assert!(
+            wd_err.contains("failed to persist whitelist"),
+            "got: {}",
+            wd_err
+        );
+        assert!(ctx2
+            .state
+            .lock()
+            .unwrap()
+            .dynamic_whitelist
+            .contains_key("192.0.2.50"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_ban_and_whitelist_never_violates_invariant() {
+        let be = MockBackend::new();
+        let ctx = make_test_ctx(be);
+        let mut handles = Vec::new();
+
+        for i in 0..8 {
+            let c1 = ctx.clone();
+            handles.push(std::thread::spawn(move || {
+                for j in 0..20 {
+                    let ip = format!("203.0.113.{}", (i * 20 + j) % 250 + 1);
+                    let _ = process_command(&format!("b,{},60,rate-limit", ip), &c1);
+                }
+            }));
+            let c2 = ctx.clone();
+            handles.push(std::thread::spawn(move || {
+                for j in 0..20 {
+                    let ip = format!("203.0.113.{}", (i * 20 + j) % 250 + 1);
+                    let _ = process_command(&format!("wa,{},race", ip), &c2);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // Invariant: NO active ban may overlap ANY dynamic whitelist entry.
+        let st = ctx.state.lock().unwrap();
+        for ban in st.blocked.values() {
+            for (wl_key, wl_entry) in &st.dynamic_whitelist {
+                assert!(
+                    !ban.target.overlaps(&wl_entry.target),
+                    "invariant violation: ban {} overlaps whitelist {}",
+                    ban.ip,
+                    wl_key
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wa_rejects_overlapping_whitelist_and_compensates_on_persist_failure() {
+        let base =
+            std::env::temp_dir().join(format!("litehttpd-fw-wl-compensate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let fw_db = base.join("firewall.db");
+        let wl_db = base.join("whitelist.db");
+
+        // 1. Overlapping dynamic whitelist entries rejected while exact update stays idempotent.
+        let be = MockBackend::new();
+        let mut ctx = make_test_ctx(be.clone());
+        ctx.db_path = Some(fw_db.clone());
+        ctx.whitelist_db_path = Some(wl_db.clone());
+        assert_eq!(
+            process_command("wa,203.0.113.0/24,office", &ctx),
+            "ok wa 203.0.113.0/24 unbanned=0\n"
+        );
+        let ov_child = process_command("wa,203.0.113.10,dup-child", &ctx);
+        assert!(
+            ov_child.contains("overlaps existing dynamic whitelist 203.0.113.0/24"),
+            "got: {}",
+            ov_child
+        );
+        assert_eq!(
+            process_command("wa,203.0.113.0/24,office-updated", &ctx),
+            "ok wa 203.0.113.0/24 unbanned=0\n"
+        );
+        assert_eq!(ctx.state.lock().unwrap().dynamic_whitelist.len(), 1);
+
+        // 2. Persist failure on whitelist.db after unblocking conflicting ban must
+        //    compensate with backend.block, restore state.blocked, preserve firewall.db,
+        //    and republish the aggregate snapshot.
+        let be2 = MockBackend::new();
+        let mut ctx2 = make_test_ctx(be2.clone());
+        let bad_wl_dir = base.join("wl_dir");
+        std::fs::create_dir(&bad_wl_dir).unwrap();
+        let fw_db2 = base.join("firewall2.db");
+        ctx2.db_path = Some(fw_db2.clone());
+        ctx2.whitelist_db_path = Some(bad_wl_dir);
+        assert_eq!(
+            process_command("b,192.0.2.15,300,manual", &ctx2),
+            "ok b 192.0.2.15\n"
+        );
+        let entries = snapshot_entries(&ctx2.state.lock().unwrap());
+        persist::save_to_path(&fw_db2, &entries).unwrap();
+        ctx2.state.lock().unwrap().dirty = false;
+        be2.calls.lock().unwrap().clear();
+
+        let err_resp = process_command("wa,192.0.2.15,vip", &ctx2);
+        assert!(
+            err_resp.contains("failed to persist whitelist"),
+            "got: {}",
+            err_resp
+        );
+        {
+            let calls = be2.calls.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                2,
+                "expected unblock + compensating block: {:?}",
+                *calls
+            );
+            assert_eq!(calls[0].0, "u:192.0.2.15");
+            assert_eq!(calls[1].0, "b:192.0.2.15");
+            assert!(calls[1].1.is_some());
+        }
+        {
+            let st = ctx2.state.lock().unwrap();
+            assert!(st.blocked.contains_key("192.0.2.15"));
+            assert!(st.dynamic_whitelist.is_empty());
+        }
+        assert_eq!(ctx2.agg_snapshot.read().unwrap().active_bans, 1);
+        let saved_fw2 = persist::load_from_path(&fw_db2);
+        assert_eq!(saved_fw2.len(), 1);
+        assert_eq!(saved_fw2[0].0, "192.0.2.15");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

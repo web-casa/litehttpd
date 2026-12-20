@@ -5,12 +5,17 @@
   import type {
     CertificateInfo,
     LogEntry,
+    RTReportSnapshot,
     ShmMetrics,
     Site,
     StreamMetricsEvent,
     SystemStats,
+    TelemetryPoint,
+    TelemetryTier,
   } from '../types';
+  import AccessLogDrawer from './AccessLogDrawer.svelte';
   import Icon from './Icon.svelte';
+  import TrendSparkline from './TrendSparkline.svelte';
 
   const MAX_SAMPLES = 28;
   const MAX_COMPACT_LOGS = 8;
@@ -36,6 +41,14 @@
   let compactLogs = $state<Array<{ key: number; entry: LogEntry }>>([]);
   let logsLoading = $state(true);
   let logsError = $state('');
+
+  // v3.3.0: RTReport, Telemetry Series & Live Access Log Drawer
+  let rtReport = $state.raw<RTReportSnapshot | null>(null);
+  let rtError = $state('');
+  let seriesTier = $state<TelemetryTier>('1h');
+  let seriesPoints = $state.raw<TelemetryPoint[]>([]);
+  let seriesLoading = $state(false);
+  let accessDrawerOpen = $state(false);
 
   let prevReq: number | null = null;
   let logKeySeq = 1;
@@ -130,13 +143,61 @@
     logsLoading = false;
   }
 
+  async function loadRTReport() {
+    try {
+      rtReport = await api.telemetryRTReport();
+      rtError = '';
+    } catch (err) {
+      rtError = err instanceof ApiError ? err.message : String(err);
+    }
+  }
+
+  async function loadTelemetrySeries(tier: TelemetryTier) {
+    seriesLoading = true;
+    try {
+      const res = await api.telemetrySeries(tier);
+      if (tier === seriesTier) {
+        seriesPoints = res.points ?? [];
+      }
+    } catch {
+      // Non-fatal: keep previous points or empty state
+    } finally {
+      if (tier === seriesTier) seriesLoading = false;
+    }
+  }
+
+  function changeSeriesTier(next: TelemetryTier) {
+    seriesTier = next;
+    void loadTelemetrySeries(next);
+  }
+
+  async function copyPrometheusEndpoint() {
+    const path = `${window.location.origin}${apiUrl('api/v1/metrics/prometheus').replace(/^\.\//, '/')}`;
+    try {
+      await navigator.clipboard.writeText(path);
+      appState.toast('ok', isZh ? '已复制 Prometheus 指标端点' : 'Copied Prometheus metrics endpoint');
+    } catch {
+      appState.toast('info', path);
+    }
+  }
+
   async function refreshAll() {
-    await Promise.all([refreshMetrics(), loadOverviewData()]);
+    await Promise.all([refreshMetrics(), loadOverviewData(), loadRTReport(), loadTelemetrySeries(seriesTier)]);
   }
 
   $effect(() => {
     void refreshMetrics();
     void loadOverviewData();
+    void loadRTReport();
+    void loadTelemetrySeries(seriesTier);
+  });
+
+  $effect(() => {
+    if (paused) return;
+    const timer = window.setInterval(() => {
+      void loadRTReport();
+    }, 10000);
+    return () => window.clearInterval(timer);
   });
 
   $effect(() => {
@@ -311,6 +372,40 @@
     if (running === false) return `${ver} · ${appState.t.topbar.olsOffline}`;
     return `${ver} · ${appState.t.topbar.olsUnknown}`;
   });
+
+  let rtCacheHitRate = $derived.by(() => {
+    const g = rtReport?.global_req_rate;
+    if (!g) return null;
+    const hits = g.pub_cache_hits_per_sec + g.private_cache_hits_per_sec;
+    const total = g.req_per_sec;
+    if (total <= 0) return null;
+    return Math.min(100, (hits / total) * 100);
+  });
+
+  let rtActiveHttp = $derived(rtReport ? rtReport.plain_conn : null);
+  let rtActiveHttps = $derived(rtReport ? rtReport.ssl_conn : null);
+  let rtBpsIn = $derived(rtReport ? rtReport.bps_in + rtReport.ssl_bps_in : null);
+  let rtBpsOut = $derived(rtReport ? rtReport.bps_out + rtReport.ssl_bps_out : null);
+
+  let topVHosts = $derived.by(() =>
+    [...(rtReport?.vhost_rates ?? [])]
+      .sort((a, b) => b.req_per_sec - a.req_per_sec || b.tot_reqs - a.tot_reqs)
+      .slice(0, 6),
+  );
+
+  let extAppsSorted = $derived.by(() =>
+    [...(rtReport?.ext_apps ?? [])]
+      .sort((a, b) => b.waitq_depth - a.waitq_depth || b.inuse_conn - a.inuse_conn)
+      .slice(0, 8),
+  );
+
+  let hasWaitQWarning = $derived(extAppsSorted.some((e) => e.waitq_depth > 0));
+
+  let rpsSeries = $derived(seriesPoints.map((p) => ({ ts: p.ts, value: p.rps })));
+  let blockedSeries = $derived(seriesPoints.map((p) => ({ ts: p.ts, value: p.defense_blocked_delta })));
+  let cacheSeries = $derived(seriesPoints.map((p) => ({ ts: p.ts, value: Math.round(p.cache_hit_rate * 1000) / 10 })));
+  let cpuSeries = $derived(seriesPoints.map((p) => ({ ts: p.ts, value: p.cpu_percent })));
+  let memSeries = $derived(seriesPoints.map((p) => ({ ts: p.ts, value: p.mem_percent })));
 </script>
 
 <div class="pg-page">
@@ -340,6 +435,19 @@
     </div>
 
     <div class="pg-actions">
+      <button type="button" class="pg-btn subtle sm" onclick={() => (accessDrawerOpen = true)}>
+        <Icon name="terminal" size={13} />
+        <span>{isZh ? '实时访问日志' : 'Live Access Log'}</span>
+      </button>
+      <button
+        type="button"
+        class="pg-btn ghost sm mono"
+        title="/api/v1/metrics/prometheus"
+        onclick={() => void copyPrometheusEndpoint()}
+      >
+        <Icon name="copy" size={13} />
+        <span>{isZh ? 'Prometheus 指标' : 'Prometheus'}</span>
+      </button>
       <button type="button" class="pg-btn ghost sm" onclick={() => (paused = !paused)}>
         <Icon name={paused ? 'play' : 'pause'} size={13} />
         <span>{paused ? appState.t.dashboard.resume : appState.t.dashboard.pause}</span>
@@ -455,6 +563,231 @@
       </div>
     </div>
   </section>
+
+  <!-- v3.3.0: OLS Live RTReport Overview Card -->
+  <section class="pg-surface rt-card" aria-label={isZh ? 'OLS 实时运行报表' : 'OLS live RTReport'}>
+    <div class="pg-section-head">
+      <div class="row" style="gap:8px">
+        <h2 class="pg-section-title">
+          <Icon name="activity" size={15} />
+          {isZh ? 'OLS 实时 RTReport 概览' : 'OLS Live RTReport'}
+        </h2>
+        <span class="pg-badge neutral mono">
+          {isZh ? '采样数据 (sampled)' : 'sampled'}
+        </span>
+        {#if rtReport}
+          <span class="pg-badge neutral mono tabular">
+            {rtReport.worker_files} {isZh ? '个 worker' : 'worker(s)'}
+          </span>
+          {#if rtReport.stale_files > 0}
+            <span class="pg-badge warn mono tabular">
+              {rtReport.stale_files} {isZh ? '过期跳过' : 'stale'}
+            </span>
+          {/if}
+        {/if}
+      </div>
+      {#if rtReport?.uptime}
+        <span class="dim mono" style="font-size:12px">
+          {isZh ? '运行' : 'Uptime'} {rtReport.uptime}
+        </span>
+      {/if}
+    </div>
+
+    {#if rtError && !rtReport}
+      <div class="dim mono" style="font-size:12.5px">{rtError}</div>
+    {:else}
+      <div class="rt-grid mono tabular">
+        <div class="rt-metric">
+          <span class="dim rt-label">{isZh ? '实时 RPS' : 'Live RPS'}</span>
+          <strong class="rt-num">{rtReport ? rtReport.global_req_rate.req_per_sec.toFixed(1) : '—'}</strong>
+          <span class="dim rt-sub">{isZh ? '处理中' : 'in-flight'} {rtReport ? rtReport.global_req_rate.req_processing : '—'}</span>
+        </div>
+        <div class="rt-metric">
+          <span class="dim rt-label">{isZh ? '活跃 HTTP / HTTPS 连接' : 'Active HTTP / HTTPS'}</span>
+          <strong class="rt-num">
+            {rtActiveHttp !== null && rtActiveHttps !== null ? `${fmtNum(rtActiveHttp)} / ${fmtNum(rtActiveHttps)}` : '—'}
+          </strong>
+          <span class="dim rt-sub">
+            {isZh ? '空闲' : 'idle'} {rtReport ? fmtNum(rtReport.idle_conn) : '—'}
+          </span>
+        </div>
+        <div class="rt-metric">
+          <span class="dim rt-label">{isZh ? '入 / 出站带宽' : 'Bandwidth In / Out'}</span>
+          <strong class="rt-num">
+            {rtBpsIn !== null && rtBpsOut !== null ? `${fmtBytes(rtBpsIn)}/s · ${fmtBytes(rtBpsOut)}/s` : '—'}
+          </strong>
+          <span class="dim rt-sub">
+            TLS {rtReport ? `${fmtBytes(rtReport.ssl_bps_out)}/s` : '—'}
+          </span>
+        </div>
+        <div class="rt-metric">
+          <span class="dim rt-label">{isZh ? 'LSCache 命中率' : 'LSCache Hit Rate'}</span>
+          <strong class="rt-num">
+            {rtCacheHitRate !== null ? `${rtCacheHitRate.toFixed(1)}%` : '—'}
+          </strong>
+          <span class="dim rt-sub">
+            {isZh ? '静态' : 'static'} {rtReport ? `${rtReport.global_req_rate.static_hits_per_sec.toFixed(1)}/s` : '—'}
+          </span>
+        </div>
+      </div>
+    {/if}
+  </section>
+
+  <!-- v3.3.0: TrendSparkline Section (1h / 24h / 7d) -->
+  <section class="trend-section" aria-label={isZh ? '历史趋势图' : 'Telemetry Trends'}>
+    <div class="pg-section-head" style="margin-bottom:10px">
+      <div class="row" style="gap:8px">
+        <h2 class="pg-section-title">{isZh ? '时序趋势' : 'Telemetry Trends'}</h2>
+        {#if seriesLoading}
+          <span class="dim mono" style="font-size:12px">{appState.t.common.loading}</span>
+        {/if}
+      </div>
+      <div class="tier-switch" role="group" aria-label={isZh ? '时间范围' : 'Time range'}>
+        {#each ['1h', '24h', '7d'] as tr (tr)}
+          <button
+            type="button"
+            class={['pg-chip mono', { active: seriesTier === tr }]}
+            aria-pressed={seriesTier === tr}
+            onclick={() => changeSeriesTier(tr as TelemetryTier)}
+          >
+            {tr}
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    <div class="trend-grid">
+      <TrendSparkline
+        title="RPS"
+        currentValue={rtReport ? rtReport.global_req_rate.req_per_sec.toFixed(1) : '—'}
+        color="var(--accent)"
+        points={rpsSeries}
+        tier={seriesTier}
+        emptyText={isZh ? '采集积累中' : 'Collecting…'}
+      />
+      <TrendSparkline
+        title={isZh ? '5D 拦截增量' : '5D Block Delta'}
+        currentValue={seriesPoints.length ? fmtNum(seriesPoints[seriesPoints.length - 1].defense_blocked_delta) : '—'}
+        color="var(--amber)"
+        points={blockedSeries}
+        tier={seriesTier}
+        emptyText={isZh ? '采集积累中' : 'Collecting…'}
+      />
+      <TrendSparkline
+        title={isZh ? '缓存命中率' : 'Cache Hit Rate'}
+        unit="%"
+        maxFixed={100}
+        currentValue={seriesPoints.length ? `${(seriesPoints[seriesPoints.length - 1].cache_hit_rate * 100).toFixed(1)}%` : '—'}
+        color="var(--info)"
+        points={cacheSeries}
+        tier={seriesTier}
+        emptyText={isZh ? '采集积累中' : 'Collecting…'}
+      />
+      <TrendSparkline
+        title="CPU"
+        unit="%"
+        maxFixed={100}
+        currentValue={system ? `${system.cpu_percent.toFixed(1)}%` : '—'}
+        color="var(--accent)"
+        points={cpuSeries}
+        tier={seriesTier}
+        emptyText={isZh ? '采集积累中' : 'Collecting…'}
+      />
+      <TrendSparkline
+        title={isZh ? '内存' : 'Memory'}
+        unit="%"
+        maxFixed={100}
+        currentValue={system ? `${system.mem_used_percent.toFixed(1)}%` : '—'}
+        color="var(--ink-2)"
+        points={memSeries}
+        tier={seriesTier}
+        emptyText={isZh ? '采集积累中' : 'Collecting…'}
+      />
+    </div>
+  </section>
+
+  <!-- v3.3.0: Top VHosts & ExtApp WAITQ Live Table -->
+  {#if topVHosts.length > 0 || extAppsSorted.length > 0}
+    <section class="pg-split" style="margin-bottom:18px">
+      <div class="pg-surface stack" style="gap:10px">
+        <div class="pg-section-head">
+          <h2 class="pg-section-title">{isZh ? 'Top VHosts (实时 RPS)' : 'Top VHosts (Live RPS)'}</h2>
+          <span class="pg-badge neutral mono">{topVHosts.length}</span>
+        </div>
+        {#if topVHosts.length === 0}
+          <div class="dim" style="font-size:12.5px">{isZh ? '暂无 VHost 实时流量。' : 'No active vhost traffic yet.'}</div>
+        {:else}
+          <div class="pg-table-wrap">
+            <table class="pg-table">
+              <thead>
+                <tr>
+                  <th>VHost</th>
+                  <th class="col-right">RPS</th>
+                  <th class="col-right">{isZh ? '处理中' : 'In-Flight'}</th>
+                  <th class="col-right">{isZh ? '累计请求' : 'Total'}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each topVHosts as vh (vh.vhost || '_default')}
+                  <tr>
+                    <td class="mono">{vh.vhost || '_default'}</td>
+                    <td class="col-right mono tabular">{vh.req_per_sec.toFixed(1)}</td>
+                    <td class="col-right mono tabular">{fmtNum(vh.req_processing)}</td>
+                    <td class="col-right mono tabular dim">{fmtNum(vh.tot_reqs)}</td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {/if}
+      </div>
+
+      <div class="pg-surface stack" style="gap:10px">
+        <div class="pg-section-head">
+          <div class="row" style="gap:8px">
+            <h2 class="pg-section-title">{isZh ? 'ExtApp WAITQ 实时队列' : 'ExtApp WAITQ Status'}</h2>
+            {#if hasWaitQWarning}
+              <span class="pg-badge warn">{isZh ? '队列拥堵警告' : 'WAITQ Congestion'}</span>
+            {/if}
+          </div>
+          <span class="pg-badge neutral mono">{extAppsSorted.length}</span>
+        </div>
+        {#if extAppsSorted.length === 0}
+          <div class="dim" style="font-size:12.5px">{isZh ? '暂无活跃 ExtApp 池数据。' : 'No active ExtApp pool stats.'}</div>
+        {:else}
+          <div class="pg-table-wrap">
+            <table class="pg-table">
+              <thead>
+                <tr>
+                  <th>ExtApp</th>
+                  <th class="col-right">{isZh ? '占用/池' : 'InUse/Pool'}</th>
+                  <th class="col-right">WAITQ</th>
+                  <th class="col-right">RPS</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each extAppsSorted as ea (`${ea.type}:${ea.vhost || ''}:${ea.name}`)}
+                  <tr class={{ 'waitq-row': ea.waitq_depth > 0 }}>
+                    <td>
+                      <div class="mono" style="font-weight:600">{ea.name}</div>
+                      <div class="dim mono" style="font-size:11px">{ea.type}{ea.vhost ? ` · ${ea.vhost}` : ''}</div>
+                    </td>
+                    <td class="col-right mono tabular">{ea.inuse_conn}/{ea.pool_size || ea.emax_conn || ea.cmax_conn}</td>
+                    <td class="col-right">
+                      <span class={['pg-badge mono tabular', ea.waitq_depth > 0 ? 'warn' : 'neutral']}>
+                        {ea.waitq_depth}
+                      </span>
+                    </td>
+                    <td class="col-right mono tabular">{ea.req_per_sec.toFixed(1)}</td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {/if}
+      </div>
+    </section>
+  {/if}
 
   <!-- Main two-column Paper Grid split -->
   <div class="pg-split">
@@ -769,6 +1102,8 @@
   </div>
 </div>
 
+<AccessLogDrawer open={accessDrawerOpen} {sites} onClose={() => (accessDrawerOpen = false)} />
+
 <style>
   .meta-row {
     display: flex;
@@ -958,5 +1293,94 @@
     line-clamp: 2;
     -webkit-box-orient: vertical;
     word-break: break-word;
+  }
+
+  /* v3.3.0 RTReport & TrendSparkline styles */
+  .rt-card {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+
+  .rt-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  @media (max-width: 900px) {
+    .rt-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (max-width: 520px) {
+    .rt-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .rt-metric {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    min-width: 0;
+  }
+
+  .rt-label {
+    font-size: 11.5px;
+  }
+
+  .rt-num {
+    font-size: 16px;
+    font-weight: 660;
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  .rt-sub {
+    font-size: 11px;
+  }
+
+  .trend-section {
+    margin-bottom: 18px;
+  }
+
+  .tier-switch {
+    display: inline-flex;
+    gap: 4px;
+  }
+
+  .trend-grid {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  @media (max-width: 1180px) {
+    .trend-grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+  }
+
+  @media (max-width: 760px) {
+    .trend-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (max-width: 520px) {
+    .trend-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .waitq-row td {
+    background: var(--amber-soft);
   }
 </style>

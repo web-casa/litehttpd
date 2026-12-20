@@ -1,23 +1,42 @@
 ---
 title: "litehttpd-admin（零 PHP 控制面板）"
-description: "LiteHTTPD v3.2.0 Paper Grid 零 PHP HTTPS/UDS 控制面板 — ACME DNS-01 通配符证书、三路 TLS/PQC 审计、Systemd/可选容器发现、作用域 Bearer 令牌、OpenAPI 3.1.0 与 MCP stdio 服务器。"
+description: "LiteHTTPD v3.3.0 Paper Grid 零 PHP HTTPS/UDS 控制面板 — Proxy Gateway Pro、Edge Access Lists、主动健康监控、OLS .rtreport/Prometheus 可观测性、多通道告警中心、DNSPod/Route53 DNS-01、OCSP、119 路由 OpenAPI 与 19 个 MCP 工具。"
 ---
 
-**`litehttpd-admin`** 是 **LiteHTTPD `v3.2.0`** 的可选独立**零 PHP** HTTPS 与 Unix Domain Socket（UDS）控制面板。基于纯标准库 **Go `1.27.5`**（零第三方 Go 依赖、`CGO_ENABLED=0` 静态 ELF）与全新设计的 **Svelte `5` / Vite `8` Paper Grid** 界面，提供**完整 OpenLiteSpeed `1.9.6` WebAdmin 对等能力**、**ACME DNS-01 通配符证书**、**三路 TLS/PQC 一致性审计**、**Systemd 与可选容器发现**、**AI 时代快速反向代理与 SSE 流式诊断**、**双层 5D 边缘防御**以及完整 **AI Agent 自动化生态**（作用域 Bearer 令牌、OpenAPI 3.1.0、`litehttpd-admin mcp` 与 `skills/litehttpd-admin/SKILL.md`）。
+**`litehttpd-admin`** 是 **LiteHTTPD `v3.3.0`** 的可选独立**零 PHP** HTTPS 与 Unix Domain Socket（UDS）控制面板。基于纯标准库 **Go `1.27.5`**（零第三方 Go 依赖、`CGO_ENABLED=0` 静态 ELF）与全新设计的 **Svelte `5` / Vite `8` Paper Grid** 界面，提供**完整 OpenLiteSpeed `1.9.6` WebAdmin 对等能力**、**Proxy Gateway Pro**（加权负载均衡、响应头预设、Edge Access Lists、主动上游健康监控）、零补丁 **`.rtreport` 遥测与 Prometheus 导出**、**Access Log 实时流 SSE**、**多通道告警中心**、**快照 Myers Diff 与脱敏配置导出/导入**、**多版本 LSPHP 切换**、**ACME DNS-01 通配符证书（5 种驱动）与 RFC 6960 OCSP**、**三路 TLS/PQC 一致性审计**、**Systemd 与可选容器发现**、**双层 5D 边缘防御**以及 **AI Agent 自动化生态**（6 作用域 Bearer 令牌、119 路由 OpenAPI 3.1.0、19 工具 `litehttpd-admin mcp` 与 `skills/litehttpd-admin/SKILL.md`）。
 
 :::tip
 `litehttpd-admin` 以**独立可选包**形式分发（原生支持 `x86_64` 与 `aarch64`）。安装过程不会强制接管 `7080` 端口；运维人员可按需显式执行 `sudo litehttpd-admin takeover-7080`，并可随时通过 `--revert` 一键回退至原版 WebAdmin。
 :::
 
-## `v3.2.0` 全新特性 — DNS-01 通配符证书、PQC 审计与 AI Agent 生态
+## `v3.3.0` 全新特性 — Proxy Gateway Pro、可观测性、告警中心、OCSP 与动态白名单
+
+`v3.3.0` 保持 **C11 热路径与 OLS 补丁零改动**（132 条指令、`dir_plan_t` L1/L2 缓存与 5D 边缘防御零性能回归），全面增强 `litehttpd-admin` 与 `litehttpd-firewalld`：
+
+- **Proxy Gateway Pro**：
+  - **多后端加权负载均衡与响应头预设**：`proxy::<worker>` + `type loadbalancer`，采用 GCD 权重归一化（`<= 32` 槽位、至少保留 1 个启用后端），内置 `strict_security`、`cors_api`、`hide_server` 响应头预设。
+  - **OLS 原生 Edge Access Lists**：管理 `vhconf.conf` 的 `realm` 与 `context` `accessControl` 规则，支持 CIDR 预设与自定义网段、HTTP Basic Auth（纯标准库 SHA-512 `$6$` / `$apr1$` crypt）以及哈希存储的 API Key（`lhtk_<8hex>`，明文仅展示一次）。凭据文件 `lht_access.htpasswd` 严格置于 Web docroot 之外（`<olsRoot>/conf/vhosts/<site>/lht_access.htpasswd`，属主 `0:workerGID`，权限 `0640`）。
+  - **主动上游健康监控**：在 `405`/`501` 时自动 `HEAD -> GET` 回退，支持真实 24 小时（`288 x 5m`）时间桶历史；默认只读，按站可选开启 `auto_eject`，具备最后存活后端护栏、保存时 ETag/generation 冲突校验、防抖冷却与启动对账。
+- **可观测性、告警中心与运维迁移**：
+  - **零补丁 OLS `.rtreport` 实时遥测与 Prometheus**：基于 `os.OpenRoot` 的 `.rtreport` 读取器（`/dev/shm/ols/status` 与 `/tmp/lshttpd`，带前后 `(ino, size, mtime)` 与 `EOF` 校验）、三层环形时序（`1h` / `24h` / `7d`）以及标准 Prometheus 导出接口 `GET /api/v1/metrics/prometheus`（`ScopeRead`，1 MiB 上限）。
+  - **Access Log 实时流 SSE**：`GET /api/v1/diag/access-log/stream`，支持截断前脱敏（`redact-before-truncate`）、查询串剥离、logrotate FD 排空与全局/单主体并发流上限。
+  - **多通道告警中心**：采用独立 `alerts.key` AES-256-GCM 凭据金库，支持 HMAC-SHA256 Webhook、Telegram、Slack、Discord 与强制 TLS/STARTTLS SMTP，内置 5 条规则（证书即将过期、上游宕机、OLS 异常、防御拦截激增、ExtApp WAITQ 积压）。
+  - **多文件快照 Diff、事务日志与脱敏配置导出/导入**：支持单文件与多文件快照统一 Myers Diff（`/api/v1/ols/snapshots/{id}/diff`、`/api/v1/ols/snapshots/multi/{id}/diff`）、崩溃安全事务日志 `olsconf_tx_journal.json`，以及零密钥脱敏配置导出/导入（`litehttpd-admin config export|import`，两阶段服务端 HMAC `PreviewToken`、默认 fail-closed `keep_existing`、禁止直接导入原始 OLS 配置）。
+- **多版本 PHP、DNS-01、OCSP 与动态白名单**：
+  - **多版本 LSPHP 安全探测与定向切换**：`os.OpenRoot` + `lsphp -v` 探测（`litehttpd-admin php list`）、`autoStart 1` 全局池创建及按站切换（`PUT /api/v1/sites/{name}/php`），完整保留现有反代外部处理器。
+  - **腾讯云 DNSPod 与 AWS Route53 DNS-01 + RFC 6960 OCSP**：新增纯标准库 **DNSPod（`TC3-HMAC-SHA256`）** 与 **AWS Route53（`SigV4`）** DNS-01 驱动，以及 **RFC 6960 OCSP** 装订与在线吊销验证。
+  - **`firewalld` 动态白名单**：持久化至 `whitelist.db`（`0600`），`builtin`/`env` 静态保护不可删除，支持双向 CIDR 重叠与 `parent_ban_conflict` 护栏（`--force` 强制解除父网段封禁），通过 `litehttpd-firewalld allow|unallow|whitelist` 管理。
+- **119 路由 OpenAPI 3.1.0 与 19 个 MCP 工具**：OpenAPI 3.1.0 从 80 条扩展至 **119 条路由**，`litehttpd-admin mcp` 从 14 个扩展至 **19 个工具**（默认 16 只读 + 3 可选写入），新增 `litehttpd_rtreport`、`litehttpd_health_status`、`litehttpd_list_snapshots`、`litehttpd_diff_snapshot` 与 `litehttpd_list_alerts`。
+
+## `v3.2.0` 特性 — DNS-01 通配符证书、PQC 审计与 AI Agent 生态
 
 - **ACME DNS-01 通配符与多 SAN 证书**：纯标准库 `dns-01` 签发（`example.com` + `*.example.com`），内置 **Cloudflare**、**阿里云 DNS（`ACS3-HMAC-SHA256`）**与 **Generic Signed Webhook** 三种驱动，凭据由 **AES-256-GCM 金库**（`secrets.key` `0600` + 崩溃安全密钥轮换）加密存储，配合可恢复版本化证书事务与持久化 DNS 清理日志。
 - **三路 TLS 与抗量子密钥交换一致性审计**：`POST /api/v1/diag/tls` 同时比对**磁盘 PEM**、**本机 OLS** 与**公网 DNS**，并探测混合/抗量子 TLS 1.3 密钥组（`X25519MLKEM768`、`SecP256r1MLKEM768`、`SecP384r1MLKEM1024`、`MLKEM1024`）。`EnsureListenerDefaultSSL` 自动为全新安全 `*:443` 监听器补齐回退 TLS 证书且保留既有配置。
 - **Systemd 与默认关闭的可选容器发现**：常驻零 exec `/proc/<pid>/cgroup` Systemd 单元关联（`litehttpd-admin.service` 配置 `CAP_SYS_PTRACE` 以准确关联跨进程套接字），以及默认关闭（`"container_discovery": false`）的可选 Docker/Podman UDS 容器发现（含 `SO_PEERCRED` 校验）。
 - **AI Agent 自动化生态**：
   - **6 作用域最小权限 Bearer API 令牌**（`read`、`diag:read`、`proxy:write`、`cert:write`、`defense:write`、`admin`；修改密码与登出仅限会话）。
-  - **权威 80 路由 OpenAPI 3.1.0 规范**（`GET /api/v1/openapi.json` 与 `litehttpd-admin openapi`）。
-  - **纯标准库 MCP JSON-RPC 2.0 Stdio 服务器**（`litehttpd-admin mcp`，默认 `--read-only`）。
+  - **权威 119 路由 OpenAPI 3.1.0 规范**（`GET /api/v1/openapi.json` 与 `litehttpd-admin openapi`）。
+  - **纯标准库 MCP JSON-RPC 2.0 Stdio 服务器**（`litehttpd-admin mcp`，默认 `--read-only`，16 只读 + 3 可选写入工具）。
   - **官方 Agent Skill**（`skills/litehttpd-admin/SKILL.md`）。
 - **可靠性与安全加固**：`ProbeUpstream` 支持 `HEAD 501 -> GET` 零体回退，并引入三策略 `netguard` 出站 SSRF 与云元数据防护（阻断 AWS/阿里云/Azure 元数据端点）。
 
@@ -149,8 +168,11 @@ sudo apt install -y litehttpd-admin
 | `litehttpd-admin proxy test <domain-or-target> [--sse\|--ws] [--json]` | 执行上游可达性、SSE 零缓冲流式或 RFC 6455 WebSocket 升级实时诊断 |
 | `litehttpd-admin sites list [--config <path>] [--json]` | 列出已发现的虚拟主机与站点元数据 |
 | `litehttpd-admin doctor [--config <path>] [--json]` | 只读健康诊断（只读打开存储、实时 OLS/模块能力与 PQC 探测） |
-| `litehttpd-admin openapi [--config <path>]` | 输出权威 80 路由 OpenAPI 3.1.0 JSON 规范 |
-| `litehttpd-admin mcp [--read-only]` | 启动纯标准库 MCP JSON-RPC 2.0 stdio 服务器（默认 `--read-only`） |
+| `litehttpd-admin config export [--config <path>] [--out <path>]` | 导出零密钥脱敏配置包 |
+| `litehttpd-admin config import --file <path> [--dry-run] [--credential-policy keep_existing\|require_reenter\|clear] [--overwrite <s1,s2>] [--json]` | 预览（服务端 HMAC `PreviewToken`）或应用脱敏配置包（默认 fail-closed `keep_existing`，禁止原始 OLS 导入） |
+| `litehttpd-admin php list [--config <path>] [--json]` | 通过 `os.OpenRoot` + `lsphp -v` 安全探测已安装的 LSPHP 版本 |
+| `litehttpd-admin openapi [--out <file>]` | 输出权威 119 路由 OpenAPI 3.1.0 JSON 规范 |
+| `litehttpd-admin mcp [--read-only=true] [--allow-write]` | 启动纯标准库 19 工具 MCP JSON-RPC 2.0 stdio 服务器（默认 16 只读 + 3 可选写入） |
 | `litehttpd-admin version` | 打印构建版本、Go 版本与 `release_webui` 标记 |
 
 自动化示例：
@@ -182,7 +204,7 @@ sudo litehttpd-admin doctor --json
 
 ## 方案对比：`litehttpd-admin` vs 旧版 OLS WebAdmin vs LLStack v2.0
 
-| 特性 | `litehttpd-admin`（`v3.2.0`） | 旧版 OLS WebAdmin | [LLStack v2.0](https://www.llstack.com/) |
+| 特性 | `litehttpd-admin`（`v3.3.0`） | 旧版 OLS WebAdmin | [LLStack v2.0](https://www.llstack.com/) |
 | :--- | :--- | :--- | :--- |
 | **运行时** | 纯标准库 Go `1.27.5`（零 PHP） | 内置 `admin_php`（PHP） | 纯 Go 双进程权限分离 |
 | **OLS `1.9.6` WebAdmin 对等** | 完整（8 标签页 VHost、监听器、Zstd 压缩、调优、安全） | 支持 | 完整 |
@@ -190,8 +212,8 @@ sudo litehttpd-admin doctor --json
 | **实时 SHM CL0–CL9 SSE** | 支持 | 不支持 | 支持 |
 | **双层 5D 防御与 `firewalld`** | 支持（`module litehttpd_htaccess` + `.htaccess` + UDS） | 不支持 | 支持 |
 | **多文件原子回滚（`ApplyMulti`）** | 支持（`ExpectedSHA256` + 快照） | 手动 | 支持 |
-| **Agent 友好 JSON CLI 与 MCP** | 支持（JSON CLI、OpenAPI 3.1.0、`litehttpd-admin mcp`、`SKILL.md`） | 不支持 | 支持（26 个 MCP 工具） |
-| **ACME v2 HTTP-01 & DNS-01 TLS** | 内置（通配符 + 3 种 DNS 驱动 + 凭据金库） | 手动 | 内置 |
+| **Agent 友好 JSON CLI 与 MCP** | 支持（JSON CLI、119 路由 OpenAPI 3.1.0、19 工具 `litehttpd-admin mcp`、`SKILL.md`） | 不支持 | 支持（26 个 MCP 工具） |
+| **ACME v2 HTTP-01、DNS-01 与 OCSP** | 内置（通配符 + 5 种 DNS 驱动 + 凭据金库 + RFC 6960 OCSP） | 手动 | 内置 |
 | **数据库 / 多版本 PHP / 容灾 / MCP** | 不涉及（专注轻量 Web 管理） | 不支持 | 支持（PostgreSQL、MariaDB、WordPress 工具箱、加密容灾、26 个 MCP 工具） |
 | **适用场景** | 轻量单机 LiteHTTPD/OLS 运维与 AI 反代托管 | 旧版兼容 | 全栈企业级 Linux 托管 |
 

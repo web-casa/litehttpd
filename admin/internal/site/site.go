@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/web-casa/litehttpd/admin/internal/accesslist"
 	"github.com/web-casa/litehttpd/admin/internal/config"
 	"github.com/web-casa/litehttpd/admin/internal/defense"
 	"github.com/web-casa/litehttpd/admin/internal/olsconf"
@@ -97,6 +98,7 @@ func confineVHConfPath(olsRoot, vhConfPath string) (string, error) {
 
 // Backend represents a single upstream target node in an Upstream pool.
 type Backend struct {
+	ID      string `json:"id,omitempty"`     // stable identifier (be_<8hex>)
 	Scheme  string `json:"scheme"`           // "http" | "https" | "uds"
 	Address string `json:"address"`          // host/IP or unix socket path
 	Port    int    `json:"port,omitempty"`   // 1..65535 for TCP backends
@@ -108,6 +110,7 @@ type Backend struct {
 // minimal backend objects such as {"address":"127.0.0.1","port":3000}.
 func (b *Backend) UnmarshalJSON(data []byte) error {
 	type rawBackend struct {
+		ID      string `json:"id,omitempty"`
 		Scheme  string `json:"scheme"`
 		Address string `json:"address"`
 		Port    int    `json:"port,omitempty"`
@@ -118,6 +121,7 @@ func (b *Backend) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
+	b.ID = raw.ID
 	b.Scheme = raw.Scheme
 	b.Address = raw.Address
 	b.Port = raw.Port
@@ -170,6 +174,10 @@ type Site struct {
 	WebSocketPath string     `json:"websocket_path,omitempty"`
 	ForceHTTPS    bool       `json:"force_https,omitempty"`
 	DefensePreset string     `json:"defense_preset,omitempty"`
+	AccessListID  string     `json:"access_list_id,omitempty"`
+	HeaderPreset  string     `json:"header_preset,omitempty"`
+	PHPVersion    string     `json:"php_version,omitempty"`
+	Generation    uint64     `json:"generation,omitempty"`
 	DocRoot       string     `json:"doc_root"`
 	VHRoot        string     `json:"vh_root"`
 	VHConfPath    string     `json:"vh_conf_path"`
@@ -196,6 +204,10 @@ type siteDiskRecord struct {
 	WebSocketPath string     `json:"websocket_path,omitempty"`
 	ForceHTTPS    bool       `json:"force_https,omitempty"`
 	DefensePreset string     `json:"defense_preset,omitempty"`
+	AccessListID  string     `json:"access_list_id,omitempty"`
+	HeaderPreset  string     `json:"header_preset,omitempty"`
+	PHPVersion    string     `json:"php_version,omitempty"`
+	Generation    uint64     `json:"generation,omitempty"`
 	DocRoot       string     `json:"doc_root"`
 	VHRoot        string     `json:"vh_root"`
 	VHConfPath    string     `json:"vh_conf_path"`
@@ -231,15 +243,17 @@ type CreateRequest struct {
 	ForceHTTPS     bool      `json:"force_https,omitempty"`
 	Listeners      []string  `json:"listeners,omitempty"`
 	DefensePreset  string    `json:"defense_preset,omitempty"`
+	HeaderPreset   string    `json:"header_preset,omitempty"`
 	AutoSSL        bool      `json:"auto_ssl,omitempty"`
 	Enabled        *bool     `json:"enabled,omitempty"`
 }
 
 // Manager manages site metadata, docroots, .htaccess files, and OLS vhost wiring.
 type Manager struct {
-	Store *store.Store
-	Cfg   config.Config
-	Tx    *olsconf.Transaction
+	Store              *store.Store
+	Cfg                config.Config
+	Tx                 *olsconf.Transaction
+	AccessListResolver func(id string) (*accesslist.AccessList, error)
 }
 
 func (m *Manager) listManaged() ([]Site, error) {
@@ -271,6 +285,10 @@ func (m *Manager) listManaged() ([]Site, error) {
 			WebSocketPath: rec.WebSocketPath,
 			ForceHTTPS:    rec.ForceHTTPS,
 			DefensePreset: rec.DefensePreset,
+			AccessListID:  rec.AccessListID,
+			HeaderPreset:  rec.HeaderPreset,
+			PHPVersion:    rec.PHPVersion,
+			Generation:    rec.Generation,
 			DocRoot:       rec.DocRoot,
 			VHRoot:        rec.VHRoot,
 			VHConfPath:    rec.VHConfPath,
@@ -307,6 +325,7 @@ func normalizeSiteFields(s *Site) {
 	if s.Profile == "" {
 		s.Profile = defaultProfileForTemplate(s.Template)
 	}
+	ensureBackendIDs(s.Name, s.Upstreams)
 }
 
 func (m *Manager) saveManaged(sites []Site) error {
@@ -531,6 +550,9 @@ func (m *Manager) createWithWarningsOpts(ctx context.Context, req CreateRequest,
 		}
 
 		siteObj.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+		if siteObj.Generation == 0 {
+			siteObj.Generation = 1
+		}
 		existing = append(existing, siteObj)
 		if werr := m.saveManaged(existing); werr != nil {
 			if m.Tx != nil && applyRes.SnapshotID != "" {
@@ -585,6 +607,10 @@ func (m *Manager) prepareCreateSite(req CreateRequest, streamingExplicit, wsExpl
 			return Site{}, false, nil, validationf("unknown defense preset %q", req.DefensePreset)
 		}
 	}
+	headerPreset, herr := ValidateHeaderPreset(req.HeaderPreset)
+	if herr != nil {
+		return Site{}, false, nil, herr
+	}
 	if werr := validateWebSocketPath(req.WebSocketPath); werr != nil {
 		return Site{}, false, nil, werr
 	}
@@ -615,6 +641,8 @@ func (m *Manager) prepareCreateSite(req CreateRequest, streamingExplicit, wsExpl
 		WebSocketPath: req.WebSocketPath,
 		ForceHTTPS:    req.ForceHTTPS,
 		DefensePreset: strings.ToLower(strings.TrimSpace(req.DefensePreset)),
+		HeaderPreset:  headerPreset,
+		Generation:    1,
 		UpstreamPort:  req.UpstreamPort,
 		Routes:        routes,
 	}
@@ -661,15 +689,38 @@ func buildPrimaryUpstream(siteName, target string, port int, backends []Backend)
 		if err != nil {
 			return Upstream{}, 0, err
 		}
+		enabled := make([]Backend, 0, len(norm))
+		for _, be := range norm {
+			if be.Enabled {
+				enabled = append(enabled, be)
+			}
+		}
+		if len(enabled) == 0 {
+			return Upstream{}, 0, validationf("proxy site requires at least one enabled backend")
+		}
+		if len(enabled) > 1 {
+			if _, serr := normalizeLoadBalancerSlots(enabled); serr != nil {
+				return Upstream{}, 0, serr
+			}
+		}
 		bes = norm
 	case strings.TrimSpace(target) != "":
 		be, err := ParseTarget(target)
 		if err != nil {
 			return Upstream{}, 0, err
 		}
+		id, ierr := newBackendID()
+		if ierr != nil {
+			return Upstream{}, 0, ierr
+		}
+		be.ID = id
 		bes = []Backend{be}
 	case port >= 1 && port <= 65535:
-		bes = []Backend{{Scheme: "http", Address: "127.0.0.1", Port: port, Weight: 1, Enabled: true}}
+		id, ierr := newBackendID()
+		if ierr != nil {
+			return Upstream{}, 0, ierr
+		}
+		bes = []Backend{{ID: id, Scheme: "http", Address: "127.0.0.1", Port: port, Weight: 1, Enabled: true}}
 	default:
 		return Upstream{}, 0, validationf("proxy template requires upstream_port between 1 and 65535")
 	}
@@ -1078,6 +1129,7 @@ func (m *Manager) AttachSSL(ctx context.Context, name, certPath, keyPath string)
 		s.SSLEnabled = true
 		s.CertPath = certPath
 		s.KeyPath = keyPath
+		s.Generation++
 		sites[idx] = s
 		if err := m.saveManaged(sites); err != nil {
 			var rbErrs []string
@@ -1456,9 +1508,20 @@ func buildStripPrefixRule(routePath, handler string) string {
 }
 
 func writeProxyBlocks(b *strings.Builder, s Site, enableWS bool, wsPath string) ([]string, error) {
+	return writeProxyBlocksFiltered(b, s, enableWS, wsPath, nil)
+}
+
+func writeProxyBlocksFiltered(b *strings.Builder, s Site, enableWS bool, wsPath string, ejected map[string]bool) ([]string, error) {
 	spec, _ := LookupProfileSpec(s.Profile)
+	lbHandlers := make(map[string]bool, len(s.Upstreams))
 	for _, up := range s.Upstreams {
-		writeUpstreamExtProcessors(b, up)
+		isLB, err := writeUpstreamExtProcessorsFiltered(b, up, ejected)
+		if err != nil {
+			return nil, err
+		}
+		if isLB {
+			lbHandlers[up.Name] = true
+		}
 	}
 	routes := s.Routes
 	if len(routes) == 0 && len(s.Upstreams) > 0 {
@@ -1479,10 +1542,14 @@ func writeProxyBlocks(b *strings.Builder, s Site, enableWS bool, wsPath string) 
 			}
 			handlerOverride = h
 			if extraUp != nil {
-				writeUpstreamExtProcessors(b, *extraUp)
+				if isLB, err := writeUpstreamExtProcessorsFiltered(b, *extraUp, nil); err != nil {
+					return nil, err
+				} else if isLB {
+					lbHandlers[extraUp.Name] = true
+				}
 			}
 		}
-		stripRule, err := writeRouteBlock(&routeBuf, s, rt, spec, handlerOverride)
+		stripRule, err := writeRouteBlock(&routeBuf, s, rt, spec, handlerOverride, lbHandlers)
 		if err != nil {
 			return nil, err
 		}
@@ -1493,7 +1560,7 @@ func writeProxyBlocks(b *strings.Builder, s Site, enableWS bool, wsPath string) 
 	b.WriteString(routeBuf.String())
 
 	if enableWS && len(s.Upstreams) > 0 {
-		firstEnabled := firstEnabledBackend(s.Upstreams[0])
+		firstEnabled := firstEnabledBackendFiltered(s.Upstreams[0], ejected)
 		if firstEnabled != nil {
 			path := wsPath
 			if path == "" {
@@ -1514,7 +1581,7 @@ func writeProxyBlocks(b *strings.Builder, s Site, enableWS bool, wsPath string) 
 			if !rt.WebSocket || strings.EqualFold(rt.Action, "websocket") {
 				continue
 			}
-			if be := firstEnabledBackend(s.Upstreams[0]); be != nil {
+			if be := firstEnabledBackendFiltered(s.Upstreams[0], ejected); be != nil {
 				path := rt.Path
 				if path == "" {
 					path = "/ws"
@@ -1531,15 +1598,19 @@ func writeProxyBlocks(b *strings.Builder, s Site, enableWS bool, wsPath string) 
 	return stripRules, nil
 }
 
-func writeUpstreamExtProcessors(b *strings.Builder, up Upstream) {
+func writeUpstreamExtProcessorsFiltered(b *strings.Builder, up Upstream, ejected map[string]bool) (bool, error) {
 	enabled := make([]Backend, 0, len(up.Backends))
 	for _, be := range up.Backends {
-		if be.Enabled {
-			enabled = append(enabled, be)
+		if !be.Enabled {
+			continue
 		}
+		if len(ejected) > 0 && be.ID != "" && ejected[be.ID] {
+			continue
+		}
+		enabled = append(enabled, be)
 	}
 	if len(enabled) == 0 {
-		return
+		return false, validationf("upstream %q has no surviving enabled backends", up.Name)
 	}
 	respBuf := up.RespBuffer
 	if respBuf == "" {
@@ -1567,10 +1638,14 @@ func writeUpstreamExtProcessors(b *strings.Builder, up Upstream) {
 		fmt.Fprintf(b, "  persistConn             %s\n", persist)
 		fmt.Fprintf(b, "  respBuffer              %s\n", respBuf)
 		b.WriteString("}\n")
-		return
+		return false, nil
 	}
 
-	workers := make([]string, 0, len(enabled))
+	slots, err := normalizeLoadBalancerSlots(enabled)
+	if err != nil {
+		return false, err
+	}
+	workers := make([]string, 0, MaxLoadBalancerSlots)
 	for i, be := range enabled {
 		nodeName := fmt.Sprintf("%s_b%d", up.Name, i+1)
 		fmt.Fprintf(b, "\nextprocessor %s {\n", nodeName)
@@ -1582,24 +1657,18 @@ func writeUpstreamExtProcessors(b *strings.Builder, up Upstream) {
 		fmt.Fprintf(b, "  persistConn             %s\n", persist)
 		fmt.Fprintf(b, "  respBuffer              %s\n", respBuf)
 		b.WriteString("}\n")
-		reps := be.Weight
-		if reps <= 0 {
-			reps = 1
-		}
-		if reps > 10 {
-			reps = 10
-		}
-		for r := 0; r < reps && len(workers) < 32; r++ {
-			workers = append(workers, "proxy:"+nodeName)
+		for r := 0; r < slots[i]; r++ {
+			workers = append(workers, "proxy::"+nodeName)
 		}
 	}
 	fmt.Fprintf(b, "\nextprocessor %s {\n", up.Name)
 	b.WriteString("  type                    loadbalancer\n")
 	fmt.Fprintf(b, "  workers                 %s\n", strings.Join(workers, ","))
 	b.WriteString("}\n")
+	return true, nil
 }
 
-func writeRouteBlock(b *strings.Builder, s Site, rt Route, spec ProfileSpec, handlerOverride string) (string, error) {
+func writeRouteBlock(b *strings.Builder, s Site, rt Route, spec ProfileSpec, handlerOverride string, lbHandlers map[string]bool) (string, error) {
 	path := rt.Path
 	if path == "" {
 		path = "/"
@@ -1673,8 +1742,12 @@ func writeRouteBlock(b *strings.Builder, s Site, rt Route, spec ProfileSpec, han
 		if handler == "" && len(s.Upstreams) > 0 {
 			handler = s.Upstreams[0].Name
 		}
+		ctxType := "proxy"
+		if lbHandlers[handler] {
+			ctxType = "loadbalancer"
+		}
 		fmt.Fprintf(b, "\ncontext %s {\n", path)
-		b.WriteString("  type                    proxy\n")
+		fmt.Fprintf(b, "  type                    %s\n", ctxType)
 		fmt.Fprintf(b, "  handler                 %s\n", handler)
 		charset := "off"
 		if spec.AddDefaultCharset != "" {
@@ -1686,7 +1759,7 @@ func writeRouteBlock(b *strings.Builder, s Site, rt Route, spec ProfileSpec, han
 			b.WriteString("  # litehttpd:stripPrefix 1\n")
 			stripRule = buildStripPrefixRule(path, handler)
 		}
-		if err := writeRouteExtraHeaders(b, rt.ExtraHeaders); err != nil {
+		if err := writeRouteExtraHeaders(b, mergePresetExtraHeaders(s.HeaderPreset, rt.ExtraHeaders)); err != nil {
 			return "", err
 		}
 		b.WriteString("}\n")
@@ -1707,10 +1780,18 @@ func writeRouteExtraHeaders(b *strings.Builder, extra string) error {
 }
 
 func firstEnabledBackend(up Upstream) *Backend {
+	return firstEnabledBackendFiltered(up, nil)
+}
+
+func firstEnabledBackendFiltered(up Upstream, ejected map[string]bool) *Backend {
 	for i := range up.Backends {
-		if up.Backends[i].Enabled {
-			return &up.Backends[i]
+		if !up.Backends[i].Enabled {
+			continue
 		}
+		if len(ejected) > 0 && up.Backends[i].ID != "" && ejected[up.Backends[i].ID] {
+			continue
+		}
+		return &up.Backends[i]
 	}
 	return nil
 }

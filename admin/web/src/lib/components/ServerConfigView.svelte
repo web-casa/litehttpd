@@ -7,7 +7,9 @@
     AuditReport,
     CompressionConfig,
     ModuleConfig,
+    MultiSnapshotMeta,
     OLSConfigResponse,
+    PHPInventory,
     ServerFullConfig,
     ServerGeneral,
     ServerSecurity,
@@ -15,6 +17,7 @@
     SnapshotMeta,
   } from '../types';
   import AuditPanel from './AuditPanel.svelte';
+  import DiffViewerModal, { type DiffFileEntry } from './DiffViewerModal.svelte';
   import FieldHint from './FieldHint.svelte';
   import Icon from './Icon.svelte';
 
@@ -169,6 +172,28 @@
   let snapshots = $state.raw<SnapshotMeta[]>([]);
   let confirmRollbackSnap = $state.raw<SnapshotMeta | null>(null);
 
+  // v3.3.0: Multi-file snapshots, Unified Diff modal & LSPHP Pools
+  let snapMode = $state<'single' | 'multi'>('single');
+  let multiSnapshots = $state.raw<MultiSnapshotMeta[]>([]);
+  let diffOpen = $state(false);
+  let diffTitle = $state('');
+  let diffSubtitle = $state('');
+  let diffFiles = $state<DiffFileEntry[]>([]);
+  let diffLoading = $state(false);
+  let diffError = $state('');
+  let diffTarget = $state<{ kind: 'single' | 'multi'; id: string } | null>(null);
+
+  let phpInventory = $state.raw<PHPInventory | null>(null);
+  let phpModalOpen = $state(false);
+  let phpPoolName = $state('lsphp83');
+  let phpPoolVer = $state('');
+  let phpPoolMaxConns = $state(35);
+  let phpPoolChildren = $state(35);
+  let phpPoolPersist = $state(false);
+  let phpPoolBusy = $state(false);
+  let phpPoolErr = $state('');
+  let phpPoolWarnings = $state<string[]>([]);
+
   let rawEl: HTMLTextAreaElement | undefined = $state();
   let gutterEl: HTMLDivElement | undefined = $state();
   let highlightedRawLine = $state<number | null>(null);
@@ -289,6 +314,18 @@
       }
       hydrateModules(srvRes.modules);
       snapshots = snapRes.snapshots ?? [];
+      void Promise.allSettled([api.olsMultiSnapshots(), api.phpVersions()]).then(([mRes, pRes]) => {
+        if (seq !== loadSeq) return;
+        if (mRes.status === 'fulfilled') multiSnapshots = mRes.value.items ?? [];
+        if (pRes.status === 'fulfilled') {
+          phpInventory = pRes.value;
+          const firstInstalled = (pRes.value.versions ?? []).find((v) => v.installed && v.safe);
+          if (firstInstalled && !phpPoolVer) {
+            phpPoolVer = firstInstalled.key;
+            phpPoolName = firstInstalled.key;
+          }
+        }
+      });
     } catch (err) {
       if (seq !== loadSeq) return;
       configError = err instanceof ApiError ? err.message : String(err);
@@ -497,6 +534,91 @@
     }
   }
 
+  async function openSnapshotDiff(kind: 'single' | 'multi', id: string, noteText?: string) {
+    diffOpen = true;
+    diffLoading = true;
+    diffError = '';
+    diffFiles = [];
+    diffTarget = { kind, id };
+    diffTitle =
+      kind === 'multi'
+        ? isZh ? `多文件快照 Diff (${id})` : `Multi-File Snapshot Diff (${id})`
+        : isZh ? `单文件快照 Diff (${id})` : `Snapshot Diff (${id})`;
+    diffSubtitle = noteText || '';
+    try {
+      if (kind === 'single') {
+        const res = await api.olsSnapshotDiff(id);
+        diffFiles = [
+          {
+            path: res.target_path || confPath || 'httpd_config.conf',
+            existed: true,
+            diff: res.diff,
+          },
+        ];
+      } else {
+        const res = await api.olsMultiSnapshotDiff(id);
+        diffFiles = (res.files ?? []).map((f) => ({
+          path: f.path,
+          existed: f.status !== 'added',
+          diff: f.diff,
+        }));
+      }
+    } catch (err) {
+      diffError = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      diffLoading = false;
+    }
+  }
+
+  async function handleDiffRollback() {
+    if (!diffTarget || rollingBack) return;
+    const { kind, id } = diffTarget;
+    rollingBack = id;
+    try {
+      if (kind === 'single') {
+        const expectedETag = structuredETag || rawETag || undefined;
+        const res = await api.olsRollback(id, expectedETag);
+        applyResult = res;
+        if (res.epoch_bumped) appState.updateEpoch(res.policy_epoch, true);
+      } else {
+        await api.olsMultiRollback(id);
+      }
+      diffOpen = false;
+      appState.toast('ok', appState.t.ols.rollbackOk);
+      await loadAll();
+    } catch (err) {
+      diffError = err instanceof ApiError ? err.message : String(err);
+      appState.toast('err', diffError);
+    } finally {
+      rollingBack = '';
+    }
+  }
+
+  async function handleCreatePhpPool(e: SubmitEvent) {
+    e.preventDefault();
+    if (phpPoolBusy || !phpPoolName.trim() || !phpPoolVer) return;
+    phpPoolBusy = true;
+    phpPoolErr = '';
+    phpPoolWarnings = [];
+    try {
+      const res = await api.phpPoolCreate({
+        name: phpPoolName.trim(),
+        version_key: phpPoolVer,
+        max_conns: Number(phpPoolMaxConns) || 35,
+        php_lsapi_children: Number(phpPoolChildren) || 35,
+        persist_conn: phpPoolPersist,
+      });
+      phpPoolWarnings = res.warnings ?? [];
+      appState.toast('ok', isZh ? `已创建 LSPHP 池 ${res.pool.name}` : `Created LSPHP pool ${res.pool.name}`);
+      if (!phpPoolWarnings.length) phpModalOpen = false;
+      await loadAll();
+    } catch (err) {
+      phpPoolErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      phpPoolBusy = false;
+    }
+  }
+
   function handleRawScroll(e: Event) {
     if (gutterEl) gutterEl.scrollTop = (e.currentTarget as HTMLTextAreaElement).scrollTop;
   }
@@ -526,7 +648,10 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key === 'Escape' && confirmRollbackSnap) confirmRollbackSnap = null;
+    if (e.key === 'Escape') {
+      if (phpModalOpen) phpModalOpen = false;
+      else if (confirmRollbackSnap) confirmRollbackSnap = null;
+    }
   }}
 />
 
@@ -540,6 +665,10 @@
       {#if (activeTab === 'raw' ? rawETag : structuredETag)}
         <span class="pg-badge neutral mono">ETag {shortHash(activeTab === 'raw' ? rawETag : structuredETag, 10)}</span>
       {/if}
+      <button type="button" class="pg-btn subtle sm" onclick={() => { phpPoolErr = ''; phpPoolWarnings = []; phpModalOpen = true; }}>
+        <Icon name="plus" size={14} />
+        {isZh ? '一键创建 LSPHP 池' : 'Create LSPHP Pool'}
+      </button>
       <button type="button" class="pg-btn subtle sm" onclick={() => void loadAll()}>
         <Icon name="refresh" size={14} />
         {appState.t.common.refresh}
@@ -1520,6 +1649,68 @@
           </section>
         {/each}
       {/if}
+      <!-- LSPHP Runtime Pools Summary inside Modules/ExtApps tab -->
+      <section class="pg-surface srv-section">
+        <div class="pg-section-head">
+          <div>
+            <h2 class="pg-section-title">
+              <Icon name="code" size={15} />
+              {isZh ? 'LSPHP 运行时池 (ExtApps)' : 'LSPHP Runtime Pools (ExtApps)'}
+            </h2>
+            <p class="panel-lead">
+              {isZh
+                ? '自动探测已安装的 lsphp74..85 二进制；创建全局 LSAPI 池时默认关闭 persistConn 以防 LHT-OLS-001 worker 饿死。'
+                : 'Auto-detects installed lsphp74..85 binaries; defaults persistConn=0 to prevent LHT-OLS-001 worker starvation.'}
+            </p>
+          </div>
+          <button type="button" class="pg-btn primary sm" onclick={() => { phpPoolErr = ''; phpPoolWarnings = []; phpModalOpen = true; }}>
+            <Icon name="plus" size={13} />
+            {isZh ? '一键创建 LSPHP 运行时池' : 'One-Click LSPHP Pool'}
+          </button>
+        </div>
+
+        {#if phpInventory}
+          <div class="row" style="gap:6px; flex-wrap:wrap">
+            {#each phpInventory.versions as v (v.key)}
+              <span class={['pg-badge mono', v.installed && v.safe ? 'ok' : v.installed ? 'warn' : 'neutral']}>
+                {v.key}{v.exact_version ? ` ${v.exact_version}` : v.installed ? '' : isZh ? ' 未安装' : ' missing'}
+              </span>
+            {/each}
+          </div>
+          {#if phpInventory.pools.length > 0}
+            <div class="pg-table-wrap">
+              <table class="pg-table">
+                <thead>
+                  <tr>
+                    <th>{isZh ? '池名称' : 'Pool'}</th>
+                    <th>Socket</th>
+                    <th>maxConns / children</th>
+                    <th>persistConn</th>
+                    <th>{isZh ? '告警' : 'Warnings'}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {#each phpInventory.pools as pool (pool.name)}
+                    <tr>
+                      <td class="mono" style="font-weight:600">{pool.name}</td>
+                      <td class="mono dim">{pool.address}</td>
+                      <td class="mono tabular">{pool.max_conns} / {pool.php_lsapi_children}</td>
+                      <td>
+                        <span class={['pg-badge mono', pool.persist_conn === '1' ? 'warn' : 'ok']}>
+                          {pool.persist_conn === '1' ? '1' : '0'}
+                        </span>
+                      </td>
+                      <td class="mono" style="font-size:11.5px; color:var(--amber-ink)">
+                        {pool.warnings?.length ? pool.warnings.join('; ') : '—'}
+                      </td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            </div>
+          {/if}
+        {/if}
+      </section>
     </div>
   {:else}
     <!-- Raw, Audit & Snapshots -->
@@ -1600,56 +1791,135 @@
         {/if}
       </section>
 
-      <!-- Snapshots table -->
+      <!-- Snapshots table (Single & Multi-file) -->
       <section class="pg-surface srv-section">
-        <h2 class="pg-section-title">
-          <Icon name="history" size={15} />
-          {appState.t.ols.tabSnapshots}
-        </h2>
-        <div class="pg-table-wrap">
-          <table class="pg-table">
-            <thead>
-              <tr>
-                <th>{appState.t.ols.snapColId}</th>
-                <th>{appState.t.ols.snapColTime}</th>
-                <th>{appState.t.ols.snapColSize}</th>
-                <th>{appState.t.ols.snapColSha}</th>
-                <th>{appState.t.ols.snapColNote}</th>
-                <th class="col-right">{appState.t.common.actions}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {#if snapshots.length === 0}
+        <div class="pg-section-head">
+          <h2 class="pg-section-title">
+            <Icon name="history" size={15} />
+            {appState.t.ols.tabSnapshots}
+          </h2>
+          <div class="pg-tabs" role="tablist" aria-label={isZh ? '快照类型' : 'Snapshot mode'}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={snapMode === 'single'}
+              class={['pg-tab', { active: snapMode === 'single' }]}
+              onclick={() => (snapMode = 'single')}
+            >
+              {isZh ? '单文件快照' : 'Single-file'} ({snapshots.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={snapMode === 'multi'}
+              class={['pg-tab', { active: snapMode === 'multi' }]}
+              onclick={() => (snapMode = 'multi')}
+            >
+              {isZh ? '多文件事务快照' : 'Multi-file'} ({multiSnapshots.length})
+            </button>
+          </div>
+        </div>
+
+        {#if snapMode === 'single'}
+          <div class="pg-table-wrap">
+            <table class="pg-table">
+              <thead>
                 <tr>
-                  <td colspan="6" class="dim" style="text-align:center;padding:22px">
-                    {appState.t.ols.emptySnapshots}
-                  </td>
+                  <th>{appState.t.ols.snapColId}</th>
+                  <th>{appState.t.ols.snapColTime}</th>
+                  <th>{appState.t.ols.snapColSize}</th>
+                  <th>{appState.t.ols.snapColSha}</th>
+                  <th>{appState.t.ols.snapColNote}</th>
+                  <th class="col-right">{appState.t.common.actions}</th>
                 </tr>
-              {:else}
-                {#each snapshots as snap (snap.id)}
+              </thead>
+              <tbody>
+                {#if snapshots.length === 0}
                   <tr>
-                    <td class="mono">{snap.id}</td>
-                    <td class="mono tabular dim">{fmtTime(snap.created_at)}</td>
-                    <td class="mono tabular">{fmtBytes(snap.size)}</td>
-                    <td class="mono dim">{shortHash(snap.sha256, 12)}</td>
-                    <td>{snap.note || '—'}</td>
-                    <td class="col-right">
-                      <button
-                        type="button"
-                        class="pg-btn subtle sm"
-                        disabled={rollingBack === snap.id}
-                        onclick={() => (confirmRollbackSnap = snap)}
-                      >
-                        <Icon name="undo" size={13} />
-                        {rollingBack === snap.id ? (isZh ? '回滚中…' : 'Rolling back…') : appState.t.ols.rollbackBtn}
-                      </button>
+                    <td colspan="6" class="dim" style="text-align:center;padding:22px">
+                      {appState.t.ols.emptySnapshots}
                     </td>
                   </tr>
-                {/each}
-              {/if}
-            </tbody>
-          </table>
-        </div>
+                {:else}
+                  {#each snapshots as snap (snap.id)}
+                    <tr>
+                      <td class="mono">{snap.id}</td>
+                      <td class="mono tabular dim">{fmtTime(snap.created_at)}</td>
+                      <td class="mono tabular">{fmtBytes(snap.size)}</td>
+                      <td class="mono dim">{shortHash(snap.sha256, 12)}</td>
+                      <td>{snap.note || '—'}</td>
+                      <td class="col-right">
+                        <div class="row" style="gap:6px; justify-content:flex-end">
+                          <button
+                            type="button"
+                            class="pg-btn ghost sm"
+                            onclick={() => void openSnapshotDiff('single', snap.id, snap.note)}
+                          >
+                            {isZh ? '查看 Diff' : 'View Diff'}
+                          </button>
+                          <button
+                            type="button"
+                            class="pg-btn subtle sm"
+                            disabled={rollingBack === snap.id}
+                            onclick={() => (confirmRollbackSnap = snap)}
+                          >
+                            <Icon name="undo" size={13} />
+                            {rollingBack === snap.id ? (isZh ? '回滚中…' : 'Rolling back…') : appState.t.ols.rollbackBtn}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  {/each}
+                {/if}
+              </tbody>
+            </table>
+          </div>
+        {:else}
+          <div class="pg-table-wrap">
+            <table class="pg-table">
+              <thead>
+                <tr>
+                  <th>{appState.t.ols.snapColId}</th>
+                  <th>{appState.t.ols.snapColTime}</th>
+                  <th>{isZh ? '包含文件' : 'Files'}</th>
+                  <th>{appState.t.ols.snapColNote}</th>
+                  <th class="col-right">{appState.t.common.actions}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#if multiSnapshots.length === 0}
+                  <tr>
+                    <td colspan="5" class="dim" style="text-align:center;padding:22px">
+                      {isZh ? '暂无多文件事务快照。' : 'No multi-file snapshots yet.'}
+                    </td>
+                  </tr>
+                {:else}
+                  {#each multiSnapshots as ms (ms.id)}
+                    <tr>
+                      <td class="mono">{ms.id}</td>
+                      <td class="mono tabular dim">{fmtTime(ms.created_at)}</td>
+                      <td class="mono" style="font-size:12px">
+                        <span class="pg-badge neutral">{ms.files.length}</span>
+                        <span class="dim" style="margin-left:6px">{ms.files.slice(0, 2).join(', ')}{ms.files.length > 2 ? '…' : ''}</span>
+                      </td>
+                      <td>{ms.note || '—'}</td>
+                      <td class="col-right">
+                        <button
+                          type="button"
+                          class="pg-btn subtle sm"
+                          disabled={rollingBack === ms.id}
+                          onclick={() => void openSnapshotDiff('multi', ms.id, ms.note)}
+                        >
+                          {isZh ? '查看 Diff / 回滚' : 'View Diff / Rollback'}
+                        </button>
+                      </td>
+                    </tr>
+                  {/each}
+                {/if}
+              </tbody>
+            </table>
+          </div>
+        {/if}
       </section>
     </div>
   {/if}
@@ -1708,6 +1978,100 @@
           {appState.t.ols.rollbackBtn}
         </button>
       </div>
+    </div>
+  </div>
+{/if}
+
+<!-- Unified Diff Viewer Modal (Single & Multi-file snapshots) -->
+<DiffViewerModal
+  open={diffOpen}
+  title={diffTitle}
+  subtitle={diffSubtitle}
+  files={diffFiles}
+  loading={diffLoading}
+  error={diffError}
+  rollingBack={Boolean(diffTarget && rollingBack === diffTarget.id)}
+  onRollback={() => void handleDiffRollback()}
+  onClose={() => (diffOpen = false)}
+/>
+
+<!-- One-Click LSPHP Runtime Pool Modal -->
+{#if phpModalOpen}
+  <div class="pg-modal-backdrop" role="presentation">
+    <div class="pg-modal" role="dialog" aria-modal="true" aria-labelledby="php-pool-title">
+      <div class="pg-modal-head">
+        <h3 id="php-pool-title" class="pg-modal-title">
+          {isZh ? '一键创建 LSPHP 运行时池' : 'Create LSPHP Runtime Pool'}
+        </h3>
+        <button type="button" class="pg-btn ghost sm" onclick={() => (phpModalOpen = false)}>
+          <Icon name="x" size={15} />
+        </button>
+      </div>
+      <form onsubmit={handleCreatePhpPool}>
+        <div class="pg-modal-body stack" style="gap:12px">
+          <div class="pg-alert info" style="font-size:12px">
+            <Icon name="info" size={14} />
+            <span>
+              {isZh
+                ? 'LHT-OLS-001 防饿死提示：多 worker 场景下建议保持 persistConn=0 且 PHP_LSAPI_CHILDREN ≥ maxConns，Unix Socket 路径长度严格限制 < 104 字节。'
+                : 'LHT-OLS-001 advisory: keep persistConn=0 and PHP_LSAPI_CHILDREN >= maxConns; Unix socket path must be < 104 bytes.'}
+            </span>
+          </div>
+          {#if phpPoolErr}
+            <div class="pg-alert err">
+              <Icon name="error" size={14} />
+              <span class="mono">{phpPoolErr}</span>
+            </div>
+          {/if}
+          {#if phpPoolWarnings.length > 0}
+            <div class="pg-alert warn mono" style="font-size:12px">
+              <Icon name="warn" size={14} />
+              <div>
+                {#each phpPoolWarnings as w, i (i)}
+                  <div>{w}</div>
+                {/each}
+              </div>
+            </div>
+          {/if}
+          <div class="grid-2">
+            <div class="pg-field">
+              <label class="pg-field-label" for="php-pool-name">{isZh ? '池名称 (ExtApp)' : 'Pool Name'}</label>
+              <input id="php-pool-name" class="pg-input mono" bind:value={phpPoolName} required />
+            </div>
+            <div class="pg-field">
+              <label class="pg-field-label" for="php-pool-ver">{isZh ? '已安装版本' : 'Installed Version'}</label>
+              <select id="php-pool-ver" class="pg-select mono" bind:value={phpPoolVer} required>
+                {#each (phpInventory?.versions ?? []).filter((v) => v.installed) as v (v.key)}
+                  <option value={v.key} disabled={!v.safe}>
+                    {v.key}{v.exact_version ? ` (${v.exact_version})` : ''}{v.safe ? '' : ' — unsafe'}
+                  </option>
+                {/each}
+              </select>
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="pg-field">
+              <label class="pg-field-label" for="php-pool-max">maxConns</label>
+              <input id="php-pool-max" class="pg-input mono tabular" type="number" min="1" max="500" bind:value={phpPoolMaxConns} />
+            </div>
+            <div class="pg-field">
+              <label class="pg-field-label" for="php-pool-children">PHP_LSAPI_CHILDREN</label>
+              <input id="php-pool-children" class="pg-input mono tabular" type="number" min="1" max="500" bind:value={phpPoolChildren} />
+            </div>
+          </div>
+          <label class="pg-switch">
+            <input type="checkbox" bind:checked={phpPoolPersist} />
+            <span class="pg-switch-track"></span>
+            <span>{isZh ? '启用持久连接 persistConn（不推荐，可能触发 LHT-OLS-001）' : 'Enable persistConn (not recommended; LHT-OLS-001)'}</span>
+          </label>
+        </div>
+        <div class="pg-modal-foot">
+          <button type="button" class="pg-btn subtle" onclick={() => (phpModalOpen = false)}>{appState.t.common.close}</button>
+          <button type="submit" class="pg-btn primary" disabled={phpPoolBusy || !phpPoolVer}>
+            {phpPoolBusy ? appState.t.common.saving : isZh ? '创建运行时池' : 'Create Pool'}
+          </button>
+        </div>
+      </form>
     </div>
   </div>
 {/if}

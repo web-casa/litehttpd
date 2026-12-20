@@ -4,10 +4,18 @@
   import { fmtTime } from '../format';
   import { appState } from '../state.svelte';
   import type {
+    AlertChannelInput,
+    AlertChannelType,
+    AlertChannelView,
+    AlertEngineStats,
+    AlertHistoryEntry,
+    AlertRule,
     APITokenScope,
     APITokenView,
     AuditEvent,
+    BundlePreviewResult,
     CertificateInfo,
+    CredentialPolicy,
     DNSProviderInput,
     DNSProviderTestResult,
     DNSProviderType,
@@ -15,10 +23,11 @@
     LogEntry,
     TLSAuditReport,
   } from '../types';
+  import DiffViewerModal, { type DiffFileEntry } from './DiffViewerModal.svelte';
   import Icon from './Icon.svelte';
   import TLSAuditPanel from './TLSAuditPanel.svelte';
 
-  type SysTab = 'logs' | 'certs' | 'panel';
+  type SysTab = 'logs' | 'certs' | 'alerts' | 'migrate' | 'panel';
 
   const LOG_FILES = ['error.log', 'stderr.log', 'access.log'] as const;
   const LOG_LEVELS = ['', 'ERROR', 'WARN', 'NOTICE', 'INFO'] as const;
@@ -60,6 +69,7 @@
 
   // 3-Way TLS Audit state
   let quickAuditDomain = $state('');
+  let checkOcsp = $state(false);
   let tlsAuditBusyKey = $state('');
   let tlsAuditErr = $state('');
   let tlsAuditReport = $state.raw<TLSAuditReport | null>(null);
@@ -91,12 +101,67 @@
   let dnsAliKeyId = $state('');
   let dnsAliKeySecret = $state('');
   let dnsAliDomain = $state('');
+  let dnsDpSecretId = $state('');
+  let dnsDpSecretKey = $state('');
+  let dnsDpRegion = $state<'cn' | 'intl'>('cn');
+  let dnsDpDomain = $state('');
+  let dnsDpLine = $state('');
+  let dnsDpLineId = $state('');
+  let dnsR53KeyId = $state('');
+  let dnsR53Secret = $state('');
+  let dnsR53Token = $state('');
+  let dnsR53ZoneId = $state('');
   let dnsWhEndpoint = $state('');
   let dnsWhAllowLoopback = $state(false);
   let dnsWhBearer = $state('');
   let dnsWhHmac = $state('');
   let dnsFormBusy = $state(false);
   let dnsFormErr = $state('');
+
+  // v3.3.0: Alerts Center state
+  let alertChannels = $state.raw<AlertChannelView[]>([]);
+  let alertRules = $state<AlertRule[]>([]);
+  let alertHistory = $state.raw<AlertHistoryEntry[]>([]);
+  let alertStats = $state.raw<AlertEngineStats | null>(null);
+  let alertsLoading = $state(false);
+  let alertsErr = $state('');
+  let alertRulesSaving = $state(false);
+  let alertTestingId = $state('');
+  let chModalOpen = $state(false);
+  let chEditingId = $state<string | null>(null);
+  let chName = $state('');
+  let chType = $state<AlertChannelType>('webhook');
+  let chEnabled = $state(true);
+  let chWebhookUrl = $state('');
+  let chWebhookLoopback = $state(false);
+  let chWebhookHmac = $state('');
+  let chTgToken = $state('');
+  let chTgChatId = $state('');
+  let chSlackUrl = $state('');
+  let chDiscordUrl = $state('');
+  let chSmtpHost = $state('');
+  let chSmtpPort = $state(587);
+  let chSmtpTls = $state<'starttls' | 'implicit'>('starttls');
+  let chSmtpUser = $state('');
+  let chSmtpPass = $state('');
+  let chSmtpFrom = $state('');
+  let chSmtpTo = $state('');
+  let chSaving = $state(false);
+  let chFormErr = $state('');
+
+  // v3.3.0: Config Migration Bundle state
+  let bundleExportBusy = $state(false);
+  let bundleRawText = $state('');
+  let bundleParsed = $state.raw<unknown>(null);
+  let bundleFileName = $state('');
+  let bundleCredPolicy = $state<CredentialPolicy>('keep_existing');
+  let bundleOverwriteSites = $state<string[]>([]);
+  let bundlePreview = $state.raw<BundlePreviewResult | null>(null);
+  let bundlePreviewBusy = $state(false);
+  let bundleApplyBusy = $state(false);
+  let bundleErr = $state('');
+  let bundleDiffOpen = $state(false);
+  let bundleDiffFiles = $state<DiffFileEntry[]>([]);
 
   let dnsDeleteTarget = $state.raw<DNSProviderView | null>(null);
   let dnsDeleteInUse = $state(false);
@@ -224,6 +289,7 @@
       const report = await api.diagTLS({
         domain: dom,
         cert_path: opts.certPath || undefined,
+        check_ocsp: checkOcsp,
         probe_pqc: true,
       });
       if (seq !== tlsAuditSeq) return;
@@ -282,6 +348,16 @@
     dnsAliKeyId = '';
     dnsAliKeySecret = '';
     dnsAliDomain = '';
+    dnsDpSecretId = '';
+    dnsDpSecretKey = '';
+    dnsDpRegion = 'cn';
+    dnsDpDomain = '';
+    dnsDpLine = '';
+    dnsDpLineId = '';
+    dnsR53KeyId = '';
+    dnsR53Secret = '';
+    dnsR53Token = '';
+    dnsR53ZoneId = '';
     dnsWhEndpoint = '';
     dnsWhAllowLoopback = false;
     dnsWhBearer = '';
@@ -300,6 +376,16 @@
     dnsAliKeyId = '';
     dnsAliKeySecret = '';
     dnsAliDomain = p.type === 'aliyun' ? (p.zone_hint ?? '') : '';
+    dnsDpSecretId = '';
+    dnsDpSecretKey = '';
+    dnsDpRegion = 'cn';
+    dnsDpDomain = p.type === 'dnspod' ? (p.zone_hint ?? '') : '';
+    dnsDpLine = '';
+    dnsDpLineId = '';
+    dnsR53KeyId = '';
+    dnsR53Secret = '';
+    dnsR53Token = '';
+    dnsR53ZoneId = p.type === 'route53' ? (p.zone_hint ?? '') : '';
     dnsWhEndpoint = '';
     dnsWhAllowLoopback = Boolean(p.allow_loopback);
     dnsWhBearer = '';
@@ -336,6 +422,30 @@
         access_key_id: dnsAliKeyId.trim() || undefined,
         access_key_secret: dnsAliKeySecret.trim() || undefined,
         domain_name: dnsAliDomain.trim() || undefined,
+      };
+    } else if (dnsFormType === 'dnspod') {
+      if (!dnsEditingId && (!dnsDpSecretId.trim() || !dnsDpSecretKey.trim())) {
+        dnsFormErr = tDns.formRequired;
+        return;
+      }
+      input.dnspod = {
+        secret_id: dnsDpSecretId.trim() || undefined,
+        secret_key: dnsDpSecretKey.trim() || undefined,
+        region: dnsDpRegion,
+        domain_name: dnsDpDomain.trim() || undefined,
+        record_line: dnsDpLine.trim() || undefined,
+        record_line_id: dnsDpLineId.trim() || undefined,
+      };
+    } else if (dnsFormType === 'route53') {
+      if (!dnsEditingId && (!dnsR53KeyId.trim() || !dnsR53Secret.trim())) {
+        dnsFormErr = tDns.formRequired;
+        return;
+      }
+      input.route53 = {
+        access_key_id: dnsR53KeyId.trim() || undefined,
+        secret_access_key: dnsR53Secret.trim() || undefined,
+        session_token: dnsR53Token.trim() || undefined,
+        hosted_zone_id: dnsR53ZoneId.trim() || undefined,
       };
     } else {
       if (!dnsEditingId && !dnsWhEndpoint.trim()) {
@@ -491,9 +601,277 @@
 
   function handleSysKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
-      if (dnsModalOpen) dnsModalOpen = false;
+      if (chModalOpen) chModalOpen = false;
+      else if (dnsModalOpen) dnsModalOpen = false;
       else if (dnsDeleteTarget) dnsDeleteTarget = null;
       else if (revokeTarget) revokeTarget = null;
+    }
+  }
+
+  /* ── v3.3.0: Alerts Center handlers ── */
+  async function loadAlerts() {
+    alertsLoading = true;
+    alertsErr = '';
+    const [chRes, rRes, hRes] = await Promise.allSettled([
+      api.alertChannelsList(),
+      api.alertRulesGet(),
+      api.alertHistory(100),
+    ]);
+    if (chRes.status === 'fulfilled') alertChannels = chRes.value.items ?? [];
+    else alertsErr = chRes.reason instanceof ApiError ? chRes.reason.message : String(chRes.reason);
+    if (rRes.status === 'fulfilled') {
+      alertRules = (rRes.value.items ?? []).map((r) => ({ ...r, channels: r.channels ? [...r.channels] : [] }));
+    }
+    if (hRes.status === 'fulfilled') {
+      alertHistory = hRes.value.items ?? [];
+      if (hRes.value.stats) alertStats = hRes.value.stats;
+    }
+    alertsLoading = false;
+  }
+
+  function openChCreate() {
+    chEditingId = null;
+    chName = '';
+    chType = 'webhook';
+    chEnabled = true;
+    chWebhookUrl = '';
+    chWebhookLoopback = false;
+    chWebhookHmac = '';
+    chTgToken = '';
+    chTgChatId = '';
+    chSlackUrl = '';
+    chDiscordUrl = '';
+    chSmtpHost = '';
+    chSmtpPort = 587;
+    chSmtpTls = 'starttls';
+    chSmtpUser = '';
+    chSmtpPass = '';
+    chSmtpFrom = '';
+    chSmtpTo = '';
+    chFormErr = '';
+    chModalOpen = true;
+  }
+
+  function openChEdit(ch: AlertChannelView) {
+    chEditingId = ch.id;
+    chName = ch.name;
+    chType = ch.type;
+    chEnabled = ch.enabled;
+    chWebhookUrl = '';
+    chWebhookLoopback = Boolean(ch.allow_loopback);
+    chWebhookHmac = '';
+    chTgToken = '';
+    chTgChatId = '';
+    chSlackUrl = '';
+    chDiscordUrl = '';
+    chSmtpHost = '';
+    chSmtpPort = 587;
+    chSmtpTls = 'starttls';
+    chSmtpUser = '';
+    chSmtpPass = '';
+    chSmtpFrom = '';
+    chSmtpTo = '';
+    chFormErr = '';
+    chModalOpen = true;
+  }
+
+  async function handleSaveChannel(e: SubmitEvent) {
+    e.preventDefault();
+    if (chSaving || !chName.trim()) return;
+    chFormErr = '';
+    const input: AlertChannelInput = {
+      name: chName.trim(),
+      type: chType,
+      enabled: chEnabled,
+    };
+    if (chType === 'webhook') {
+      input.webhook = {
+        url: chWebhookUrl.trim(),
+        allow_loopback: chWebhookLoopback,
+        hmac_secret: chWebhookHmac.trim() || undefined,
+      };
+    } else if (chType === 'telegram') {
+      input.telegram = {
+        bot_token: chTgToken.trim(),
+        chat_id: chTgChatId.trim(),
+      };
+    } else if (chType === 'slack') {
+      input.slack = { webhook_url: chSlackUrl.trim() };
+    } else if (chType === 'discord') {
+      input.discord = { webhook_url: chDiscordUrl.trim() };
+    } else {
+      input.smtp = {
+        host: chSmtpHost.trim(),
+        port: Number(chSmtpPort) || (chSmtpTls === 'implicit' ? 465 : 587),
+        tls_mode: chSmtpTls,
+        username: chSmtpUser.trim() || undefined,
+        password: chSmtpPass || undefined,
+        from: chSmtpFrom.trim(),
+        to: chSmtpTo
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      };
+    }
+    chSaving = true;
+    try {
+      if (chEditingId) {
+        await api.alertChannelUpdate(chEditingId, input);
+      } else {
+        await api.alertChannelCreate(input);
+      }
+      chModalOpen = false;
+      appState.toast('ok', isZh ? '告警渠道已保存' : 'Alert channel saved');
+      await loadAlerts();
+    } catch (err) {
+      chFormErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      chSaving = false;
+    }
+  }
+
+  async function handleTestChannel(id: string) {
+    if (alertTestingId) return;
+    alertTestingId = id;
+    try {
+      const res = await api.alertChannelTest(id);
+      if (res.ok) appState.toast('ok', isZh ? '测试通知发送成功' : 'Test alert delivered');
+      else appState.toast('err', res.error || (isZh ? '发送失败' : 'Test failed'));
+      await loadAlerts();
+    } catch (err) {
+      appState.toast('err', err instanceof ApiError ? err.message : String(err));
+    } finally {
+      alertTestingId = '';
+    }
+  }
+
+  async function handleDeleteChannel(id: string) {
+    try {
+      await api.alertChannelDelete(id);
+      appState.toast('ok', isZh ? '已删除告警渠道' : 'Alert channel deleted');
+      await loadAlerts();
+    } catch (err) {
+      appState.toast('err', err instanceof ApiError ? err.message : String(err));
+    }
+  }
+
+  async function handleSaveAlertRules() {
+    if (alertRulesSaving) return;
+    alertRulesSaving = true;
+    try {
+      await api.alertRulesPut(alertRules);
+      appState.toast('ok', isZh ? '告警规则已保存' : 'Alert rules saved');
+      await loadAlerts();
+    } catch (err) {
+      appState.toast('err', err instanceof ApiError ? err.message : String(err));
+    } finally {
+      alertRulesSaving = false;
+    }
+  }
+
+  function alertRuleLabel(id: string): string {
+    if (id === 'cert_expiring') return isZh ? '证书即将过期 (天)' : 'Cert Expiring (days)';
+    if (id === 'upstream_down') return isZh ? '上游节点故障' : 'Upstream Down';
+    if (id === 'ols_unhealthy') return isZh ? 'OLS 进程异常' : 'OLS Unhealthy';
+    if (id === 'defense_spike') return isZh ? '5D 拦截激增 (次数)' : 'Defense Block Spike';
+    if (id === 'extapp_waitq') return isZh ? 'ExtApp WAITQ 积压' : 'ExtApp WAITQ Backlog';
+    return id;
+  }
+
+  /* ── v3.3.0: Config Bundle Export / Preview / Apply ── */
+  async function handleExportBundle() {
+    if (bundleExportBusy) return;
+    bundleExportBusy = true;
+    bundleErr = '';
+    try {
+      const data = await api.configExport();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `litehttpd-bundle-v${data.schema_version || 1}-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      appState.toast('ok', isZh ? '已导出脱敏配置包（零密钥/零脚本）' : 'Exported redacted bundle');
+    } catch (err) {
+      bundleErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      bundleExportBusy = false;
+    }
+  }
+
+  async function handleBundleFileSelect(ev: Event) {
+    const input = ev.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    bundleErr = '';
+    bundlePreview = null;
+    bundleFileName = file.name;
+    try {
+      const txt = await file.text();
+      bundleRawText = txt;
+      bundleParsed = JSON.parse(txt) as unknown;
+      bundleOverwriteSites = [];
+    } catch (err) {
+      bundleParsed = null;
+      bundleErr = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  function toggleOverwriteSite(name: string) {
+    if (bundleOverwriteSites.includes(name)) {
+      bundleOverwriteSites = bundleOverwriteSites.filter((s) => s !== name);
+    } else {
+      bundleOverwriteSites = [...bundleOverwriteSites, name];
+    }
+  }
+
+  async function handleBundlePreview() {
+    if (!bundleParsed || bundlePreviewBusy) return;
+    bundlePreviewBusy = true;
+    bundleErr = '';
+    try {
+      const res = await api.configImportPreview({
+        bundle: bundleParsed,
+        credential_policy: bundleCredPolicy,
+        overwrite_sites: bundleOverwriteSites,
+      });
+      bundlePreview = res;
+      bundleDiffFiles = [{ path: bundleFileName || 'bundle.json', existed: true, diff: res.diff }];
+      bundleDiffOpen = true;
+    } catch (err) {
+      bundleErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      bundlePreviewBusy = false;
+    }
+  }
+
+  async function handleBundleApply() {
+    if (!bundleParsed || !bundlePreview || bundleApplyBusy) return;
+    bundleApplyBusy = true;
+    bundleErr = '';
+    try {
+      const res = await api.configImportApply({
+        bundle: bundleParsed,
+        credential_policy: bundleCredPolicy,
+        overwrite_sites: bundleOverwriteSites,
+        preview_token: bundlePreview.preview_token,
+      });
+      bundleDiffOpen = false;
+      bundlePreview = null;
+      appState.toast(
+        'ok',
+        isZh
+          ? `配置包已安全应用（站点 ${res.sites_applied}，Access List ${res.access_lists_applied}）`
+          : `Bundle applied (${res.sites_applied} site(s), ${res.access_lists_applied} access list(s))`,
+        5000,
+      );
+    } catch (err) {
+      bundleErr = err instanceof ApiError ? err.message : String(err);
+    } finally {
+      bundleApplyBusy = false;
     }
   }
 
@@ -568,6 +946,8 @@
       } else if (tab === 'certs') {
         void loadCerts();
         void loadDNSProviders();
+      } else if (tab === 'alerts') {
+        void loadAlerts();
       } else if (tab === 'panel' && !settingsLoaded) {
         void loadPanelSettings();
         void loadTokens();
@@ -709,6 +1089,8 @@
   function providerTypeLabel(typ: DNSProviderType): string {
     if (typ === 'cloudflare') return tDns.typeCloudflare;
     if (typ === 'aliyun') return tDns.typeAliyun;
+    if (typ === 'dnspod') return tDns.typeDnspod;
+    if (typ === 'route53') return tDns.typeRoute53;
     return tDns.typeWebhook;
   }
 
@@ -790,6 +1172,26 @@
         >
           <Icon name="lock" size={14} />
           {isZh ? '证书中心' : 'Certificates'}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'alerts'}
+          class={['pg-tab', { active: activeTab === 'alerts' }]}
+          onclick={() => (activeTab = 'alerts')}
+        >
+          <Icon name="alert" size={14} />
+          {isZh ? '告警中心' : 'Alerts'}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'migrate'}
+          class={['pg-tab', { active: activeTab === 'migrate' }]}
+          onclick={() => (activeTab = 'migrate')}
+        >
+          <Icon name="layers" size={14} />
+          {isZh ? '配置迁移' : 'Migrate'}
         </button>
         <button
           type="button"
@@ -969,6 +1371,11 @@
             bind:value={quickAuditDomain}
             placeholder={tTls.quickPlaceholder}
           />
+          <label class="pg-switch" style="font-size:12px; white-space:nowrap">
+            <input type="checkbox" bind:checked={checkOcsp} />
+            <span class="pg-switch-track"></span>
+            <span>{tTls.checkOcspLabel}</span>
+          </label>
           <button
             type="submit"
             class="pg-btn subtle sm"
@@ -1299,7 +1706,7 @@
         </div>
       </section>
     </div>
-  {:else}
+  {:else if activeTab === 'panel'}
     <!-- Panel & Security Settings (100% parity with SettingsView.svelte) -->
     <div class="stack">
       <div class="grid-2" style="align-items:start">
@@ -1759,8 +2166,424 @@
         </div>
       </section>
     </div>
+  {:else if activeTab === 'alerts'}
+    <!-- v3.3.0: Alerts Center -->
+    <div class="stack" style="gap:18px">
+      <section class="pg-surface sys-section">
+        <div class="pg-section-head">
+          <div>
+            <h2 class="pg-section-title">
+              <Icon name="alert" size={15} />
+              {isZh ? '通知渠道 (Alerts Vault)' : 'Alert Notification Channels'}
+            </h2>
+            <p class="panel-lead">
+              {isZh
+                ? '独立主密钥 alerts.key + AES-256-GCM 静态加密存储；SMTP 强制仅允许 TLS / STARTTLS，防止凭据明文降级。'
+                : 'Isolated alerts.key AES-256-GCM vault. SMTP strictly requires TLS/STARTTLS (plaintext downgrade forbidden).'}
+            </p>
+          </div>
+          <div class="row" style="gap:8px">
+            {#if alertStats}
+              <span class="pg-badge neutral mono tabular">
+                sent {alertStats.sent_total} · fail {alertStats.failed_total}
+              </span>
+            {/if}
+            <button type="button" class="pg-btn primary sm" onclick={openChCreate}>
+              <Icon name="plus" size={13} />
+              {isZh ? '添加渠道' : 'Add Channel'}
+            </button>
+          </div>
+        </div>
+        {#if alertsErr}
+          <div class="pg-alert err">
+            <Icon name="error" size={14} />
+            <span class="mono">{alertsErr}</span>
+          </div>
+        {/if}
+        <div class="pg-table-wrap">
+          <table class="pg-table">
+            <thead>
+              <tr>
+                <th>{isZh ? '名称' : 'Name'}</th>
+                <th>{isZh ? '类型' : 'Type'}</th>
+                <th>{isZh ? '摘要' : 'Summary'}</th>
+                <th>{appState.t.common.status}</th>
+                <th class="col-right">{appState.t.common.actions}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#if alertsLoading && alertChannels.length === 0}
+                <tr><td colspan="5" class="dim" style="text-align:center;padding:18px">{appState.t.common.loading}</td></tr>
+              {:else if alertChannels.length === 0}
+                <tr><td colspan="5" class="dim" style="text-align:center;padding:18px">{isZh ? '暂未配置通知渠道。' : 'No alert channels yet.'}</td></tr>
+              {:else}
+                {#each alertChannels as ch (ch.id)}
+                  <tr>
+                    <td style="font-weight:600">{ch.name}</td>
+                    <td><span class="pg-badge neutral mono">{ch.type}</span></td>
+                    <td class="mono dim" style="font-size:12px">{ch.masked_summary}</td>
+                    <td><span class={['pg-badge', ch.enabled ? 'ok' : 'neutral']}>{ch.enabled ? appState.t.common.enabled : appState.t.common.disabled}</span></td>
+                    <td class="col-right">
+                      <div class="row" style="gap:4px; justify-content:flex-end">
+                        <button type="button" class="pg-btn subtle sm" disabled={alertTestingId === ch.id} onclick={() => void handleTestChannel(ch.id)}>
+                          {alertTestingId === ch.id ? '…' : isZh ? '测试发送' : 'Test'}
+                        </button>
+                        <button type="button" class="pg-btn ghost sm" onclick={() => openChEdit(ch)}>
+                          {appState.t.common.edit}
+                        </button>
+                        <button type="button" class="pg-btn danger sm" onclick={() => void handleDeleteChannel(ch.id)}>
+                          <Icon name="trash" size={12} />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                {/each}
+              {/if}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="pg-surface sys-section">
+        <div class="pg-section-head">
+          <h2 class="pg-section-title">{isZh ? '5 类内置告警规则' : 'Built-in Alert Rules'}</h2>
+          <button type="button" class="pg-btn primary sm" disabled={alertRulesSaving} onclick={() => void handleSaveAlertRules()}>
+            <Icon name="check" size={13} />
+            {alertRulesSaving ? appState.t.common.saving : appState.t.common.save}
+          </button>
+        </div>
+        <div class="pg-table-wrap">
+          <table class="pg-table">
+            <thead>
+              <tr>
+                <th>{isZh ? '启用' : 'On'}</th>
+                <th>{isZh ? '规则' : 'Rule'}</th>
+                <th>{isZh ? '阈值' : 'Threshold'}</th>
+                <th>{isZh ? '冷却 (分钟)' : 'Cooldown (m)'}</th>
+                <th>{isZh ? '严重级别' : 'Severity'}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each alertRules as rule (rule.id)}
+                <tr>
+                  <td>
+                    <label class="pg-switch">
+                      <input type="checkbox" bind:checked={rule.enabled} />
+                      <span class="pg-switch-track"></span>
+                    </label>
+                  </td>
+                  <td>
+                    <div style="font-weight:600">{alertRuleLabel(rule.id)}</div>
+                    <div class="dim mono" style="font-size:11px">{rule.id}</div>
+                  </td>
+                  <td>
+                    <input class="pg-input mono tabular" style="width:96px; min-height:30px" type="number" min="0" bind:value={rule.threshold} />
+                  </td>
+                  <td>
+                    <input class="pg-input mono tabular" style="width:96px; min-height:30px" type="number" min="1" bind:value={rule.cooldown_minutes} />
+                  </td>
+                  <td><span class={['pg-badge mono', rule.severity === 'critical' ? 'err' : 'warn']}>{rule.severity}</span></td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="pg-surface sys-section">
+        <h2 class="pg-section-title">{isZh ? '最近投递历史' : 'Recent Delivery History'}</h2>
+        <div class="pg-table-wrap">
+          <table class="pg-table">
+            <thead>
+              <tr>
+                <th>{isZh ? '时间' : 'Time'}</th>
+                <th>{isZh ? '规则 / 目标' : 'Rule / Target'}</th>
+                <th>{isZh ? '渠道' : 'Channel'}</th>
+                <th>{isZh ? '状态' : 'Result'}</th>
+                <th>{isZh ? '摘要' : 'Summary'}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#if alertHistory.length === 0}
+                <tr><td colspan="5" class="dim" style="text-align:center;padding:18px">{isZh ? '暂无告警投递记录。' : 'No alert deliveries yet.'}</td></tr>
+              {:else}
+                {#each alertHistory as h (h.id)}
+                  <tr>
+                    <td class="mono dim" style="white-space:nowrap;font-size:12px">{fmtTime(h.timestamp)}</td>
+                    <td class="mono" style="font-size:12px">{h.rule}{h.target ? ` · ${h.target}` : ''}</td>
+                    <td class="mono" style="font-size:12px">{h.channel_name} ({h.channel_type})</td>
+                    <td><span class={['pg-badge mono', h.delivered ? 'ok' : 'err']}>{h.delivered ? 'ok' : 'failed'}</span></td>
+                    <td style="font-size:12px;max-width:300px;overflow-wrap:anywhere">{h.error ? `${h.summary} — ${h.error}` : h.summary}</td>
+                  </tr>
+                {/each}
+              {/if}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  {:else if activeTab === 'migrate'}
+    <!-- v3.3.0: Redacted Config Migration Bundle -->
+    <div class="stack" style="gap:18px">
+      <section class="pg-surface sys-section">
+        <div class="pg-section-head">
+          <div>
+            <h2 class="pg-section-title">
+              <Icon name="layers" size={15} />
+              {isZh ? '导出脱敏配置包 (Bundle v1)' : 'Export Redacted Config Bundle (v1)'}
+            </h2>
+            <p class="panel-lead">
+              {isZh
+                ? '安全承诺：导出包严格遵循白名单结构（零私钥、零明文/哈希密码、零原始 OLS 指令或可执行脚本路径）。'
+                : 'Zero-secret guarantee: contains strictly typed metadata only — no private keys, passwords, hashes, raw OLS directives, or script paths.'}
+            </p>
+          </div>
+          <button type="button" class="pg-btn primary sm" disabled={bundleExportBusy} onclick={() => void handleExportBundle()}>
+            <Icon name="copy" size={13} />
+            {bundleExportBusy ? (isZh ? '导出中…' : 'Exporting…') : (isZh ? '导出脱敏配置包 (JSON)' : 'Export Bundle JSON')}
+          </button>
+        </div>
+      </section>
+
+      <section class="pg-surface sys-section">
+        <h2 class="pg-section-title">{isZh ? '导入并预览 Diff（两阶段安全应用）' : 'Import & Preview Diff (Two-Phase Apply)'}</h2>
+        {#if bundleErr}
+          <div class="pg-alert err">
+            <Icon name="error" size={14} />
+            <span class="mono">{bundleErr}</span>
+          </div>
+        {/if}
+
+        <div class="grid-2">
+          <div class="pg-field">
+            <label class="pg-field-label" for="bundle-file">{isZh ? '上传 Bundle JSON 文件' : 'Upload Bundle JSON'}</label>
+            <input id="bundle-file" class="pg-input" type="file" accept="application/json,.json" onchange={handleBundleFileSelect} />
+            {#if bundleFileName}
+              <span class="pg-field-hint mono">{bundleFileName} ({bundleRawText.length} B)</span>
+            {/if}
+          </div>
+          <div class="pg-field">
+            <label class="pg-field-label" for="bundle-cred-policy">{isZh ? '凭据处理策略' : 'Credential Policy'}</label>
+            <select id="bundle-cred-policy" class="pg-select mono" bind:value={bundleCredPolicy}>
+              <option value="keep_existing">keep_existing ({isZh ? '保留本机现有凭据' : 'keep local'})</option>
+              <option value="require_reenter">require_reenter ({isZh ? '阻止盲应用，须重填' : 'require re-entry'})</option>
+              <option value="clear">clear ({isZh ? '清空旧凭据' : 'clear existing'})</option>
+            </select>
+          </div>
+        </div>
+
+        {#if bundlePreview?.requires_credential_reentry}
+          <div class="pg-alert warn" role="alert">
+            <Icon name="warn" size={15} />
+            <span>
+              {isZh
+                ? '此配置包中的 AccessList 凭据已脱敏，需先处理凭据策略：keep_existing（仅保留本地已存在的同名列表凭据）、require_reenter（阻断导入直至补录凭据）或 clear（清空已有凭据）。'
+                : 'This bundle contains redacted AccessList credentials. Choose a credential policy: keep_existing (preserve local credentials for matching lists only), require_reenter (block apply until re-entered locally), or clear (remove existing credentials).'}
+            </span>
+          </div>
+        {/if}
+        {#if bundlePreview?.warnings?.length}
+          <div class="pg-alert warn" role="status">
+            <Icon name="warn" size={15} />
+            <ul style="margin:0; padding-left:18px; display:flex; flex-direction:column; gap:3px">
+              {#each bundlePreview.warnings as warnMsg, wi (wi)}
+                <li>{warnMsg}</li>
+              {/each}
+            </ul>
+          </div>
+        {/if}
+        {#if bundlePreview?.conflicts?.length}
+          <div class="stack" style="gap:6px">
+            <span class="pg-field-label">{isZh ? '检测到同名站点冲突（勾选以授权覆盖）' : 'Site collisions (check to allow overwrite)'}</span>
+            <div class="row" style="gap:8px; flex-wrap:wrap">
+              {#each bundlePreview.conflicts as sName (sName)}
+                <button
+                  type="button"
+                  class={['pg-chip mono', { active: bundleOverwriteSites.includes(sName) }]}
+                  aria-pressed={bundleOverwriteSites.includes(sName)}
+                  onclick={() => toggleOverwriteSite(sName)}
+                >
+                  {sName}
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
+        <div class="row" style="gap:8px">
+          <button type="button" class="pg-btn subtle sm" disabled={!bundleParsed || bundlePreviewBusy} onclick={() => void handleBundlePreview()}>
+            <Icon name="search" size={13} />
+            {bundlePreviewBusy ? (isZh ? '计算 Diff…' : 'Computing Diff…') : (isZh ? '预览导入 Diff' : 'Preview Diff')}
+          </button>
+          {#if bundlePreview}
+            <button
+              type="button"
+              class="pg-btn primary sm"
+              disabled={!bundlePreview.can_apply || bundleApplyBusy}
+              onclick={() => void handleBundleApply()}
+            >
+              <Icon name="check" size={13} />
+              {bundleApplyBusy ? appState.t.common.saving : (isZh ? '确认应用配置包' : 'Confirm Apply Bundle')}
+            </button>
+          {/if}
+        </div>
+      </section>
+    </div>
   {/if}
 </div>
+
+<!-- v3.3.0: Bundle Import Diff Preview Modal -->
+<DiffViewerModal
+  open={bundleDiffOpen}
+  title={isZh ? '配置包导入 Diff 预览' : 'Config Bundle Import Diff'}
+  subtitle={bundleFileName}
+  files={bundleDiffFiles}
+  warnings={bundlePreview?.warnings ?? []}
+  alertBanner={bundlePreview?.requires_credential_reentry
+    ? (isZh
+        ? '包含脱敏凭据：请确认凭据策略 — keep_existing 仅保留本地已存在 AccessList 的凭据；require_reenter 会阻止导入，需手动重录；clear 将清空原有凭据。'
+        : 'Redacted credentials detected: keep_existing preserves credentials on existing local AccessLists only; require_reenter blocks apply until credentials are re-entered locally; clear removes existing credentials.')
+    : ''}
+  confirmText={isZh ? '确认按预览结果应用此配置包？' : 'Confirm applying this previewed configuration bundle?'}
+  rollbackLabel={isZh ? '确认应用配置包' : 'Confirm Apply Bundle'}
+  rollingBack={bundleApplyBusy}
+  actionDisabled={!bundlePreview?.can_apply || bundleApplyBusy}
+  onRollback={bundlePreview ? () => void handleBundleApply() : undefined}
+  onClose={() => (bundleDiffOpen = false)}
+/>
+
+<!-- v3.3.0: Alert Channel Create / Edit Modal -->
+{#if chModalOpen}
+  <div class="pg-modal-backdrop" role="presentation">
+    <div class="pg-modal" role="dialog" aria-modal="true" aria-labelledby="ch-modal-title">
+      <div class="pg-modal-head">
+        <h3 id="ch-modal-title" class="pg-modal-title">
+          {chEditingId ? (isZh ? '编辑告警渠道' : 'Edit Alert Channel') : (isZh ? '添加告警渠道' : 'Add Alert Channel')}
+        </h3>
+        <button type="button" class="pg-btn ghost sm" onclick={() => (chModalOpen = false)}>
+          <Icon name="x" size={14} />
+        </button>
+      </div>
+      <form onsubmit={handleSaveChannel}>
+        <div class="pg-modal-body stack" style="gap:12px">
+          {#if chFormErr}
+            <div class="pg-alert err">
+              <Icon name="error" size={14} />
+              <span>{chFormErr}</span>
+            </div>
+          {/if}
+          <div class="grid-2">
+            <div class="pg-field">
+              <label class="pg-field-label" for="ch-name">{isZh ? '渠道名称' : 'Name'}</label>
+              <input id="ch-name" class="pg-input" bind:value={chName} required />
+            </div>
+            <div class="pg-field">
+              <label class="pg-field-label" for="ch-type">{isZh ? '渠道类型' : 'Type'}</label>
+              <select id="ch-type" class="pg-select mono" bind:value={chType}>
+                <option value="webhook">webhook</option>
+                <option value="telegram">telegram</option>
+                <option value="slack">slack</option>
+                <option value="discord">discord</option>
+                <option value="smtp">smtp (TLS/STARTTLS)</option>
+              </select>
+            </div>
+          </div>
+          <label class="pg-switch">
+            <input type="checkbox" bind:checked={chEnabled} />
+            <span class="pg-switch-track"></span>
+            <span>{appState.t.common.enabled}</span>
+          </label>
+          {#if chType === 'webhook'}
+            <div class="pg-field">
+              <label class="pg-field-label" for="ch-wh-url">Webhook URL</label>
+              <input id="ch-wh-url" class="pg-input mono" bind:value={chWebhookUrl} placeholder="https://hooks.example.com/alert" required={!chEditingId} />
+            </div>
+            <div class="pg-field">
+              <label class="pg-field-label" for="ch-wh-hmac">HMAC-SHA256 Secret ({isZh ? '可选' : 'optional'})</label>
+              <input id="ch-wh-hmac" class="pg-input mono" type="password" autocomplete="off" bind:value={chWebhookHmac} />
+            </div>
+            <label class="pg-switch">
+              <input type="checkbox" bind:checked={chWebhookLoopback} />
+              <span class="pg-switch-track"></span>
+              <span>{isZh ? '允许 loopback 地址测试' : 'Allow loopback'}</span>
+            </label>
+          {:else if chType === 'telegram'}
+            <div class="pg-field">
+              <label class="pg-field-label" for="ch-tg-token">Bot Token</label>
+              <input id="ch-tg-token" class="pg-input mono" type="password" autocomplete="off" bind:value={chTgToken} required={!chEditingId} />
+            </div>
+            <div class="pg-field">
+              <label class="pg-field-label" for="ch-tg-chat">Chat ID</label>
+              <input id="ch-tg-chat" class="pg-input mono" bind:value={chTgChatId} required={!chEditingId} />
+            </div>
+          {:else if chType === 'slack'}
+            <div class="pg-field">
+              <label class="pg-field-label" for="ch-slack-url">Slack Incoming Webhook URL</label>
+              <input id="ch-slack-url" class="pg-input mono" type="password" autocomplete="off" bind:value={chSlackUrl} required={!chEditingId} />
+            </div>
+          {:else if chType === 'discord'}
+            <div class="pg-field">
+              <label class="pg-field-label" for="ch-discord-url">Discord Webhook URL</label>
+              <input id="ch-discord-url" class="pg-input mono" type="password" autocomplete="off" bind:value={chDiscordUrl} required={!chEditingId} />
+            </div>
+          {:else}
+            <div class="pg-alert warn" style="font-size:12px">
+              <Icon name="lock" size={14} />
+              <span>
+                {isZh
+                  ? '安全策略：SMTP 仅允许 STARTTLS (587) 或隐式 TLS (465)，严禁明文降级发送。'
+                  : 'Security policy: SMTP strictly requires STARTTLS or implicit TLS; plaintext downgrade is forbidden.'}
+              </span>
+            </div>
+            <div class="grid-3">
+              <div class="pg-field">
+                <label class="pg-field-label" for="ch-smtp-host">Host</label>
+                <input id="ch-smtp-host" class="pg-input mono" bind:value={chSmtpHost} placeholder="smtp.example.com" required={!chEditingId} />
+              </div>
+              <div class="pg-field">
+                <label class="pg-field-label" for="ch-smtp-port">Port</label>
+                <input id="ch-smtp-port" class="pg-input mono tabular" type="number" bind:value={chSmtpPort} />
+              </div>
+              <div class="pg-field">
+                <label class="pg-field-label" for="ch-smtp-tls">TLS Mode</label>
+                <select id="ch-smtp-tls" class="pg-select mono" bind:value={chSmtpTls}>
+                  <option value="starttls">starttls</option>
+                  <option value="implicit">implicit</option>
+                </select>
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="pg-field">
+                <label class="pg-field-label" for="ch-smtp-user">Username</label>
+                <input id="ch-smtp-user" class="pg-input mono" bind:value={chSmtpUser} />
+              </div>
+              <div class="pg-field">
+                <label class="pg-field-label" for="ch-smtp-pass">Password</label>
+                <input id="ch-smtp-pass" class="pg-input mono" type="password" autocomplete="off" bind:value={chSmtpPass} />
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="pg-field">
+                <label class="pg-field-label" for="ch-smtp-from">From</label>
+                <input id="ch-smtp-from" class="pg-input mono" bind:value={chSmtpFrom} placeholder="alerts@example.com" required={!chEditingId} />
+              </div>
+              <div class="pg-field">
+                <label class="pg-field-label" for="ch-smtp-to">To ({isZh ? '逗号分隔' : 'comma-separated'})</label>
+                <input id="ch-smtp-to" class="pg-input mono" bind:value={chSmtpTo} placeholder="ops@example.com" required={!chEditingId} />
+              </div>
+            </div>
+          {/if}
+        </div>
+        <div class="pg-modal-foot">
+          <button type="button" class="pg-btn subtle" onclick={() => (chModalOpen = false)}>{appState.t.common.cancel}</button>
+          <button type="submit" class="pg-btn primary" disabled={chSaving}>
+            {chSaving ? appState.t.common.saving : appState.t.common.save}
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+{/if}
 
 <!-- DNS-01 Provider Create / Edit Modal -->
 {#if dnsModalOpen}
@@ -1804,6 +2627,8 @@
               <select id="dns-type" class="pg-select" bind:value={dnsFormType}>
                 <option value="cloudflare">{tDns.typeCloudflare}</option>
                 <option value="aliyun">{tDns.typeAliyun}</option>
+                <option value="dnspod">{tDns.typeDnspod}</option>
+                <option value="route53">{tDns.typeRoute53}</option>
                 <option value="webhook">{tDns.typeWebhook}</option>
               </select>
             </div>
@@ -1861,6 +2686,55 @@
                 bind:value={dnsAliDomain}
                 placeholder={tDns.aliDomainPlaceholder}
               />
+            </div>
+          {:else if dnsFormType === 'dnspod'}
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-dp-id">{tDns.dpSecretIdLabel}</label>
+              <input id="dns-dp-id" class="pg-input mono" autocomplete="off" bind:value={dnsDpSecretId} required={!dnsEditingId} />
+            </div>
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-dp-key">{tDns.dpSecretKeyLabel}</label>
+              <input id="dns-dp-key" class="pg-input mono" type="password" autocomplete="off" bind:value={dnsDpSecretKey} required={!dnsEditingId} />
+            </div>
+            <div class="grid-2">
+              <div class="pg-field">
+                <label class="pg-field-label" for="dns-dp-region">{tDns.dpRegionLabel}</label>
+                <select id="dns-dp-region" class="pg-select mono" bind:value={dnsDpRegion}>
+                  <option value="cn">{tDns.dpRegionCn}</option>
+                  <option value="intl">{tDns.dpRegionIntl}</option>
+                </select>
+              </div>
+              <div class="pg-field">
+                <label class="pg-field-label" for="dns-dp-domain">{tDns.dpDomainLabel}</label>
+                <input id="dns-dp-domain" class="pg-input mono" bind:value={dnsDpDomain} placeholder={tDns.dpDomainPlaceholder} />
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="pg-field">
+                <label class="pg-field-label" for="dns-dp-line">{tDns.dpLineLabel}</label>
+                <input id="dns-dp-line" class="pg-input" bind:value={dnsDpLine} placeholder={tDns.dpLinePlaceholder} />
+              </div>
+              <div class="pg-field">
+                <label class="pg-field-label" for="dns-dp-line-id">{tDns.dpLineIdLabel}</label>
+                <input id="dns-dp-line-id" class="pg-input mono" bind:value={dnsDpLineId} placeholder={tDns.dpLineIdPlaceholder} />
+              </div>
+            </div>
+          {:else if dnsFormType === 'route53'}
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-r53-id">{tDns.r53KeyIdLabel}</label>
+              <input id="dns-r53-id" class="pg-input mono" autocomplete="off" bind:value={dnsR53KeyId} required={!dnsEditingId} />
+            </div>
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-r53-secret">{tDns.r53SecretLabel}</label>
+              <input id="dns-r53-secret" class="pg-input mono" type="password" autocomplete="off" bind:value={dnsR53Secret} required={!dnsEditingId} />
+            </div>
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-r53-token">{tDns.r53TokenLabel}</label>
+              <input id="dns-r53-token" class="pg-input mono" type="password" autocomplete="off" bind:value={dnsR53Token} />
+            </div>
+            <div class="pg-field">
+              <label class="pg-field-label" for="dns-r53-zone">{tDns.r53ZoneIdLabel}</label>
+              <input id="dns-r53-zone" class="pg-input mono" bind:value={dnsR53ZoneId} placeholder={tDns.r53ZonePlaceholder} />
             </div>
           {:else}
             <div class="pg-field">
