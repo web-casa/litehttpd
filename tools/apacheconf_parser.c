@@ -1484,7 +1484,7 @@ static int ap_parse_line(char *line, ap_config_t *config, ap_vhost_t *current_vh
             while (*s && isspace((unsigned char)*s))
                 s++;
             const char *backend = s;
-            if (backend && *backend) {
+            if (*backend) {
                 if (strncmp(backend, "http://", 7) != 0 && strncmp(backend, "https://", 8) != 0 &&
                     strncmp(backend, "ws://", 5) != 0 && strncmp(backend, "wss://", 6) != 0 &&
                     strncmp(backend, "unix:", 5) != 0 && strncmp(backend, "ajp://", 6) != 0) {

@@ -20,6 +20,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -798,6 +799,23 @@ static int write_redirect_rules(FILE *fp, const char *redirect_rules)
 
 /* ---- write single vhost config ---- */
 
+/* Open an output config file without following symlinks and with explicit
+ * non-world-writable permissions (0644). */
+static FILE *ols_fopen_write(const char *path)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return NULL;
+    FILE *fp = fdopen(fd, "w");
+    if (!fp) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return NULL;
+    }
+    return fp;
+}
+
 int ols_write_vhost(const ap_vhost_t *vhost, const char *filepath)
 {
     if (!vhost || !filepath)
@@ -809,7 +827,7 @@ int ols_write_vhost(const ap_vhost_t *vhost, const char *filepath)
         return -1;
     }
 
-    FILE *fp = fopen(filepath, "w");
+    FILE *fp = ols_fopen_write(filepath);
     if (!fp) {
         fprintf(stderr, "litehttpd-confconv: cannot create %s: %s\n", filepath, strerror(errno));
         return -1;
@@ -1663,7 +1681,7 @@ int ols_write_config(const ap_config_t *config, const char *output_dir)
         free(mvs);
         return -1;
     }
-    FILE *vf = fopen(vhosts_path, "w");
+    FILE *vf = ols_fopen_write(vhosts_path);
     if (!vf) {
         fprintf(stderr, "litehttpd-confconv: cannot create %s: %s\n", vhosts_path, strerror(errno));
         free(listeners);
@@ -1723,7 +1741,7 @@ int ols_write_config(const ap_config_t *config, const char *output_dir)
         free(mvs);
         return -1;
     }
-    FILE *lf = fopen(listeners_path, "w");
+    FILE *lf = ols_fopen_write(listeners_path);
     if (!lf) {
         fprintf(stderr, "litehttpd-confconv: cannot create %s: %s\n", listeners_path,
                 strerror(errno));

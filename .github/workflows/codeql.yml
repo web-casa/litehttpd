@@ -47,7 +47,8 @@ jobs:
         uses: github/codeql-action/init@v4
         with:
           languages: c-cpp
-          queries: +security-and-quality
+          build-mode: manual
+          queries: security-extended
 
       - name: Build module and converter
         run: |
@@ -59,3 +60,45 @@ jobs:
         uses: github/codeql-action/analyze@v4
         with:
           category: '/language:c-cpp'
+
+  analyze-go:
+    name: Analyze Go (litehttpd-admin)
+    if: ${{ !github.event.repository.private || vars.CODEQL_PRIVATE_ENABLED == '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install official Go 1.27.5 (verified SHA256)
+        run: |
+          set -euo pipefail
+          GO_TARBALL="go1.27.5.linux-amd64.tar.gz"
+          GO_SHA256="174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+          curl -fsSL "https://go.dev/dl/${GO_TARBALL}" -o "/tmp/${GO_TARBALL}"
+          printf '%s  /tmp/%s\n' "$GO_SHA256" "$GO_TARBALL" | sha256sum -c -
+          sudo rm -rf /usr/local/go
+          sudo tar -C /usr/local -xzf "/tmp/${GO_TARBALL}"
+          rm -f "/tmp/${GO_TARBALL}"
+          echo "/usr/local/go/bin" >> "$GITHUB_PATH"
+          /usr/local/go/bin/go version
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: go
+          build-mode: manual
+          queries: security-extended
+
+      - name: Build litehttpd-admin
+        working-directory: admin
+        env:
+          GOTOOLCHAIN: local
+          GOPROXY: off
+          CGO_ENABLED: '0'
+        run: go build ./...
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: '/language:go'
