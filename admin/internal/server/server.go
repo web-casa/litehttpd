@@ -860,7 +860,7 @@ func (s *Server) serveSPA(w http.ResponseWriter, r *http.Request, prefix string)
 		if r.URL.RawQuery != "" {
 			canonical += "?" + r.URL.RawQuery
 		}
-		if !strings.HasPrefix(canonical, "/") || strings.HasPrefix(canonical, "//") {
+		if !strings.HasPrefix(canonical, "/") || strings.HasPrefix(canonical, "//") || strings.HasPrefix(canonical, "/\\") {
 			canonical = "/"
 		}
 		http.Redirect(w, r, canonical, http.StatusPermanentRedirect) //nolint:gosec // G710: canonical is strictly same-origin single-leading-slash path

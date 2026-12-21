@@ -122,15 +122,17 @@ func (s *Sender) send(ctx context.Context, ch resolvedChannel, msg AlertMessage)
 }
 
 func signAlertWebhook(key, ts, nonce string, body []byte) string {
-	msg := make([]byte, 0, len(ts)+len(nonce)+len(body)+2)
-	msg = append(msg, ts...)
-	msg = append(msg, '.')
-	msg = append(msg, nonce...)
-	msg = append(msg, '.')
-	msg = append(msg, body...)
 	mac := hmac.New(sha256.New, []byte(key))
 	//archcheck:ignore-err hash.Hash.Write never returns an error
-	_, _ = mac.Write(msg) //nolint:errcheck // hash.Write never errors
+	_, _ = mac.Write([]byte(ts)) //nolint:errcheck // hash.Write never errors
+	//archcheck:ignore-err hash.Hash.Write never returns an error
+	_, _ = mac.Write([]byte{'.'}) //nolint:errcheck // hash.Write never errors
+	//archcheck:ignore-err hash.Hash.Write never returns an error
+	_, _ = mac.Write([]byte(nonce)) //nolint:errcheck // hash.Write never errors
+	//archcheck:ignore-err hash.Hash.Write never returns an error
+	_, _ = mac.Write([]byte{'.'}) //nolint:errcheck // hash.Write never errors
+	//archcheck:ignore-err hash.Hash.Write never returns an error
+	_, _ = mac.Write(body) //nolint:errcheck // hash.Write never errors
 	return "v1=" + hex.EncodeToString(mac.Sum(nil))
 }
 

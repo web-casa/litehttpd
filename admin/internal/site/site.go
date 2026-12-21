@@ -55,10 +55,7 @@ var (
 )
 
 func validationf(format string, args ...any) error {
-	all := make([]any, 0, len(args)+1)
-	all = append(all, ErrValidation)
-	all = append(all, args...)
-	return fmt.Errorf("%w: "+format, all...)
+	return fmt.Errorf("%w: %w", ErrValidation, fmt.Errorf(format, args...))
 }
 
 func isValidSiteName(name string) bool {

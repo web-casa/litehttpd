@@ -64,7 +64,7 @@ func TestSPATrailingSlashRedirectAndErrorStatusMapping(t *testing.T) {
 		}
 	}
 
-	// Root-prefix server (no secret prefix) canonicalizes /setup/ and rejects protocol-relative //evil.com/.
+	// Root-prefix server (no secret prefix) canonicalizes /setup/ and rejects protocol-relative //evil.com/ and /\evil.com/.
 	cfgNoPrefix := cfg
 	cfgNoPrefix.StateDir = filepath.Join(dir, "state2")
 	cfgNoPrefix.SecretPathPrefix = ""
@@ -79,6 +79,7 @@ func TestSPATrailingSlashRedirectAndErrorStatusMapping(t *testing.T) {
 	}{
 		{"/setup/", "/setup"},
 		{"//evil.com/", "/evil.com"},
+		{"/%5Cevil.com/", "/"},
 	} {
 		req := httptest.NewRequest(http.MethodGet, tc.reqPath, http.NoBody)
 		rec := httptest.NewRecorder()
