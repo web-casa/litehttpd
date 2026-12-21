@@ -138,9 +138,10 @@ inline rc::Gen<directive_type_t> directiveTypeV7()
 {
     return rc::gen::element(
         DIR_CACHE_ENABLE, DIR_CACHE_DISABLE, DIR_CACHE_MAX_EXPIRE, DIR_CACHE_DEFAULT_EXPIRE,
-        DIR_RATE_LIMIT, DIR_SEC_RULE_ENGINE, DIR_ESI_ENABLE, DIR_BOT_CHALLENGE,
-        DIR_BOT_CHALLENGE_TTL, DIR_BOT_CHALLENGE_DIFFICULTY, DIR_BOT_CHALLENGE_EXEMPT,
-        DIR_BOT_CHALLENGE_TRUSTED_PROXY, DIR_BOT_CHALLENGE_PAGE, DIR_BOT_CHALLENGE_IF);
+        DIR_RATE_LIMIT, DIR_SEC_RULE_ENGINE, DIR_ESI_ENABLE, DIR_ESI_REQUIRE_RESPONSE_HEADER,
+        DIR_ESI_INCLUDE_ALLOW_PREFIX, DIR_BOT_CHALLENGE, DIR_BOT_CHALLENGE_TTL,
+        DIR_BOT_CHALLENGE_DIFFICULTY, DIR_BOT_CHALLENGE_EXEMPT, DIR_BOT_CHALLENGE_TRUSTED_PROXY,
+        DIR_BOT_CHALLENGE_PAGE, DIR_BOT_CHALLENGE_IF);
 }
 
 /**
@@ -1151,6 +1152,23 @@ inline rc::Gen<htaccess_directive_t *> directiveOfType(directive_type_t type)
                                 d->value = strdup(v.c_str());
                                 return d;
                             });
+
+    case DIR_ESI_REQUIRE_RESPONSE_HEADER:
+        return rc::gen::map(rc::gen::element(std::string("on"), std::string("off")),
+                            [](const std::string &v) {
+                                auto *d = allocDir(DIR_ESI_REQUIRE_RESPONSE_HEADER);
+                                d->value = strdup(v.c_str());
+                                return d;
+                            });
+
+    case DIR_ESI_INCLUDE_ALLOW_PREFIX:
+        return rc::gen::map(
+            rc::gen::element(std::string("/esi/"), std::string("/fragments"), std::string("off")),
+            [](const std::string &v) {
+                auto *d = allocDir(DIR_ESI_INCLUDE_ALLOW_PREFIX);
+                d->value = strdup(v.c_str());
+                return d;
+            });
 
     case DIR_EDGE_JWT_VERIFY:
         return rc::gen::map(

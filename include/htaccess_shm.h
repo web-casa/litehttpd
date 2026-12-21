@@ -105,6 +105,24 @@ int shm_is_native(void);
 int shm_cleanup_expired(time_t now);
 void shm_destroy(void);
 
+#ifndef LHT_INTERNAL
+#if defined(__GNUC__) || defined(__clang__)
+#define LHT_INTERNAL __attribute__((visibility("hidden")))
+#else
+#define LHT_INTERNAL
+#endif
+#endif
+
+/* Per-boot random 32-byte HMAC key shared via SHM (or inherited across fork)
+ * for authenticating loopback dynamic ESI subrequests. Returns 0 on success. */
+LHT_INTERNAL int shm_get_esi_hmac_key(uint8_t out[32]);
+
+#ifdef HTACCESS_UNIT_TEST
+uint64_t shm_hash_key_for_test(const char *key);
+void shm_set_hash_seed_for_test(uint64_t k0, uint64_t k1);
+void shm_clear_hash_seed_override_for_test(void);
+#endif
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

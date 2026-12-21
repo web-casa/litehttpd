@@ -51,7 +51,7 @@ const TORN_READ_MAX_DELTA: u64 = 1u64 << 32;
         target_arch = "powerpc64"
     )
 ))]
-const O_NOFOLLOW: i32 = 0o100_000;
+pub(crate) const O_NOFOLLOW: i32 = 0o100_000;
 
 #[cfg(all(
     target_os = "linux",
@@ -63,7 +63,7 @@ const O_NOFOLLOW: i32 = 0o100_000;
         target_arch = "loongarch64"
     )
 ))]
-const O_NOFOLLOW: i32 = 0o400_000;
+pub(crate) const O_NOFOLLOW: i32 = 0o400_000;
 
 #[cfg(all(
     target_os = "linux",
@@ -95,13 +95,13 @@ compile_error!("verify Linux O_NOFOLLOW/O_NONBLOCK constants for this target_arc
         target_arch = "loongarch64"
     )
 ))]
-const O_NONBLOCK: i32 = 0o4_000;
+pub(crate) const O_NONBLOCK: i32 = 0o4_000;
 
 #[cfg(all(unix, not(target_os = "linux")))]
-const O_NOFOLLOW: i32 = 0x0100;
+pub(crate) const O_NOFOLLOW: i32 = 0x0100;
 
 #[cfg(all(unix, not(target_os = "linux")))]
-const O_NONBLOCK: i32 = 0x0004;
+pub(crate) const O_NONBLOCK: i32 = 0x0004;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShmMetrics {
@@ -334,10 +334,13 @@ pub struct FirewalldAggregateSnapshot {
     pub uptime_secs: u64,
     pub active_bans: u64,
     pub active_cidr_bans: Option<u64>,
+    pub total_ai_policy: u64,
     pub total_bot_challenge: u64,
     pub total_brute_force: u64,
     pub total_rate_limit: u64,
     pub total_manual: u64,
+    pub total_waf: u64,
+    pub total_worker: u64,
 }
 
 fn read_u32_ne(buf: &[u8; LHT_METRICS_STRUCT_SIZE], off: usize) -> u32 {
@@ -1021,6 +1024,10 @@ pub fn render_prometheus(shm: Option<&ShmMetrics>, fw: &FirewalldAggregateSnapsh
         out.push_str("# HELP litehttpd_firewalld_bans_total Cumulative bans applied by litehttpd-firewalld per source.\n");
         out.push_str("# TYPE litehttpd_firewalld_bans_total counter\n");
         out.push_str(&format!(
+            "litehttpd_firewalld_bans_total{{source=\"ai-policy\"}} {}\n",
+            fw.total_ai_policy
+        ));
+        out.push_str(&format!(
             "litehttpd_firewalld_bans_total{{source=\"bot-challenge\"}} {}\n",
             fw.total_bot_challenge
         ));
@@ -1035,6 +1042,14 @@ pub fn render_prometheus(shm: Option<&ShmMetrics>, fw: &FirewalldAggregateSnapsh
         out.push_str(&format!(
             "litehttpd_firewalld_bans_total{{source=\"manual\"}} {}\n",
             fw.total_manual
+        ));
+        out.push_str(&format!(
+            "litehttpd_firewalld_bans_total{{source=\"waf\"}} {}\n",
+            fw.total_waf
+        ));
+        out.push_str(&format!(
+            "litehttpd_firewalld_bans_total{{source=\"worker\"}} {}\n",
+            fw.total_worker
         ));
     }
 
@@ -1142,16 +1157,19 @@ pub fn render_json(shm: Option<&ShmMetrics>, fw: &FirewalldAggregateSnapshot) ->
         None => "null".to_string(),
     };
     let fw_json = format!(
-        "{{\"available\":{},\"backend\":\"{}\",\"uptime_secs\":{},\"active_bans\":{},\"active_cidr_bans\":{},\"totals\":{{\"bot-challenge\":{},\"brute-force\":{},\"rate-limit\":{},\"manual\":{}}}}}",
+        "{{\"available\":{},\"backend\":\"{}\",\"uptime_secs\":{},\"active_bans\":{},\"active_cidr_bans\":{},\"totals\":{{\"ai-policy\":{},\"bot-challenge\":{},\"brute-force\":{},\"rate-limit\":{},\"manual\":{},\"waf\":{},\"worker\":{}}}}}",
         fw.available,
         json_escape_str(&fw.backend),
         fw.uptime_secs,
         fw.active_bans,
         active_cidr_json,
+        fw.total_ai_policy,
         fw.total_bot_challenge,
         fw.total_brute_force,
         fw.total_rate_limit,
-        fw.total_manual
+        fw.total_manual,
+        fw.total_waf,
+        fw.total_worker
     );
 
     format!("{{\"shm\":{},\"firewalld\":{}}}\n", shm_json, fw_json)
@@ -1634,10 +1652,13 @@ mod tests {
             uptime_secs: 120,
             active_bans: 3,
             active_cidr_bans: Some(1),
+            total_ai_policy: 5,
             total_bot_challenge: 2,
             total_brute_force: 1,
             total_rate_limit: 4,
             total_manual: 0,
+            total_waf: 6,
+            total_worker: 7,
         };
 
         // Unavailable SHM must still expose availability=0 gauge and omit counters
@@ -1646,6 +1667,9 @@ mod tests {
         assert!(!p_unavail.contains("litehttpd_requests_total"));
         assert!(p_unavail.contains("litehttpd_firewalld_active_bans 3\n"));
         assert!(p_unavail.contains("litehttpd_firewalld_active_cidr_bans 1\n"));
+        assert!(p_unavail.contains("litehttpd_firewalld_bans_total{source=\"ai-policy\"} 5\n"));
+        assert!(p_unavail.contains("litehttpd_firewalld_bans_total{source=\"waf\"} 6\n"));
+        assert!(p_unavail.contains("litehttpd_firewalld_bans_total{source=\"worker\"} 7\n"));
 
         // Legacy daemon snapshot (active_cidr_bans: None) omits the CIDR gauge and emits null in JSON
         let fw_legacy = FirewalldAggregateSnapshot {
@@ -1671,6 +1695,9 @@ mod tests {
         assert!(j.contains("\"generation\":3"));
         assert!(j.contains("\"active_bans\":3"));
         assert!(j.contains("\"active_cidr_bans\":1"));
+        assert!(j.contains("\"ai-policy\":5"));
+        assert!(j.contains("\"waf\":6"));
+        assert!(j.contains("\"worker\":7"));
         assert!(!j.contains("\"entries\""));
     }
 
@@ -1686,10 +1713,13 @@ mod tests {
             uptime_secs: 42,
             active_bans: 2,
             active_cidr_bans: Some(1),
+            total_ai_policy: 0,
             total_bot_challenge: 1,
             total_brute_force: 1,
             total_rate_limit: 0,
             total_manual: 0,
+            total_waf: 0,
+            total_worker: 0,
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
         let addr = parse_loopback_listen_addr("127.0.0.1:0").unwrap();

@@ -17,7 +17,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -39,7 +38,7 @@ const (
 
 var (
 	// DefaultAllowedUDSRoots defines the safe default directory prefixes for uds:// probes.
-	DefaultAllowedUDSRoots = []string{"/usr/local/lsws", "/run", "/var/run"}
+	DefaultAllowedUDSRoots = append([]string(nil), netguard.DefaultAllowedUDSRoots...)
 
 	udsRootsMu      sync.RWMutex
 	allowedUDSRoots = append([]string(nil), DefaultAllowedUDSRoots...)
@@ -105,57 +104,7 @@ func safeDialContext(dialer *net.Dialer) func(ctx context.Context, network, addr
 }
 
 func validateUDSTarget(rawPath string) (string, error) {
-	if rawPath == "" {
-		return "", errors.New("empty unix socket path")
-	}
-	if !filepath.IsAbs(rawPath) {
-		return "", fmt.Errorf("unix socket path must be absolute: %q", rawPath)
-	}
-	for _, seg := range strings.Split(rawPath, "/") {
-		if seg == ".." {
-			return "", fmt.Errorf("unix socket path must not contain '..': %q", rawPath)
-		}
-	}
-	clean := filepath.Clean(rawPath)
-	roots := GetAllowedUDSRoots()
-	if !pathUnderAnyRoot(clean, roots) {
-		return "", fmt.Errorf("unix socket path %q is outside allowed roots", clean)
-	}
-	info, err := os.Lstat(clean)
-	if err != nil {
-		return "", err
-	}
-	if info.Mode()&os.ModeSocket == 0 {
-		return "", fmt.Errorf("target %q is not a unix domain socket", clean)
-	}
-	// Resolve parent directory symlinks and re-verify containment against resolved roots.
-	resolvedDir, derr := filepath.EvalSymlinks(filepath.Dir(clean))
-	if derr != nil {
-		return "", derr
-	}
-	resolvedPath := filepath.Join(resolvedDir, filepath.Base(clean))
-	resolvedRoots := make([]string, 0, len(roots)*2)
-	for _, r := range roots {
-		resolvedRoots = append(resolvedRoots, r)
-		if rr, rerr := filepath.EvalSymlinks(r); rerr == nil {
-			resolvedRoots = append(resolvedRoots, rr)
-		}
-	}
-	if !pathUnderAnyRoot(resolvedPath, resolvedRoots) {
-		return "", fmt.Errorf("unix socket path %q escapes allowed roots via symlink", clean)
-	}
-	return clean, nil
-}
-
-func pathUnderAnyRoot(target string, roots []string) bool {
-	for _, r := range roots {
-		cr := filepath.Clean(r)
-		rel, err := filepath.Rel(cr, target)
-		if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && !filepath.IsAbs(rel) {
-			return true
-		}
-	}
-	return false
+	return netguard.ValidateUDSTarget(rawPath, GetAllowedUDSRoots())
 }
 
 // ProbeResult reports upstream dial and optional HTTP HEAD reachability.

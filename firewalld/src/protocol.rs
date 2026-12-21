@@ -2,18 +2,25 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(test)]
 use crate::auth::peer_auth;
+use crate::auth::PeerAuth;
 use crate::state::{
     build_aggregate_snapshot, dynamic_whitelist_conflict, is_known_source, lock_op, lock_state,
     parse_ttl, publish_aggregate_snapshot, snapshot_entries, snapshot_whitelist, BlockEntry,
     DaemonCtx, WhitelistEntry, KNOWN_SOURCES, MAX_WA_UNBAN_CONFLICTS, MAX_WHITELIST_ENTRIES,
+    NON_ADMIN_MAX_TTL_SECS, WORKER_ALLOWED_SOURCES,
 };
 use crate::{cidr, persist};
 
 pub(crate) const MAX_LINE_BYTES: usize = 512;
 pub(crate) const CONN_IO_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const MAX_CONN_LIFETIME: Duration = Duration::from_secs(30);
+pub(crate) const MAX_COMMANDS_PER_CONN_NON_ADMIN: usize = 256;
+pub(crate) const MAX_COMMANDS_PER_CONN_ADMIN: usize = 4096;
+pub(crate) const MAX_CONSECUTIVE_EMPTY_LINES: usize = 3;
 
 pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -38,15 +45,18 @@ pub(crate) fn build_aggregate_json(ctx: &DaemonCtx, now: SystemTime) -> String {
     };
     publish_aggregate_snapshot(&ctx.agg_snapshot, snap.clone());
     format!(
-        "{{\"backend\":\"{}\",\"uptime_secs\":{},\"active_count\":{},\"active_cidr_count\":{},\"totals\":{{\"bot-challenge\":{},\"brute-force\":{},\"manual\":{},\"rate-limit\":{}}}}}\n",
+        "{{\"backend\":\"{}\",\"uptime_secs\":{},\"active_count\":{},\"active_cidr_count\":{},\"totals\":{{\"ai-policy\":{},\"bot-challenge\":{},\"brute-force\":{},\"manual\":{},\"rate-limit\":{},\"waf\":{},\"worker\":{}}}}}\n",
         json_escape(&snap.backend),
         snap.uptime_secs,
         snap.active_bans,
         snap.active_cidr_bans.unwrap_or(0),
+        snap.total_ai_policy,
         snap.total_bot_challenge,
         snap.total_brute_force,
         snap.total_manual,
-        snap.total_rate_limit
+        snap.total_rate_limit,
+        snap.total_waf,
+        snap.total_worker
     )
 }
 
@@ -146,11 +156,106 @@ pub(crate) fn read_bounded_line<R: BufRead>(
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
+/// Read a single newline-delimited command bounded by both `max_len` and an
+/// absolute wall-clock `deadline`, clamping the underlying read timeout before
+/// each underlying fill so a slow-drip peer cannot hold a slot past `deadline`.
+pub(crate) fn read_bounded_line_with_deadline<R: Read>(
+    reader: &mut BufReader<R>,
+    max_len: usize,
+    deadline: Instant,
+    mut set_timeout: impl FnMut(&R, Duration),
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connection timeout",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let timeout = CONN_IO_TIMEOUT.min(remaining);
+        if timeout.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connection timeout",
+            ));
+        }
+        if reader.buffer().is_empty() {
+            set_timeout(reader.get_ref(), timeout);
+        }
+        let avail = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unterminated line",
+            ));
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_len {
+                reader.consume(take);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "line too long",
+                ));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        let take = avail.len();
+        if buf.len().saturating_add(take) > max_len {
+            let remaining_cap = max_len.saturating_add(1).saturating_sub(buf.len());
+            reader.consume(take.min(remaining_cap));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "line too long",
+            ));
+        }
+        buf.extend_from_slice(avail);
+        reader.consume(take);
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn handle_conn(stream: UnixStream, ctx: &DaemonCtx) {
-    let _ = stream.set_read_timeout(Some(CONN_IO_TIMEOUT));
+    let auth = peer_auth(&stream, ctx);
+    handle_conn_with_auth(stream, ctx, auth);
+}
+
+pub(crate) fn handle_conn_with_auth(stream: UnixStream, ctx: &DaemonCtx, auth: PeerAuth) {
+    handle_conn_with_limits(
+        stream,
+        ctx,
+        auth,
+        MAX_CONN_LIFETIME,
+        MAX_COMMANDS_PER_CONN_NON_ADMIN,
+        MAX_COMMANDS_PER_CONN_ADMIN,
+        MAX_CONSECUTIVE_EMPTY_LINES,
+    );
+}
+
+fn handle_conn_with_limits(
+    stream: UnixStream,
+    ctx: &DaemonCtx,
+    auth: PeerAuth,
+    max_lifetime: Duration,
+    max_non_admin_cmds: usize,
+    max_admin_cmds: usize,
+    max_empty_lines: usize,
+) {
+    let _ = stream.set_read_timeout(Some(CONN_IO_TIMEOUT.min(max_lifetime)));
     let _ = stream.set_write_timeout(Some(CONN_IO_TIMEOUT));
 
-    let auth = peer_auth(&stream, ctx);
     if !auth.allowed {
         let mut w = stream;
         let _ = w.write_all(b"err unauthorized\n");
@@ -162,14 +267,41 @@ pub(crate) fn handle_conn(stream: UnixStream, ctx: &DaemonCtx) {
         Err(_) => return,
     };
     let mut reader = BufReader::new(stream);
+    let started = Instant::now();
+    let deadline = started + max_lifetime;
+    let max_cmds = if auth.is_admin {
+        max_admin_cmds
+    } else {
+        max_non_admin_cmds
+    };
+    let mut commands_handled: usize = 0;
+    let mut empty_lines: usize = 0;
 
     loop {
-        match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
+        if Instant::now() >= deadline {
+            let _ = writer.write_all(b"err connection timeout\n");
+            break;
+        }
+
+        match read_bounded_line_with_deadline(&mut reader, MAX_LINE_BYTES, deadline, |s, d| {
+            let _ = s.set_read_timeout(Some(d));
+        }) {
             Ok(None) => break,
             Ok(Some(raw_line)) => {
                 let line = raw_line.trim();
                 if line.is_empty() {
+                    empty_lines += 1;
+                    if empty_lines >= max_empty_lines {
+                        let _ = writer.write_all(b"err too many empty lines\n");
+                        break;
+                    }
                     continue;
+                }
+                empty_lines = 0;
+                commands_handled += 1;
+                if commands_handled > max_cmds {
+                    let _ = writer.write_all(b"err command limit exceeded\n");
+                    break;
                 }
                 let response = process_command_with_auth(line, ctx, auth.is_admin);
                 if writer.write_all(response.as_bytes()).is_err() {
@@ -181,6 +313,14 @@ pub(crate) fn handle_conn(stream: UnixStream, ctx: &DaemonCtx) {
             }
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                 let _ = writer.write_all(b"err line too long\n");
+                break;
+            }
+            Err(e)
+                if (e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut)
+                    && started.elapsed() >= max_lifetime =>
+            {
+                let _ = writer.write_all(b"err connection timeout\n");
                 break;
             }
             Err(_) => break,
@@ -326,6 +466,20 @@ fn parse_wa_args<'a>(parts: &[&'a str]) -> Result<(&'a str, String, bool), &'sta
     }
 }
 
+fn resolve_ban_source(raw: Option<&str>, is_admin: bool) -> Result<String, String> {
+    if is_admin {
+        return Ok(persist::normalize_source(raw).to_string());
+    }
+    match raw.map(str::trim) {
+        None | Some("") => Ok("worker".to_string()),
+        Some(s) if WORKER_ALLOWED_SOURCES.contains(&s) => Ok(s.to_string()),
+        Some(s) => Err(format!(
+            "err forbidden: source '{}' not allowed for non-admin peers\n",
+            s
+        )),
+    }
+}
+
 pub(crate) fn process_command_with_auth(cmd: &str, ctx: &DaemonCtx, is_admin: bool) -> String {
     let parts: Vec<&str> = cmd.split(',').collect();
     match parts[0] {
@@ -359,11 +513,33 @@ pub(crate) fn process_command_with_auth(cmd: &str, ctx: &DaemonCtx, is_admin: bo
             if parts.len() > 4 {
                 return format!("err b {}: too many arguments\n", ip_str);
             }
-            let ttl = match parse_ttl(parts.get(2).map(|s| s.trim())) {
+            let raw_ttl_field = parts.get(2).map(|s| s.trim());
+            if !is_admin {
+                match raw_ttl_field {
+                    None | Some("perm") | Some("0") => {
+                        return "err forbidden: non-admin bans require finite ttl (1..=86400)\n"
+                            .to_string();
+                    }
+                    _ => {}
+                }
+            }
+            let ttl = match parse_ttl(raw_ttl_field) {
                 Ok(t) => t,
                 Err(msg) => return format!("err b {}: {}\n", ip_str, msg),
             };
-            let source = persist::normalize_source(parts.get(3).copied()).to_string();
+            if !is_admin {
+                match ttl {
+                    Some(t) if (1..=NON_ADMIN_MAX_TTL_SECS).contains(&t) => {}
+                    _ => {
+                        return "err forbidden: non-admin bans require finite ttl (1..=86400)\n"
+                            .to_string();
+                    }
+                }
+            }
+            let source = match resolve_ban_source(parts.get(3).copied(), is_admin) {
+                Ok(s) => s,
+                Err(err_resp) => return err_resp,
+            };
 
             let now = SystemTime::now();
             let expires = match ttl {
@@ -399,11 +575,39 @@ pub(crate) fn process_command_with_auth(cmd: &str, ctx: &DaemonCtx, is_admin: bo
                         canonical, wl
                     );
                 }
-                if !st.blocked.contains_key(&canonical) && st.blocked.len() >= ctx.max_entries {
-                    return format!(
-                        "err b {}: ban table full (limit {})\n",
-                        canonical, ctx.max_entries
-                    );
+                if !is_admin {
+                    if let Some(existing) = st.blocked.get(&canonical) {
+                        let shortens_ban = match (existing.expires_at, expires) {
+                            (None, Some(_)) => true,
+                            (Some(existing_exp), Some(new_exp)) => existing_exp > new_exp,
+                            _ => false,
+                        };
+                        if existing.source == "manual"
+                            || existing.ttl.is_none()
+                            || shortens_ban
+                            || existing.source != source
+                        {
+                            return "err forbidden: non-admin cannot weaken or overwrite existing ban\n"
+                                .to_string();
+                        }
+                    }
+                }
+                if !st.blocked.contains_key(&canonical) {
+                    if st.blocked.len() >= ctx.max_entries {
+                        return format!(
+                            "err b {}: ban table full (limit {})\n",
+                            canonical, ctx.max_entries
+                        );
+                    }
+                    if !is_admin {
+                        let non_admin_limit = ctx.max_entries.saturating_mul(80) / 100;
+                        if st.blocked.len() >= non_admin_limit {
+                            return format!(
+                                "err forbidden: non-admin ban capacity reached (limit {})\n",
+                                non_admin_limit
+                            );
+                        }
+                    }
                 }
                 let mut overlap: Option<&str> = None;
                 for entry in st.blocked.values() {
@@ -924,6 +1128,7 @@ pub(crate) fn process_command_with_auth(cmd: &str, ctx: &DaemonCtx, is_admin: bo
         "wl" if parts.len() == 1 => build_whitelist_text(ctx),
         "wlj" if !is_admin => "err forbidden: admin privileges required\n".to_string(),
         "wlj" if parts.len() == 1 => build_whitelist_json(ctx),
+        "s" if !is_admin => "err forbidden: admin privileges required\n".to_string(),
         "s" if parts.len() == 1 => {
             let st = lock_state(&ctx.state);
             let mut lines = Vec::new();
@@ -935,6 +1140,7 @@ pub(crate) fn process_command_with_auth(cmd: &str, ctx: &DaemonCtx, is_admin: bo
             }
             format!("ok s {} entries\n{}", st.blocked.len(), lines.join(""))
         }
+        "sj" if !is_admin => "err forbidden: admin privileges required\n".to_string(),
         "sj" if parts.len() == 1 => build_status_json(ctx, SystemTime::now()),
         "sa" if parts.len() == 1 => build_aggregate_json(ctx, SystemTime::now()),
         "q" if parts.len() == 1 => "ok q\n".to_string(),
@@ -1349,13 +1555,20 @@ mod tests {
         let be = MockBackend::new();
         let ctx = make_test_ctx(be);
 
-        // Non-admin worker may ban & query status/aggregate/quit, but NOT unban or flush.
+        // Non-admin worker may ban (finite TTL, allowed source) & query aggregate/quit,
+        // but NOT dump full ban lists (s/sj), unban, or flush.
         assert_eq!(
             process_command_with_auth("b,203.0.113.70,300,rate-limit", &ctx, false),
             "ok b 203.0.113.70\n"
         );
-        assert!(process_command_with_auth("s", &ctx, false).starts_with("ok s 1 entries"));
-        assert!(process_command_with_auth("sj", &ctx, false).contains("203.0.113.70"));
+        assert_eq!(
+            process_command_with_auth("s", &ctx, false),
+            "err forbidden: admin privileges required\n"
+        );
+        assert_eq!(
+            process_command_with_auth("sj", &ctx, false),
+            "err forbidden: admin privileges required\n"
+        );
         assert!(process_command_with_auth("sa", &ctx, false).contains("\"active_count\":1"));
         assert_eq!(process_command_with_auth("q", &ctx, false), "ok q\n");
 
@@ -2011,5 +2224,271 @@ mod tests {
         assert_eq!(saved_fw2[0].0, "192.0.2.15");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn non_admin_ban_enforces_ttl_source_and_capacity_ceiling() {
+        let be = MockBackend::new();
+        let mut ctx = make_test_ctx(be);
+        ctx.max_entries = 5; // 80% non-admin ceiling = 4
+
+        // Non-admin rejects omitted TTL, perm, 0, and > 86400
+        for bad_ttl in [
+            "b,203.0.113.10",
+            "b,203.0.113.10,perm,rate-limit",
+            "b,203.0.113.10,0,rate-limit",
+            "b,203.0.113.10,86401,rate-limit",
+        ] {
+            assert_eq!(
+                process_command_with_auth(bad_ttl, &ctx, false),
+                "err forbidden: non-admin bans require finite ttl (1..=86400)\n",
+                "cmd: {}",
+                bad_ttl
+            );
+        }
+
+        // Non-admin rejects manual, explicit worker, and unknown sources
+        for bad_src in [
+            "b,203.0.113.10,60,manual",
+            "b,203.0.113.10,60,worker",
+            "b,203.0.113.10,60,bogus",
+        ] {
+            assert!(
+                process_command_with_auth(bad_src, &ctx, false).starts_with("err forbidden:"),
+                "cmd: {}",
+                bad_src
+            );
+        }
+
+        // Allowed sources (including empty -> default "worker") fill up to 80% ceiling (4/5)
+        assert_eq!(
+            process_command_with_auth("b,203.0.113.1,86400,brute-force", &ctx, false),
+            "ok b 203.0.113.1\n"
+        );
+        assert_eq!(
+            process_command_with_auth("b,203.0.113.2,60,ai-policy", &ctx, false),
+            "ok b 203.0.113.2\n"
+        );
+        assert_eq!(
+            process_command_with_auth("b,203.0.113.3,60,waf", &ctx, false),
+            "ok b 203.0.113.3\n"
+        );
+        assert_eq!(
+            process_command_with_auth("b,203.0.113.4,60", &ctx, false),
+            "ok b 203.0.113.4\n"
+        );
+        assert_eq!(
+            ctx.state.lock().unwrap().blocked["203.0.113.4"].source,
+            "worker"
+        );
+
+        // 5th distinct entry rejected for non-admin, extending existing ban with same source succeeds
+        assert!(
+            process_command_with_auth("b,203.0.113.5,60,rate-limit", &ctx, false)
+                .contains("non-admin ban capacity reached (limit 4)")
+        );
+        assert_eq!(
+            process_command_with_auth("b,203.0.113.2,120,ai-policy", &ctx, false),
+            "ok b 203.0.113.2\n"
+        );
+
+        // Admin can still use the reserved 20% slot (5/5)
+        assert_eq!(
+            process_command_with_auth("b,203.0.113.5,perm,manual", &ctx, true),
+            "ok b 203.0.113.5\n"
+        );
+    }
+
+    #[test]
+    fn handle_conn_enforces_empty_lines_command_limit_and_lifetime() {
+        use std::os::unix::net::UnixStream;
+
+        let be = MockBackend::new();
+        let ctx = make_test_ctx(be);
+        let non_admin = PeerAuth {
+            allowed: true,
+            is_admin: false,
+        };
+
+        // 1. Three consecutive empty lines disconnect immediately.
+        let (srv, mut cli) = UnixStream::pair().unwrap();
+        let c1 = ctx.clone();
+        let t1 = std::thread::spawn(move || {
+            handle_conn_with_limits(srv, &c1, non_admin, Duration::from_secs(5), 10, 20, 3);
+        });
+        cli.write_all(b"\n\n\n").unwrap();
+        let mut out = String::new();
+        cli.read_to_string(&mut out).unwrap();
+        t1.join().unwrap();
+        assert_eq!(out, "err too many empty lines\n");
+
+        // 2. Command limit disconnects after exceeding max_non_admin_cmds.
+        let (srv, mut cli) = UnixStream::pair().unwrap();
+        let c2 = ctx.clone();
+        let t2 = std::thread::spawn(move || {
+            handle_conn_with_limits(srv, &c2, non_admin, Duration::from_secs(5), 2, 20, 3);
+        });
+        cli.write_all(b"sa\nsa\nsa\n").unwrap();
+        let mut out2 = String::new();
+        cli.read_to_string(&mut out2).unwrap();
+        t2.join().unwrap();
+        assert!(
+            out2.ends_with("err command limit exceeded\n"),
+            "got: {}",
+            out2
+        );
+
+        // 3. Total wall-clock connection lifetime disconnects even with periodic empty lines.
+        let (srv, mut cli) = UnixStream::pair().unwrap();
+        let c3 = ctx.clone();
+        let t3 = std::thread::spawn(move || {
+            handle_conn_with_limits(srv, &c3, non_admin, Duration::from_millis(120), 10, 20, 3);
+        });
+        let mut out3 = String::new();
+        let _ = cli.read_to_string(&mut out3);
+        t3.join().unwrap();
+        assert!(
+            out3.contains("err connection timeout"),
+            "expected lifetime timeout, got: {}",
+            out3
+        );
+    }
+
+    #[test]
+    fn non_admin_cannot_weaken_or_overwrite_existing_ban() {
+        let be = MockBackend::new();
+        let ctx = make_test_ctx(be.clone());
+
+        // 1. Admin permanent manual ban cannot be weakened or overwritten by non-admin.
+        assert_eq!(
+            process_command_with_auth("b,203.0.113.100,perm,manual", &ctx, true),
+            "ok b 203.0.113.100\n"
+        );
+        // 2. Admin permanent non-manual ban cannot be weakened by non-admin.
+        assert_eq!(
+            process_command_with_auth("b,203.0.113.101,perm,rate-limit", &ctx, true),
+            "ok b 203.0.113.101\n"
+        );
+        // 3. Longer active ban cannot be shortened by non-admin.
+        assert_eq!(
+            process_command_with_auth("b,203.0.113.102,600,rate-limit", &ctx, true),
+            "ok b 203.0.113.102\n"
+        );
+        // 4. Existing ban from another source cannot be overwritten by non-admin.
+        assert_eq!(
+            process_command_with_auth("b,203.0.113.103,60,brute-force", &ctx, true),
+            "ok b 203.0.113.103\n"
+        );
+        let calls_before = be.calls.lock().unwrap().len();
+
+        for cmd in [
+            "b,203.0.113.100,60,rate-limit",
+            "b,203.0.113.101,60,rate-limit",
+            "b,203.0.113.102,60,rate-limit",
+            "b,203.0.113.103,120,rate-limit",
+        ] {
+            assert_eq!(
+                process_command_with_auth(cmd, &ctx, false),
+                "err forbidden: non-admin cannot weaken or overwrite existing ban\n",
+                "cmd: {}",
+                cmd
+            );
+        }
+        assert_eq!(
+            be.calls.lock().unwrap().len(),
+            calls_before,
+            "rejected non-admin re-bans must not touch backend"
+        );
+        {
+            let st = ctx.state.lock().unwrap();
+            assert_eq!(st.blocked["203.0.113.100"].source, "manual");
+            assert_eq!(st.blocked["203.0.113.100"].ttl, None);
+            assert_eq!(st.blocked["203.0.113.101"].source, "rate-limit");
+            assert_eq!(st.blocked["203.0.113.101"].ttl, None);
+            assert_eq!(st.blocked["203.0.113.102"].ttl, Some(600));
+            assert_eq!(st.blocked["203.0.113.103"].source, "brute-force");
+            assert_eq!(st.blocked["203.0.113.103"].ttl, Some(60));
+        }
+
+        // Same source extending TTL succeeds.
+        assert_eq!(
+            process_command_with_auth("b,203.0.113.102,1200,rate-limit", &ctx, false),
+            "ok b 203.0.113.102\n"
+        );
+        assert_eq!(
+            ctx.state.lock().unwrap().blocked["203.0.113.102"].ttl,
+            Some(1200)
+        );
+    }
+
+    #[test]
+    fn handle_conn_terminates_slow_drip_partial_line_at_deadline() {
+        use std::os::unix::net::UnixStream;
+
+        let be = MockBackend::new();
+        let ctx = make_test_ctx(be);
+        let non_admin = PeerAuth {
+            allowed: true,
+            is_admin: false,
+        };
+
+        let (srv, mut cli) = UnixStream::pair().unwrap();
+        let mut cli_writer = cli.try_clone().unwrap();
+        let c = ctx.clone();
+        let start = Instant::now();
+        let server = std::thread::spawn(move || {
+            handle_conn_with_limits(srv, &c, non_admin, Duration::from_millis(200), 10, 20, 3);
+        });
+        let dripper = std::thread::spawn(move || {
+            for _ in 0..30 {
+                if cli_writer.write_all(b"b").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+
+        let mut out = String::new();
+        let _ = cli.read_to_string(&mut out);
+        server.join().unwrap();
+        let elapsed = start.elapsed();
+        let _ = dripper.join();
+
+        assert!(
+            out.contains("err connection timeout"),
+            "expected slow-drip deadline timeout, got: {}",
+            out
+        );
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "slow-drip partial line exceeded deadline: {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn aggregate_json_exposes_all_worker_sources() {
+        let be = MockBackend::new();
+        let ctx = make_test_ctx(be);
+        assert_eq!(
+            process_command_with_auth("b,203.0.113.110,60,ai-policy", &ctx, false),
+            "ok b 203.0.113.110\n"
+        );
+        assert_eq!(
+            process_command_with_auth("b,203.0.113.111,60,waf", &ctx, false),
+            "ok b 203.0.113.111\n"
+        );
+        assert_eq!(
+            process_command_with_auth("b,203.0.113.112,60", &ctx, false),
+            "ok b 203.0.113.112\n"
+        );
+        let sa = process_command("sa", &ctx);
+        assert!(sa.contains("\"ai-policy\":1"), "got: {}", sa);
+        assert!(sa.contains("\"waf\":1"), "got: {}", sa);
+        assert!(sa.contains("\"worker\":1"), "got: {}", sa);
+        let snap = parse_aggregate_from_json(&sa).unwrap();
+        assert_eq!(snap.total_ai_policy, 1);
+        assert_eq!(snap.total_waf, 1);
+        assert_eq!(snap.total_worker, 1);
     }
 }

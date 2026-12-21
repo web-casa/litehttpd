@@ -28,6 +28,7 @@ extern "C" {
 #define HTRE_JIT 0x4       /* best-effort PCRE2 JIT compilation */
 
 #define HTRE_PAT_MAX_LEN 512
+#define HTRE_SUBJECT_MAX 8192
 #define HTRE_FM_TAG 9 /* <FilesMatch> tag in htre cache & plan sidecar */
 
 #ifndef LHT_INTERNAL

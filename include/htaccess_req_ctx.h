@@ -189,6 +189,10 @@ typedef struct htaccess_req_ctx_s {
     char edge_auth_rate_key[72];
     char edge_auth_vary_hdr[65]; /* custom EdgeApiKeyHeader (if non-default) */
     char edge_auth_jwt_hdr[576]; /* deduplicated comma-separated EdgeJwtVerify headers */
+
+    /* Verified loopback ESI subrequest parent client IP (latched early in URI_MAP) */
+    uint8_t has_esi_parent_ip;
+    char esi_parent_ip[64];
 } htaccess_req_ctx_t;
 
 void htaccess_req_ctx_set_uri_map_tdir(htaccess_req_ctx_t *ctx, char *tdir);

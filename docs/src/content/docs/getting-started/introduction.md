@@ -5,7 +5,7 @@ description: What is LiteHTTPD and how its dual-track C11 + Rust architecture po
 
 LiteHTTPD is an open-source Apache `.htaccess` compatibility and native edge-defense engine for [OpenLiteSpeed](https://openlitespeed.org/). It combines a thin C11 LSIAPI module (`litehttpd_htaccess.so`), a zero-external-crate pure-`std` Rust security core (`litehttpd-core`, **ABI v7**), and (in the Full edition) 3 zero-offset patches against OpenLiteSpeed `1.9.6`.
 
-Together, they implement **135** `DIR_*` directive types (0 consistency gaps across parser, printer, executor, and generator; **76/76** conformance cases passing: 70 shared Apache 2.4 differential + 6 native extensions) alongside Native Edge Auth (`EdgeApiKey`, `EdgeApiKeyHeader`, `EdgeJwtVerify`), 5D `BotChallenge`, ALTCHA v1 PoW, `AIPolicy`, RFC 9421 Web Bot Auth, Ed25519 `.htaccess` policy signing, and default **Post-Quantum TLS 1.3 & HTTP/3 (`X25519MLKEM768`)**.
+Together, they implement **137** `DIR_*` directive types (0 consistency gaps across parser, printer, executor, and generator; **76/76** conformance cases passing: 70 shared Apache 2.4 differential + 6 native extensions) alongside Native Edge Auth (`EdgeApiKey`, `EdgeApiKeyHeader`, `EdgeJwtVerify`), 5D `BotChallenge`, ALTCHA v1 PoW, `AIPolicy`, RFC 9421 Web Bot Auth, Ed25519 `.htaccess` policy signing, and default **Post-Quantum TLS 1.3 & HTTP/3 (`X25519MLKEM768`)**.
 
 ## Why LiteHTTPD?
 
@@ -13,7 +13,7 @@ OpenLiteSpeed is fast, free, and lightweight — but stock OLS does not natively
 
 | Feature | Apache httpd 2.4 | Stock OLS 1.9.6 | LiteHTTPD `v2.14.0` |
 | :--- | :--- | :--- | :--- |
-| Live Apache 2.4 differential suite | Baseline | Fails ACL/Header/Auth | **76/76 passing (`135` `DIR_*` types)** |
+| Live Apache 2.4 differential suite | Baseline | Fails ACL/Header/Auth | **76/76 passing (`137` `DIR_*` types)** |
 | `RewriteRule [R=301]` *(OLS 1.9.6, 4C pinned)* | 67,097 RPS | 396,150 RPS | **87,579 RPS (+30.5% vs Apache)** |
 | 200-line WP `.htaccess` P99 *(4C pinned)* | 133.24 ms | *Rules ignored* | **4.43 ms (30.1× lower tail latency)** |
 | Peak RSS under 200-line `.htaccess` | 87.1 MB | 48.1 MB *(rules ignored)* | **55.5 MB (-36.3% vs Apache)** |

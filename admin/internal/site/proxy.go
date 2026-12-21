@@ -221,20 +221,13 @@ func (m *Manager) UpdateProxy(ctx context.Context, name string, req QuickProxyRe
 			return fmt.Errorf("parse httpd_config.conf: %w", hperr)
 		}
 
+		liveBindings := extractListenerBindingsForVHost(hDoc, s.Name)
+		liveListeners := uniqueBindingListenerNames(liveBindings)
+		liveDomains := uniqueBindingDomains(liveBindings)
+
 		// Preserve currently bound listeners (e.g., attached SSL) when caller does not override Listeners.
-		if req.Listeners == nil && len(s.Listeners) == 0 {
-			existingBindings := extractListenerBindingsForVHost(hDoc, s.Name)
-			if len(existingBindings) > 0 {
-				lns := make([]string, 0, len(existingBindings))
-				seen := make(map[string]bool, len(existingBindings))
-				for _, b := range existingBindings {
-					if !seen[b.ListenerName] {
-						seen[b.ListenerName] = true
-						lns = append(lns, b.ListenerName)
-					}
-				}
-				s.Listeners = lns
-			}
+		if req.Listeners == nil && len(s.Listeners) == 0 && len(liveListeners) > 0 {
+			s.Listeners = append([]string(nil), liveListeners...)
 		}
 
 		prevSite := s
@@ -259,13 +252,22 @@ func (m *Manager) UpdateProxy(ctx context.Context, name string, req QuickProxyRe
 			return fmt.Errorf("updated vhconf failed round-trip: %w", verr)
 		}
 
-		if aerr := hDoc.AddVHostBlockChecked(s.Name, s.VHRoot, s.VHConfPath); aerr != nil {
-			return fmt.Errorf("%w: %w", ErrValidation, aerr)
+		domainsChanged := (req.Domain != "" || len(req.Domains) > 0) &&
+			(!equalStringSetsFold(prevSite.Domains, s.Domains) || (len(liveDomains) > 0 && !equalStringSetsFold(liveDomains, s.Domains)))
+		listenersChanged := req.Listeners != nil && !equalStringSetsFold(liveListeners, s.Listeners)
+		enabledChanged := req.Enabled != nil && *req.Enabled != prevSite.Enabled
+		needHTTPDWrite := domainsChanged || listenersChanged || enabledChanged
+
+		var updatedHTTPD string
+		if needHTTPDWrite {
+			if aerr := hDoc.AddVHostBlockChecked(s.Name, s.VHRoot, s.VHConfPath); aerr != nil {
+				return fmt.Errorf("%w: %w", ErrValidation, aerr)
+			}
+			if lerr := bindSiteListeners(hDoc, s); lerr != nil {
+				return lerr
+			}
+			updatedHTTPD = olsconf.Render(hDoc)
 		}
-		if lerr := bindSiteListeners(hDoc, s); lerr != nil {
-			return lerr
-		}
-		updatedHTTPD := olsconf.Render(hDoc)
 
 		forceHTTPSChanged := s.ForceHTTPS != prevForceHTTPS
 		defenseChanged := s.DefensePreset != prevDefensePreset || req.ClearDefensePreset
@@ -303,14 +305,18 @@ func (m *Manager) UpdateProxy(ctx context.Context, name string, req QuickProxyRe
 				needHTWrite = (!htExisted && mergedHT != "") || (htExisted && mergedHT != curHT)
 			}
 
+			changes := []olsconf.FileChange{
+				{Path: s.VHConfPath, Content: []byte(vhConf), Perm: 0o644, ExpectedSHA256: origVHETag},
+			}
+			if needHTTPDWrite {
+				changes = append(changes, olsconf.FileChange{Path: httpdConfPath, Content: []byte(updatedHTTPD), Perm: 0o644, ExpectedSHA256: origHTTPDETag})
+			}
+
 			var applyRes olsconf.MultiApplyResult
 			if m.Tx != nil {
 				var aerr error
 				applyRes, aerr = m.Tx.ApplyMulti(ctx, olsconf.MultiApplyRequest{
-					Changes: []olsconf.FileChange{
-						{Path: s.VHConfPath, Content: []byte(vhConf), Perm: 0o644, ExpectedSHA256: origVHETag},
-						{Path: httpdConfPath, Content: []byte(updatedHTTPD), Perm: 0o644, ExpectedSHA256: origHTTPDETag},
-					},
+					Changes:    changes,
 					Note:       "update proxy " + s.Name,
 					SkipReload: m.Tx.SkipReload,
 				})
@@ -321,8 +327,10 @@ func (m *Manager) UpdateProxy(ctx context.Context, name string, req QuickProxyRe
 				if werr := store.AtomicWrite(s.VHConfPath, []byte(vhConf), 0o644); werr != nil {
 					return werr
 				}
-				if werr := store.AtomicWrite(httpdConfPath, []byte(updatedHTTPD), 0o644); werr != nil {
-					return werr
+				if needHTTPDWrite {
+					if werr := store.AtomicWrite(httpdConfPath, []byte(updatedHTTPD), 0o644); werr != nil {
+						return werr
+					}
 				}
 			}
 
@@ -474,7 +482,7 @@ func applyProxyUpdateFields(s *Site, req QuickProxyRequest, curDet olsconf.VHost
 		s.UpstreamPort = upPort
 	}
 	if req.Routes != nil {
-		validatedRoutes, rerr := validateRoutes(req.Routes)
+		validatedRoutes, rerr := validateRoutesForSite(req.Routes, s.VHRoot, s.DocRoot)
 		if rerr != nil {
 			return nil, false, rerr
 		}
@@ -906,6 +914,70 @@ func (m *Manager) GetSiteDetail(_ context.Context, name string) (SiteDetail, err
 	}, nil
 }
 
+// AllowedCertRoots returns the directories permitted for explicit TLS certificate
+// file paths configured via API or diagnostic audits.
+func AllowedCertRoots(stateDir, olsRoot string) []string {
+	var roots []string
+	if stateDir != "" {
+		roots = append(roots,
+			filepath.Join(stateDir, "acme"),
+			filepath.Join(stateDir, "certs"),
+			filepath.Join(stateDir, "tls"),
+		)
+	}
+	if olsRoot != "" {
+		roots = append(roots, filepath.Join(olsRoot, "conf"))
+	}
+	roots = append(roots, "/etc/letsencrypt", "/etc/pki", "/etc/ssl")
+	return roots
+}
+
+func isPathStrictlyInside(target string, roots []string) bool {
+	for _, r := range roots {
+		cr := filepath.Clean(r)
+		rel, err := filepath.Rel(cr, target)
+		if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && !filepath.IsAbs(rel) {
+			return true
+		}
+	}
+	return false
+}
+
+// ConfineCertPath verifies rawPath is absolute, traversal-free, strictly inside
+// roots, and does not escape roots via symlinks.
+func ConfineCertPath(rawPath string, roots []string) (string, error) {
+	if !filepath.IsAbs(rawPath) || strings.ContainsRune(rawPath, 0) {
+		return "", errors.New("cert_path must be an absolute path")
+	}
+	for _, seg := range strings.FieldsFunc(rawPath, func(r rune) bool { return r == '/' || r == filepath.Separator }) {
+		if seg == ".." {
+			return "", errors.New("cert_path must not contain '..'")
+		}
+	}
+	clean := filepath.Clean(rawPath)
+	if !isPathStrictlyInside(clean, roots) {
+		return "", errors.New("cert_path is outside allowed certificate directories")
+	}
+	resolvedRoots := make([]string, 0, len(roots)*2)
+	for _, r := range roots {
+		resolvedRoots = append(resolvedRoots, r)
+		if rr, rerr := filepath.EvalSymlinks(r); rerr == nil {
+			resolvedRoots = append(resolvedRoots, rr)
+		}
+	}
+	if resolvedTarget, terr := filepath.EvalSymlinks(clean); terr == nil {
+		if !isPathStrictlyInside(resolvedTarget, resolvedRoots) {
+			return "", errors.New("cert_path escapes allowed certificate directories via symlink")
+		}
+	} else if resolvedDir, derr := filepath.EvalSymlinks(filepath.Dir(clean)); derr == nil {
+		resolvedPath := filepath.Join(resolvedDir, filepath.Base(clean))
+		if !isPathStrictlyInside(resolvedPath, resolvedRoots) {
+			return "", errors.New("cert_path escapes allowed certificate directories via symlink")
+		}
+	}
+	return clean, nil
+}
+
 // UpdateSiteDetail atomically updates a site's vhconf.conf, optional listener
 // bindings in httpd_config.conf, and optional managed 5D defense block via ApplyMulti.
 func (m *Manager) UpdateSiteDetail(ctx context.Context, name string, upd SiteDetailUpdate) (SiteDetail, olsconf.MultiApplyResult, error) {
@@ -931,6 +1003,29 @@ func (m *Manager) UpdateSiteDetail(ctx context.Context, name string, upd SiteDet
 	vhDoc, perr := olsconf.Parse(string(vhBytes))
 	if perr != nil {
 		return SiteDetail{}, res, fmt.Errorf("parse vhconf %s: %w", s.VHConfPath, perr)
+	}
+	curDet := olsconf.ExtractVHostDetail(vhDoc)
+	certRoots := AllowedCertRoots(m.Cfg.StateDir, m.Cfg.OLSRoot)
+	if cf := strings.TrimSpace(upd.Detail.SSL.CertFile); cf != "" && cf != strings.TrimSpace(curDet.SSL.CertFile) {
+		confined, ferr := ConfineCertPath(cf, certRoots)
+		if ferr != nil {
+			return SiteDetail{}, res, validationf("ssl.cert_file: %w", ferr)
+		}
+		upd.Detail.SSL.CertFile = confined
+	}
+	if kf := strings.TrimSpace(upd.Detail.SSL.KeyFile); kf != "" && kf != strings.TrimSpace(curDet.SSL.KeyFile) {
+		confined, ferr := ConfineCertPath(kf, certRoots)
+		if ferr != nil {
+			return SiteDetail{}, res, validationf("ssl.key_file: %w", ferr)
+		}
+		upd.Detail.SSL.KeyFile = confined
+	}
+	if cc := strings.TrimSpace(upd.Detail.SSL.CertChain); cc != "" && cc != "0" && cc != "1" && cc != strings.TrimSpace(curDet.SSL.CertChain) {
+		confined, ferr := ConfineCertPath(cc, certRoots)
+		if ferr != nil {
+			return SiteDetail{}, res, validationf("ssl.cert_chain: %w", ferr)
+		}
+		upd.Detail.SSL.CertChain = confined
 	}
 	if aerr := olsconf.ApplyVHostDetail(vhDoc, upd.Detail); aerr != nil {
 		return SiteDetail{}, res, fmt.Errorf("%w: %w", ErrValidation, aerr)
@@ -1458,6 +1553,66 @@ func extractListenerBindingsForVHost(doc *olsconf.Document, vhostName string) []
 		}
 	}
 	return out
+}
+
+func uniqueBindingListenerNames(bindings []olsconf.ListenerBinding) []string {
+	if len(bindings) == 0 {
+		return nil
+	}
+	lns := make([]string, 0, len(bindings))
+	seen := make(map[string]bool, len(bindings))
+	for _, b := range bindings {
+		if b.ListenerName != "" && !seen[b.ListenerName] {
+			seen[b.ListenerName] = true
+			lns = append(lns, b.ListenerName)
+		}
+	}
+	return lns
+}
+
+func uniqueBindingDomains(bindings []olsconf.ListenerBinding) []string {
+	if len(bindings) == 0 {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, b := range bindings {
+		for _, raw := range strings.FieldsFunc(b.Domains, func(r rune) bool {
+			return r == ',' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
+		}) {
+			d := strings.ToLower(strings.TrimSpace(raw))
+			if d == "" || d == "*" || seen[d] {
+				continue
+			}
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func equalStringSetsFold(a, b []string) bool {
+	setA := make(map[string]bool, len(a))
+	for _, s := range a {
+		if norm := strings.ToLower(strings.TrimSpace(s)); norm != "" {
+			setA[norm] = true
+		}
+	}
+	setB := make(map[string]bool, len(b))
+	for _, s := range b {
+		if norm := strings.ToLower(strings.TrimSpace(s)); norm != "" {
+			setB[norm] = true
+		}
+	}
+	if len(setA) != len(setB) {
+		return false
+	}
+	for k := range setA {
+		if !setB[k] {
+			return false
+		}
+	}
+	return true
 }
 
 func buildImportedSiteChecked(olsRoot string, vh olsconf.VHostBlock, meta vhostListenerMeta) (Site, bool) {

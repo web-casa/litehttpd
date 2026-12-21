@@ -106,6 +106,22 @@ var (
 		"Chmod":             true,
 		"Chown":             true,
 	}
+
+	// RULE-09: Approved files permitted to dial unix domain sockets directly.
+	// Every entry must validate paths against explicit allowlists or fixed control sockets.
+	unixDialAllowlist = map[string]bool{
+		"internal/healthmon/healthmon.go": true,
+		"internal/diag/diag.go":           true,
+		"internal/firewalld/client.go":    true,
+		"internal/discover/containers.go": true,
+		"cmd/litehttpd-admin/mcp_cmd.go":  true,
+	}
+
+	// RULE-10: Approved files permitted to initialize or mutate Transaction.AllowedRoots / EnsureAllowedRoot.
+	allowedRootsMutateAllowlist = map[string]bool{
+		"internal/server/server.go":           true,
+		"cmd/litehttpd-admin/cli_commands.go": true,
+	}
 )
 
 const (
@@ -374,6 +390,20 @@ func checkFile(fset *token.FileSet, fullPath, relSlash string) ([]Finding, error
 				}
 			}
 
+			// RULE-09: no-raw-unix-dial outside approved UDS-guarded files.
+			if isRawUnixDialCall(pkgPath, x) && !unixDialAllowlist[relSlash] {
+				addFinding("RULE-09(no-raw-unix-dial)", SeverityError, x.Pos(),
+					fmt.Sprintf("raw unix socket dial in %s is forbidden; use netguard.ValidateUDSTarget in an approved helper", relSlash))
+			}
+
+			// RULE-10: forbid EnsureAllowedRoot outside internal/olsconf/ and init sites.
+			if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "EnsureAllowedRoot" {
+				if !strings.HasPrefix(relSlash, "internal/olsconf/") && !allowedRootsMutateAllowlist[relSlash] {
+					addFinding("RULE-10(no-allowed-roots-mutation)", SeverityError, x.Pos(),
+						fmt.Sprintf("EnsureAllowedRoot() in %s is forbidden; pass ExtraAllowedRoots on the single request instead", relSlash))
+				}
+			}
+
 		case *ast.BasicLit:
 			if x.Kind != token.STRING {
 				break
@@ -394,6 +424,19 @@ func checkFile(fset *token.FileSet, fullPath, relSlash string) ([]Finding, error
 			}
 
 		case *ast.AssignStmt:
+			// RULE-10: forbid direct assignment to .AllowedRoots or .AllowedRoots[i] outside internal/olsconf/ and init sites.
+			if !strings.HasPrefix(relSlash, "internal/olsconf/") && !allowedRootsMutateAllowlist[relSlash] {
+				for _, lhs := range x.Lhs {
+					target := lhs
+					if idx, ok := lhs.(*ast.IndexExpr); ok {
+						target = idx.X
+					}
+					if sel, ok := target.(*ast.SelectorExpr); ok && sel.Sel.Name == "AllowedRoots" {
+						addFinding("RULE-10(no-allowed-roots-mutation)", SeverityError, lhs.Pos(),
+							fmt.Sprintf("direct mutation of AllowedRoots in %s is forbidden; pass ExtraAllowedRoots on the single request instead", relSlash))
+					}
+				}
+			}
 			// RULE-07: err-not-silently-discarded-in-security-paths
 			if len(x.Rhs) == 1 && discardsLastLHS(x.Lhs) {
 				if call, ok := x.Rhs[0].(*ast.CallExpr); ok {
@@ -430,6 +473,34 @@ func checkFile(fset *token.FileSet, fullPath, relSlash string) ([]Finding, error
 	})
 
 	return findings, nil
+}
+
+func isRawUnixDialCall(pkgPath string, call *ast.CallExpr) bool {
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	var netArgIdx int
+	switch sel.Sel.Name {
+	case "Dial", "DialTimeout":
+		netArgIdx = 0
+	case "DialContext":
+		if pkgPath == "net" {
+			return false
+		}
+		netArgIdx = 1
+	default:
+		return false
+	}
+	if len(call.Args) <= netArgIdx {
+		return false
+	}
+	lit, ok := call.Args[netArgIdx].(*ast.BasicLit)
+	if !ok || lit.Kind != token.STRING {
+		return false
+	}
+	val, err := strconv.Unquote(lit.Value)
+	return err == nil && (val == "unix" || val == "unixgram" || val == "unixpacket")
 }
 
 func isProcessLaunchCall(pkgPath, fnName string) bool {

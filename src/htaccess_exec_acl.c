@@ -9,6 +9,7 @@
  */
 #include "htaccess_exec_acl.h"
 #include "htaccess_cidr.h"
+#include "htaccess_client_ip.h"
 
 #include <string.h>
 #include <strings.h>
@@ -106,41 +107,44 @@ int exec_access_control(lsi_session_t *session, const htaccess_directive_t *dire
             return LSI_OK;
     }
 
-    /* Get client IP */
-    ip_str = lsi_session_get_client_ip(session, &ip_len);
-    if (!ip_str || ip_len <= 0)
-        return LSI_OK; /* No client IP available, allow by default */
+    int xff_explicit_off = 0;
+    char trusted_cidrs[1024];
+    int mp_rc = htaccess_merge_trusted_proxies(directives, 1, 1, trusted_cidrs,
+                                               sizeof(trusted_cidrs), &xff_explicit_off);
+    if (mp_rc != 0) {
+        lsi_session_set_status(session, 403);
+        return LSI_ERROR;
+    }
+
+    /* Resolve authoritative client IP (PROXY_REMOTE_ADDR > get_client_ip by length,
+     * loopback ESI subrequest HMAC guard, multi-hop right-to-left XFF peeling).
+     * Fail closed (403) when client IP is missing, poisoned, or unparseable. */
+    char ip_buf[64];
+    int peer_trusted = 0;
+    if (htaccess_resolve_client_ip_ex(session, trusted_cidrs, !xff_explicit_off, ip_buf,
+                                      sizeof(ip_buf), &peer_trusted) != 0) {
+        lsi_session_set_status(session, 403);
+        return LSI_ERROR;
+    }
+    ip_str = ip_buf;
+    ip_len = (int)strlen(ip_buf);
+    (void)ip_len;
 
     /* Detect IPv6 by presence of colon */
     if (strchr(ip_str, ':')) {
         is_ipv6 = 1;
         if (ip_parse_v6(ip_str, client_v6) != 0) {
-            /* Cannot parse IPv6 — apply default policy */
-            if (order == ORDER_ALLOW_DENY) {
-                lsi_session_set_status(session, 403);
-                return LSI_ERROR;
-            }
-            return LSI_OK;
+            lsi_session_set_status(session, 403);
+            return LSI_ERROR;
         }
         /* Detect IPv4-mapped IPv6 (::ffff:A.B.C.D) — extract embedded IPv4
          * so IPv4 ACL rules work for mapped clients */
-        if (client_v6[0] == 0 && client_v6[1] == 0 && client_v6[2] == 0 && client_v6[3] == 0 &&
-            client_v6[4] == 0 && client_v6[5] == 0 && client_v6[6] == 0 && client_v6[7] == 0 &&
-            client_v6[8] == 0 && client_v6[9] == 0 && client_v6[10] == 0xff &&
-            client_v6[11] == 0xff) {
-            /* Extract IPv4 from bytes 12-15 */
-            client_ip = ((uint32_t)client_v6[12] << 24) | ((uint32_t)client_v6[13] << 16) |
-                        ((uint32_t)client_v6[14] << 8) | (uint32_t)client_v6[15];
+        if (cidr_unwrap_v4_mapped(client_v6, &client_ip))
             is_ipv6 = 0; /* Treat as IPv4 for ACL matching */
-        }
     } else {
         if (ip_parse(ip_str, &client_ip) != 0) {
-            /* Cannot parse client IP. Apply the Order's default policy. */
-            if (order == ORDER_ALLOW_DENY) {
-                lsi_session_set_status(session, 403);
-                return LSI_ERROR;
-            }
-            return LSI_OK;
+            lsi_session_set_status(session, 403);
+            return LSI_ERROR;
         }
     }
 

@@ -44,7 +44,7 @@ unsafe fn slice_from_raw<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], i32
     if len == 0 {
         return Ok(&[]);
     }
-    if ptr.is_null() {
+    if ptr.is_null() || len > isize::MAX as usize {
         return Err(LHT_RS_ERR_ARG);
     }
     Ok(slice::from_raw_parts(ptr, len))
@@ -185,6 +185,7 @@ pub unsafe extern "C" fn lht_altcha_verify_post(
         if out.is_null() {
             return LHT_RS_ERR_ARG;
         }
+        core::ptr::write_bytes(out, 0, 1);
         let body = match slice_from_raw(body_ptr, body_len) {
             Ok(s) => s,
             Err(e) => return e,
@@ -2418,5 +2419,40 @@ mod tests {
         assert_eq!(pl, 0);
         assert!(u.iter().all(|&b| b == 0));
         assert!(p.iter().all(|&b| b == 0));
+
+        // Oversized len > isize::MAX must be rejected with LHT_RS_ERR_ARG.
+        assert_eq!(
+            unsafe { lht_sha256(b"a".as_ptr(), (isize::MAX as usize) + 1, out.as_mut_ptr()) },
+            LHT_RS_ERR_ARG
+        );
+
+        // lht_altcha_verify_post must zero *out on entry even when verification fails early.
+        let mut altcha_out = LhtAltchaVerifyOut {
+            challenge_hash_hex: [0xAA; 33],
+            expires_unix: 12345,
+            clean_target: [0xBB; 2048],
+            clean_target_len: 99,
+        };
+        let rc_alt = unsafe {
+            lht_altcha_verify_post(
+                core::ptr::null(),
+                1,
+                0,
+                b"secret".as_ptr(),
+                6,
+                b"example.com".as_ptr(),
+                11,
+                b"203.0.113.1".as_ptr(),
+                11,
+                1_700_000_000,
+                1000,
+                &mut altcha_out,
+            )
+        };
+        assert_eq!(rc_alt, LHT_RS_ERR_ARG);
+        assert!(altcha_out.challenge_hash_hex.iter().all(|&b| b == 0));
+        assert_eq!(altcha_out.expires_unix, 0);
+        assert!(altcha_out.clean_target.iter().all(|&b| b == 0));
+        assert_eq!(altcha_out.clean_target_len, 0);
     }
 }

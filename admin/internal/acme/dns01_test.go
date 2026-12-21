@@ -682,6 +682,7 @@ func TestIssueDNS01WildcardDualTXTReusedAuthzAndCleanupRecovery(t *testing.T) {
 	srv, _ := newMockDNS01ACMEServer(t, fakeDNS, false)
 
 	client := NewClient(st, filepath.Join(dir, "ch"), srv.URL+"/directory", "ops@example.com")
+	client.HTTPClient = srv.Client()
 	client.PollInterval = 5 * time.Millisecond
 	client.DNSPollInterval = 5 * time.Millisecond
 	client.DNSPollTimeout = 200 * time.Millisecond
@@ -735,6 +736,7 @@ func TestIssueDNS01WildcardDualTXTReusedAuthzAndCleanupRecovery(t *testing.T) {
 	fakeDNS2 := newFakeDNSProvider()
 	srv2, _ := newMockDNS01ACMEServer(t, fakeDNS2, true)
 	c2 := NewClient(st2, filepath.Join(dir2, "ch"), srv2.URL+"/directory", "ops@example.com")
+	c2.HTTPClient = srv2.Client()
 	c2.PollInterval = 5 * time.Millisecond
 	c2.DNSPollInterval = 5 * time.Millisecond
 	c2.TXTResolver = fakeDNS2
@@ -751,6 +753,7 @@ func TestIssueDNS01WildcardDualTXTReusedAuthzAndCleanupRecovery(t *testing.T) {
 	fakeDNS3 := newFakeDNSProvider()
 	srv3, _ := newMockDNS01ACMEServer(t, fakeDNS3, false)
 	c3 := NewClient(st3, filepath.Join(dir3, "ch"), srv3.URL+"/directory", "ops@example.com")
+	c3.HTTPClient = srv3.Client()
 	c3.TXTResolver = cnameStubResolver{cname: "delegated.auth.other.net."}
 	if _, cerr := c3.IssueDNS01(context.Background(), []string{"example.com", "*.example.com"}, "dp_2222222222222222", fakeDNS3, false); !errors.Is(cerr, ErrCNAMEDelegation) {
 		t.Fatalf("expected ErrCNAMEDelegation, got %v", cerr)
@@ -784,6 +787,7 @@ func TestIssueDNS01WildcardDualTXTReusedAuthzAndCleanupRecovery(t *testing.T) {
 	}
 	srv4, _ := newMockDNS01ACMEServer(t, fakeDNS4, false)
 	c4 := NewClient(st4, filepath.Join(dir4, "ch"), srv4.URL+"/directory", "ops@example.com")
+	c4.HTTPClient = srv4.Client()
 	c4.DNSPollInterval = 5 * time.Millisecond
 	c4.DNSPollTimeout = 100 * time.Millisecond
 	c4.TXTResolver = fakeDNS4

@@ -234,6 +234,8 @@ int directive_category(directive_type_t type)
     case DIR_CACHE_LOOKUP:
     case DIR_LITEMAGE:
     case DIR_ESI_ENABLE:
+    case DIR_ESI_REQUIRE_RESPONSE_HEADER:
+    case DIR_ESI_INCLUDE_ALLOW_PREFIX:
     case DIR_SEC_RULE_ENGINE:
         return ALLOW_OVERRIDE_FILEINFO;
 
@@ -421,6 +423,10 @@ const char *directive_default_name(directive_type_t type)
         return "SecRuleEngine";
     case DIR_ESI_ENABLE:
         return "EsiEnable";
+    case DIR_ESI_REQUIRE_RESPONSE_HEADER:
+        return "EsiRequireResponseHeader";
+    case DIR_ESI_INCLUDE_ALLOW_PREFIX:
+        return "EsiIncludeAllowPrefix";
     case DIR_BRUTE_FORCE_PROTECTION:
         return "BruteForceProtection";
     case DIR_BRUTE_FORCE_ALLOWED_ATTEMPTS:

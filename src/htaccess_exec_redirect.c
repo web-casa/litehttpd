@@ -75,6 +75,18 @@ static int substitute_backrefs(const char *tmpl, const char *uri, const htre_mat
     return 0;
 }
 
+static int redirect_has_ctl_char(const char *s, size_t len)
+{
+    if (!s)
+        return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20u || c == 0x7fu)
+            return 1;
+    }
+    return 0;
+}
+
 /**
  * Collapse multiple leading slashes/backslashes on relative redirect URLs to
  * prevent protocol-relative open redirects ("//evil.com", "/\evil.com").
@@ -230,10 +242,11 @@ int exec_redirect(lsi_session_t *session, const htaccess_directive_t *dir)
             return 1;
         }
 
-        /* Reject URLs containing CR/LF (header injection defense) — fail closed */
-        if (memchr(url_buf, '\r', (size_t)url_len) || memchr(url_buf, '\n', (size_t)url_len)) {
+        /* Reject URLs containing C0/DEL control characters (CR/LF/HT/NUL — header
+         * injection & protocol-relative open-redirect bypass defense) — fail closed */
+        if (redirect_has_ctl_char(url_buf, (size_t)url_len)) {
             lsi_log(session, LSI_LOG_WARN,
-                    "[htaccess] Redirect target contained CR/LF — rejecting (400)");
+                    "[htaccess] Redirect target contained control character — rejecting (400)");
             lsi_session_set_status(session, 400);
             lsi_session_end_resp(session);
             return 1;
@@ -359,11 +372,12 @@ int exec_redirect_match(lsi_session_t *session, const htaccess_directive_t *dir)
         return 1;
     }
 
-    /* Reject URLs containing CR/LF (header injection defense) — fail closed */
-    if (memchr(sc->url_buf, '\r', (size_t)url_len) || memchr(sc->url_buf, '\n', (size_t)url_len)) {
+    /* Reject URLs containing C0/DEL control characters (CR/LF/HT/NUL — header
+     * injection & protocol-relative open-redirect bypass defense) — fail closed */
+    if (redirect_has_ctl_char(sc->url_buf, (size_t)url_len)) {
         free(sc);
         lsi_log(session, LSI_LOG_WARN,
-                "[htaccess] RedirectMatch target contained CR/LF — rejecting (400)");
+                "[htaccess] RedirectMatch target contained control character — rejecting (400)");
         lsi_session_set_status(session, 400);
         lsi_session_end_resp(session);
         return 1;

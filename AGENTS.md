@@ -206,3 +206,37 @@ use indented `printf "%s\n"` lines instead.
   same OLS version (e.g., `2.13.0` -> `2.13.1` on OLS `1.9.6`), bump
   `Release:` in `packaging/openlitespeed-litehttpd.spec` (`1.litehttpd` ->
   `2.litehttpd`) so `dnf upgrade` recognizes the update cleanly.
+
+---
+
+## 7. Mandatory Security Invariants & Pre-Release Adversarial Audit
+
+Every change across C11, Rust, Go, packaging, systemd, and CI MUST preserve all
+six security invariants, and every release MUST pass `bash scripts/security-guard.sh`
+alongside an adversarial review:
+
+1. **Fail-Closed**: Protection gates (ACL, Auth, Edge Auth, BotChallenge,
+   ALTCHA, RateLimit, policy signature verification) MUST deny/error on internal,
+   buffer, regex, or parse failure — never fall through to serve protected content.
+2. **Multi-Tenant Isolation**: Per-request env vars, `SetEnvIf`, SHM keys, and
+   LSCache keys MUST scope cleanly to the declaring vhost/doc_root/file; block
+   internal env prefixes (`LITEHTTPD_`, `HTACCESS_`, `LITESPEED_`, `LSAPI_`,
+   `LSCACHE_`, `VERIFIED_BOT*`, `BOT_SCORE*`) from `.htaccess` writes.
+3. **Path / UDS Confinement**: File loads (`.htaccess`, `AuthUserFile`,
+   `AuthGroupFile`, templates, ACME webroot) MUST reject symlinks/traversal and
+   confine to authorized roots (`O_NOFOLLOW` + canonicalization); privileged UDS
+   operations MUST verify `SO_PEERCRED`.
+4. **Input / Memory Bounds**: Untrusted HTTP headers, bodies, query strings,
+   cookies, `.htaccess` files, and `ap_expr` inputs MUST enforce hard size/depth/
+   iteration limits with zero unbounded stack frames (>8 KB) or panic unwinds
+   across FFI.
+5. **Cache / Privacy Isolation**: Responses gated by dynamic auth, API keys,
+   JWTs, bot verification, or per-client headers MUST emit anti-poisoning cache
+   controls (`Cache-Control: private`/`no-store` or `X-LiteSpeed-Cache-Control: no-cache`
+   + appropriate `Vary`) and never expose secrets on argv or in logs.
+6. **Symlink / Privilege Safety**: Root maintainer scriptlets and daemons MUST
+   drop privileges (`runuser -u lsadm`) when writing inside service-owned
+   directories, use `umask 077` for secrets, pass `chown -h`, reject privileged
+   worker groups (`GID == 0`, `wheel`, `sudo`, `docker`, etc.), preserve admin
+   `/etc/tmpfiles.d/` overrides (`! -e && ! -L`), pin GPG keys by exact 40-char
+   fingerprint, and keep CI workflows at `contents: read` least privilege.

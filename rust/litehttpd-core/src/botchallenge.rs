@@ -124,9 +124,7 @@ pub fn make_salt(
 fn scoped_cookie_mac(secret: &[u8], cls: &str, host: &[u8], difficulty: i32, exp: i64) -> [u8; 32] {
     let host_s = String::from_utf8_lossy(host);
     let msg = format!("lhc2|{}|{}|{}|{}", cls, host_s, difficulty, exp);
-    let bytes = msg.as_bytes();
-    let take = if bytes.len() > 319 { 319 } else { bytes.len() };
-    hmac_sha256(secret, &bytes[..take])
+    hmac_sha256(secret, msg.as_bytes())
 }
 
 /// Mint scoped credential cookie `"<exp>|<64-hex-mac>"`.
@@ -732,6 +730,25 @@ mod tests {
         );
         assert_eq!(
             check_cookie(secret, b"1.2.3.4", b"other.com", 16, 1500, &cookie[..clen]),
+            LHT_RS_ERR_VERIFY
+        );
+
+        // Long hostnames differing only beyond byte 319 MUST NOT collide.
+        let mut long_a = vec![b'a'; 340];
+        let mut long_b = vec![b'a'; 340];
+        long_b[339] = b'b';
+        let clen_a = mint_cookie(secret, b"1.2.3.4", &long_a, 16, 2000, &mut cookie).unwrap();
+        assert_eq!(
+            check_cookie(secret, b"1.2.3.4", &long_a, 16, 1500, &cookie[..clen_a]),
+            LHT_RS_OK
+        );
+        assert_eq!(
+            check_cookie(secret, b"1.2.3.4", &long_b, 16, 1500, &cookie[..clen_a]),
+            LHT_RS_ERR_VERIFY
+        );
+        long_a[339] = b'c';
+        assert_eq!(
+            check_cookie(secret, b"1.2.3.4", &long_a, 16, 1500, &cookie[..clen_a]),
             LHT_RS_ERR_VERIFY
         );
     }

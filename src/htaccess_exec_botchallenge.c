@@ -8,6 +8,7 @@
 #include "htaccess_exec_botchallenge.h"
 #include "htaccess_botcrypto.h"
 #include "htaccess_cidr.h"
+#include "htaccess_client_ip.h"
 #include "htaccess_exec_altcha.h"
 #include "htaccess_expr.h"
 #include "htaccess_firewall_client.h"
@@ -455,89 +456,17 @@ int bc_check_cookie(const char *client_ip, const char *cookie_value)
 
 /* ── effective client IP (trusted-proxy aware, IPv4 + IPv6) ──────── */
 
-/* rightmost XFF token from an arbitrary-length slice (never truncates at 512B). */
-static int bc_xff_rightmost_into(const char *xff, size_t xff_len, char *out, size_t out_sz)
-{
-    if (!xff || xff_len == 0 || !out || out_sz == 0)
-        return -1;
-    return (lht_bc_xff_rightmost((const uint8_t *)xff, xff_len, (uint8_t *)out, out_sz, NULL) ==
-            LHT_RS_OK)
-               ? 0
-               : -1;
-}
-
-/* space/comma separated IPv4 & IPv6 CIDR list membership (with ::ffff: unwrap) */
-static int bc_ip_in_cidrs(const char *ip, const char *list)
-{
-    if (!ip || !list)
-        return 0;
-
-    uint32_t v4_ip = 0;
-    int have_v4 = (ip_parse(ip, &v4_ip) == 0);
-    uint8_t v6_ip[16];
-    int have_v6 = 0;
-    if (!have_v4 && ip_parse_v6(ip, v6_ip) == 0) {
-        have_v6 = 1;
-        if (cidr_unwrap_v4_mapped(v6_ip, &v4_ip))
-            have_v4 = 1;
-    }
-    if (!have_v4 && !have_v6)
-        return 0;
-
-    char *copy = strdup(list);
-    if (!copy)
-        return 0;
-    int hit = 0;
-    char *sp = NULL;
-    for (char *tok = strtok_r(copy, " ,\t", &sp); tok; tok = strtok_r(NULL, " ,\t", &sp)) {
-        if (strchr(tok, ':')) {
-            cidr_v6_t c6;
-            if (have_v6 && cidr_v6_parse(tok, &c6) == 0 && cidr_v6_match(&c6, v6_ip)) {
-                hit = 1;
-                break;
-            }
-        } else {
-            cidr_v4_t c4;
-            if (have_v4 && cidr_parse(tok, &c4) == 0 && cidr_match(&c4, v4_ip)) {
-                hit = 1;
-                break;
-            }
-        }
-    }
-    free(copy);
-    return hit;
-}
-
-static int bc_pick_effective_ip_slice(const char *peer_ip, const char *xff, size_t xff_len,
-                                      const char *trusted_cidrs, char *out, size_t out_sz,
-                                      int *peer_is_trusted_out)
-{
-    const char *chosen = peer_ip ? peer_ip : "unknown";
-    int trusted = 0;
-    if (trusted_cidrs && trusted_cidrs[0] && peer_ip && peer_ip[0] &&
-        bc_ip_in_cidrs(peer_ip, trusted_cidrs)) {
-        trusted = 1;
-        if (xff && xff_len > 0) {
-            char xff_ip[64];
-            if (bc_xff_rightmost_into(xff, xff_len, xff_ip, sizeof(xff_ip)) == 0) {
-                snprintf(out, out_sz, "%s", xff_ip);
-                if (peer_is_trusted_out)
-                    *peer_is_trusted_out = 1;
-                return 0;
-            }
-        }
-    }
-    if (peer_is_trusted_out)
-        *peer_is_trusted_out = trusted;
-    snprintf(out, out_sz, "%s", chosen);
-    return 0;
-}
-
 int bc_pick_effective_ip(const char *peer_ip, const char *xff, const char *trusted_cidrs, char *out,
                          size_t out_sz)
 {
-    return bc_pick_effective_ip_slice(peer_ip, xff, xff ? strlen(xff) : 0, trusted_cidrs, out,
-                                      out_sz, NULL);
+    struct iovec one = {.iov_base = (void *)xff, .iov_len = xff ? strlen(xff) : 0};
+    int rc = htaccess_pick_effective_ip_multi(peer_ip, (xff && one.iov_len > 0) ? &one : NULL,
+                                              (xff && one.iov_len > 0) ? 1u : 0u, trusted_cidrs,
+                                              out, out_sz, NULL);
+    if (rc != 0 && out && out_sz > 0) {
+        snprintf(out, out_sz, "%s", (peer_ip && peer_ip[0]) ? peer_ip : "unknown");
+    }
+    return 0;
 }
 
 /* ── challenge page ──────────────────────────────────────────────── */
@@ -843,7 +772,8 @@ typedef struct {
     int altcha_invisible;
     const char *altcha_if;
     const char *exempt_re;
-    const char *trusted_proxies;
+    char trusted_proxies[1024];
+    int trusted_proxies_overflow;
     const char *page_path;
     const char *cond_expr;
     int enable_state; /* 0 = unset, 1 = explicit On, -1 = explicit Off */
@@ -923,25 +853,38 @@ static int has_lhc_param(const char *qs, int qs_len)
     return 0;
 }
 
+static size_t bc_pct_decode(const char *src, size_t src_len, char *dst, size_t dst_cap,
+                            int plus_to_space);
+
+static int bc_path_matches_wp_login(const char *path, size_t plen)
+{
+    while (plen > 1u && path[0] == '/' && path[1] == '/') {
+        path++;
+        plen--;
+    }
+    static const char *const targets[] = {"/wp-login.php", "/xmlrpc.php"};
+    for (size_t t = 0; t < 2; t++) {
+        size_t tl = strlen(targets[t]);
+        if (plen >= tl && strncasecmp(path + plen - tl, targets[t], tl) == 0)
+            return 1;
+    }
+    return 0;
+}
+
 static int bc_uri_matches_wp_login(const char *uri, int uri_len)
 {
     if (!uri || uri_len <= 0)
         return 0;
     /* Strip query string if embedded in URI */
-    int plen = uri_len;
-    for (int i = 0; i < uri_len; i++) {
-        if (uri[i] == '?') {
-            plen = i;
-            break;
-        }
-    }
-    static const char *const targets[] = {"/wp-login.php", "/xmlrpc.php"};
-    for (size_t t = 0; t < 2; t++) {
-        size_t tl = strlen(targets[t]);
-        if ((size_t)plen >= tl && strncasecmp(uri + plen - (int)tl, targets[t], tl) == 0)
-            return 1;
-    }
-    return 0;
+    size_t plen = (size_t)uri_len;
+    const char *q = (const char *)memchr(uri, '?', (size_t)uri_len);
+    if (q)
+        plen = (size_t)(q - uri);
+    if (bc_path_matches_wp_login(uri, plen))
+        return 1;
+    char dec_path[2048];
+    size_t dlen = bc_pct_decode(uri, plen < 2047u ? plen : 2047u, dec_path, sizeof(dec_path), 0);
+    return (dlen > 0 && bc_path_matches_wp_login(dec_path, dlen)) ? 1 : 0;
 }
 
 static int bc_hex_digit(char c)
@@ -1113,13 +1056,27 @@ static int bc_ua_matches_regex(lsi_session_t *session, int cache_tag, const char
     htre_regex_t *re = htre_get_cached(cache_tag, pattern, HTRE_ICASE, err, sizeof(err));
     if (!re)
         return 0;
-    char uabuf[512];
-    if (ua_len > 511)
-        ua_len = 511;
-    memcpy(uabuf, ua, (size_t)ua_len);
-    uabuf[ua_len] = '\0';
+    char stack_buf[512];
+    char *heap_buf = NULL;
+    const char *subject = stack_buf;
+    size_t slen = (size_t)ua_len;
+    if (slen > (size_t)HTRE_SUBJECT_MAX)
+        slen = (size_t)HTRE_SUBJECT_MAX;
+    if (slen < sizeof(stack_buf)) {
+        memcpy(stack_buf, ua, slen);
+        stack_buf[slen] = '\0';
+    } else {
+        heap_buf = (char *)malloc(slen + 1u);
+        if (!heap_buf)
+            return 0;
+        memcpy(heap_buf, ua, slen);
+        heap_buf[slen] = '\0';
+        subject = heap_buf;
+    }
     htre_match_t m[1];
-    return (htre_exec(re, uabuf, 1, m) == HTRE_MATCH) ? 1 : 0;
+    int matched = (htre_exec(re, subject, 1, m) == HTRE_MATCH) ? 1 : 0;
+    free(heap_buf);
+    return matched;
 }
 
 /* Returns 0=absent, 1=present(no deny), 2=present(with deny) */
@@ -1244,7 +1201,6 @@ static void bc_collect_cfg(const htaccess_directive_t *directives, bc_cfg_t *cfg
             cfg->exempt_re = d->value;
             break;
         case DIR_BOT_CHALLENGE_TRUSTED_PROXY:
-            cfg->trusted_proxies = d->value;
             break;
         case DIR_BOT_CHALLENGE_PAGE:
             cfg->page_path = d->value;
@@ -1329,6 +1285,12 @@ static void bc_collect_cfg(const htaccess_directive_t *directives, bc_cfg_t *cfg
         }
     }
 
+    if (htaccess_merge_trusted_proxies(directives, 0, 1, cfg->trusted_proxies,
+                                       sizeof(cfg->trusted_proxies), NULL) != 0) {
+        cfg->trusted_proxies_overflow = 1;
+        cfg->trusted_proxies[0] = '\0';
+    }
+
     if (cfg->ttl < 60)
         cfg->ttl = 60;
     if (cfg->ttl > 2592000L)
@@ -1399,25 +1361,29 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
     if (in->phase == BC_PHASE_LATE && rctx && rctx->challenge_early_passed)
         return BC_PASS;
 
-    int ip_len = 0;
-    const char *peer = lsi_session_get_client_ip(session, &ip_len);
-    char peerbuf[64];
-    if (peer && ip_len > 0) {
-        if (ip_len > 63)
-            ip_len = 63;
-        memcpy(peerbuf, peer, (size_t)ip_len);
-        peerbuf[ip_len] = '\0';
-        peer = peerbuf;
-    } else {
-        peer = NULL;
-    }
+#define BC_MISSING_DOCROOT_SENTINEL 0x9e3779b97f4a7c15ULL
 
-    int xff_len = 0;
-    const char *xff = lsi_session_get_req_header_by_name(session, "X-Forwarded-For", 15, &xff_len);
     char ipbuf[64];
     int peer_is_trusted = 0;
-    bc_pick_effective_ip_slice(peer, xff, xff_len > 0 ? (size_t)xff_len : 0, cfg.trusted_proxies,
-                               ipbuf, sizeof(ipbuf), &peer_is_trusted);
+    int cip_rc = cfg.trusted_proxies_overflow
+                     ? -1
+                     : htaccess_resolve_client_ip_ex(session, cfg.trusted_proxies, 1, ipbuf,
+                                                     sizeof(ipbuf), &peer_is_trusted);
+    if (cip_rc == HTACCESS_CIP_ERR_ESI_FORGED) {
+        lsi_log(session, LSI_LOG_WARN,
+                "mod_htaccess: BotChallenge forged ESI subrequest from loopback, denying (403)");
+        lsi_session_set_status(session, 403);
+        lsi_session_end_resp(session);
+        return BC_DENY;
+    }
+    if (cip_rc != 0) {
+        char peer_fb[64];
+        int poisoned = 0;
+        if (htaccess_resolve_tcp_peer(session, peer_fb, sizeof(peer_fb), &poisoned) != 0 ||
+            htaccess_ip_normalize(peer_fb, ipbuf, sizeof(ipbuf)) != 0) {
+            snprintf(ipbuf, sizeof(ipbuf), "%s", "unknown");
+        }
+    }
     const char *ip = ipbuf;
 
     char norm_ip[48];
@@ -1430,8 +1396,8 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
 
     int dr_len = 0;
     const char *doc_root = lsi_session_get_doc_root(session, &dr_len);
-    uint64_t dr_hash = (doc_root && dr_len > 0) ? bc_docroot_fnv1a(doc_root, dr_len)
-                                                : bc_docroot_fnv1a(host, (int)strlen(host));
+    uint64_t dr_hash =
+        (doc_root && dr_len > 0) ? bc_docroot_fnv1a(doc_root, dr_len) : BC_MISSING_DOCROOT_SENTINEL;
 
     char scope_key[72] = {0};
     char ip_key[72] = {0};
@@ -1671,20 +1637,26 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
      * BC_OFF) or BotChallengeRobotList/Exempt (returning BC_PASS) cannot silently
      * bypass AIPolicy (which manages its own AIPolicyExempt list). */
     if (!in->ai_challenge_required) {
-        /* 4. Optional BotChallengeIf expression (AND filter, fail-open on syntax error). */
+        /* 4. Optional BotChallengeIf expression (AND filter, fail-closed on syntax/eval error). */
         if (cfg.cond_expr && cfg.cond_expr[0]) {
             expr_node_t *e = expr_parse(cfg.cond_expr);
             if (!e) {
-                lsi_log(session, LSI_LOG_WARN,
+                lsi_log(session, LSI_LOG_ERROR,
                         "mod_htaccess: BotChallengeIf expression unparsable "
-                        "(gate disabled): %s",
+                        "(failing closed, enforcing challenge): %s",
                         cfg.cond_expr);
-                return BC_OFF;
+            } else {
+                int hit = expr_eval(session, e);
+                expr_free(e);
+                if (hit < 0) {
+                    lsi_log(session, LSI_LOG_ERROR,
+                            "mod_htaccess: BotChallengeIf expression eval failed "
+                            "(failing closed, enforcing challenge): %s",
+                            cfg.cond_expr);
+                } else if (hit == 0) {
+                    return BC_OFF;
+                }
             }
-            int hit = expr_eval(session, e);
-            expr_free(e);
-            if (!hit)
-                return BC_OFF;
         }
 
         /* 5. UA permanent allowlist (BotChallengeExempt). */
@@ -1752,21 +1724,16 @@ int exec_bot_challenge_gate(lsi_session_t *session, const htaccess_directive_t *
         if (cfg.altcha_if && cfg.altcha_if[0]) {
             expr_node_t *ae = expr_parse(cfg.altcha_if);
             if (!ae) {
-                lsi_log(session, LSI_LOG_WARN, "mod_htaccess: AltchaIf expression unparsable: %s",
+                lsi_log(session, LSI_LOG_WARN,
+                        "mod_htaccess: AltchaIf expression unparsable "
+                        "(falling back to builtin PoW): %s",
                         cfg.altcha_if);
-                if (in->ai_challenge_required)
-                    altcha_ok = 0; /* Fall back to builtin PoW instead of bypassing AIPolicy */
-                else
-                    return BC_PASS;
+                altcha_ok = 0;
             } else {
                 int ahit = expr_eval(session, ae);
                 expr_free(ae);
-                if (!ahit) {
-                    if (in->ai_challenge_required)
-                        altcha_ok = 0;
-                    else
-                        return BC_PASS;
-                }
+                if (!ahit)
+                    altcha_ok = 0;
             }
         }
         if (!is_https) {
@@ -1905,24 +1872,24 @@ void bc_peek_reputation_and_clearance(lsi_session_t *session,
     char ipbuf[64];
     const char *ip = effective_ip;
     if (!ip || !ip[0]) {
-        int ip_len = 0;
-        const char *peer = lsi_session_get_client_ip(session, &ip_len);
-        char peerbuf[64];
-        if (peer && ip_len > 0) {
-            if (ip_len > 63)
-                ip_len = 63;
-            memcpy(peerbuf, peer, (size_t)ip_len);
-            peerbuf[ip_len] = '\0';
-            peer = peerbuf;
-        } else {
-            peer = NULL;
-        }
-        int xff_len = 0;
-        const char *xff =
-            lsi_session_get_req_header_by_name(session, "X-Forwarded-For", 15, &xff_len);
         int dummy_trusted = 0;
-        bc_pick_effective_ip_slice(peer, xff, xff_len > 0 ? (size_t)xff_len : 0,
-                                   cfg.trusted_proxies, ipbuf, sizeof(ipbuf), &dummy_trusted);
+        int cip_rc = cfg.trusted_proxies_overflow
+                         ? -1
+                         : htaccess_resolve_client_ip_ex(session, cfg.trusted_proxies, 1, ipbuf,
+                                                         sizeof(ipbuf), &dummy_trusted);
+        if (cip_rc == HTACCESS_CIP_ERR_ESI_FORGED) {
+            if (out_ip_blocked)
+                *out_ip_blocked = 1u;
+            return;
+        }
+        if (cip_rc != 0) {
+            char peer_fb[64];
+            int poisoned = 0;
+            if (htaccess_resolve_tcp_peer(session, peer_fb, sizeof(peer_fb), &poisoned) != 0 ||
+                htaccess_ip_normalize(peer_fb, ipbuf, sizeof(ipbuf)) != 0) {
+                snprintf(ipbuf, sizeof(ipbuf), "%s", "unknown");
+            }
+        }
         ip = ipbuf;
     }
 
@@ -1936,8 +1903,8 @@ void bc_peek_reputation_and_clearance(lsi_session_t *session,
 
     int dr_len = 0;
     const char *doc_root = lsi_session_get_doc_root(session, &dr_len);
-    uint64_t dr_hash = (doc_root && dr_len > 0) ? bc_docroot_fnv1a(doc_root, dr_len)
-                                                : bc_docroot_fnv1a(host, (int)strlen(host));
+    uint64_t dr_hash =
+        (doc_root && dr_len > 0) ? bc_docroot_fnv1a(doc_root, dr_len) : BC_MISSING_DOCROOT_SENTINEL;
 
     char ip_key[72];
     snprintf(ip_key, sizeof(ip_key), "c:%016llx:%s", (unsigned long long)dr_hash, norm_ip);

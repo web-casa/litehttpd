@@ -159,7 +159,7 @@ Require all denied
 | | Full 模式 | Thin 模式 |
 |-|-----------|-----------|
 | **OLS 二进制** | 打补丁 OLS 1.9.6（3 个零偏移 patch） | 原版 OLS（>= 1.7.0，未修改） |
-| **指令数** | 135 种 `DIR_*` 指令（全部功能） | 135 种解析（不含 `RewriteRule` 执行与 `php_value` 透传；含 `Options -Indexes` 403 与原生边缘鉴权） |
+| **指令数** | 137 种 `DIR_*` 指令（全部功能） | 137 种解析（不含 `RewriteRule` 执行与 `php_value` 透传；含 `Options -Indexes` 403 与原生边缘鉴权） |
 | **安装** | `dnf/apt install openlitespeed-litehttpd` | `dnf/apt install litehttpd` 或复制 `.so` |
 
 ### 应该安装什么 PHP？

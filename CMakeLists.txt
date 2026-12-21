@@ -152,6 +152,7 @@ set(CORE_MODULE_SOURCES
     src/htaccess_cache.c
     src/htaccess_cidr.c
     src/htaccess_cidr_table.c
+    src/htaccess_client_ip.c
     src/htaccess_directive.c
     src/htaccess_dir_plan.c
     src/htaccess_dirwalker.c

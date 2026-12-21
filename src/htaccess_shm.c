@@ -16,11 +16,15 @@
 #include "htaccess_metrics.h"
 #include "ols_native_api.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 /* ================================================================== */
 /*  Shared helpers                                                     */
@@ -43,14 +47,210 @@
 #define SHM_SLOT_KEY_LEN 6 /* "_sXXXX" */
 #define SHM_DEFAULT_EXPIRE 3600
 
-static uint32_t shm_fnv1a(const char *s)
+#define SHM_SEED_KEY "__seed"
+#define SHM_SEED_KEY_LEN 6
+#define SHM_SEED_MAGIC 0x4C485344u /* "LHSD" */
+#define SHM_ESI_KEY_KEY "__esik"
+#define SHM_ESI_KEY_LEN 6
+#define SHM_ESI_KEY_MAGIC 0x4C48454Bu /* "LHEK" */
+
+static uint64_t g_shm_hash_k0 = 0;
+static uint64_t g_shm_hash_k1 = 0;
+static int g_shm_hash_seeded = 0;
+static uint8_t g_shm_esi_key[32];
+static int g_shm_esi_key_ready = 0;
+
+#ifdef HTACCESS_UNIT_TEST
+static int g_shm_seed_override = 0;
+static uint64_t g_shm_seed_override_k0 = 0;
+static uint64_t g_shm_seed_override_k1 = 0;
+#endif
+
+static void shm_fill_random(uint8_t *out, size_t len)
 {
-    uint32_t h = 2166136261u;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        h ^= *p;
-        h *= 16777619u;
+    size_t got = 0;
+#ifdef SYS_getrandom
+    while (got < len) {
+        ssize_t n = syscall(SYS_getrandom, out + got, len - got, 0);
+        if (n > 0) {
+            got += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        break;
     }
-    return h;
+    if (got == len)
+        return;
+#endif
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        while (got < len) {
+            ssize_t n = read(fd, out + got, len - got);
+            if (n > 0) {
+                got += (size_t)n;
+                continue;
+            }
+            if (n < 0 && errno == EINTR)
+                continue;
+            break;
+        }
+        close(fd);
+        if (got == len)
+            return;
+    }
+    /* Last-resort kernel-unavailable mixer (never all-zero deterministic seed). */
+    struct timespec rt = {0, 0}, mt = {0, 0};
+    (void)clock_gettime(CLOCK_REALTIME, &rt);
+    (void)clock_gettime(CLOCK_MONOTONIC, &mt);
+    uint64_t s = (uint64_t)getpid() ^ ((uint64_t)rt.tv_sec * 0x9e3779b97f4a7c15ULL) ^
+                 ((uint64_t)mt.tv_nsec * 0xbf58476d1ce4e5b9ULL) ^ (uint64_t)(uintptr_t)out;
+    for (size_t i = got; i < len; i++) {
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        uint64_t z = s * 0x2545f4914f6cdd1dULL;
+        out[i] = (uint8_t)(z >> ((i & 7u) * 8u));
+    }
+}
+
+static uint64_t shm_load_le64(const uint8_t *p)
+{
+    return ((uint64_t)p[0]) | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16) |
+           ((uint64_t)p[3] << 24) | ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) |
+           ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+}
+
+static uint64_t shm_rotl64(uint64_t x, int b)
+{
+    return (x << b) | (x >> (64 - b));
+}
+
+#define SHM_SIPROUND()                                                                             \
+    do {                                                                                           \
+        v0 += v1;                                                                                  \
+        v1 = shm_rotl64(v1, 13);                                                                   \
+        v1 ^= v0;                                                                                  \
+        v0 = shm_rotl64(v0, 32);                                                                   \
+        v2 += v3;                                                                                  \
+        v3 = shm_rotl64(v3, 16);                                                                   \
+        v3 ^= v2;                                                                                  \
+        v0 += v3;                                                                                  \
+        v3 = shm_rotl64(v3, 21);                                                                   \
+        v3 ^= v0;                                                                                  \
+        v2 += v1;                                                                                  \
+        v1 = shm_rotl64(v1, 17);                                                                   \
+        v1 ^= v2;                                                                                  \
+        v2 = shm_rotl64(v2, 32);                                                                   \
+    } while (0)
+
+static void shm_ensure_seed_lazy(void)
+{
+#ifdef HTACCESS_UNIT_TEST
+    if (g_shm_seed_override) {
+        g_shm_hash_k0 = g_shm_seed_override_k0;
+        g_shm_hash_k1 = g_shm_seed_override_k1;
+        g_shm_hash_seeded = 1;
+        return;
+    }
+#endif
+    if (!g_shm_hash_seeded) {
+        uint8_t rnd[16];
+        shm_fill_random(rnd, sizeof(rnd));
+        g_shm_hash_k0 = shm_load_le64(rnd);
+        g_shm_hash_k1 = shm_load_le64(rnd + 8);
+        g_shm_hash_seeded = 1;
+    }
+}
+
+static uint64_t shm_siphash24_with_key(uint64_t k0, uint64_t k1, const char *s)
+{
+    const uint8_t *in = (const uint8_t *)(s ? s : "");
+    size_t len = s ? strlen(s) : 0;
+
+    uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
+    uint64_t v1 = 0x646f72616e646f6dULL ^ k1;
+    uint64_t v2 = 0x6c7967656e657261ULL ^ k0;
+    uint64_t v3 = 0x7465646279746573ULL ^ k1;
+
+    size_t blocks = len / 8u;
+    for (size_t i = 0; i < blocks; i++) {
+        uint64_t m = shm_load_le64(in + i * 8u);
+        v3 ^= m;
+        SHM_SIPROUND();
+        SHM_SIPROUND();
+        v0 ^= m;
+    }
+
+    uint64_t tail = ((uint64_t)len) << 56;
+    const uint8_t *rem = in + blocks * 8u;
+    switch (len & 7u) {
+    case 7:
+        tail |= (uint64_t)rem[6] << 48;
+        /* fall through */
+    case 6:
+        tail |= (uint64_t)rem[5] << 40;
+        /* fall through */
+    case 5:
+        tail |= (uint64_t)rem[4] << 32;
+        /* fall through */
+    case 4:
+        tail |= (uint64_t)rem[3] << 24;
+        /* fall through */
+    case 3:
+        tail |= (uint64_t)rem[2] << 16;
+        /* fall through */
+    case 2:
+        tail |= (uint64_t)rem[1] << 8;
+        /* fall through */
+    case 1:
+        tail |= (uint64_t)rem[0];
+        /* fall through */
+    default:
+        break;
+    }
+
+    v3 ^= tail;
+    SHM_SIPROUND();
+    SHM_SIPROUND();
+    v0 ^= tail;
+    v2 ^= 0xffULL;
+    SHM_SIPROUND();
+    SHM_SIPROUND();
+    SHM_SIPROUND();
+    SHM_SIPROUND();
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
+static uint64_t shm_key_hash64(const char *s)
+{
+    shm_ensure_seed_lazy();
+    return shm_siphash24_with_key(g_shm_hash_k0, g_shm_hash_k1, s);
+}
+
+static uint32_t shm_key_hash32(const char *s)
+{
+    return (uint32_t)(shm_key_hash64(s) & 0xFFFFFFFFu);
+}
+
+static void shm_init_local_secrets(void)
+{
+#ifdef HTACCESS_UNIT_TEST
+    if (g_shm_seed_override) {
+        g_shm_hash_k0 = g_shm_seed_override_k0;
+        g_shm_hash_k1 = g_shm_seed_override_k1;
+        g_shm_hash_seeded = 1;
+    } else
+#endif
+    {
+        uint8_t rnd[16];
+        shm_fill_random(rnd, sizeof(rnd));
+        g_shm_hash_k0 = shm_load_le64(rnd);
+        g_shm_hash_k1 = shm_load_le64(rnd + 8);
+        g_shm_hash_seeded = 1;
+    }
+    shm_fill_random(g_shm_esi_key, sizeof(g_shm_esi_key));
+    g_shm_esi_key_ready = 1;
 }
 
 typedef enum {
@@ -171,6 +371,57 @@ static int native_shm_init(size_t max_records)
             return -1;
         }
     }
+
+    /* Persist/load shared SipHash bucket seed and ESI subrequest HMAC key in
+     * dedicated SHM meta keys ("__seed", "__esik") inside LHTbf4 so every
+     * forked or independently-initialized worker shares the exact same secrets. */
+    shm_init_local_secrets();
+    ls_shmhash_t meta_ht = g_native_hts[SHM_TBL_BF];
+    if (meta_ht && api->shmhash_lock && api->shmhash_unlock && api->shmhash_get &&
+        api->shmhash_off2ptr && api->shmhash_lock(meta_ht) == 0) {
+        int val_len = (int)sizeof(brute_force_record_t);
+        int flags = (int)OLS_LSI_SHM_INIT;
+        ls_shmoff_t soff =
+            api->shmhash_get(meta_ht, SHM_SEED_KEY, SHM_SEED_KEY_LEN, &val_len, &flags);
+        if (soff != 0 && val_len >= (int)sizeof(brute_force_record_t)) {
+            brute_force_record_t *srec =
+                (brute_force_record_t *)api->shmhash_off2ptr(meta_ht, soff);
+            if (srec) {
+                if (srec->magic == SHM_SEED_MAGIC) {
+#ifdef HTACCESS_UNIT_TEST
+                    if (!g_shm_seed_override)
+#endif
+                    {
+                        g_shm_hash_k0 = shm_load_le64((const uint8_t *)srec->ip);
+                        g_shm_hash_k1 = shm_load_le64((const uint8_t *)srec->ip + 8);
+                        g_shm_hash_seeded = 1;
+                    }
+                } else {
+                    memcpy(srec->ip, &g_shm_hash_k0, 8);
+                    memcpy(srec->ip + 8, &g_shm_hash_k1, 8);
+                    srec->magic = SHM_SEED_MAGIC;
+                }
+            }
+        }
+        val_len = (int)sizeof(brute_force_record_t);
+        flags = (int)OLS_LSI_SHM_INIT;
+        ls_shmoff_t eoff =
+            api->shmhash_get(meta_ht, SHM_ESI_KEY_KEY, SHM_ESI_KEY_LEN, &val_len, &flags);
+        if (eoff != 0 && val_len >= (int)sizeof(brute_force_record_t)) {
+            brute_force_record_t *erec =
+                (brute_force_record_t *)api->shmhash_off2ptr(meta_ht, eoff);
+            if (erec) {
+                if (erec->magic == SHM_ESI_KEY_MAGIC) {
+                    memcpy(g_shm_esi_key, erec->ip, sizeof(g_shm_esi_key));
+                    g_shm_esi_key_ready = 1;
+                } else {
+                    memcpy(erec->ip, g_shm_esi_key, sizeof(g_shm_esi_key));
+                    erec->magic = SHM_ESI_KEY_MAGIC;
+                }
+            }
+        }
+        api->shmhash_unlock(meta_ht);
+    }
     return 0;
 }
 
@@ -217,7 +468,7 @@ static int native_shm_lookup(const char *key, brute_force_record_t *out)
     if (!ht || !api || !key || !out || !api->shmhash_lock || !api->shmhash_unlock)
         return -1;
 
-    uint32_t base = (shm_fnv1a(key) & (groups - 1u)) * SHM_RING_WAYS;
+    uint32_t base = (shm_key_hash32(key) & (groups - 1u)) * SHM_RING_WAYS;
     int found = 0;
 
     if (api->shmhash_lock(ht) != 0)
@@ -268,7 +519,7 @@ static brute_force_record_t *native_select_slot(const ols_native_api_t *api, ls_
                                                 int window_secs, int no_evict_active,
                                                 int *matched_out)
 {
-    uint32_t base = (shm_fnv1a(key) & (groups - 1u)) * SHM_RING_WAYS;
+    uint32_t base = (shm_key_hash32(key) & (groups - 1u)) * SHM_RING_WAYS;
     brute_force_record_t *empty_slot = NULL;
     brute_force_record_t *expired_slot = NULL;
     brute_force_record_t *oldest_unblocked = NULL;
@@ -421,7 +672,7 @@ static int native_shm_set_blocked_until(const char *key, time_t blocked_until)
     if (!ht || !api || !key)
         return -1;
 
-    uint32_t base = (shm_fnv1a(key) & (groups - 1u)) * SHM_RING_WAYS;
+    uint32_t base = (shm_key_hash32(key) & (groups - 1u)) * SHM_RING_WAYS;
     int rc = -1;
 
     if (api->shmhash_lock(ht) != 0)
@@ -478,7 +729,7 @@ static int native_shm_atomic_inflight_add(const char *key, int delta, brute_forc
         return -1;
 
     time_t now = time(NULL);
-    uint32_t base = (shm_fnv1a(key) & (groups - 1u)) * SHM_RING_WAYS;
+    uint32_t base = (shm_key_hash32(key) & (groups - 1u)) * SHM_RING_WAYS;
     int rc = -1;
 
     if (api->shmhash_lock(ht) != 0)
@@ -630,7 +881,7 @@ static int native_shm_atomic_replay_insert_tbl(shm_table_id_t tid, const char *k
     if (!ht || !api || !key)
         return -1;
 
-    uint32_t base = (shm_fnv1a(key) & (groups - 1u)) * SHM_RING_WAYS;
+    uint32_t base = (shm_key_hash32(key) & (groups - 1u)) * SHM_RING_WAYS;
     brute_force_record_t *reusable = NULL;
     int rc = -1;
 
@@ -692,7 +943,7 @@ static int native_shm_atomic_clear_challenge_state(const char *key)
     if (!ht || !api || !key)
         return -1;
 
-    uint32_t base = (shm_fnv1a(key) & (groups - 1u)) * SHM_RING_WAYS;
+    uint32_t base = (shm_key_hash32(key) & (groups - 1u)) * SHM_RING_WAYS;
     if (api->shmhash_lock(ht) != 0)
         return -1;
     for (uint32_t w = 0; w < SHM_RING_WAYS; w++) {
@@ -742,7 +993,7 @@ static uint32_t g_ak_groups = 0;
 
 static size_t shm_hash(const char *key, size_t capacity)
 {
-    return (size_t)(shm_fnv1a(key) % (uint32_t)capacity);
+    return (size_t)(shm_key_hash64(key) % (uint64_t)capacity);
 }
 
 static shm_store_t *builtin_store_alloc(size_t cap)
@@ -788,6 +1039,7 @@ static int builtin_shm_init(size_t max_records)
     builtin_shm_destroy();
     if (max_records == 0)
         return -1;
+    shm_init_local_secrets();
 
     for (int i = 0; i < SHM_TBL_COUNT; i++) {
         if (i == SHM_TBL_AL || i == SHM_TBL_VB || i == SHM_TBL_AK)
@@ -865,7 +1117,7 @@ static brute_force_record_t *builtin_shm_get(const char *key)
                                                 : g_al_groups;
         if (!ring || groups == 0)
             return NULL;
-        uint32_t base = (shm_fnv1a(key) & (groups - 1u)) * SHM_RING_WAYS;
+        uint32_t base = (shm_key_hash32(key) & (groups - 1u)) * SHM_RING_WAYS;
         for (uint32_t w = 0; w < SHM_RING_WAYS; w++) {
             brute_force_record_t *rec = &ring[base + w];
             if (rec->magic == BF_RECORD_MAGIC && strncmp(rec->ip, key, sizeof(rec->ip)) == 0)
@@ -1009,7 +1261,7 @@ static int builtin_shm_atomic_ak_ring_inc(const char *key, time_t now, int windo
 {
     if (!g_ak_ring || g_ak_groups == 0 || !key)
         return -1;
-    uint32_t base = (shm_fnv1a(key) & (g_ak_groups - 1u)) * SHM_RING_WAYS;
+    uint32_t base = (shm_key_hash32(key) & (g_ak_groups - 1u)) * SHM_RING_WAYS;
     int exp_window = window_secs > 0 ? window_secs : SHM_DEFAULT_EXPIRE;
     brute_force_record_t *empty_slot = NULL;
     brute_force_record_t *expired_slot = NULL;
@@ -1282,7 +1534,7 @@ static int builtin_shm_atomic_replay_insert_ring(brute_force_record_t *ring, uin
 {
     if (!ring || groups == 0 || !key)
         return -1;
-    uint32_t base = (shm_fnv1a(key) & (groups - 1u)) * SHM_RING_WAYS;
+    uint32_t base = (shm_key_hash32(key) & (groups - 1u)) * SHM_RING_WAYS;
     brute_force_record_t *reusable = NULL;
     for (uint32_t w = 0; w < SHM_RING_WAYS; w++) {
         brute_force_record_t *rec = &ring[base + w];
@@ -1533,3 +1785,40 @@ void shm_destroy(void)
         builtin_shm_destroy();
     g_use_native_shm = 0;
 }
+
+LHT_INTERNAL int shm_get_esi_hmac_key(uint8_t out[32])
+{
+    if (!out)
+        return -1;
+    if (!g_shm_esi_key_ready) {
+        shm_fill_random(g_shm_esi_key, sizeof(g_shm_esi_key));
+        g_shm_esi_key_ready = 1;
+    }
+    memcpy(out, g_shm_esi_key, sizeof(g_shm_esi_key));
+    return 0;
+}
+
+#ifdef HTACCESS_UNIT_TEST
+uint64_t shm_hash_key_for_test(const char *key)
+{
+    return shm_key_hash64(key);
+}
+
+void shm_set_hash_seed_for_test(uint64_t k0, uint64_t k1)
+{
+    g_shm_seed_override = 1;
+    g_shm_seed_override_k0 = k0;
+    g_shm_seed_override_k1 = k1;
+    g_shm_hash_k0 = k0;
+    g_shm_hash_k1 = k1;
+    g_shm_hash_seeded = 1;
+}
+
+void shm_clear_hash_seed_override_for_test(void)
+{
+    g_shm_seed_override = 0;
+    g_shm_seed_override_k0 = 0;
+    g_shm_seed_override_k1 = 0;
+    g_shm_hash_seeded = 0;
+}
+#endif

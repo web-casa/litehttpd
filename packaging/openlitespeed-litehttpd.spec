@@ -1,5 +1,5 @@
 %global ols_version  1.9.6
-%global litehttpd_version 3.4.0
+%global litehttpd_version 3.4.1
 %global install_dir  /usr/local/lsws
 %global third_party_commit 0ef87715ec57d67d01964cb45e21532b0c97a12b
 %global php_version 7.4.33
@@ -46,7 +46,7 @@
 
 Name:           openlitespeed-litehttpd
 Version:        %{ols_version}
-Release:        9.litehttpd%{?dist}
+Release:        10.litehttpd%{?dist}
 Summary:        OpenLiteSpeed with LiteHTTPD patches (fully static, like official)
 AutoReqProv:    no
 
@@ -1479,21 +1479,83 @@ exit 0
 %post
 %systemd_post lshttpd.service
 
+validate_worker_group() {
+    _grp="$1"
+    case "$_grp" in
+        ''|root|wheel|sudo|adm|shadow|disk|kmem|tty|docker|lxd|libvirt|systemd-journal|crontab|mail|staff)
+            return 1
+            ;;
+    esac
+    _gid="$(getent group "$_grp" 2>/dev/null | awk -F: '{print $3; exit}' || true)"
+    case "$_gid" in
+        ''|0|*[!0-9]*) return 1 ;;
+    esac
+    return 0
+}
+
+is_safe_path() {
+    case "$1" in
+        ''|*[!A-Za-z0-9._/-]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+run_as_lsadm_sh() {
+    _script="$1"
+    shift
+    if command -v runuser >/dev/null 2>&1; then
+        runuser -u lsadm -- sh -c "$_script" _ "$@"
+    else
+        _args=""
+        for _a in "$@"; do
+            is_safe_path "$_a" || return 1
+            _args="${_args} '${_a}'"
+        done
+        su -s /bin/sh lsadm -c "exec sh -c \"\$0\" _${_args}" -- "$_script"
+    fi
+}
+
+append_ols_file() {
+    _target="$1"
+    _marker="$2"
+    _stanza="$3"
+    is_safe_path "$_target" || return 1
+    [ ! -L "$_target" ] && [ -f "$_target" ] || return 0
+    _owner="$(stat -c %U "$_target" 2>/dev/null || true)"
+    if [ "$_owner" = "lsadm" ]; then
+        if ! grep -Eq "$_marker" "$_target" 2>/dev/null; then
+            printf '%s' "$_stanza" | run_as_lsadm_sh 'set -eu; [ ! -L "$1" ] && [ -f "$1" ] || exit 1; cat >> "$1"' "$_target"
+        fi
+    elif [ "$_owner" = "root" ]; then
+        _parent="$(dirname "$_target")"
+        if [ ! -L "$_parent" ] && [ "$(stat -c %U "$_parent" 2>/dev/null || true)" = "root" ]; then
+            if ! grep -Eq "$_marker" "$_target" 2>/dev/null; then
+                printf '%s' "$_stanza" >> "$_target"
+            fi
+        fi
+    fi
+}
+
 # ── Resolve user / group / workerUser from httpd_config.conf ──
 CONF=%{install_dir}/conf/httpd_config.conf
 VHCONF=%{install_dir}/conf/vhosts/Example/vhconf.conf
-WS_USER=$(awk '$1=="user"{print $2; exit}' "$CONF" 2>/dev/null || true)
-WS_GROUP=$(awk '$1=="group"{print $2; exit}' "$CONF" 2>/dev/null || true)
-WRK_USER=$(awk '$1=="workerUser"{print $2; exit}' "$CONF" 2>/dev/null || true)
+WS_USER=""
+WS_GROUP=""
+WRK_USER=""
+if [ ! -L "$CONF" ] && [ -f "$CONF" ]; then
+    WS_USER=$(awk '$1=="user"{print $2; exit}' "$CONF" 2>/dev/null || true)
+    WS_GROUP=$(awk '$1=="group"{print $2; exit}' "$CONF" 2>/dev/null || true)
+    WRK_USER=$(awk '$1=="workerUser"{print $2; exit}' "$CONF" 2>/dev/null || true)
+fi
 WS_USER=${WS_USER:-nobody}
 WS_GROUP=${WS_GROUP:-nogroup}
 if ! getent passwd "$WS_USER" >/dev/null 2>&1; then
     WS_USER=nobody
 fi
-if ! getent group "$WS_GROUP" >/dev/null 2>&1; then
-    if getent group nogroup >/dev/null 2>&1; then
+if ! validate_worker_group "$WS_GROUP"; then
+    if validate_worker_group nogroup; then
         WS_GROUP=nogroup
-    elif getent group nobody >/dev/null 2>&1; then
+    elif validate_worker_group nobody; then
         WS_GROUP=nobody
     else
         WS_GROUP=root
@@ -1556,7 +1618,8 @@ done
 # OLS master init / rotate-botsecret.sh provisions the 0640 secret inside.
 BCDIR=/run/litehttpd
 BCGROUP="$WS_GROUP"
-if [ "$BCGROUP" != "nogroup" ] && [ -d /etc/tmpfiles.d ]; then
+if [ "$BCGROUP" != "nogroup" ] && [ -d /etc/tmpfiles.d ] && \
+   [ ! -e /etc/tmpfiles.d/litehttpd.conf ] && [ ! -L /etc/tmpfiles.d/litehttpd.conf ]; then
     cat > /etc/tmpfiles.d/litehttpd.conf <<TMPF 2>/dev/null || true
 d $BCDIR 0750 root $BCGROUP -
 TMPF
@@ -1568,49 +1631,72 @@ if [ -d /run/systemd/system ] && command -v systemd-tmpfiles >/dev/null 2>&1; th
 fi
 if [ ! -L "$BCDIR" ]; then
     install -d -m 0750 -o root -g "$BCGROUP" "$BCDIR" 2>/dev/null || true
-    chown root:"$BCGROUP" "$BCDIR" 2>/dev/null || true
+    chown -h root:"$BCGROUP" "$BCDIR" 2>/dev/null || true
     chmod 0750 "$BCDIR" 2>/dev/null || true
 fi
 
 # ── LiteHTTPD post-install tuning ──
 # Strategy: only run on fresh install ($1==1) with grep guards for idempotency.
 # On upgrade, user's config is preserved by %config(noreplace).
-
-# Only run on fresh install ($1 == 1), not upgrade.
-# On upgrade, user's config is preserved by %config(noreplace).
 if [ "$1" -eq 1 ]; then
     # Auto-enable litehttpd module: only if module block not already in config
-    if [ -f "$CONF" ] && [ -f "%{install_dir}/modules/litehttpd_htaccess.so" ]; then
-        if ! grep -q "^module litehttpd_htaccess" "$CONF" 2>/dev/null; then
-            printf '\nmodule litehttpd_htaccess {\n  ls_enabled 1\n}\n' >> "$CONF"
+    if [ ! -L "$CONF" ] && [ -f "$CONF" ] && [ -f "%{install_dir}/modules/litehttpd_htaccess.so" ]; then
+        append_ols_file "$CONF" \
+            '^[[:space:]]*module[[:space:]]+litehttpd_htaccess\b' \
+            "$(printf '\nmodule litehttpd_htaccess {\n  ls_enabled 1\n}\n')"
+    fi
+
+    # Enable rewrite and index.php in vhost (as lsadm when lsadm-owned)
+    if [ ! -L "$VHCONF" ] && [ -f "$VHCONF" ]; then
+        if [ "$(stat -c %U "$VHCONF" 2>/dev/null || true)" = "lsadm" ]; then
+            run_as_lsadm_sh '
+                set -eu
+                [ ! -L "$1" ] && [ -f "$1" ] || exit 0
+                sed -i "/^rewrite[[:space:]]*{/,/^}/s/enable 0/enable 1/" "$1" 2>/dev/null || true
+                sed -i "/indexFiles/{ /index\\.php/!s/indexFiles.*/indexFiles index.php, index.html/ }" "$1" 2>/dev/null || true
+            ' "$VHCONF" || true
+        elif [ "$(stat -c %U "$VHCONF" 2>/dev/null || true)" = "root" ] && [ ! -L "$(dirname "$VHCONF")" ] && \
+             [ "$(stat -c %U "$(dirname "$VHCONF")" 2>/dev/null || true)" = "root" ]; then
+            sed -i '/^rewrite\s*{/,/^}/s/enable 0/enable 1/' "$VHCONF" 2>/dev/null || true
+            sed -i '/indexFiles/{ /index\.php/!s/indexFiles.*/indexFiles index.php, index.html/ }' "$VHCONF" 2>/dev/null || true
         fi
-    fi
-
-    # Enable rewrite in vhost (match both "rewrite {" and "rewrite  {")
-    if [ -f "$VHCONF" ]; then
-        sed -i '/^rewrite\s*{/,/^}/s/enable 0/enable 1/' "$VHCONF" 2>/dev/null || true
-    fi
-
-    # Add index.php to indexFiles line (only if that specific line exists without index.php)
-    if [ -f "$VHCONF" ]; then
-        sed -i '/indexFiles/{ /index\.php/!s/indexFiles.*/indexFiles index.php, index.html/ }' "$VHCONF" 2>/dev/null || true
     fi
 
     # Enable static Zstd (.lzs) auto-compression on fresh install (upstream OLS
     # defaults zstdAutoUpdateStatic to 0). Idempotent grep guards preserve edits.
-    if [ -f "$CONF" ] && grep -q '^tuning[[:space:]]*{' "$CONF" 2>/dev/null; then
-        for zkv in \
-            "enableZstdCompress      1" \
-            "zstdCompressLevel       3" \
-            "zstdAutoUpdateStatic    1" \
-            "zstdStaticCompressLevel 3"; do
-            zkey="${zkv%% *}"
-            if ! grep -Eq "^[[:space:]]*${zkey}[[:space:]]" "$CONF" 2>/dev/null; then
-                sed -i "/^tuning[[:space:]]*{/a\\  ${zkv}" "$CONF" 2>/dev/null || true
-            fi
-        done
-        if [ -f "$VHCONF" ] && ! grep -Eq '^[[:space:]]*enableZstd[[:space:]]' "$VHCONF" 2>/dev/null; then
-            printf '\nenableZstd                1\n' >> "$VHCONF" 2>/dev/null || true
+    if [ ! -L "$CONF" ] && [ -f "$CONF" ] && grep -q '^tuning[[:space:]]*{' "$CONF" 2>/dev/null; then
+        if [ "$(stat -c %U "$CONF" 2>/dev/null || true)" = "lsadm" ]; then
+            run_as_lsadm_sh '
+                set -eu
+                [ ! -L "$1" ] && [ -f "$1" ] || exit 0
+                for zkv in \
+                    "enableZstdCompress      1" \
+                    "zstdCompressLevel       3" \
+                    "zstdAutoUpdateStatic    1" \
+                    "zstdStaticCompressLevel 3"; do
+                    zkey="${zkv%% *}"
+                    if ! grep -Eq "^[[:space:]]*${zkey}[[:space:]]" "$1" 2>/dev/null; then
+                        sed -i "/^tuning[[:space:]]*{/a\\  ${zkv}" "$1" 2>/dev/null || true
+                    fi
+                done
+            ' "$CONF" || true
+        elif [ "$(stat -c %U "$CONF" 2>/dev/null || true)" = "root" ] && [ ! -L "$(dirname "$CONF")" ] && \
+             [ "$(stat -c %U "$(dirname "$CONF")" 2>/dev/null || true)" = "root" ]; then
+            for zkv in \
+                "enableZstdCompress      1" \
+                "zstdCompressLevel       3" \
+                "zstdAutoUpdateStatic    1" \
+                "zstdStaticCompressLevel 3"; do
+                zkey="${zkv%% *}"
+                if ! grep -Eq "^[[:space:]]*${zkey}[[:space:]]" "$CONF" 2>/dev/null; then
+                    sed -i "/^tuning[[:space:]]*{/a\\  ${zkv}" "$CONF" 2>/dev/null || true
+                fi
+            done
+        fi
+        if [ ! -L "$VHCONF" ] && [ -f "$VHCONF" ]; then
+            append_ols_file "$VHCONF" \
+                '^[[:space:]]*enableZstd[[:space:]]' \
+                "$(printf '\nenableZstd                1\n')"
         fi
     fi
 fi
@@ -1650,6 +1736,28 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Mon Dec 21 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.6-10.litehttpd
+- Release LiteHTTPD 3.4.1 on OpenLiteSpeed 1.9.6 (full-stack security hardening,
+  137 DIR_* directives adding EsiRequireResponseHeader & EsiIncludeAllowPrefix):
+  - OLS 0001 patch & C11 engine: raw HttpReq header strip + fail-closed on
+    unpatched OLS, LITEHTTPD_ env blacklist, unified multi-hop XFF/PROXY client
+    IP resolver, SipHash-2-4 keyed SHM v4, AltchaIf/BotChallengeIf fail-closed,
+    edge_auth_cache_lock fallback, esi-subreq-v2 HMAC client-IP binding,
+    rws_append 64 KiB cap, \t/C0 redirect protection, EdgeJwtVerify
+    /etc/litehttpd secret-root confinement
+  - Rust core/policy/firewalld: admin-reserved UDS slots, slow-drip deadline &
+    empty-line cap, non-admin finite TTL/source allowlist/80% ceiling,
+    O_NOFOLLOW|O_NONBLOCK DB load, trusted absolute nft/iptables paths, 0600
+    private key enforcement, full-length scoped_cookie_mac
+  - Go litehttpd-admin: multi-tenant RBAC field guards, BundleV1 subpath
+    confinement, unified UDS allowlist & IMDS/obfuscated IP SSRF blocking,
+    ExtraAllowedRoots per-tx isolation, <<< heredoc rejection, split PBKDF2
+    semaphores & role-aware eviction, fail-closed tokens.json cache, archcheck
+    RULE-09/10 & RBAC reflection tests
+  - Packaging, systemd & CI: runuser privilege drop + umask 077, strict https://
+    setup-repo.sh with single-primary-key GPG fingerprint pinning & --dry-run,
+    EL8-compatible firewalld.service sandbox, release.yml contents:read &
+    SHA256SUMS.asc, git archive sync + secret scanner, security-guard.sh
 * Mon Dec 21 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.6-9.litehttpd
 - Release LiteHTTPD 3.4.0 on OpenLiteSpeed 1.9.6 (135 DIR_* directives,
   Rust FFI ABI v7, TOTP 2FA + SVG QR + recovery codes, Multi-Admin RBAC,

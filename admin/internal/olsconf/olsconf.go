@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -526,10 +527,10 @@ func GetDirective(nodes []*Node, key string) (string, bool) {
 	return "", false
 }
 
-// ValidateDirectiveValue rejects control/delimiter characters that could inject
-// extra directives, comments, or blocks into OLS config files.
+// ValidateDirectiveValue rejects control/delimiter characters and heredoc openers
+// that could inject extra directives, comments, or blocks into OLS config files.
 func ValidateDirectiveValue(val string) error {
-	if strings.ContainsAny(val, "\n\r\x00{}#") {
+	if strings.ContainsAny(val, "\n\r\x00{}#") || strings.Contains(val, "<<<") {
 		return fmt.Errorf("invalid directive value %q: forbidden control or delimiter character", val)
 	}
 	return nil
@@ -736,12 +737,13 @@ func ReadConfigWithETag(path string) (data []byte, etag string, info os.FileInfo
 
 // ApplyRequest describes an atomic OLS config write-back transaction.
 type ApplyRequest struct {
-	TargetPath   string
-	Candidate    string
-	ExpectedETag string
-	StrictAudit  bool
-	Note         string
-	WPRoot       string
+	TargetPath        string
+	Candidate         string
+	ExpectedETag      string
+	StrictAudit       bool
+	Note              string
+	WPRoot            string
+	ExtraAllowedRoots []string `json:"-"`
 }
 
 // ApplyResult summarizes the outcome of Transaction.Apply.
@@ -761,17 +763,19 @@ type ApplyResult struct {
 
 // Transaction executes the 6-step zero-crash atomic apply + step 7 epoch bump.
 type Transaction struct {
-	Store        *store.Store
-	CLI          *cli.Runner
-	OLSRoot      string
-	AllowedRoots []string
-	ErrorLog     string
-	MetricsSHM   string
-	ProbeFn      func(ctx context.Context) error
-	SkipTest     bool
-	SkipReload   bool
+	Store              *store.Store
+	CLI                *cli.Runner
+	OLSRoot            string
+	AllowedRoots       []string
+	ExtraRootsProvider func() []string
+	ErrorLog           string
+	MetricsSHM         string
+	ProbeFn            func(ctx context.Context) error
+	SkipTest           bool
+	SkipReload         bool
 
 	txRecoveryBlocked atomic.Bool
+	allowedRootsMu    sync.RWMutex
 }
 
 // IsRecoveryBlocked reports whether config writes are fail-closed because a
@@ -794,6 +798,8 @@ func (t *Transaction) EnsureAllowedRoot(path string) error {
 		return fmt.Errorf("allowed root must be an absolute path: %q", path)
 	}
 	clean := filepath.Clean(trimmed)
+	t.allowedRootsMu.Lock()
+	defer t.allowedRootsMu.Unlock()
 	for _, existing := range t.AllowedRoots {
 		if filepath.Clean(existing) == clean {
 			return nil
@@ -803,13 +809,116 @@ func (t *Transaction) EnsureAllowedRoot(path string) error {
 	return nil
 }
 
-func (t *Transaction) allowedRoots() ([]string, error) {
+// GetAllowedRoots returns a concurrency-safe copy of the transaction's configured AllowedRoots.
+func (t *Transaction) GetAllowedRoots() []string {
+	if t == nil {
+		return nil
+	}
+	t.allowedRootsMu.RLock()
+	defer t.allowedRootsMu.RUnlock()
+	if len(t.AllowedRoots) == 0 {
+		return nil
+	}
+	return append([]string(nil), t.AllowedRoots...)
+}
+
+// SnapshotAllowedRoots returns the allowed roots for snapshot recovery, diff,
+// and rollback operations by combining AllowedRoots with validated roots from
+// ExtraRootsProvider without widening AllowedRoots for normal writes.
+func (t *Transaction) SnapshotAllowedRoots() []string {
+	if t == nil {
+		return nil
+	}
+	extra := t.extraRootsFromProvider()
+	roots, err := t.allowedRootsWithExtra(extra)
+	if err != nil {
+		return t.GetAllowedRoots()
+	}
+	return roots
+}
+
+func (t *Transaction) extraRootsFromProvider() []string {
+	if t == nil {
+		return nil
+	}
+	t.allowedRootsMu.RLock()
+	provider := t.ExtraRootsProvider
+	t.allowedRootsMu.RUnlock()
+	if provider == nil {
+		return nil
+	}
+	raw := provider()
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, r := range raw {
+		clean, err := validateExtraAllowedRoot(r)
+		if err != nil || clean == "" || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	return out
+}
+
+var forbiddenExactExtraRoots = map[string]bool{
+	"/":     true,
+	"/etc":  true,
+	"/usr":  true,
+	"/bin":  true,
+	"/sbin": true,
+	"/root": true,
+	"/proc": true,
+	"/sys":  true,
+	"/dev":  true,
+}
+
+var forbiddenExtraRootPrefixes = []string{
+	"/etc/",
+	"/bin/",
+	"/sbin/",
+	"/root/",
+	"/proc/",
+	"/sys/",
+	"/dev/",
+}
+
+func validateExtraAllowedRoot(r string) (string, error) {
+	trimmed := strings.TrimSpace(r)
+	if trimmed == "" {
+		return "", nil
+	}
+	if !filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("extra allowed root must be absolute: %q", r)
+	}
+	clean := filepath.Clean(trimmed)
+	if forbiddenExactExtraRoots[clean] {
+		return "", fmt.Errorf("extra allowed root %q is a forbidden system directory", clean)
+	}
+	for _, pfx := range forbiddenExtraRootPrefixes {
+		if strings.HasPrefix(clean, pfx) {
+			return "", fmt.Errorf("extra allowed root %q is inside a forbidden system directory", clean)
+		}
+	}
+	return clean, nil
+}
+
+func (t *Transaction) allowedRootsWithExtra(extra []string) ([]string, error) {
 	if t == nil {
 		return nil, errors.New("transaction is nil")
 	}
-	if len(t.AllowedRoots) > 0 {
-		out := make([]string, 0, len(t.AllowedRoots))
-		for _, r := range t.AllowedRoots {
+	t.allowedRootsMu.RLock()
+	configured := append([]string(nil), t.AllowedRoots...)
+	olsRoot := t.OLSRoot
+	t.allowedRootsMu.RUnlock()
+
+	var base []string
+	if len(configured) > 0 {
+		out := make([]string, 0, len(configured)+len(extra))
+		for _, r := range configured {
 			trimmed := strings.TrimSpace(r)
 			if trimmed == "" {
 				continue
@@ -822,15 +931,30 @@ func (t *Transaction) allowedRoots() ([]string, error) {
 		if len(out) == 0 {
 			return nil, errors.New("allowed roots contains no valid paths")
 		}
-		return out, nil
-	}
-	if strings.TrimSpace(t.OLSRoot) != "" {
-		if !filepath.IsAbs(t.OLSRoot) {
-			return nil, fmt.Errorf("OLSRoot must be absolute: %q", t.OLSRoot)
+		base = out
+	} else if strings.TrimSpace(olsRoot) != "" {
+		if !filepath.IsAbs(olsRoot) {
+			return nil, fmt.Errorf("OLSRoot must be absolute: %q", olsRoot)
 		}
-		return []string{filepath.Join(filepath.Clean(t.OLSRoot), "conf")}, nil
+		base = []string{filepath.Join(filepath.Clean(olsRoot), "conf")}
 	}
-	return nil, nil
+	if len(extra) == 0 {
+		return base, nil
+	}
+	if len(base) == 0 {
+		return nil, errors.New("cannot apply extra allowed roots without base transaction roots")
+	}
+	for _, r := range extra {
+		clean, verr := validateExtraAllowedRoot(r)
+		if verr != nil {
+			return nil, verr
+		}
+		if clean == "" {
+			continue
+		}
+		base = append(base, clean)
+	}
+	return base, nil
 }
 
 func resolveConfinedTarget(targetPath string, roots []string) (rootDir, relPath string, err error) {
@@ -907,7 +1031,7 @@ func readRegularBoundedOpenRoot(root *os.Root, relPath string, maxBytes int64) (
 // 7. shm.BumpPolicyEpoch on success
 func (t *Transaction) Apply(ctx context.Context, req ApplyRequest) (ApplyResult, error) {
 	var res ApplyResult
-	roots, err := t.allowedRoots()
+	roots, err := t.allowedRootsWithExtra(req.ExtraAllowedRoots)
 	if err != nil {
 		return res, err
 	}

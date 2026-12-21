@@ -40,6 +40,9 @@ pub fn normalize_source(raw: Option<&str>) -> &'static str {
         Some("brute-force") => "brute-force",
         Some("rate-limit") => "rate-limit",
         Some("bot-challenge") => "bot-challenge",
+        Some("ai-policy") => "ai-policy",
+        Some("waf") => "waf",
+        Some("worker") => "worker",
         Some("manual") => "manual",
         _ => "manual",
     }
@@ -195,17 +198,28 @@ pub fn save(entries: &[PersistRecord]) -> bool {
 }
 
 fn read_bounded_utf8(path: &Path, max_bytes: u64, label: &str) -> std::io::Result<Option<String>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
+    #[cfg(target_os = "linux")]
+    const ELOOP: i32 = 40;
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    const ELOOP: i32 = 62;
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(crate::metrics::O_NOFOLLOW | crate::metrics::O_NONBLOCK);
+    let file = match opts.open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+        Err(e) if e.raw_os_error() == Some(ELOOP) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to load symlink {}", label),
+            ));
+        }
         Err(e) => return Err(e),
     };
-    if meta.file_type().is_symlink() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("refusing to load symlink {}", label),
-        ));
-    }
+    let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -218,7 +232,6 @@ fn read_bounded_utf8(path: &Path, max_bytes: u64, label: &str) -> std::io::Resul
             format!("{} exceeds maximum size of {} bytes", label, max_bytes),
         ));
     }
-    let file = fs::File::open(path)?;
     let mut buf = Vec::new();
     file.take(max_bytes + 1).read_to_end(&mut buf)?;
     if (buf.len() as u64) > max_bytes {
@@ -568,8 +581,39 @@ mod tests {
         let link = dir.join("firewall.db");
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
+        let err = try_load_from_path(&link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(load_from_path(&link).is_empty());
         assert!(save_to_path(&link, &[]).is_err());
+
+        // Non-regular special device (/dev/null) is refused without blocking.
+        let dev_err = try_load_from_path(Path::new("/dev/null")).unwrap_err();
+        assert_eq!(dev_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        // New worker/ai-policy/waf sources round-trip without collapsing to manual.
+        let src_db = dir.join("sources.db");
+        let records = vec![
+            (
+                "203.0.113.2".to_string(),
+                1700000000,
+                Some(60),
+                "worker".to_string(),
+            ),
+            (
+                "203.0.113.3".to_string(),
+                1700000000,
+                Some(60),
+                "ai-policy".to_string(),
+            ),
+            (
+                "203.0.113.4".to_string(),
+                1700000000,
+                Some(60),
+                "waf".to_string(),
+            ),
+        ];
+        save_to_path(&src_db, &records).unwrap();
+        assert_eq!(load_from_path(&src_db), records);
 
         let _ = fs::remove_dir_all(&dir);
     }

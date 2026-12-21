@@ -5,7 +5,7 @@
 %global _lto_cflags %{nil}
 
 Name:           litehttpd
-Version:        3.4.0
+Version:        3.4.1
 Release:        1%{?dist}
 Summary:        Apache .htaccess compatibility module for OpenLiteSpeed
 
@@ -30,7 +30,7 @@ Requires:       python3
 
 %description
 Apache .htaccess compatibility module for OpenLiteSpeed.
-Supports 135 directive types including Header, Redirect, RedirectPermanent,
+Supports 137 directive types including Header, Redirect, RedirectPermanent,
 RedirectTemp, SetEnv, Expires, php_value/php_flag,
 RewriteRule/RewriteCond/RewriteBase/RewriteOptions (RewriteMap is intentionally
 disabled in .htaccess for security; use native OLS vhost configuration for
@@ -126,31 +126,88 @@ getent group nogroup >/dev/null 2>&1 || groupadd -r nogroup || true
 exit 0
 
 %post
-OLS_CONF="%{install_dir}/conf/httpd_config.conf"
-if [ "$1" -eq 1 ] && [ -f "$OLS_CONF" ] && ! grep -Eq '^[[:space:]]*module[[:space:]]+%{module_name}\b' "$OLS_CONF"; then
-    cat >> "$OLS_CONF" <<'MODEOF'
-
-module %{module_name} {
-    ls_enabled              1
+validate_worker_group() {
+    _grp="$1"
+    case "$_grp" in
+        ''|root|wheel|sudo|adm|shadow|disk|kmem|tty|docker|lxd|libvirt|systemd-journal|crontab|mail|staff)
+            return 1
+            ;;
+    esac
+    _gid="$(getent group "$_grp" 2>/dev/null | awk -F: '{print $3; exit}' || true)"
+    case "$_gid" in
+        ''|0|*[!0-9]*) return 1 ;;
+    esac
+    return 0
 }
-MODEOF
+
+is_safe_path() {
+    case "$1" in
+        ''|*[!A-Za-z0-9._/-]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+run_as_lsadm_sh() {
+    _script="$1"
+    shift
+    if command -v runuser >/dev/null 2>&1; then
+        runuser -u lsadm -- sh -c "$_script" _ "$@"
+    else
+        _args=""
+        for _a in "$@"; do
+            is_safe_path "$_a" || return 1
+            _args="${_args} '${_a}'"
+        done
+        su -s /bin/sh lsadm -c "exec sh -c \"\$0\" _${_args}" -- "$_script"
+    fi
+}
+
+append_ols_file() {
+    _target="$1"
+    _marker="$2"
+    _stanza="$3"
+    is_safe_path "$_target" || return 1
+    [ ! -L "$_target" ] && [ -f "$_target" ] || return 0
+    _owner="$(stat -c %U "$_target" 2>/dev/null || true)"
+    if [ "$_owner" = "lsadm" ]; then
+        if ! grep -Eq "$_marker" "$_target" 2>/dev/null; then
+            printf '%s' "$_stanza" | run_as_lsadm_sh 'set -eu; [ ! -L "$1" ] && [ -f "$1" ] || exit 1; cat >> "$1"' "$_target"
+        fi
+    elif [ "$_owner" = "root" ]; then
+        _parent="$(dirname "$_target")"
+        if [ ! -L "$_parent" ] && [ "$(stat -c %U "$_parent" 2>/dev/null || true)" = "root" ]; then
+            if ! grep -Eq "$_marker" "$_target" 2>/dev/null; then
+                printf '%s' "$_stanza" >> "$_target"
+            fi
+        fi
+    fi
+}
+
+OLS_CONF="%{install_dir}/conf/httpd_config.conf"
+if [ "$1" -eq 1 ] && [ ! -L "$OLS_CONF" ] && [ -f "$OLS_CONF" ]; then
+    append_ols_file "$OLS_CONF" \
+        '^[[:space:]]*module[[:space:]]+%{module_name}\b' \
+        "$(printf '\nmodule %{module_name} {\n    ls_enabled              1\n}\n')"
 fi
 
 # Provision /run/litehttpd as 0750 root:<worker_group> (Scheme A1).
 BCDIR=/run/litehttpd
 BCGROUP=""
-if [ -f "$OLS_CONF" ]; then
+if [ ! -L "$OLS_CONF" ] && [ -f "$OLS_CONF" ]; then
     BCGROUP=$(awk '$1=="group"{print $2; exit}' "$OLS_CONF" 2>/dev/null || true)
 fi
 BCGROUP=${BCGROUP:-nogroup}
-if ! getent group "$BCGROUP" >/dev/null 2>&1; then
-    if getent group nobody >/dev/null 2>&1; then
+if ! validate_worker_group "$BCGROUP"; then
+    if validate_worker_group nobody; then
         BCGROUP=nobody
+    elif validate_worker_group nogroup; then
+        BCGROUP=nogroup
     else
         BCGROUP=root
     fi
 fi
-if [ "$BCGROUP" != "nogroup" ] && [ -d /etc/tmpfiles.d ]; then
+if [ "$BCGROUP" != "nogroup" ] && [ -d /etc/tmpfiles.d ] && \
+   [ ! -e /etc/tmpfiles.d/litehttpd.conf ] && [ ! -L /etc/tmpfiles.d/litehttpd.conf ]; then
     cat > /etc/tmpfiles.d/litehttpd.conf <<TMPF 2>/dev/null || true
 d $BCDIR 0750 root $BCGROUP -
 TMPF
@@ -162,7 +219,7 @@ if [ -d /run/systemd/system ] && command -v systemd-tmpfiles >/dev/null 2>&1; th
 fi
 if [ ! -L "$BCDIR" ]; then
     install -d -m 0750 -o root -g "$BCGROUP" "$BCDIR" 2>/dev/null || true
-    chown root:"$BCGROUP" "$BCDIR" 2>/dev/null || true
+    chown -h root:"$BCGROUP" "$BCDIR" 2>/dev/null || true
     chmod 0750 "$BCDIR" 2>/dev/null || true
 fi
 
@@ -173,8 +230,18 @@ fi
 %systemd_postun_with_restart litehttpd-firewalld.service
 if [ "$1" -eq 0 ]; then
     OLS_CONF="%{install_dir}/conf/httpd_config.conf"
-    if [ -f "$OLS_CONF" ]; then
-        sed -i '/^[[:space:]]*module[[:space:]]\+%{module_name}[[:space:]]*{/,/^[[:space:]]*}/d' "$OLS_CONF"
+    if [ ! -L "$OLS_CONF" ] && [ -f "$OLS_CONF" ]; then
+        _owner="$(stat -c %U "$OLS_CONF" 2>/dev/null || true)"
+        if [ "$_owner" = "lsadm" ]; then
+            if command -v runuser >/dev/null 2>&1; then
+                runuser -u lsadm -- sh -c 'set -eu; [ ! -L "$1" ] && [ -f "$1" ] || exit 0; sed -i "/^[[:space:]]*module[[:space:]]\+%{module_name}[[:space:]]*{/,/^[[:space:]]*}/d" "$1"' _ "$OLS_CONF" || true
+            else
+                su -s /bin/sh lsadm -c "exec sh -c 'set -eu; [ ! -L \"\$1\" ] && [ -f \"\$1\" ] || exit 0; sed -i \"/^[[:space:]]*module[[:space:]]\\+%{module_name}[[:space:]]*{/,/^[[:space:]]*}/d\" \"\$1\"' _ '$OLS_CONF'" || true
+            fi
+        elif [ "$_owner" = "root" ] && [ ! -L "$(dirname "$OLS_CONF")" ] && \
+             [ "$(stat -c %U "$(dirname "$OLS_CONF")" 2>/dev/null || true)" = "root" ]; then
+            sed -i '/^[[:space:]]*module[[:space:]]\+%{module_name}[[:space:]]*{/,/^[[:space:]]*}/d' "$OLS_CONF"
+        fi
     fi
     rm -f /etc/tmpfiles.d/litehttpd.conf
 fi
@@ -199,6 +266,13 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Mon Dec 21 2026 LiteHTTPD <noreply@litehttpd.com> - 3.4.1-1
+- Release LiteHTTPD 3.4.1 aligned with litehttpd-admin 3.4.1 (full-stack
+  security hardening, 137 DIR_* directives adding EsiRequireResponseHeader &
+  EsiIncludeAllowPrefix, esi-subreq-v2 HMAC client-IP binding, EdgeJwtVerify
+  /etc/litehttpd root confinement, SipHash-2-4 SHM v4, Rust firewalld/core/policy
+  hardening, Go admin RBAC/SSRF/BundleV1/auth hardening, EL8-compatible systemd
+  sandbox, GPG-pinned setup-repo.sh --dry-run, and security-guard.sh)
 * Mon Dec 21 2026 LiteHTTPD <noreply@litehttpd.com> - 3.4.0-1
 - Release LiteHTTPD 3.4.0 aligned with litehttpd-admin 3.4.0 (135 DIR_*
   directives, Rust FFI ABI v7, Native Edge Auth EdgeApiKey/EdgeApiKeyHeader/

@@ -1701,3 +1701,99 @@ func TestMultiTxRollbackInheritsSkipReloadAndKeepsSnapshotOnJournalFail(t *testi
 		t.Fatalf("expected snapshot preserved after finishMultiWriteError journal failure, got %v", serr)
 	}
 }
+
+func TestExtraAllowedRootsJSONTagSystemRejectionAndProviderRecovery(t *testing.T) {
+	// 1. ExtraAllowedRoots MUST NOT bind from external JSON.
+	var areq ApplyRequest
+	if err := json.Unmarshal([]byte(`{"ExtraAllowedRoots":["/tmp/evil"]}`), &areq); err != nil {
+		t.Fatal(err)
+	}
+	if len(areq.ExtraAllowedRoots) != 0 {
+		t.Fatalf("ApplyRequest.ExtraAllowedRoots bound from JSON: %v", areq.ExtraAllowedRoots)
+	}
+	var mreq MultiApplyRequest
+	if err := json.Unmarshal([]byte(`{"extra_allowed_roots":["/tmp/evil"],"ExtraAllowedRoots":["/tmp/evil"]}`), &mreq); err != nil {
+		t.Fatal(err)
+	}
+	if len(mreq.ExtraAllowedRoots) != 0 {
+		t.Fatalf("MultiApplyRequest.ExtraAllowedRoots bound from JSON: %v", mreq.ExtraAllowedRoots)
+	}
+
+	// 2. Reject "/" and sensitive system roots in allowedRootsWithExtra.
+	olsRoot := t.TempDir()
+	confDir := filepath.Join(olsRoot, "conf")
+	siteDocRoot := filepath.Join(t.TempDir(), "site-a", "public")
+	if err := os.MkdirAll(confDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(siteDocRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := &Transaction{
+		Store:        st,
+		OLSRoot:      olsRoot,
+		AllowedRoots: []string{confDir},
+		SkipTest:     true,
+		SkipReload:   true,
+	}
+	for _, badRoot := range []string{"/", "/etc", "/etc/nginx", "/usr", "/bin", "/sbin", "/root", "/proc", "/sys", "/dev"} {
+		if _, rerr := tx.allowedRootsWithExtra([]string{badRoot}); rerr == nil {
+			t.Errorf("expected allowedRootsWithExtra(%q) to fail", badRoot)
+		}
+	}
+
+	// 3. ExtraRootsProvider allows crash recovery, LoadMultiSnapshot, and RollbackMulti
+	//    for a site's .htaccess WITHOUT widening AllowedRoots for normal ApplyMulti.
+	htPath := filepath.Join(siteDocRoot, ".htaccess")
+	if werr := os.WriteFile(htPath, []byte("# original\n"), 0o644); werr != nil {
+		t.Fatal(werr)
+	}
+	tx.ExtraRootsProvider = func() []string { return []string{siteDocRoot, "/etc"} }
+
+	// Normal ApplyMulti without explicit ExtraAllowedRoots MUST still reject siteDocRoot.
+	if _, aerr := tx.ApplyMulti(context.Background(), MultiApplyRequest{
+		Changes: []FileChange{{Path: htPath, Content: []byte("# blocked\n"), Perm: 0o644}},
+	}); aerr == nil {
+		t.Fatal("expected ApplyMulti without explicit ExtraAllowedRoots to reject siteDocRoot")
+	}
+
+	// Explicit ExtraAllowedRoots succeeds and saves snapshot.
+	res, aerr := tx.ApplyMulti(context.Background(), MultiApplyRequest{
+		Changes:           []FileChange{{Path: htPath, Content: []byte("# updated\n"), Perm: 0o644}},
+		ExtraAllowedRoots: []string{siteDocRoot},
+		SkipReload:        true,
+	})
+	if aerr != nil {
+		t.Fatalf("ApplyMulti with ExtraAllowedRoots failed: %v", aerr)
+	}
+	if len(tx.GetAllowedRoots()) != 1 {
+		t.Fatalf("AllowedRoots widened: %v", tx.GetAllowedRoots())
+	}
+
+	// LoadMultiSnapshot and RollbackMulti succeed via ExtraRootsProvider.
+	if _, lerr := tx.LoadMultiSnapshot(res.SnapshotID); lerr != nil {
+		t.Fatalf("LoadMultiSnapshot failed: %v", lerr)
+	}
+	// Simulate crash mid-commit and verify RecoverPendingMultiTx succeeds via ExtraRootsProvider.
+	if jerr := tx.writeMultiTxJournal("tx-crash-ht", res.SnapshotID, txStateVerifying, []string{htPath}); jerr != nil {
+		t.Fatal(jerr)
+	}
+	rep, rerr := tx.RecoverPendingMultiTx()
+	if rerr != nil || !rep.Recovered || rep.Blocked {
+		t.Fatalf("RecoverPendingMultiTx failed: rep=%+v err=%v", rep, rerr)
+	}
+	got, _ := os.ReadFile(htPath)
+	if string(got) != "# original\n" {
+		t.Fatalf("expected restored .htaccess content, got %q", string(got))
+	}
+	// Provider's forbidden "/etc" must have been filtered out.
+	for _, r := range tx.SnapshotAllowedRoots() {
+		if r == "/etc" {
+			t.Fatal("forbidden /etc leaked into SnapshotAllowedRoots")
+		}
+	}
+}

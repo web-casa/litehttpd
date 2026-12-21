@@ -15,10 +15,12 @@ extern "C" {
 
 /* Incremental state while evaluating cache directives across containers */
 typedef struct {
-    int base_enabled;    /* -1=unset, 0=off, 1=public, 2=private */
-    int base_esi;        /* 1=CacheEnable ...,esi=on */
-    int esi_enable_on;   /* 1=EsiEnable On */
-    int lookup_off_mask; /* HTACCESS_CACHE_SCOPE_* bits */
+    int base_enabled;                     /* -1=unset, 0=off, 1=public, 2=private */
+    int base_esi;                         /* 1=CacheEnable ...,esi=on */
+    int esi_enable_on;                    /* 1=EsiEnable On */
+    int esi_require_resp_hdr;             /* 1=EsiRequireResponseHeader On */
+    const char *esi_include_allow_prefix; /* EsiIncludeAllowPrefix (borrowed from AST) */
+    int lookup_off_mask;                  /* HTACCESS_CACHE_SCOPE_* bits */
     int max_expire;
     int default_expire;
 } cache_bridge_state_t;

@@ -13,6 +13,15 @@ LiteHTTPD 在 `https://rpms.litehttpd.com/` 提供**统一 GPG 签名 RPM + APT 
 curl -fsSL https://rpms.litehttpd.com/setup.sh | sudo bash
 ```
 
+对安全性要求较高的主机，建议先下载、审阅并使用 `--dry-run` 预览，再以 root 执行：
+
+```bash
+curl --proto '=https' --tlsv1.2 -fsSLo setup.sh https://rpms.litehttpd.com/setup.sh
+less setup.sh && bash setup.sh --dry-run && sudo bash setup.sh
+```
+
+`setup.sh` 强制校验严格 `https://` URL（TLS 1.2+、1 MiB 下载上限、禁止 userinfo 与控制字符），并将单主钥 GPG 签名密钥与内置 40 位指纹 `968585603CE000E95358AA13A7FCE4474D334226` 及 SHA-256 摘要严格比对。
+
 - **EL 8 / 9 / 10（AlmaLinux / Rocky / RHEL）**：自动导入公钥并写入 `/etc/yum.repos.d/litehttpd.repo`（开启 `gpgcheck=1` 与 `repo_gpgcheck=1`），随后安装：
   ```bash
   sudo dnf install -y openlitespeed-litehttpd

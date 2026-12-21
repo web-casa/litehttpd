@@ -4,6 +4,7 @@
  */
 #include "htaccess_exec_ratelimit.h"
 #include "htaccess_cidr.h"
+#include "htaccess_client_ip.h"
 #include "htaccess_firewall_client.h"
 #include "htaccess_metrics.h"
 #include "htaccess_shm.h"
@@ -65,99 +66,6 @@ static uint64_t rl_scope_hash(const char *doc_root, int dr_len, uint64_t source_
         }
     }
     return h; /* full 64-bit rule + declaring-file + doc_root scope hash -> 16 hex chars */
-}
-
-static int rl_is_v4_mapped(const uint8_t v6[16])
-{
-    static const uint8_t pfx[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
-    return memcmp(v6, pfx, 12) == 0;
-}
-
-static int rl_ip_in_cidrs(const char *ip, const char *list)
-{
-    if (!ip || !list || !list[0])
-        return 0;
-
-    uint32_t v4_ip = 0;
-    int have_v4 = (ip_parse(ip, &v4_ip) == 0);
-    uint8_t v6_ip[16];
-    int have_v6 = 0;
-    if (!have_v4 && ip_parse_v6(ip, v6_ip) == 0) {
-        have_v6 = 1;
-        if (rl_is_v4_mapped(v6_ip)) {
-            v4_ip = ((uint32_t)v6_ip[12] << 24) | ((uint32_t)v6_ip[13] << 16) |
-                    ((uint32_t)v6_ip[14] << 8) | (uint32_t)v6_ip[15];
-            have_v4 = 1;
-        }
-    }
-    if (!have_v4 && !have_v6)
-        return 0;
-
-    char *copy = strdup(list);
-    if (!copy)
-        return 0;
-    int hit = 0;
-    char *sp = NULL;
-    for (char *tok = strtok_r(copy, " ,\t", &sp); tok; tok = strtok_r(NULL, " ,\t", &sp)) {
-        if (strchr(tok, ':')) {
-            cidr_v6_t c6;
-            if (have_v6 && cidr_v6_parse(tok, &c6) == 0 && cidr_v6_match(&c6, v6_ip)) {
-                hit = 1;
-                break;
-            }
-        } else {
-            cidr_v4_t c4;
-            if (have_v4 && cidr_parse(tok, &c4) == 0 && cidr_match(&c4, v4_ip)) {
-                hit = 1;
-                break;
-            }
-        }
-    }
-    free(copy);
-    return hit;
-}
-
-static int rl_valid_ip_literal(const char *s)
-{
-    struct in_addr v4;
-    struct in6_addr v6;
-    return s && s[0] && (inet_pton(AF_INET, s, &v4) == 1 || inet_pton(AF_INET6, s, &v6) == 1);
-}
-
-static void rl_normalize_ip(const char *raw, char *out, size_t out_sz)
-{
-    uint8_t v6[16];
-    if (ip_parse_v6(raw, v6) == 0) {
-        if (rl_is_v4_mapped(v6)) {
-            snprintf(out, out_sz, "%u.%u.%u.%u", v6[12], v6[13], v6[14], v6[15]);
-            return;
-        }
-        if (inet_ntop(AF_INET6, v6, out, (socklen_t)out_sz) != NULL)
-            return;
-    }
-    snprintf(out, out_sz, "%s", raw);
-}
-
-static void rl_extract_rightmost_xff(const char *xff, int xff_len, char *out, size_t out_sz)
-{
-    out[0] = '\0';
-    if (!xff || xff_len <= 0)
-        return;
-    const char *end = xff + xff_len;
-    while (end > xff && (end[-1] == ' ' || end[-1] == '\t'))
-        end--;
-    const char *start = end;
-    while (start > xff && start[-1] != ',')
-        start--;
-    while (start < end && (*start == ' ' || *start == '\t'))
-        start++;
-    size_t len = (size_t)(end - start);
-    if (len == 0 || len > 45 || len >= out_sz)
-        return;
-    memcpy(out, start, len);
-    out[len] = '\0';
-    if (!rl_valid_ip_literal(out))
-        out[0] = '\0';
 }
 
 #define RL_MAX_REQUESTS 1000000
@@ -278,40 +186,40 @@ int exec_ratelimit_scoped(lsi_session_t *session, const htaccess_directive_t *di
     if (cfg.requests <= 0)
         return LSI_OK;
 
-    /* Resolve direct peer IP */
-    char peer[64] = {0};
-    int ip_len_tmp = 0;
-    const char *ip_result = lsi_session_get_client_ip(session, &ip_len_tmp);
-    if (!ip_result || ip_len_tmp <= 0)
-        return LSI_OK;
-    size_t copy_len = (size_t)ip_len_tmp < sizeof(peer) - 1 ? (size_t)ip_len_tmp : sizeof(peer) - 1;
-    memcpy(peer, ip_result, copy_len);
-    peer[copy_len] = '\0';
-
-    /* Honor trusted proxy X-Forwarded-For if configured in the same scope
-     * (unless explicitly disabled via BruteForceXForwardedFor Off). */
-    char effective_ip[64];
-    rl_normalize_ip(peer, effective_ip, sizeof(effective_ip));
+    /* Resolve authoritative client IP (PROXY_REMOTE_ADDR > get_client_ip by length,
+     * merged trusted proxies, multi-hop right-to-left peeling across ALL XFF headers). */
+    char trusted_cidrs[1024];
+    trusted_cidrs[0] = '\0';
+    int xff_explicit_off = 0;
     if (all_directives) {
-        const char *trusted_cidrs = NULL;
-        int xff_explicit_off = 0;
-        for (const htaccess_directive_t *d = all_directives; d; d = d->next) {
-            if (d->type == DIR_BRUTE_FORCE_X_FORWARDED_FOR)
-                xff_explicit_off = (d->data.brute_force.enabled == 0);
-            if ((d->type == DIR_BRUTE_FORCE_TRUSTED_PROXY ||
-                 d->type == DIR_BOT_CHALLENGE_TRUSTED_PROXY) &&
-                d->value && d->value[0]) {
-                trusted_cidrs = d->value;
-            }
+        if (htaccess_merge_trusted_proxies(all_directives, 1, 1, trusted_cidrs,
+                                           sizeof(trusted_cidrs), &xff_explicit_off) != 0) {
+            lsi_log(session, LSI_LOG_WARN,
+                    "[htaccess] RateLimit: trusted proxy list overflow, using peer IP");
+            trusted_cidrs[0] = '\0';
         }
-        if (!xff_explicit_off && trusted_cidrs && rl_ip_in_cidrs(peer, trusted_cidrs)) {
-            int xff_len = 0;
-            const char *xff =
-                lsi_session_get_req_header_by_name(session, "X-Forwarded-For", 15, &xff_len);
-            char xff_ip[64];
-            rl_extract_rightmost_xff(xff, xff_len, xff_ip, sizeof(xff_ip));
-            if (xff_ip[0])
-                rl_normalize_ip(xff_ip, effective_ip, sizeof(effective_ip));
+    }
+
+    char effective_ip[64];
+    int peer_trusted = 0;
+    int ip_rc = htaccess_resolve_client_ip_ex(session, trusted_cidrs, !xff_explicit_off,
+                                              effective_ip, sizeof(effective_ip), &peer_trusted);
+    if (ip_rc == HTACCESS_CIP_ERR_ESI_FORGED) {
+        lsi_log(session, LSI_LOG_WARN,
+                "[htaccess] RateLimit: forged ESI subrequest header from loopback, denying (403)");
+        lsi_session_set_status(session, 403);
+        return LSI_ERROR;
+    }
+    if (ip_rc != 0) {
+        if (ip_rc == -2) {
+            char peer_fb[64];
+            int poisoned = 0;
+            if (htaccess_resolve_tcp_peer(session, peer_fb, sizeof(peer_fb), &poisoned) != 0 ||
+                htaccess_ip_normalize(peer_fb, effective_ip, sizeof(effective_ip)) != 0) {
+                return LSI_OK;
+            }
+        } else {
+            return LSI_OK;
         }
     }
 

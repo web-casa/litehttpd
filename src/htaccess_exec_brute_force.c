@@ -7,6 +7,7 @@
  */
 #include "htaccess_exec_brute_force.h"
 #include "htaccess_cidr.h"
+#include "htaccess_client_ip.h"
 #include "htaccess_firewall_client.h"
 #include "htaccess_metrics.h"
 #include "htaccess_req_ctx.h"
@@ -23,42 +24,6 @@ static int bf_is_v4_mapped(const uint8_t v6[16])
 {
     static const uint8_t pfx[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
     return memcmp(v6, pfx, 12) == 0;
-}
-
-static int looks_like_ip(const char *s)
-{
-    if (!s || !s[0])
-        return 0;
-    struct in_addr v4;
-    if (inet_pton(AF_INET, s, &v4) == 1)
-        return 1;
-    struct in6_addr v6;
-    if (inet_pton(AF_INET6, s, &v6) == 1)
-        return 1;
-    return 0;
-}
-
-/* Extract the rightmost (trusted-proxy-appended) validated IP from XFF. */
-static char *extract_first_ip(const char *xff, int xff_len)
-{
-    if (!xff || xff_len <= 0)
-        return NULL;
-    const char *end = xff + xff_len;
-    while (end > xff && (end[-1] == ' ' || end[-1] == '\t'))
-        end--;
-    const char *start = end;
-    while (start > xff && start[-1] != ',')
-        start--;
-    while (start < end && (*start == ' ' || *start == '\t'))
-        start++;
-    if (start >= end || (size_t)(end - start) > 45)
-        return NULL;
-    char *ip = strndup(start, (size_t)(end - start));
-    if (ip && !looks_like_ip(ip)) {
-        free(ip);
-        return NULL;
-    }
-    return ip;
 }
 
 /* Space/comma-separated IPv4 + IPv6 CIDR matcher with ::ffff: unwrap so
@@ -109,11 +74,38 @@ static int is_ip_whitelisted(const char *ip, const char *whitelist)
     return hit;
 }
 
-static int is_protected_path(const char *uri, int uri_len, const char **paths, int num_paths)
+static int bf_hex_digit(char c)
 {
-    if (!uri || uri_len <= 0 || !paths || num_paths <= 0)
-        return 1;
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
 
+static size_t bf_pct_decode(const char *src, size_t src_len, char *dst, size_t dst_cap)
+{
+    size_t w = 0;
+    for (size_t i = 0; i < src_len && w + 1u < dst_cap; i++) {
+        if (src[i] == '%' && i + 2u < src_len) {
+            int hi = bf_hex_digit(src[i + 1u]);
+            int lo = bf_hex_digit(src[i + 2u]);
+            if (hi >= 0 && lo >= 0) {
+                dst[w++] = (char)((hi << 4) | lo);
+                i += 2u;
+                continue;
+            }
+        }
+        dst[w++] = src[i];
+    }
+    dst[w] = '\0';
+    return w;
+}
+
+static int bf_match_protected_paths(const char *uri, int uri_len, const char **paths, int num_paths)
+{
     /* Collapse redundant leading slashes (e.g. "//wp-login.php") */
     while (uri_len > 1 && uri[0] == '/' && uri[1] == '/') {
         uri++;
@@ -133,6 +125,32 @@ static int is_protected_path(const char *uri, int uri_len, const char **paths, i
         }
     }
     return 0;
+}
+
+static int is_protected_path(const char *uri, int uri_len, const char **paths, int num_paths)
+{
+    if (!uri || uri_len <= 0 || !paths || num_paths <= 0)
+        return 1;
+
+    if (bf_match_protected_paths(uri, uri_len, paths, num_paths))
+        return 1;
+
+    /* Also check percent-decoded path so /%77p-login.php cannot evade BruteForceProtectPath. */
+    char stack_dec[512];
+    char *heap_dec = NULL;
+    char *dec = stack_dec;
+    size_t dcap = sizeof(stack_dec);
+    if ((size_t)uri_len >= dcap) {
+        dcap = (size_t)uri_len + 1u;
+        heap_dec = (char *)malloc(dcap);
+        if (!heap_dec)
+            return 1; /* fail closed: treat as protected on OOM */
+        dec = heap_dec;
+    }
+    size_t dlen = bf_pct_decode(uri, (size_t)uri_len, dec, dcap);
+    int matched = (dlen > 0) ? bf_match_protected_paths(dec, (int)dlen, paths, num_paths) : 0;
+    free(heap_dec);
+    return matched;
 }
 
 static uint64_t bf_docroot_hash(const char *doc_root, int dr_len)
@@ -196,11 +214,13 @@ int exec_brute_force(lsi_session_t *session, const htaccess_directive_t *directi
     bf_action_t action = BF_ACTION_BLOCK;
     int throttle_ms = BF_DEFAULT_THROTTLE_MS;
     int use_xff = 0;
+    int xff_explicit_off = 0;
     const char *whitelist_cidrs = NULL;
-    const char *trusted_proxy_cidrs = NULL;
+    char trusted_proxy_buf[1024];
+    trusted_proxy_buf[0] = '\0';
+    int trusted_proxy_overflow = 0;
     const char *protect_paths[32];
     int num_paths = 0;
-    char *xff_ip = NULL;
 
     if (!session || !directives || !client_ip)
         return LSI_OK;
@@ -229,7 +249,6 @@ int exec_brute_force(lsi_session_t *session, const htaccess_directive_t *directi
             whitelist_cidrs = dir->value;
             break;
         case DIR_BRUTE_FORCE_TRUSTED_PROXY:
-            trusted_proxy_cidrs = dir->value;
             break;
         case DIR_BRUTE_FORCE_PROTECT_PATH:
             if (num_paths < 32 && dir->value)
@@ -242,46 +261,82 @@ int exec_brute_force(lsi_session_t *session, const htaccess_directive_t *directi
 
     if (!enabled)
         return LSI_OK;
+    if (htaccess_merge_trusted_proxies(directives, 1, 0, trusted_proxy_buf,
+                                       sizeof(trusted_proxy_buf), &xff_explicit_off) != 0) {
+        trusted_proxy_overflow = 1;
+        trusted_proxy_buf[0] = '\0';
+    }
     if (allowed_attempts < 1)
         allowed_attempts = BF_DEFAULT_ALLOWED_ATTEMPTS;
     if (window_sec < 1)
         window_sec = BF_DEFAULT_WINDOW_SEC;
 
-    /* Trusted-proxy gated X-Forwarded-For extraction (IPv4 + IPv6 + ::ffff:) */
-    const char *chosen_ip = client_ip;
-    if (use_xff) {
-        if (!trusted_proxy_cidrs) {
-            lsi_log(session, LSI_LOG_WARN,
-                    "[htaccess] BruteForceXForwardedFor is On but no "
-                    "BruteForceTrustedProxy configured; ignoring X-Forwarded-For "
-                    "and using the direct peer IP");
-        } else if (is_ip_whitelisted(client_ip, trusted_proxy_cidrs)) {
-            int xff_len = 0;
-            const char *xff =
-                lsi_session_get_req_header_by_name(session, "X-Forwarded-For", 15, &xff_len);
-            if (xff && xff_len > 0) {
-                xff_ip = extract_first_ip(xff, xff_len);
-                if (xff_ip)
-                    chosen_ip = xff_ip;
-            }
-        }
-    }
-
+    /* Unified client IP resolution (ESI subrequest HMAC guard + PROXY_REMOTE_ADDR
+     * when trusted proxies are configured or XFF is explicitly off + multi-hop XFF peeling). */
     char effective_ip[64];
-    bf_normalize_ip(chosen_ip, effective_ip, sizeof(effective_ip));
-
-    if (whitelist_cidrs && is_ip_whitelisted(effective_ip, whitelist_cidrs)) {
-        free(xff_ip);
-        return LSI_OK;
+    int peer_trusted = 0;
+    int ip_rc = -1;
+    if (use_xff && trusted_proxy_overflow) {
+        lsi_log(session, LSI_LOG_WARN,
+                "[htaccess] BruteForceTrustedProxy list overflow; ignoring X-Forwarded-For");
+        ip_rc = htaccess_resolve_client_ip_ex(session, "", 0, effective_ip, sizeof(effective_ip),
+                                              &peer_trusted);
+    } else if (use_xff && !trusted_proxy_buf[0]) {
+        lsi_log(session, LSI_LOG_WARN,
+                "[htaccess] BruteForceXForwardedFor is On but no "
+                "BruteForceTrustedProxy configured; ignoring X-Forwarded-For "
+                "and using the direct peer IP");
+        ip_rc = htaccess_resolve_client_ip_ex(session, "", 0, effective_ip, sizeof(effective_ip),
+                                              &peer_trusted);
+    } else if (use_xff) {
+        ip_rc = htaccess_resolve_client_ip_ex(session, trusted_proxy_buf, 1, effective_ip,
+                                              sizeof(effective_ip), &peer_trusted);
+    } else {
+        ip_rc = htaccess_resolve_client_ip_ex(session, "", !xff_explicit_off, effective_ip,
+                                              sizeof(effective_ip), &peer_trusted);
     }
+
+    if (ip_rc == HTACCESS_CIP_ERR_ESI_FORGED) {
+        lsi_log(session, LSI_LOG_WARN,
+                "[htaccess] BruteForce: forged ESI subrequest header from loopback, denying (403)");
+        lsi_session_set_status(session, 403);
+        lsi_session_end_resp(session);
+        return LSI_ERROR;
+    }
+    if (ip_rc != 0) {
+        if (getenv("PROXY_REMOTE_ADDR") != NULL) {
+            lsi_session_set_status(session, 403);
+            lsi_session_end_resp(session);
+            return LSI_ERROR;
+        }
+        /* Direct-call fallback when session->client_ip is unset (e.g. unit tests);
+         * still enforces the loopback ESI subrequest HMAC guard. */
+        char esi_ip[64];
+        int esi_rc = htaccess_esi_subreq_guard(session, client_ip, esi_ip, sizeof(esi_ip));
+        if (esi_rc < 0) {
+            lsi_session_set_status(session, 403);
+            lsi_session_end_resp(session);
+            return LSI_ERROR;
+        }
+        const char *fallback_ip = (esi_rc > 0) ? esi_ip : client_ip;
+        char peeled[64];
+        if (esi_rc == 0 && use_xff && !trusted_proxy_overflow && trusted_proxy_buf[0] &&
+            htaccess_peel_xff_headers(session, fallback_ip, trusted_proxy_buf, peeled,
+                                      sizeof(peeled), &peer_trusted) == 0 &&
+            peeled[0]) {
+            fallback_ip = peeled;
+        }
+        bf_normalize_ip(fallback_ip, effective_ip, sizeof(effective_ip));
+    }
+
+    if (whitelist_cidrs && is_ip_whitelisted(effective_ip, whitelist_cidrs))
+        return LSI_OK;
 
     if (num_paths > 0) {
         int uri_len = 0;
         const char *uri = lsi_session_get_uri(session, &uri_len);
-        if (!is_protected_path(uri, uri_len, protect_paths, num_paths)) {
-            free(xff_ip);
+        if (!is_protected_path(uri, uri_len, protect_paths, num_paths))
             return LSI_OK;
-        }
     }
 
     /* Method check:
@@ -312,7 +367,6 @@ int exec_brute_force(lsi_session_t *session, const htaccess_directive_t *directi
         lsi_log(session, LSI_LOG_WARN,
                 "[htaccess] BruteForce: missing server doc_root for %s, skipping counter",
                 effective_ip);
-        free(xff_ip);
         return LSI_OK;
     }
 
@@ -338,7 +392,6 @@ int exec_brute_force(lsi_session_t *session, const htaccess_directive_t *directi
     if (should_count) {
         if (shm_atomic_window_increment(bf_key, now, window_sec, &cur) != 0) {
             /* SHM unavailable — degrade gracefully without crashing */
-            free(xff_ip);
             return LSI_OK;
         }
         if (count_attempt == BF_COUNT_POST && rctx_bf &&
@@ -381,13 +434,10 @@ int exec_brute_force(lsi_session_t *session, const htaccess_directive_t *directi
             }
             lsi_session_set_status(session, 403);
             lsi_session_end_resp(session);
-            free(xff_ip);
             return LSI_ERROR;
         } else if (action == BF_ACTION_CHALLENGE) {
-            free(xff_ip);
             return BF_CHALLENGE_REQUIRED;
         } else if (action == BF_ACTION_CHALLENGE_DROP) {
-            free(xff_ip);
             return BF_CHALLENGE_DROP_REQUIRED;
         } else if (action == BF_ACTION_THROTTLE) {
             LHT_METRICS_INC(bruteforce_blocked_total);
@@ -415,18 +465,15 @@ int exec_brute_force(lsi_session_t *session, const htaccess_directive_t *directi
             lsi_session_add_resp_header(session, "Retry-After", 11, ra_str, (int)strlen(ra_str));
             lsi_session_set_status(session, 429);
             lsi_session_end_resp(session);
-            free(xff_ip);
             return LSI_ERROR;
         } else if (action == BF_ACTION_LOG) {
             char log_str[256];
             snprintf(log_str, sizeof(log_str), "BruteForce: IP=%s attempts=%d (log mode)",
                      effective_ip, cur.attempt_count);
             lsi_session_set_env(session, "BF_LOG", 6, log_str, (int)strlen(log_str));
-            free(xff_ip);
             return LSI_OK;
         }
     }
 
-    free(xff_ip);
     return LSI_OK;
 }

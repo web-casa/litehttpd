@@ -13,6 +13,15 @@ One setup command configures the right signed repository automatically for **EL 
 curl -fsSL https://rpms.litehttpd.com/setup.sh | sudo bash
 ```
 
+For security-sensitive hosts, download, inspect, and preview with `--dry-run` before running as root:
+
+```bash
+curl --proto '=https' --tlsv1.2 -fsSLo setup.sh https://rpms.litehttpd.com/setup.sh
+less setup.sh && bash setup.sh --dry-run && sudo bash setup.sh
+```
+
+`setup.sh` enforces strict `https://` URLs (TLS 1.2+, 1 MiB download cap, no userinfo/control chars) and verifies the single primary GPG signing key against pinned 40-char fingerprint `968585603CE000E95358AA13A7FCE4474D334226` and SHA-256 digests.
+
 - **EL 8 / 9 / 10 (AlmaLinux, Rocky, RHEL)**: writes `/etc/yum.repos.d/litehttpd.repo` with `gpgcheck=1` and `repo_gpgcheck=1`, then install:
   ```bash
   sudo dnf install -y openlitespeed-litehttpd

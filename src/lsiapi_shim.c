@@ -216,6 +216,13 @@ int lsiapi_has_req_header_extensions(void)
     return g_api->set_req_header != NULL;
 }
 
+int lsi_session_can_strip_raw_req_headers(void)
+{
+    if (!lsiapi_has_req_header_extensions())
+        return 0;
+    return ((s_abi_bitmap & LITEHTTPD_FEAT_REQ_HEADER_DELETE) != 0u) ? 1 : 0;
+}
+
 int lsiapi_has_rewrite_extensions(void)
 {
     if (!g_api || !lsiapi_has_custom_extensions())
@@ -515,8 +522,47 @@ int lsi_session_set_req_header(lsi_session_t *session, const char *name, int nam
 
 int lsi_session_remove_req_header(lsi_session_t *session, const char *name, int name_len)
 {
-    /* Remove by setting empty value */
-    return lsi_session_set_req_header(session, name, name_len, "", 0);
+    if (!g_api || !session || !name || name_len <= 0)
+        return -1;
+    if (contains_crlf(name, name_len))
+        return -1;
+
+    char env_name[512];
+    int prefix_len = 5; /* "HTTP_" */
+    if (name_len + prefix_len >= (int)sizeof(env_name))
+        return -1;
+
+    memcpy(env_name, "HTTP_", 5);
+    for (int i = 0; i < name_len; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c == '-')
+            c = '_';
+        else if (c >= 'a' && c <= 'z')
+            c = (unsigned char)(c - ('a' - 'A'));
+        else if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
+            return -1;
+        env_name[prefix_len + i] = (char)c;
+    }
+    env_name[prefix_len + name_len] = '\0';
+
+    if (lsiapi_has_req_header_extensions()) {
+        if (g_api->set_req_header((const lsi_session_t *)session, name, name_len, "", 0,
+                                  LSI_HEADEROP_DELETE) != 0) {
+            return -1;
+        }
+        /* Patch 0001 LSI_HEADEROP_DELETE already calls RequestVars::setEnv("!HTTP_...", "", 0);
+         * calling set_req_env("HTTP_...", "", 0) would re-create an empty HTTP_* var. */
+        return 0;
+    }
+
+    if (g_api->set_req_env) {
+        char unset_name[513];
+        unset_name[0] = '!';
+        memcpy(unset_name + 1, env_name, (size_t)(prefix_len + name_len) + 1u);
+        g_api->set_req_env((const lsi_session_t *)session, unset_name, prefix_len + name_len + 1,
+                           "", 0);
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */

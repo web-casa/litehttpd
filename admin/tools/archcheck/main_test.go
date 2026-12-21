@@ -367,3 +367,70 @@ func TestRule08ComplexityAndFuncLit(t *testing.T) {
 		t.Fatalf("expected RULE-08 error on failFn, got %v", findings)
 	}
 }
+
+func TestRule09NoRawUnixDialAndRule10AllowedRootsMutation(t *testing.T) {
+	dir := t.TempDir()
+	writeTempGo(t, dir, "internal/bad/uds.go", `package bad
+import (
+	"context"
+	"net"
+)
+func dial(ctx context.Context, p string) {
+	_, _ = net.Dial("unix", p)
+	var d net.Dialer
+	_, _ = d.DialContext(ctx, "unix", p)
+}
+`)
+	writeTempGo(t, dir, "internal/bad/roots.go", `package bad
+import "github.com/web-casa/litehttpd/admin/internal/olsconf"
+func widen(tx *olsconf.Transaction, dir string) {
+	tx.AllowedRoots = append(tx.AllowedRoots, dir)
+	_ = tx.EnsureAllowedRoot(dir)
+}
+`)
+	writeTempGo(t, dir, "internal/healthmon/healthmon.go", `package healthmon
+import (
+	"context"
+	"net"
+)
+func dial(ctx context.Context, p string) {
+	var d net.Dialer
+	_, _ = d.DialContext(ctx, "unix", p)
+}
+`)
+	writeTempGo(t, dir, "internal/server/server.go", `package server
+import "github.com/web-casa/litehttpd/admin/internal/olsconf"
+func initTx(tx *olsconf.Transaction, dir string) {
+	tx.AllowedRoots = []string{dir}
+}
+`)
+	writeTempGo(t, dir, "internal/site/idx_mutate.go", `package site
+import "github.com/web-casa/litehttpd/admin/internal/olsconf"
+func badIndex(tx *olsconf.Transaction, dir string) {
+	tx.AllowedRoots[0] = dir
+}
+`)
+
+	findings, _, err := CheckDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r9, r10 := 0, 0
+	for _, f := range findings {
+		if f.Severity != SeverityError {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(f.Rule, "RULE-09"):
+			r9++
+		case strings.HasPrefix(f.Rule, "RULE-10"):
+			r10++
+		}
+	}
+	if r9 != 2 {
+		t.Fatalf("expected exactly 2 RULE-09 errors, got %d: %v", r9, findings)
+	}
+	if r10 != 3 {
+		t.Fatalf("expected exactly 3 RULE-10 errors, got %d: %v", r10, findings)
+	}
+}

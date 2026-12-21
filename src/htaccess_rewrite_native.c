@@ -51,13 +51,15 @@ static void rws_free(rw_str_t *s)
     s->buf = NULL;
 }
 
+#define RWS_MAX_CAP 65536u
+
 static void rws_append(rw_str_t *s, const char *data, size_t n)
 {
     if (s->oom || (!data && n))
         return;
     if (n == 0)
         return;
-    if (n > SIZE_MAX - s->len - 1) {
+    if (s->len >= RWS_MAX_CAP || n > RWS_MAX_CAP - s->len - 1) {
         s->oom = 1;
         return;
     }
@@ -65,12 +67,14 @@ static void rws_append(rw_str_t *s, const char *data, size_t n)
     if (needed > s->cap) {
         size_t nc = s->cap ? s->cap : 64;
         while (nc < needed) {
-            if (nc > SIZE_MAX / 2) {
-                nc = needed;
+            if (nc >= RWS_MAX_CAP / 2) {
+                nc = RWS_MAX_CAP;
                 break;
             }
             nc *= 2;
         }
+        if (nc > RWS_MAX_CAP)
+            nc = RWS_MAX_CAP;
         char *nb = realloc(s->buf, nc);
         if (!nb) {
             s->oom = 1;
@@ -82,6 +86,18 @@ static void rws_append(rw_str_t *s, const char *data, size_t n)
     memcpy(s->buf + s->len, data, n);
     s->len += n;
     s->buf[s->len] = '\0';
+}
+
+static int rw_has_ctl_char(const char *s, size_t len)
+{
+    if (!s)
+        return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20u || c == 0x7fu)
+            return 1;
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1972,7 +1988,7 @@ static int rewrite_exec_impl(lsi_session_t *session, const htaccess_directive_t 
                             size_t rel_len = out.len;
                             if (rel[0] != '/') {
                                 if (rule_base && rule_base[0] && !strstr(rule_base, "..") &&
-                                    !strchr(rule_base, '\r') && !strchr(rule_base, '\n')) {
+                                    !rw_has_ctl_char(rule_base, strlen(rule_base))) {
                                     if (rule_base[0] != '/')
                                         rws_append(&loc, "/", 1);
                                     rws_append(&loc, rule_base, strlen(rule_base));
@@ -2015,8 +2031,30 @@ static int rewrite_exec_impl(lsi_session_t *session, const htaccess_directive_t 
                                 rws_append(&loc, query, strlen(query));
                             }
                         }
-                        if (!loc.oom && loc.len > 0 && !memchr(loc.buf, '\r', loc.len) &&
-                            !memchr(loc.buf, '\n', loc.len)) {
+                        if (loc.oom) {
+                            rws_free(&loc);
+                            rws_free(&out);
+                            rw_free_staged_envs(staged_envs, bufs->fl.env_count);
+                            lsi_session_set_status(session, 500);
+                            lsi_session_end_resp(session);
+                            final_status = 500;
+                            stop = 1;
+                            break;
+                        }
+                        if (loc.len > 0 && rw_has_ctl_char(loc.buf, loc.len)) {
+                            lsi_log(session, LSI_LOG_WARN,
+                                    "[htaccess] rewrite: redirect target contained control "
+                                    "character — rejecting (400)");
+                            rws_free(&loc);
+                            rws_free(&out);
+                            rw_free_staged_envs(staged_envs, bufs->fl.env_count);
+                            lsi_session_set_status(session, 400);
+                            lsi_session_end_resp(session);
+                            final_status = 400;
+                            stop = 1;
+                            break;
+                        }
+                        if (!loc.oom && loc.len > 0) {
                             loc.buf[loc.len] = '\0';
                             int code = bufs->fl.redirect ? bufs->fl.redirect : 302;
                             if (rw_apply_rule_side_effects(session, bufs, staged_envs, dry_run,
@@ -2043,8 +2081,8 @@ static int rewrite_exec_impl(lsi_session_t *session, const htaccess_directive_t 
                          * targets) */
                         const char *target = newuri;
                         if (target[0] != '/' && rule_base && rule_base[0] &&
-                            !strstr(rule_base, "..") && !strchr(rule_base, '\r') &&
-                            !strchr(rule_base, '\n')) {
+                            !strstr(rule_base, "..") &&
+                            !rw_has_ctl_char(rule_base, strlen(rule_base))) {
                             size_t rbl = strlen(rule_base);
                             const char *lead = (rule_base[0] == '/') ? "" : "/";
                             const char *sep = (rbl > 0 && rule_base[rbl - 1] == '/') ? "" : "/";

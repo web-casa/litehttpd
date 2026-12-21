@@ -28,6 +28,7 @@ import (
 	"github.com/web-casa/litehttpd/admin/internal/config"
 	"github.com/web-casa/litehttpd/admin/internal/defense"
 	"github.com/web-casa/litehttpd/admin/internal/diff"
+	"github.com/web-casa/litehttpd/admin/internal/netguard"
 )
 
 const (
@@ -597,6 +598,9 @@ func validateBackends(siteName string, backends []ExportedBackend) error {
 		addr := strings.TrimSpace(be.Address)
 		if addr == "" || hasControlChars(addr) || strings.ContainsAny(addr, "/\\ \t@?#") {
 			return fmt.Errorf("%w: site %q invalid backend address %q", ErrInvalidBundle, siteName, be.Address)
+		}
+		if netguard.IsCloudMetadataHost(addr) {
+			return fmt.Errorf("%w: site %q backend address %q is blocked (cloud metadata or obfuscated IP)", ErrInvalidBundle, siteName, be.Address)
 		}
 		if be.Port < 1 || be.Port > 65535 {
 			return fmt.Errorf("%w: site %q invalid backend port %d", ErrInvalidBundle, siteName, be.Port)
@@ -1312,6 +1316,9 @@ func hasControlChars(s string) bool {
 }
 
 func hasUnsafeRouteChars(s string) bool {
+	if strings.Contains(s, "<<<") {
+		return true
+	}
 	for _, r := range s {
 		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
 			return true
@@ -1324,10 +1331,38 @@ func hasUnsafeRouteChars(s string) bool {
 	return false
 }
 
+// ValidateStaticSubpath ensures a bundle static/spa route target is a clean
+// relative subpath inside the site's document root (no absolute paths, '$VAR',
+// backslashes, drive/scheme colons, or '..' traversal segments).
+func ValidateStaticSubpath(target string) error {
+	if target == "" {
+		return nil
+	}
+	if strings.HasPrefix(target, "/") || strings.ContainsAny(target, `\$:`) {
+		return fmt.Errorf("static/spa target %q must be a relative subpath inside docRoot", target)
+	}
+	trimmed := strings.TrimRight(target, "/")
+	if trimmed == "" || trimmed == "." {
+		return fmt.Errorf("static/spa target %q must reference a subdirectory inside docRoot", target)
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("static/spa target %q contains invalid path segment %q", target, seg)
+		}
+	}
+	return nil
+}
+
 func validateRouteTarget(siteName, action, target string) error {
 	lower := strings.ToLower(target)
 	if strings.HasPrefix(lower, "javascript:") || strings.HasPrefix(lower, "data:") || strings.HasPrefix(lower, "vbscript:") {
 		return fmt.Errorf("%w: site %q route target uses forbidden scheme", ErrInvalidBundle, siteName)
+	}
+	if action == "static" || action == "spa" {
+		if err := ValidateStaticSubpath(target); err != nil {
+			return fmt.Errorf("%w: site %q %w", ErrInvalidBundle, siteName, err)
+		}
+		return nil
 	}
 	if action == "redirect" {
 		if strings.HasPrefix(target, "//") || strings.HasPrefix(target, `/\`) || strings.HasPrefix(target, `\`) {

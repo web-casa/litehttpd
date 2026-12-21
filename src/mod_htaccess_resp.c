@@ -2,6 +2,7 @@
  * mod_htaccess_resp.c - HTTP_BEGIN, HTTP_AUTH, RCVD_RESP_HEADER, SEND_RESP_HEADER hooks
  */
 #include "mod_htaccess_internal.h"
+#include "htaccess_client_ip.h"
 
 /* ------------------------------------------------------------------ */
 /*  HTTP_BEGIN hook — ErrorDocument local-path (internal redirect)      */
@@ -704,7 +705,16 @@ LHT_INTERNAL int on_http_auth(lsi_session_t *session)
                 }
 
                 int ip_len = 0;
-                const char *client_ip = lsi_session_get_client_ip(session, &ip_len);
+                int esi_forged = 0;
+                char client_ip_buf[64] = {0};
+                const char *client_ip = htaccess_get_effective_remote_addr(
+                    session, client_ip_buf, sizeof(client_ip_buf), &ip_len, &esi_forged);
+                if (esi_forged) {
+                    lsi_session_set_status(session, 403);
+                    lsi_session_end_resp(session);
+                    auth_ret = LSI_DENY;
+                    goto auth_subdir_done;
+                }
                 int method_len = 0;
                 const char *http_method = lsi_session_get_method(session, &method_len);
                 auth_cfg_t top_auth_cfg;
@@ -1439,7 +1449,7 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
             rctx_resp && (rctx_resp->vb_response_lock || rctx_resp->vb_eval.active ||
                           rctx_resp->ai_eval.vary_sig_headers || rctx_resp->rewrite_cache_veto ||
                           rctx_resp->esi_cache_veto || rctx_resp->upstream_cache_veto ||
-                          rctx_resp->upstream_private_lock);
+                          rctx_resp->upstream_private_lock || rctx_resp->edge_auth_cache_lock);
         if (!has_lock) {
             if (cached)
                 req_cache_clear(session);
@@ -1469,7 +1479,8 @@ LHT_INTERNAL int on_send_resp_header(lsi_session_t *session)
         }
         if (rctx_vb_empty &&
             (rctx_vb_empty->rewrite_cache_veto || rctx_vb_empty->esi_cache_veto ||
-             rctx_vb_empty->upstream_cache_veto || rctx_vb_empty->upstream_private_lock)) {
+             rctx_vb_empty->upstream_cache_veto || rctx_vb_empty->upstream_private_lock ||
+             rctx_vb_empty->edge_auth_cache_lock)) {
             if (enforce_lscache_esi_and_vb_guard(session, rctx_vb_empty, NULL, 0, NULL, 0, 0) !=
                 0) {
                 rctx_vb_empty->drop_resp_body = 1;

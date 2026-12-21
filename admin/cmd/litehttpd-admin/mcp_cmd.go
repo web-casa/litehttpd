@@ -770,10 +770,18 @@ func (b *directMCPBackend) DiscoverContainers(ctx context.Context) (any, error) 
 }
 
 func (b *directMCPBackend) AuditTLS(ctx context.Context, args map[string]any) (any, error) {
+	certPath := strings.TrimSpace(argString(args, "cert_path"))
+	if certPath != "" {
+		confined, err := site.ConfineCertPath(certPath, site.AllowedCertRoots(b.cfg.StateDir, b.cfg.OLSRoot))
+		if err != nil {
+			return nil, err
+		}
+		certPath = confined
+	}
 	return diag.AuditTLS(ctx, diag.AuditTLSRequest{
 		Domain:     argString(args, "domain"),
 		SNI:        argString(args, "sni"),
-		CertPath:   argString(args, "cert_path"),
+		CertPath:   certPath,
 		LocalAddr:  argString(args, "local_addr"),
 		PublicPort: argInt(args, "port"),
 		CheckHSTS:  argBool(args, "check_hsts"),

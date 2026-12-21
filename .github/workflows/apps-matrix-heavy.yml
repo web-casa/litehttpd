@@ -2,7 +2,6 @@ name: Apps Matrix Heavy
 
 permissions:
   contents: read
-  packages: write
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -167,6 +166,9 @@ jobs:
 
   resolve-runtime-images:
     needs: validate-inputs
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     timeout-minutes: 90
     outputs:

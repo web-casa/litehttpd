@@ -15,11 +15,26 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::{backend, cidr, metrics, persist};
 
 pub(crate) const MAX_TTL_SECS: u64 = 30 * 86_400; // 30 days hard cap (prevents SystemTime overflow)
+pub(crate) const NON_ADMIN_MAX_TTL_SECS: u64 = 86_400; // 24h cap for non-admin worker bans
 pub(crate) const DEFAULT_MAX_BLOCKED_ENTRIES: usize = 100_000;
 pub(crate) const MAX_WHITELIST_ENTRIES: usize = 4096;
 pub(crate) const MAX_WA_UNBAN_CONFLICTS: usize = 128;
-pub(crate) const KNOWN_SOURCES: [&str; 4] =
-    ["bot-challenge", "brute-force", "manual", "rate-limit"];
+pub(crate) const KNOWN_SOURCES: [&str; 7] = [
+    "ai-policy",
+    "bot-challenge",
+    "brute-force",
+    "manual",
+    "rate-limit",
+    "waf",
+    "worker",
+];
+pub(crate) const WORKER_ALLOWED_SOURCES: [&str; 5] = [
+    "ai-policy",
+    "bot-challenge",
+    "brute-force",
+    "rate-limit",
+    "waf",
+];
 
 pub(crate) fn parse_max_entries_env() -> usize {
     match std::env::var("LITEHTTPD_FW_MAX_ENTRIES") {
@@ -110,10 +125,13 @@ pub(crate) fn build_aggregate_snapshot(
         uptime_secs,
         active_bans: state.blocked.len() as u64,
         active_cidr_bans: Some(active_cidr_bans),
+        total_ai_policy: state.totals.get("ai-policy").copied().unwrap_or(0),
         total_bot_challenge: state.totals.get("bot-challenge").copied().unwrap_or(0),
         total_brute_force: state.totals.get("brute-force").copied().unwrap_or(0),
         total_rate_limit: state.totals.get("rate-limit").copied().unwrap_or(0),
         total_manual: state.totals.get("manual").copied().unwrap_or(0),
+        total_waf: state.totals.get("waf").copied().unwrap_or(0),
+        total_worker: state.totals.get("worker").copied().unwrap_or(0),
     }
 }
 

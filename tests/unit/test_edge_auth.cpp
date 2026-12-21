@@ -193,7 +193,7 @@ class EdgeAuthTest : public ::testing::Test {
 TEST_F(EdgeAuthTest, AbiV7AndParserRejectsPlaintextAndInlineSecrets)
 {
     EXPECT_EQ(lht_rs_abi_version(), 7u);
-    EXPECT_EQ(LHT_DIR_COUNT, 135);
+    EXPECT_EQ(LHT_DIR_COUNT, 137);
     EXPECT_EQ(directive_category(DIR_EDGE_API_KEY), ALLOW_OVERRIDE_AUTH);
     EXPECT_EQ(directive_category(DIR_EDGE_API_KEY_HEADER), ALLOW_OVERRIDE_AUTH);
     EXPECT_EQ(directive_category(DIR_EDGE_JWT_VERIFY), ALLOW_OVERRIDE_AUTH);
@@ -702,30 +702,20 @@ TEST_F(EdgeAuthTest, AkShmNoEvictActiveNativeAndBuiltin)
     EXPECT_EQ(shm_lookup_record("k:0001:ee", &out), 1);
 
     /* 2. Native SHM path: 5 colliding k: keys in the same 4-way bucket of LHTak4 (256 groups). */
-    auto fnv1a = [](const char *s) -> uint32_t {
-        uint32_t h = 2166136261u;
-        for (const unsigned char *p = reinterpret_cast<const unsigned char *>(s); *p; p++) {
-            h ^= *p;
-            h *= 16777619u;
-        }
-        return h;
-    };
-    std::vector<std::string> colliding;
-    uint32_t target_bucket = fnv1a("k:0001:seed") & 255u;
-    for (int i = 0; i < 20000 && colliding.size() < 5; i++) {
-        char k[32];
-        snprintf(k, sizeof(k), "k:0001:%04x", i);
-        if ((fnv1a(k) & 255u) == target_bucket)
-            colliding.emplace_back(k);
-    }
-    ASSERT_EQ(colliding.size(), 5u);
-
     static std::vector<brute_force_record_t> fake_slots;
     fake_slots.assign(1024, {});
+    static brute_force_record_t fake_seed_slot{};
+    static brute_force_record_t fake_esik_slot{};
+    fake_seed_slot = {};
+    fake_esik_slot = {};
     auto parse_slot = [](const void *key, int klen) -> int {
         if (!key || klen != 6)
             return -1;
         const char *s = static_cast<const char *>(key);
+        if (memcmp(s, "__seed", 6) == 0)
+            return 2000;
+        if (memcmp(s, "__esik", 6) == 0)
+            return 2001;
         if (s[0] != '_' || s[1] != 's')
             return -1;
         unsigned int idx = 0;
@@ -764,6 +754,10 @@ TEST_F(EdgeAuthTest, AkShmNoEvictActiveNativeAndBuiltin)
         return static_cast<ls_shmoff_t>(idx + 1);
     };
     fake_api.shmhash_off2ptr = [](ls_shmhash_t, ls_shmoff_t off) -> void * {
+        if (off == 2001)
+            return &fake_seed_slot;
+        if (off == 2002)
+            return &fake_esik_slot;
         if (off == 0 || static_cast<size_t>(off - 1) >= fake_slots.size())
             return nullptr;
         return &fake_slots[static_cast<size_t>(off - 1)];
@@ -772,6 +766,16 @@ TEST_F(EdgeAuthTest, AkShmNoEvictActiveNativeAndBuiltin)
     ols_native_api_set_for_test(&fake_api);
     ASSERT_EQ(shm_init(nullptr, 64), 0);
     ASSERT_EQ(shm_is_native(), 1);
+
+    std::vector<std::string> colliding;
+    uint32_t target_bucket = static_cast<uint32_t>(shm_hash_key_for_test("k:0001:seed")) & 255u;
+    for (int i = 0; i < 20000 && colliding.size() < 5; i++) {
+        char k[32];
+        snprintf(k, sizeof(k), "k:0001:%04x", i);
+        if ((static_cast<uint32_t>(shm_hash_key_for_test(k)) & 255u) == target_bucket)
+            colliding.emplace_back(k);
+    }
+    ASSERT_EQ(colliding.size(), 5u);
 
     ASSERT_EQ(shm_atomic_ak_window_increment(colliding[0].c_str(), now, 300, &out), 0);
     ASSERT_EQ(shm_atomic_ak_window_increment(colliding[1].c_str(), now, 60, &out), 0);

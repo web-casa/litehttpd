@@ -13,6 +13,16 @@ sendfile fast path are not transformed.
 | Directive | Syntax | Default |
 |-----------|--------|---------|
 | `EsiEnable` | `On\|Off` | Off |
+| `EsiRequireResponseHeader` | `On\|Off` | Off |
+| `EsiIncludeAllowPrefix` | `<prefix>\|Off` | Off (unrestricted) |
+
+- **`EsiRequireResponseHeader On`** (`v3.4.1+`): requires upstream responses to
+  also emit `X-LiteSpeed-ESI: on` before ESI tag processing runs, preventing
+  unintended ESI evaluation on user-generated HTML responses.
+- **`EsiIncludeAllowPrefix <prefix>`** (`v3.4.1+`): restricts
+  `<esi:include src="...">` targets to paths matching `<prefix>` (segment-aware
+  for prefixes without a trailing `/`, matching exact, `/`, or `?` boundaries).
+  Pass `Off` to clear an inherited prefix.
 
 ## Supported Tags
 
@@ -100,10 +110,14 @@ Semantics and safeguards:
   `LITEHTTPD_ESI_DYN_TIMEOUT_MS` / `LITEHTTPD_ESI_DYN_TOTAL_MS`), 16
   fragments per page, 64 KB per fragment body. Every overflow removes the
   tag and completes the page (fail-open).
-- **Loop protection**: fragment requests carry
-  `X-LiteHttpd-Esi-Subrequest: 1` (visible to PHP in
-  `$_SERVER`); a marked request refuses further *dynamic* includes —
+- **Loop protection & HMAC client-IP binding (`esi-subreq-v2`, `v3.4.1+`)**:
+  fragment requests carry `X-LiteHttpd-Esi-Subrequest: 1` (visible to PHP in
+  `$_SERVER`) plus an HMAC-SHA256-signed timestamp, host, request target, and
+  client IP binding; a marked request refuses further *dynamic* includes —
   static ESI inside fragments still works.
+- **Fail-closed `/proc/self/fd` re-verification (`v3.4.1+`)**: static include
+  reads fail closed if Linux `readlink("/proc/self/fd/<fd>")` fails or escapes
+  the resolved document root.
 - **Handler files are never inlined as source**: `.php` and friends skip
   the static fast path unconditionally.
 - **Chunked dynamic responses (v2.8.0+)**: Loopback dynamic fragments may stream

@@ -461,11 +461,36 @@ int lsi_session_set_req_header(lsi_session_t *session, const char *name, int nam
     return LSI_OK;
 }
 
+static int g_mock_can_strip_raw_req_headers = 1;
+static int g_mock_remove_req_header_noop = 0;
+
+void mock_set_can_strip_raw_req_headers(int enabled)
+{
+    g_mock_can_strip_raw_req_headers = enabled ? 1 : 0;
+}
+
+void mock_set_remove_req_header_noop(int noop)
+{
+    g_mock_remove_req_header_noop = noop ? 1 : 0;
+}
+
+int lsi_session_can_strip_raw_req_headers(void)
+{
+    return g_mock_can_strip_raw_req_headers;
+}
+
 int lsi_session_remove_req_header(lsi_session_t *session, const char *name, int name_len)
 {
+    if (g_mock_remove_req_header_noop)
+        return LSI_OK;
     auto *m = to_mock(session);
     std::string k = make_str(name, name_len);
-    m->req_headers_.erase(k);
+    for (auto it = m->req_headers_.begin(); it != m->req_headers_.end();) {
+        if (strcasecmp(it->first.c_str(), k.c_str()) == 0)
+            it = m->req_headers_.erase(it);
+        else
+            ++it;
+    }
     for (auto it = m->req_header_list_.begin(); it != m->req_header_list_.end();) {
         if (strcasecmp(it->first.c_str(), k.c_str()) == 0)
             it = m->req_header_list_.erase(it);

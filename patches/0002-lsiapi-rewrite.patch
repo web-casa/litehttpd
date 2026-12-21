@@ -1,8 +1,8 @@
 diff --git a/include/ls.h b/include/ls.h
-index 562ae09..1837479 100644
+index c14c714..316ec4c 100644
 --- a/include/ls.h
 +++ b/include/ls.h
-@@ -3996,6 +3996,12 @@ struct lsi_api_s
+@@ -4000,6 +4000,12 @@ struct lsi_api_s
                            const char *value, int value_len,
                            int op);
  
@@ -526,7 +526,7 @@ index a4ccd48..1e7ba8a 100644
          }
          else
 diff --git a/src/lsiapi/lsiapilib.cpp b/src/lsiapi/lsiapilib.cpp
-index 8c69c7a..acc4334 100644
+index d64d393..cc7d249 100644
 --- a/src/lsiapi/lsiapilib.cpp
 +++ b/src/lsiapi/lsiapilib.cpp
 @@ -65,6 +65,15 @@ int litehttpd_lsiapi_extensions_v1(void)
@@ -545,7 +545,7 @@ index 8c69c7a..acc4334 100644
  
  #include <log4cxx/logger.h>
  #include <lsiapi/envmanager.h>
-@@ -3976,6 +3985,132 @@ void lsiapi_init_server_api()
+@@ -4006,6 +4015,132 @@ void lsiapi_init_server_api()
          return 0;
      };
  

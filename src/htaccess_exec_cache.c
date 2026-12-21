@@ -390,6 +390,16 @@ void cache_bridge_state_step(cache_bridge_state_t *st, const htaccess_directive_
         if (dir->value)
             st->esi_enable_on = (strcasecmp(dir->value, "on") == 0);
         break;
+    case DIR_ESI_REQUIRE_RESPONSE_HEADER:
+        if (dir->value)
+            st->esi_require_resp_hdr = (strcasecmp(dir->value, "on") == 0);
+        break;
+    case DIR_ESI_INCLUDE_ALLOW_PREFIX:
+        if (dir->value && strcasecmp(dir->value, "off") != 0 && strcasecmp(dir->value, "none") != 0)
+            st->esi_include_allow_prefix = dir->value;
+        else
+            st->esi_include_allow_prefix = NULL;
+        break;
     default:
         break;
     }

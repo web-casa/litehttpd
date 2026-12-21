@@ -113,6 +113,29 @@ func (s *Server) handleProxiesUpdate(w http.ResponseWriter, r *http.Request, pri
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	if !principal.HasScope(auth.ScopeAdmin) {
+		cur, gerr := s.Sites.GetSiteDetail(r.Context(), name)
+		if gerr != nil {
+			writeJSON(w, classifySiteError(gerr), map[string]string{"error": gerr.Error()})
+			return
+		}
+		if proxyRequestMutatesDomainsListenersOrEnabled(cur, req) {
+			s.audit(principal.AuditActor(), "auth.scope_denied", "PUT /api/v1/proxies/"+name, "denied", clientIP(r), "required_scope="+auth.ScopeAdmin)
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":          "insufficient token scope to modify domains, listeners, or enabled state",
+				"required_scope": auth.ScopeAdmin,
+			})
+			return
+		}
+	}
+	if (req.DefensePreset != "" || req.ClearDefensePreset) && !principal.HasScope(auth.ScopeDefenseWrite) {
+		s.audit(principal.AuditActor(), "auth.scope_denied", "PUT /api/v1/proxies/"+name, "denied", clientIP(r), "required_scope="+auth.ScopeDefenseWrite)
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error":          "insufficient token scope to modify defense_preset",
+			"required_scope": auth.ScopeDefenseWrite,
+		})
+		return
+	}
 	st, warnings, err := s.Sites.UpdateProxy(r.Context(), name, req)
 	if err != nil {
 		status := classifySiteError(err)
@@ -161,6 +184,14 @@ func (s *Server) handleSitesDetailPut(w http.ResponseWriter, r *http.Request, pr
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	if req.DefensePolicy != nil && !principal.HasScope(auth.ScopeDefenseWrite) {
+		s.audit(principal.AuditActor(), "auth.scope_denied", "PUT /api/v1/sites/"+name+"/detail", "denied", clientIP(r), "required_scope="+auth.ScopeDefenseWrite)
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error":          "insufficient token scope to modify defense_policy",
+			"required_scope": auth.ScopeDefenseWrite,
+		})
+		return
+	}
 	if !principal.HasScope(auth.ScopeAdmin) {
 		cur, gerr := s.Sites.GetSiteDetail(r.Context(), name)
 		if gerr != nil {
@@ -193,6 +224,112 @@ func (s *Server) handleSitesDetailPut(w http.ResponseWriter, r *http.Request, pr
 	})
 }
 
+func proxyRequestMutatesDomainsListenersOrEnabled(cur site.SiteDetail, req site.QuickProxyRequest) bool {
+	if req.Enabled != nil && *req.Enabled != cur.Site.Enabled {
+		return true
+	}
+	if req.Domain != "" || len(req.Domains) > 0 {
+		primary := req.Domain
+		if primary == "" {
+			primary = cur.Site.Domain
+		}
+		nextDoms := canonicalDomainList(primary, req.Domains)
+		curDoms := canonicalDomainList(cur.Site.Domain, cur.Site.Domains)
+		if !equalStringSlices(curDoms, nextDoms) {
+			return true
+		}
+		if liveDoms := canonicalDomainsFromBindings(cur.ListenerBindings); len(liveDoms) > 0 && !equalStringSlices(liveDoms, nextDoms) {
+			return true
+		}
+		if vhDom := strings.TrimSpace(cur.Detail.General.VHDomain); vhDom != "" && vhDom != "$VH_DOMAIN" && vhDom != "*" {
+			vhDoms := canonicalDomainList(vhDom, splitDomainTokens(cur.Detail.General.VHAliases))
+			if !equalStringSlices(vhDoms, nextDoms) {
+				return true
+			}
+		}
+	}
+	if req.Listeners != nil {
+		nextLns := canonicalListenerNames(req.Listeners)
+		if len(cur.ListenerBindings) > 0 {
+			liveLns := canonicalListenersFromBindings(cur.ListenerBindings)
+			if !equalStringSlices(liveLns, nextLns) {
+				return true
+			}
+		} else {
+			curLns := canonicalListenerNames(cur.Site.Listeners)
+			if !equalStringSlices(curLns, nextLns) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func splitDomainTokens(raw string) []string {
+	return strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
+	})
+}
+
+func canonicalDomainsFromBindings(bindings []olsconf.ListenerBinding) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, b := range bindings {
+		for _, tok := range splitDomainTokens(b.Domains) {
+			d := strings.ToLower(strings.TrimSpace(tok))
+			if d == "" || d == "*" || seen[d] {
+				continue
+			}
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func canonicalListenersFromBindings(bindings []olsconf.ListenerBinding) []string {
+	names := make([]string, 0, len(bindings))
+	for _, b := range bindings {
+		names = append(names, b.ListenerName)
+	}
+	return canonicalListenerNames(names)
+}
+
+func canonicalDomainList(primary string, extras []string) []string {
+	seen := make(map[string]bool, 1+len(extras))
+	out := make([]string, 0, 1+len(extras))
+	add := func(raw string) {
+		d := strings.ToLower(strings.TrimSpace(raw))
+		if d == "" || seen[d] {
+			return
+		}
+		seen[d] = true
+		out = append(out, d)
+	}
+	add(primary)
+	for _, e := range extras {
+		add(e)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func canonicalListenerNames(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		l := strings.ToLower(strings.TrimSpace(raw))
+		if l == "" || seen[l] {
+			continue
+		}
+		seen[l] = true
+		out = append(out, l)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func requiredSiteDetailScope(cur olsconf.VHostDetail, curBindings []olsconf.ListenerBinding, next olsconf.VHostDetail, nextBindings []olsconf.ListenerBinding, principal auth.Principal) (requiredScope string, allowed bool) {
 	if nextBindings != nil && !equalListenerBindings(curBindings, nextBindings) && !principal.HasScope(auth.ScopeAdmin) {
 		return auth.ScopeAdmin, false
@@ -203,14 +340,102 @@ func requiredSiteDetailScope(cur olsconf.VHostDetail, curBindings []olsconf.List
 	if cur.AccessControl != next.AccessControl && !principal.HasScope(auth.ScopeDefenseWrite) {
 		return auth.ScopeDefenseWrite, false
 	}
-	if cur.Logs != next.Logs ||
-		!equalExtProcessors(cur.ExtProcessors, next.ExtProcessors) ||
-		!equalScriptHandlers(cur.ScriptHandlers, next.ScriptHandlers) {
-		if !principal.HasScope(auth.ScopeAdmin) {
-			return auth.ScopeAdmin, false
-		}
+	if siteDetailRequiresAdmin(cur, next) && !principal.HasScope(auth.ScopeAdmin) {
+		return auth.ScopeAdmin, false
 	}
 	return "", true
+}
+
+func siteDetailRequiresAdmin(cur, next olsconf.VHostDetail) bool {
+	if (next.General.DocRoot != "" && next.General.DocRoot != cur.General.DocRoot) ||
+		(next.General.VHDomain != "" && next.General.VHDomain != cur.General.VHDomain) ||
+		(next.General.VHAliases != "" && next.General.VHAliases != cur.General.VHAliases) ||
+		(next.General.AutoIndex != "" && next.General.AutoIndex != cur.General.AutoIndex) ||
+		(next.General.IndexFiles != "" && next.General.IndexFiles != cur.General.IndexFiles) ||
+		(next.General.UseServerIndex != "" && next.General.UseServerIndex != cur.General.UseServerIndex) ||
+		(next.General.AdminEmails != "" && next.General.AdminEmails != cur.General.AdminEmails) {
+		return true
+	}
+	if cur.Expires != next.Expires {
+		return true
+	}
+	if rewriteSectionChanged(cur.Rewrite, next.Rewrite) {
+		return true
+	}
+	if next.Realms != nil && !equalRealms(cur.Realms, next.Realms) {
+		return true
+	}
+	if next.Contexts != nil && !equalContexts(cur.Contexts, next.Contexts) {
+		return true
+	}
+	if next.WebSockets != nil && !equalWebSockets(cur.WebSockets, next.WebSockets) {
+		return true
+	}
+	if cur.Logs != next.Logs {
+		return true
+	}
+	if next.ExtProcessors != nil && !equalExtProcessors(cur.ExtProcessors, next.ExtProcessors) {
+		return true
+	}
+	if next.ScriptHandlers != nil && !equalScriptHandlers(cur.ScriptHandlers, next.ScriptHandlers) {
+		return true
+	}
+	return false
+}
+
+func rewriteSectionChanged(cur, next olsconf.VHostRewrite) bool {
+	return (next.Enable != "" && next.Enable != cur.Enable) ||
+		(next.AutoLoadHtaccess != "" && next.AutoLoadHtaccess != cur.AutoLoadHtaccess) ||
+		(next.LogLevel != "" && next.LogLevel != cur.LogLevel) ||
+		(next.Rules != "" && next.Rules != cur.Rules)
+}
+
+func equalRealms(a, b []olsconf.VHostRealm) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func equalWebSockets(a, b []olsconf.VHostWebSocket) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func equalContexts(a, b []olsconf.VHostContext) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := a[i], b[i]
+		if x.URI != y.URI || x.Type != y.Type || x.Location != y.Location ||
+			x.Handler != y.Handler || x.AllowBrowse != y.AllowBrowse ||
+			x.AddDefaultCharset != y.AddDefaultCharset || x.ExtraHeaders != y.ExtraHeaders ||
+			x.EnableExpires != y.EnableExpires || x.ExpiresDefault != y.ExpiresDefault ||
+			x.StatusCode != y.StatusCode || x.StripPrefix != y.StripPrefix ||
+			x.Realm != y.Realm || x.AuthName != y.AuthName {
+			return false
+		}
+		if (x.AccessControl == nil) != (y.AccessControl == nil) {
+			return false
+		}
+		if x.AccessControl != nil && *x.AccessControl != *y.AccessControl {
+			return false
+		}
+	}
+	return true
 }
 
 func equalListenerBindings(a, b []olsconf.ListenerBinding) bool {

@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -52,6 +51,10 @@ const (
 
 // ErrValidation indicates malformed healthmon configuration input.
 var ErrValidation = errors.New("validation error")
+
+// ErrUDSPolicyRejected indicates a uds:// backend probe was blocked by netguard policy.
+// Policy-blocked backends are surfaced distinctly and are never auto-ejected.
+var ErrUDSPolicyRejected = errors.New("UDS probe rejected by netguard policy")
 
 // SiteProvider decouples healthmon from concrete site.Manager implementations.
 type SiteProvider interface {
@@ -146,11 +149,12 @@ type Bucket struct {
 
 // ProbeResult describes a single probe outcome for one backend.
 type ProbeResult struct {
-	Healthy    bool   `json:"healthy"`
-	StatusCode int    `json:"status_code,omitempty"`
-	RTMs       int64  `json:"rt_ms"`
-	Error      string `json:"error,omitempty"`
-	CheckedAt  string `json:"checked_at"`
+	Healthy       bool   `json:"healthy"`
+	StatusCode    int    `json:"status_code,omitempty"`
+	RTMs          int64  `json:"rt_ms"`
+	Error         string `json:"error,omitempty"`
+	CheckedAt     string `json:"checked_at"`
+	PolicyBlocked bool   `json:"policy_blocked,omitempty"`
 }
 
 // BackendStatus summarizes current health and 24-hour availability for a backend.
@@ -203,6 +207,7 @@ type backendMem struct {
 	url             string
 	enabled         bool
 	hasProbe        bool
+	policyBlocked   bool
 	last            ProbeResult
 	consecutiveFail int
 	consecutiveOK   int
@@ -211,13 +216,14 @@ type backendMem struct {
 
 // Manager coordinates active probing, 24h time-bucket history, and opt-in auto-ejection.
 type Manager struct {
-	Store          *store.Store
-	Sites          SiteProvider
-	OnAlert        func(AlertEvent)
-	ProbeFunc      func(ctx context.Context, be site.Backend, cfg SiteConfig) ProbeResult
-	Clock          func() time.Time
-	GlobalCooldown time.Duration
-	TickInterval   time.Duration
+	Store           *store.Store
+	Sites           SiteProvider
+	OnAlert         func(AlertEvent)
+	ProbeFunc       func(ctx context.Context, be site.Backend, cfg SiteConfig) ProbeResult
+	Clock           func() time.Time
+	GlobalCooldown  time.Duration
+	TickInterval    time.Duration
+	AllowedUDSRoots []string
 
 	mu           sync.Mutex
 	loaded       bool
@@ -729,8 +735,24 @@ func (m *Manager) probeSiteSnapshot(ctx context.Context, s site.Site, cfg SiteCo
 		prevHealthy := mem.last.Healthy
 		hadPrev := mem.hasProbe
 		mem.hasProbe = true
+		mem.policyBlocked = oc.res.PolicyBlocked
 		mem.last = oc.res
 		recordBucket(&mem.buckets, now, oc.res)
+
+		if oc.res.PolicyBlocked {
+			// Policy rejection is a configuration/allowlist refusal, not backend downtime;
+			// do not accumulate consecutive failures or trigger auto-ejection.
+			mem.consecutiveOK = 0
+			alerts = append(alerts, AlertEvent{
+				Kind:     "upstream_policy_blocked",
+				Site:     s.Name,
+				Backend:  key,
+				Severity: "warning",
+				Message:  fmt.Sprintf("backend %s probe rejected by UDS policy (skipping auto-eject): %s", mem.url, oc.res.Error),
+				At:       now.Format(time.RFC3339),
+			})
+			continue
+		}
 
 		if oc.res.Healthy {
 			mem.consecutiveOK++
@@ -907,7 +929,7 @@ func (m *Manager) evaluateAutoEjectLocked(s site.Site, cfg SiteConfig, bm map[st
 				continue
 			}
 			mem := bm[id]
-			if mem == nil || mem.consecutiveFail < cfg.FailThreshold {
+			if mem == nil || mem.policyBlocked || mem.consecutiveFail < cfg.FailThreshold {
 				continue
 			}
 			if surviving <= 1 {
@@ -1127,7 +1149,7 @@ func (m *Manager) probeBackend(ctx context.Context, be site.Backend, cfg SiteCon
 	var code int
 	var err error
 	if strings.EqualFold(be.Scheme, "uds") {
-		code, err = probeUDS(pctx, be.Address, cfg.HealthPath)
+		code, err = probeUDS(pctx, be.Address, cfg.HealthPath, m.AllowedUDSRoots)
 	} else {
 		m.mu.Lock()
 		m.ensureInitLocked()
@@ -1137,6 +1159,9 @@ func (m *Manager) probeBackend(ctx context.Context, be site.Backend, cfg SiteCon
 	}
 	rtMs := time.Since(start).Milliseconds()
 	if err != nil {
+		if errors.Is(err, ErrUDSPolicyRejected) || errors.Is(err, netguard.ErrUDSNotAllowed) {
+			return ProbeResult{Healthy: false, RTMs: rtMs, Error: err.Error(), CheckedAt: nowStr, PolicyBlocked: true}
+		}
 		return ProbeResult{Healthy: false, RTMs: rtMs, Error: err.Error(), CheckedAt: nowStr}
 	}
 	ok := code >= cfg.ExpectedMin && code <= cfg.ExpectedMax
@@ -1175,15 +1200,19 @@ func probeHTTP(ctx context.Context, client *http.Client, be site.Backend, health
 	return 0, errors.New("probe exhausted methods")
 }
 
-func probeUDS(ctx context.Context, sockPath, healthPath string) (int, error) {
-	if !filepath.IsAbs(sockPath) || strings.ContainsRune(sockPath, 0) {
-		return 0, errors.New("invalid unix socket path")
+func probeUDS(ctx context.Context, sockPath, healthPath string, allowedRoots []string) (int, error) {
+	resolvedSock, err := netguard.ValidateUDSTarget(sockPath, allowedRoots)
+	if err != nil {
+		if errors.Is(err, netguard.ErrUDSNotAllowed) {
+			return 0, fmt.Errorf("%w: %w", ErrUDSPolicyRejected, err)
+		}
+		return 0, err
 	}
 	dialer := &net.Dialer{Timeout: DefaultProbeTimeout}
 	for _, method := range []string{http.MethodHead, http.MethodGet} {
-		conn, err := dialer.DialContext(ctx, "unix", sockPath)
-		if err != nil {
-			return 0, err
+		conn, derr := dialer.DialContext(ctx, "unix", resolvedSock)
+		if derr != nil {
+			return 0, derr
 		}
 		if dl, ok := ctx.Deadline(); ok {
 			_ = conn.SetDeadline(dl) //nolint:errcheck // best-effort socket deadline

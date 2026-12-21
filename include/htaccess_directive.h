@@ -218,9 +218,13 @@ typedef enum {
     DIR_EDGE_API_KEY,        /* 132 — EdgeApiKey Off | sha256:<64hex> [label=...] [rate=N/Ws] */
     DIR_EDGE_API_KEY_HEADER, /* 133 — EdgeApiKeyHeader <Header-Name|default> */
     DIR_EDGE_JWT_VERIFY,     /* 134 — EdgeJwtVerify Off | eddsa:pub:<b64url> | hs256:file:<abs> */
+
+    /* === v3.4.1: Backward-compatible ESI hardening === */
+    DIR_ESI_REQUIRE_RESPONSE_HEADER, /* 135 — EsiRequireResponseHeader On|Off (default Off) */
+    DIR_ESI_INCLUDE_ALLOW_PREFIX,    /* 136 — EsiIncludeAllowPrefix <prefix>|Off */
 } directive_type_t;
 
-#define LHT_DIR_COUNT ((int)DIR_EDGE_JWT_VERIFY + 1)
+#define LHT_DIR_COUNT ((int)DIR_ESI_INCLUDE_ALLOW_PREFIX + 1)
 
 /**
  * Access control order — determines default policy and evaluation order.

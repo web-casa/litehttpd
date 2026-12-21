@@ -83,8 +83,8 @@ func TestParseTargetProfilesAndSlug(t *testing.T) {
 	if err != nil || be.Scheme != "http" || be.Address != "127.0.0.1" || be.Port != 3000 || !be.Enabled {
 		t.Fatalf("unexpected ParseTarget result: %+v err=%v", be, err)
 	}
-	uds, err := ParseTarget("uds:///run/app.sock")
-	if err != nil || uds.Scheme != "uds" || FormatBackendURL(uds) != "uds:///run/app.sock" {
+	uds, err := ParseTarget("uds:///run/litehttpd-apps/app.sock")
+	if err != nil || uds.Scheme != "uds" || FormatBackendURL(uds) != "uds:///run/litehttpd-apps/app.sock" {
 		t.Fatalf("unexpected uds target: %+v err=%v", uds, err)
 	}
 	httpsBe, err := ParseTarget("https://backend.internal:8443")

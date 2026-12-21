@@ -2,6 +2,7 @@
  * mod_htaccess_esi.c - Streaming ESI body filter & HTTP_END/body-drop hooks
  */
 #include "mod_htaccess_internal.h"
+#include "htaccess_client_ip.h"
 
 /* ------------------------------------------------------------------ */
 /*  ESI stream filter (RECV_RESP_BODY per chunk + RCVD_RESP_BODY flush) */
@@ -37,17 +38,62 @@ static int esi_abort_request(htaccess_req_ctx_t *rctx)
     return -1;
 }
 
+static int resp_has_litespeed_esi_on(lsi_session_t *session)
+{
+    int ev_len = 0;
+    const char *ev = lsi_session_get_resp_header_by_name(session, "X-LiteSpeed-ESI", 15, &ev_len);
+    if (!ev || ev_len <= 0)
+        return 0;
+    const char *s = ev;
+    const char *e = ev + ev_len;
+    while (s < e && (*s == ' ' || *s == '\t'))
+        s++;
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t'))
+        e--;
+    size_t n = (size_t)(e - s);
+    return (n == 2u && strncasecmp(s, "on", 2) == 0) ? 1 : 0;
+}
+
+static const char *esi_resolve_allow_prefix(lsi_session_t *session, htaccess_req_ctx_t *rctx,
+                                            int *out_req_hdr)
+{
+    if (out_req_hdr)
+        *out_req_hdr = 0;
+    const htaccess_directive_t *dirs = (rctx && rctx->plan && rctx->plan->directives)
+                                           ? rctx->plan->directives
+                                       : (rctx && rctx->directives) ? rctx->directives
+                                                                    : NULL;
+    if (!dirs || !session)
+        return NULL;
+    cache_bridge_state_t st;
+    htaccess_collect_cache_state_active(session, dirs, &st);
+    if (out_req_hdr)
+        *out_req_hdr = st.esi_require_resp_hdr ? 1 : 0;
+    return st.esi_include_allow_prefix;
+}
+
 /* One-time gate per request: the directory opted in via EsiEnable AND the
  * response is untransformed text/html (esi_should_process also rejects
- * compressed bodies). */
-static int esi_gate_check(lsi_session_t *session, htaccess_req_ctx_t *rctx)
+ * compressed bodies). When EsiRequireResponseHeader On is configured, the
+ * upstream response MUST also carry X-LiteSpeed-ESI: on. */
+static int esi_gate_check(lsi_session_t *session, htaccess_req_ctx_t *rctx,
+                          const char **out_allow_prefix)
 {
+    if (out_allow_prefix)
+        *out_allow_prefix = NULL;
     if (!rctx)
         return 0;
 
     int esi_on = resolve_esi_enabled(session, rctx, NULL);
     if (!esi_on)
         return 0;
+
+    int req_resp_hdr = 0;
+    const char *allow_prefix = esi_resolve_allow_prefix(session, rctx, &req_resp_hdr);
+    if (req_resp_hdr && !resp_has_litespeed_esi_on(session))
+        return 0;
+    if (out_allow_prefix)
+        *out_allow_prefix = allow_prefix;
 
     int ct_len = 0;
     const char *ct = NULL;
@@ -233,6 +279,24 @@ static void esi_dyn_join(lsi_param_t *param, htaccess_req_ctx_t *rctx)
         cookie = NULL;
     }
 
+    char parent_ip[64] = {0};
+    const htaccess_directive_t *pdirs = (rctx && rctx->plan && rctx->plan->directives)
+                                            ? rctx->plan->directives
+                                        : (rctx && rctx->directives) ? rctx->directives
+                                                                     : NULL;
+    char trusted_cidrs[1024];
+    trusted_cidrs[0] = '\0';
+    int xff_off = 0;
+    if (pdirs && htaccess_merge_trusted_proxies(pdirs, 1, 1, trusted_cidrs, sizeof(trusted_cidrs),
+                                                &xff_off) != 0) {
+        trusted_cidrs[0] = '\0';
+    }
+    int p_trusted = 0;
+    int pip_rc = htaccess_resolve_client_ip_ex(session, trusted_cidrs, !xff_off, parent_ip,
+                                               sizeof(parent_ip), &p_trusted);
+    if (pip_rc == HTACCESS_CIP_ERR_ESI_FORGED)
+        return;
+
     struct timespec ts_start;
     clock_gettime(CLOCK_MONOTONIC, &ts_start);
     uint64_t start_ms = (uint64_t)ts_start.tv_sec * 1000u + (uint64_t)ts_start.tv_nsec / 1000000u;
@@ -249,8 +313,12 @@ static void esi_dyn_join(lsi_param_t *param, htaccess_req_ctx_t *rctx)
         if (budget <= 0)
             break;
         char *body = NULL;
-        if (esi_dyn_fetch_fn)
+        if (esi_dyn_fetch_fn == esi_dyn_fetch_default) {
+            body = esi_dyn_fetch_with_client_ip(c->dyn_uri[i], host, cookie,
+                                                parent_ip[0] ? parent_ip : NULL, budget);
+        } else if (esi_dyn_fetch_fn) {
             body = esi_dyn_fetch_fn(c->dyn_uri[i], host, cookie, budget);
+        }
         if (body)
             LHT_METRICS_INC(esi_includes_dynamic_total);
         else
@@ -261,10 +329,10 @@ static void esi_dyn_join(lsi_param_t *param, htaccess_req_ctx_t *rctx)
     esi_dyn_strip_remaining(c);
 }
 
-static void populate_esi_vars_from_session(esi_ctx_t *ctx, lsi_session_t *session)
+static int populate_esi_vars_from_session(esi_ctx_t *ctx, lsi_session_t *session)
 {
     if (!ctx || !session)
-        return;
+        return 0;
     int len = 0;
     const char *v = lsi_session_get_req_header_by_name(session, "User-Agent", 10, &len);
     esi_ctx_set_var_slice(&ctx->var_user_agent, &ctx->var_user_agent_len, v, len);
@@ -278,8 +346,13 @@ static void populate_esi_vars_from_session(esi_ctx_t *ctx, lsi_session_t *sessio
     esi_ctx_set_var_slice(&ctx->var_query_string, &ctx->var_query_string_len, v, len);
     v = lsi_session_get_method(session, &len);
     esi_ctx_set_var_slice(&ctx->var_request_method, &ctx->var_request_method_len, v, len);
-    v = lsi_session_get_client_ip(session, &len);
+    char ip_buf[64];
+    int esi_forged = 0;
+    v = htaccess_get_effective_remote_addr(session, ip_buf, sizeof(ip_buf), &len, &esi_forged);
+    if (esi_forged)
+        return -1;
     esi_ctx_set_var_slice(&ctx->var_remote_addr, &ctx->var_remote_addr_len, v, len);
+    return 0;
 }
 
 int on_recv_resp_body_esi_hook(lsi_param_t *param)
@@ -299,7 +372,8 @@ int on_recv_resp_body_esi_hook(lsi_param_t *param)
     /* First body chunk for this session? Evaluate the gate once, then engage or bypass. */
     if (!rctx->esi_initialized) {
         rctx->esi_initialized = 1;
-        int gate_rc = esi_gate_check(session, rctx);
+        const char *allow_prefix = NULL;
+        int gate_rc = esi_gate_check(session, rctx, &allow_prefix);
         if (gate_rc < 0) {
             rctx->drop_resp_body = 1;
             return esi_abort_request(
@@ -313,7 +387,16 @@ int on_recv_resp_body_esi_hook(lsi_param_t *param)
                 esi_ctx_init(rctx->esi_ctx, dr, (size_t)(dr_len > 0 ? dr_len : 0));
                 if (!rctx->esi_ctx->buf)
                     return esi_abort_request(rctx);
-                populate_esi_vars_from_session(rctx->esi_ctx, session);
+                if (allow_prefix && allow_prefix[0]) {
+                    rctx->esi_ctx->include_allow_prefix = strdup(allow_prefix);
+                    if (!rctx->esi_ctx->include_allow_prefix)
+                        return esi_abort_request(rctx);
+                    rctx->esi_ctx->include_allow_prefix_len = strlen(allow_prefix);
+                }
+                if (populate_esi_vars_from_session(rctx->esi_ctx, session) != 0) {
+                    rctx->drop_resp_body = 1;
+                    return esi_abort_request(rctx);
+                }
                 rctx->esi_ctx->subrequest = rctx->esi_subrequest;
                 rctx->esi_bypass = 0;
                 LHT_METRICS_INC(esi_responses_total);

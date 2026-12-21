@@ -28,10 +28,12 @@ import (
 )
 
 const (
-	PBKDF2Iterations  = 600000
-	PBKDF2KeyLen      = 32
-	PBKDF2SaltLen     = 16
-	MaxPBKDF2InFlight = 4
+	PBKDF2Iterations        = 600000
+	PBKDF2KeyLen            = 32
+	PBKDF2SaltLen           = 16
+	MaxPBKDF2InFlight       = 4
+	MaxLoginPBKDF2InFlight  = 3
+	MaxAuthOpPBKDF2InFlight = 2
 
 	SetupTokenBytes    = 32
 	SetupTTL           = 30 * time.Minute
@@ -40,7 +42,12 @@ const (
 	SessionIdleTTL     = 24 * time.Hour
 	SessionAbsoluteTTL = 7 * 24 * time.Hour
 	MaxSessions        = 256
+	MaxSessionsPerUser = 16
 	MaxRateLimitKeys   = 4096
+
+	loginBackoffThreshold = 5
+	loginBackoffBase      = 2 * time.Second
+	loginBackoffMax       = 5 * time.Minute
 
 	usersFile    = "users.json"
 	setupFile    = "setup.json"
@@ -50,16 +57,17 @@ const (
 )
 
 var (
-	ErrSetupLocked     = errors.New("setup token is locked after too many failed attempts; run 'litehttpd-admin reset-setup'")
-	ErrSetupExpired    = errors.New("setup token has expired; run 'litehttpd-admin reset-setup'")
-	ErrSetupConsumed   = errors.New("setup has already been completed")
-	ErrSetupInvalid    = errors.New("invalid setup token")
-	ErrInvalidCreds    = errors.New("invalid username or password")
-	ErrAuthBusy        = errors.New("authentication service busy; try again")
-	ErrWeakPassword    = errors.New("password must be between 12 and 256 characters")
-	ErrInvalidUsername = errors.New("username must match ^[a-zA-Z0-9._-]{3,32}$")
-	ErrNoSession       = errors.New("authentication required")
-	ErrBadCSRF         = errors.New("invalid or missing CSRF token")
+	ErrSetupLocked         = errors.New("setup token is locked after too many failed attempts; run 'litehttpd-admin reset-setup'")
+	ErrSetupExpired        = errors.New("setup token has expired; run 'litehttpd-admin reset-setup'")
+	ErrSetupConsumed       = errors.New("setup has already been completed")
+	ErrSetupInvalid        = errors.New("invalid setup token")
+	ErrInvalidCreds        = errors.New("invalid username or password")
+	ErrAuthBusy            = errors.New("authentication service busy; try again")
+	ErrWeakPassword        = errors.New("password must be between 12 and 256 characters")
+	ErrInvalidUsername     = errors.New("username must match ^[a-zA-Z0-9._-]{3,32}$")
+	ErrNoSession           = errors.New("authentication required")
+	ErrBadCSRF             = errors.New("invalid or missing CSRF token")
+	ErrSessionLimitReached = errors.New("maximum number of active sessions reached")
 
 	usernameRE = regexp.MustCompile(`^[a-zA-Z0-9._-]{3,32}$`)
 )
@@ -141,10 +149,16 @@ type sessionsStore struct {
 //	setup.lock -> auth_totp.lock -> auth_totp_key.lock -> sessMu -> sessions.lock
 //
 // mfaMu is strictly a leaf lock.
+type loginBackoffEntry struct {
+	failures int
+	until    time.Time
+}
+
 type Manager struct {
 	store           *store.Store
 	totpBox         *secrets.SealedStore
-	pbkdf2Sem       chan struct{}
+	loginPBKDF2Sem  chan struct{}
+	authOpPBKDF2Sem chan struct{}
 	pbkdf2Calls     atomic.Int64
 	dummySalt       []byte
 	dummyHash       []byte
@@ -182,6 +196,7 @@ type Manager struct {
 	tokenFlushing  bool
 	tokensLoaded   bool
 	tokensExists   bool
+	tokensErr      error
 	tokensCache    map[string]apiTokenRecord
 	tokensModTime  time.Time
 	tokensSize     int64
@@ -191,6 +206,10 @@ type Manager struct {
 	policyMu  sync.RWMutex
 	allowlist []netip.Prefix
 	prefix    string
+
+	loginBackoffMu    sync.Mutex
+	loginBackoff      map[string]loginBackoffEntry
+	loginBackoffOrder []string
 
 	authLimiter       *RateLimiter
 	apiLimiter        *RateLimiter
@@ -219,7 +238,8 @@ func NewManager(st *store.Store, allowlist []netip.Prefix, secretPrefix string) 
 	m := &Manager{
 		store:             st,
 		totpBox:           totpBox,
-		pbkdf2Sem:         make(chan struct{}, MaxPBKDF2InFlight),
+		loginPBKDF2Sem:    make(chan struct{}, MaxLoginPBKDF2InFlight),
+		authOpPBKDF2Sem:   make(chan struct{}, MaxAuthOpPBKDF2InFlight),
 		dummySalt:         dummySalt,
 		dummyHash:         dummyHash,
 		nowFn:             func() time.Time { return time.Now().UTC() },
@@ -227,6 +247,7 @@ func NewManager(st *store.Store, allowlist []netip.Prefix, secretPrefix string) 
 		pendingTOTP:       make(map[string]pendingTOTPEntry),
 		mfaChallenges:     make(map[string]mfaChallengeEntry),
 		tokenLastUsed:     make(map[string]time.Time),
+		loginBackoff:      make(map[string]loginBackoffEntry),
 		allowlist:         append([]netip.Prefix(nil), allowlist...),
 		prefix:            secretPrefix,
 		authLimiter:       NewRateLimiter(10, time.Minute, MaxRateLimitKeys),
@@ -352,7 +373,8 @@ func (m *Manager) SetupStatus() (SetupStatus, error) {
 
 // ConsumeSetup atomically validates the token (constant-time), creates the admin user,
 // and marks the token consumed. Never called with URL query parameters!
-// Password hashing (600k PBKDF2) runs ONLY after setup.lock is acquired and the token matches.
+// Token verification runs before PBKDF2 (so invalid tokens never burn CPU), and
+// PBKDF2 hashing runs outside setup.lock (matching CreateUser/SetPassword lock order).
 func (m *Manager) ConsumeSetup(token, username, password string) error {
 	username = strings.TrimSpace(username)
 	if err := validateUsername(username); err != nil {
@@ -362,6 +384,61 @@ func (m *Manager) ConsumeSetup(token, username, password string) error {
 		return err
 	}
 
+	// Phase 1: verify setup state and token under setup.lock without running PBKDF2.
+	if err := m.store.LockFile(setupLock, func() error {
+		hasUsers, err := m.hasUsers()
+		if err != nil {
+			return err
+		}
+		if hasUsers {
+			return ErrSetupConsumed
+		}
+		var st SetupState
+		if rerr := m.store.ReadJSON(setupFile, &st); rerr != nil {
+			if errors.Is(rerr, store.ErrNotFound) {
+				return ErrSetupExpired
+			}
+			return rerr
+		}
+		if st.Consumed {
+			return ErrSetupConsumed
+		}
+		if st.Locked {
+			return ErrSetupLocked
+		}
+		exp, err := time.Parse(time.RFC3339, st.ExpiresAt)
+		if err != nil || m.nowFn().After(exp) {
+			return ErrSetupExpired
+		}
+		if st.Token == "" || token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(st.Token)) != 1 {
+			st.FailedAttempts++
+			if st.FailedAttempts >= SetupMaxFailures {
+				st.Locked = true
+			}
+			if werr := m.store.WriteJSON(setupFile, st); werr != nil {
+				return fmt.Errorf("persist setup failure state: %w", werr)
+			}
+			if st.Locked {
+				return ErrSetupLocked
+			}
+			return ErrSetupInvalid
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	// Phase 2: compute PBKDF2-SHA256 hash outside setup.lock (matches CreateUser/SetPassword).
+	userRec, err := m.hashPassword(username, password)
+	if err != nil {
+		return err
+	}
+	userRec.CredVersion = 1
+	userRec.Role = RoleAdmin
+	userRec.Enabled = true
+	userRec.SiteScopeMode = SiteScopeAll
+
+	// Phase 3: re-verify state and token under setup.lock and commit atomically.
 	return m.store.LockFile(setupLock, func() error {
 		hasUsers, err := m.hasUsers()
 		if err != nil {
@@ -387,29 +464,9 @@ func (m *Manager) ConsumeSetup(token, username, password string) error {
 		if err != nil || m.nowFn().After(exp) {
 			return ErrSetupExpired
 		}
-		if subtle.ConstantTimeCompare([]byte(token), []byte(st.Token)) != 1 {
-			st.FailedAttempts++
-			if st.FailedAttempts >= SetupMaxFailures {
-				st.Locked = true
-			}
-			if werr := m.store.WriteJSON(setupFile, st); werr != nil {
-				return fmt.Errorf("persist setup failure state: %w", werr)
-			}
-			if st.Locked {
-				return ErrSetupLocked
-			}
+		if st.Token == "" || token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(st.Token)) != 1 {
 			return ErrSetupInvalid
 		}
-
-		// Token verified: now compute PBKDF2-SHA256 hash.
-		userRec, err := m.hashPassword(username, password)
-		if err != nil {
-			return err
-		}
-		userRec.CredVersion = 1
-		userRec.Role = RoleAdmin
-		userRec.Enabled = true
-		userRec.SiteScopeMode = SiteScopeAll
 
 		us, lerr := m.loadUsersStoreLocked()
 		if lerr != nil && !errors.Is(lerr, store.ErrNotFound) {
@@ -479,6 +536,7 @@ func (m *Manager) SetPassword(username, newPassword string) error {
 	if err != nil {
 		return err
 	}
+	m.resetAllLoginBackoffForUser(username)
 	m.clearUserMFATransient(username)
 	m.RevokeUserSessions(username)
 	return nil
@@ -585,6 +643,15 @@ func (m *Manager) newSessionDraft(username, remoteIP, userAgent, authMethod stri
 }
 
 func (m *Manager) insertSessionLocked(key string, sess *Session, now time.Time) error {
+	m.refreshUsersCacheLocked()
+	roleOf := func(username string) string {
+		if m.usersErr == nil && m.usersExists {
+			if u, ok := m.usersCache[username]; ok {
+				return u.Role
+			}
+		}
+		return ""
+	}
 	return m.mutateSessionsLocked(now, func(disk map[string]Session) (bool, error) {
 		pubID, gerr := generateSessionPublicID(disk)
 		if gerr != nil {
@@ -592,25 +659,63 @@ func (m *Manager) insertSessionLocked(key string, sess *Session, now time.Time) 
 		}
 		sess.ID = pubID
 		pruneSessionsMap(disk, now)
-		evictIfFullMap(disk)
+		if err := evictIfFullMap(disk, sess.Username, sess.Role, roleOf); err != nil {
+			return false, err
+		}
 		disk[key] = *sess
 		return true, nil
 	})
 }
 
-func evictIfFullMap(sessions map[string]Session) {
-	if len(sessions) < MaxSessions {
-		return
+func evictIfFullMap(sessions map[string]Session, incomingUsername, incomingRole string, roleLookup func(string) string) error {
+	// First enforce per-user session cap by evicting the incoming user's oldest sessions.
+	for {
+		userCount := 0
+		var oldestUserKey string
+		var oldestUserTime time.Time
+		for k, v := range sessions {
+			if v.Username != incomingUsername {
+				continue
+			}
+			userCount++
+			if oldestUserKey == "" || v.LastSeen.Before(oldestUserTime) {
+				oldestUserKey = k
+				oldestUserTime = v.LastSeen
+			}
+		}
+		if userCount < MaxSessionsPerUser {
+			break
+		}
+		delete(sessions, oldestUserKey)
 	}
-	var oldestKey string
-	var oldestTime time.Time
+	if len(sessions) < MaxSessions {
+		return nil
+	}
+	// Never let a lower-privilege caller evict an active higher-privilege session.
+	incomingRank := roleRank(incomingRole)
+	var victimKey string
+	var victimRank int
+	var victimTime time.Time
 	for k, v := range sessions {
-		if oldestKey == "" || v.LastSeen.Before(oldestTime) {
-			oldestKey = k
-			oldestTime = v.LastSeen
+		rName := v.Role
+		if roleLookup != nil {
+			rName = roleLookup(v.Username)
+		}
+		r := roleRank(rName)
+		if r > incomingRank {
+			continue
+		}
+		if victimKey == "" || r < victimRank || (r == victimRank && v.LastSeen.Before(victimTime)) {
+			victimKey = k
+			victimRank = r
+			victimTime = v.LastSeen
 		}
 	}
-	delete(sessions, oldestKey)
+	if victimKey == "" {
+		return ErrSessionLimitReached
+	}
+	delete(sessions, victimKey)
+	return nil
 }
 
 // GetSession validates the session cookie, idle/absolute TTLs, and cross-process
@@ -903,24 +1008,139 @@ func RemoteIP(r *http.Request) string {
 	return host
 }
 
-func (m *Manager) acquirePBKDF2() error {
+func (m *Manager) acquireSem(sem chan struct{}) error {
 	select {
-	case m.pbkdf2Sem <- struct{}{}:
+	case sem <- struct{}{}:
 		return nil
 	case <-time.After(2 * time.Second):
 		return ErrAuthBusy
 	}
 }
 
-func (m *Manager) releasePBKDF2() {
-	<-m.pbkdf2Sem
+func (m *Manager) acquireLoginPBKDF2() error {
+	return m.acquireSem(m.loginPBKDF2Sem)
+}
+
+func (m *Manager) releaseLoginPBKDF2() {
+	<-m.loginPBKDF2Sem
+}
+
+func (m *Manager) acquireAuthOpPBKDF2() error {
+	return m.acquireSem(m.authOpPBKDF2Sem)
+}
+
+func (m *Manager) releaseAuthOpPBKDF2() {
+	<-m.authOpPBKDF2Sem
+}
+
+func loginBackoffKey(originKey, username string) string {
+	u := strings.ToLower(strings.TrimSpace(username))
+	if u == "" {
+		return ""
+	}
+	ip := NormalizeRateLimitKey(strings.TrimSpace(originKey))
+	return ip + "|" + u
+}
+
+func (m *Manager) isLoginBackoffActive(originKey, username string, now time.Time) bool {
+	key := loginBackoffKey(originKey, username)
+	if key == "" {
+		return false
+	}
+	m.loginBackoffMu.Lock()
+	defer m.loginBackoffMu.Unlock()
+	ent, ok := m.loginBackoff[key]
+	if !ok {
+		return false
+	}
+	return now.Before(ent.until)
+}
+
+func (m *Manager) recordLoginFailure(originKey, username string, now time.Time) {
+	key := loginBackoffKey(originKey, username)
+	if key == "" {
+		return
+	}
+	m.loginBackoffMu.Lock()
+	defer m.loginBackoffMu.Unlock()
+	if m.loginBackoff == nil {
+		m.loginBackoff = make(map[string]loginBackoffEntry)
+	}
+	ent, ok := m.loginBackoff[key]
+	if !ok {
+		if len(m.loginBackoff) >= MaxRateLimitKeys {
+			evict := m.loginBackoffOrder[0]
+			m.loginBackoffOrder = m.loginBackoffOrder[1:]
+			delete(m.loginBackoff, evict)
+		}
+		m.loginBackoffOrder = append(m.loginBackoffOrder, key)
+	} else {
+		moveKeyToBack(&m.loginBackoffOrder, key)
+	}
+	ent.failures++
+	if ent.failures >= loginBackoffThreshold {
+		shift := min(ent.failures-loginBackoffThreshold, 10)
+		dur := loginBackoffBase * time.Duration(1<<shift)
+		if dur > loginBackoffMax {
+			dur = loginBackoffMax
+		}
+		ent.until = now.Add(dur)
+	}
+	m.loginBackoff[key] = ent
+}
+
+func (m *Manager) resetLoginBackoff(originKey, username string) {
+	key := loginBackoffKey(originKey, username)
+	if key == "" {
+		return
+	}
+	m.loginBackoffMu.Lock()
+	delete(m.loginBackoff, key)
+	removeKeyFromOrder(&m.loginBackoffOrder, key)
+	m.loginBackoffMu.Unlock()
+}
+
+func (m *Manager) resetAllLoginBackoffForUser(username string) {
+	suffix := "|" + strings.ToLower(strings.TrimSpace(username))
+	if suffix == "|" {
+		return
+	}
+	m.loginBackoffMu.Lock()
+	for k := range m.loginBackoff {
+		if strings.HasSuffix(k, suffix) {
+			delete(m.loginBackoff, k)
+			removeKeyFromOrder(&m.loginBackoffOrder, k)
+		}
+	}
+	m.loginBackoffMu.Unlock()
+}
+
+func moveKeyToBack(order *[]string, key string) {
+	for i, k := range *order {
+		if k == key {
+			copy((*order)[i:], (*order)[i+1:])
+			(*order)[len(*order)-1] = key
+			return
+		}
+	}
+	*order = append(*order, key)
+}
+
+func removeKeyFromOrder(order *[]string, key string) {
+	for i, k := range *order {
+		if k == key {
+			copy((*order)[i:], (*order)[i+1:])
+			*order = (*order)[:len(*order)-1]
+			return
+		}
+	}
 }
 
 func (m *Manager) hashPassword(username, password string) (UserRecord, error) {
-	if err := m.acquirePBKDF2(); err != nil {
+	if err := m.acquireAuthOpPBKDF2(); err != nil {
 		return UserRecord{}, err
 	}
-	defer m.releasePBKDF2()
+	defer m.releaseAuthOpPBKDF2()
 	m.pbkdf2Calls.Add(1)
 
 	salt := make([]byte, PBKDF2SaltLen)
@@ -1233,8 +1453,24 @@ func NewRateLimiter(limit int, window time.Duration, maxKeys int) *RateLimiter {
 	}
 }
 
+// NormalizeRateLimitKey collapses IPv6 addresses to their /64 prefix so a
+// single /64 allocation cannot bypass per-IP rate limiting via address rotation.
+// Non-IP keys (e.g., "unix:0", "token:...", usernames) are returned unchanged.
+func NormalizeRateLimitKey(raw string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil {
+		return raw
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 64).Masked().String()
+	}
+	return addr.String()
+}
+
 // Allow reports whether key may proceed at timestamp now.
 func (rl *RateLimiter) Allow(key string, now time.Time) bool {
+	key = NormalizeRateLimitKey(key)
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
@@ -1277,6 +1513,7 @@ func (rl *RateLimiter) Allow(key string, now time.Time) bool {
 // IsLimited reports whether key has already reached its limit within the window
 // without consuming a slot or mutating limiter state.
 func (rl *RateLimiter) IsLimited(key string, now time.Time) bool {
+	key = NormalizeRateLimitKey(key)
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
@@ -1296,6 +1533,7 @@ func (rl *RateLimiter) IsLimited(key string, now time.Time) bool {
 
 // Reset clears recorded timestamps for key.
 func (rl *RateLimiter) Reset(key string) {
+	key = NormalizeRateLimitKey(key)
 	rl.mu.Lock()
 	delete(rl.entries, key)
 	for i, k := range rl.order {

@@ -26,7 +26,10 @@
  *     retries once a real worker responds.
  */
 #include "htaccess_esi.h"
+#include "htaccess_botcrypto.h"
+#include "htaccess_client_ip.h"
 #include "htaccess_metrics.h"
+#include "htaccess_shm.h"
 #include "litehttpd_rs.h"
 #include "ls.h"
 
@@ -328,8 +331,222 @@ static char *esi_read_and_parse_winner(int fd, const char *first_buf, size_t fir
     return body;
 }
 
-char *esi_dyn_fetch_default(const char *uri, const char *host_hdr, const char *cookie_hdr,
-                            int deadline_ms)
+static void esi_hex_encode(const uint8_t *in, size_t len, char *out)
+{
+    static const char k_hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; i++) {
+        out[i * 2u] = k_hex[(in[i] >> 4) & 0xFu];
+        out[i * 2u + 1u] = k_hex[in[i] & 0xFu];
+    }
+    out[len * 2u] = '\0';
+}
+
+static void esi_normalize_host(const char *raw, size_t raw_len, char *out, size_t out_cap)
+{
+    if (!out || out_cap == 0)
+        return;
+    out[0] = '\0';
+    if (!raw || raw_len == 0)
+        return;
+    size_t n = raw_len < out_cap - 1u ? raw_len : out_cap - 1u;
+    for (size_t i = 0; i < n; i++)
+        out[i] = (char)tolower((unsigned char)raw[i]);
+    out[n] = '\0';
+}
+
+static int esi_parse_ts_header(const char *raw, int len, int64_t *out_ts)
+{
+    if (!raw || len <= 0 || len > 20 || !out_ts)
+        return -1;
+    char buf[24];
+    for (int i = 0; i < len; i++) {
+        if (raw[i] < '0' || raw[i] > '9')
+            return -1;
+        buf[i] = raw[i];
+    }
+    buf[len] = '\0';
+    errno = 0;
+    char *ep = NULL;
+    long long v = strtoll(buf, &ep, 10);
+    if (errno != 0 || ep != buf + len || v <= 0)
+        return -1;
+    *out_ts = (int64_t)v;
+    return 0;
+}
+
+static int esi_compute_subreq_sig(const char *client_ip, const char *host_norm, const char *path,
+                                  size_t path_len, const char *qs, size_t qs_len,
+                                  const char *ts_str, char out_hex[65])
+{
+    if (!client_ip || !client_ip[0] || !host_norm || !path || path_len == 0 || path[0] != '/' ||
+        !ts_str || !ts_str[0] || !out_hex)
+        return -1;
+    if (!qs)
+        qs_len = 0;
+    uint8_t key[32];
+    if (shm_get_esi_hmac_key(key) != 0)
+        return -1;
+
+    static const char k_dom[] = "esi-subreq-v2\n";
+    const size_t dom_len = sizeof(k_dom) - 1u;
+    size_t ip_len = strlen(client_ip);
+    size_t ts_len = strlen(ts_str);
+    size_t host_len = strlen(host_norm);
+
+    size_t msg_len = dom_len + ip_len + 1u + ts_len + 1u + host_len + 1u + path_len + 1u + qs_len;
+    uint8_t *msg = (uint8_t *)malloc(msg_len);
+    if (!msg) {
+        memset(key, 0, sizeof(key));
+        return -1;
+    }
+    size_t pos = 0;
+    memcpy(msg + pos, k_dom, dom_len);
+    pos += dom_len;
+    memcpy(msg + pos, client_ip, ip_len);
+    pos += ip_len;
+    msg[pos++] = '\n';
+    memcpy(msg + pos, ts_str, ts_len);
+    pos += ts_len;
+    msg[pos++] = '\n';
+    memcpy(msg + pos, host_norm, host_len);
+    pos += host_len;
+    msg[pos++] = '\n';
+    memcpy(msg + pos, path, path_len);
+    pos += path_len;
+    msg[pos++] = '\n';
+    if (qs_len > 0)
+        memcpy(msg + pos, qs, qs_len);
+
+    uint8_t mac[32];
+    bc_hmac_sha256(key, sizeof(key), msg, msg_len, mac);
+    memset(key, 0, sizeof(key));
+    free(msg);
+    esi_hex_encode(mac, sizeof(mac), out_hex);
+    memset(mac, 0, sizeof(mac));
+    return 0;
+}
+
+static int esi_subreq_verify_cb(lsi_session_t *session, char *out_ip, size_t out_cap)
+{
+    if (!session || !out_ip || out_cap < 2)
+        return -1;
+    out_ip[0] = '\0';
+
+    int ip_len = 0;
+    const char *raw_ip = lsi_session_get_req_header_by_name(
+        session, ESI_CLIENT_IP_HDR, (int)(sizeof(ESI_CLIENT_IP_HDR) - 1), &ip_len);
+    int ts_len = 0;
+    const char *raw_ts = lsi_session_get_req_header_by_name(session, ESI_TS_HDR,
+                                                            (int)(sizeof(ESI_TS_HDR) - 1), &ts_len);
+    int sig_len = 0;
+    const char *raw_sig = lsi_session_get_req_header_by_name(
+        session, ESI_SIG_HDR, (int)(sizeof(ESI_SIG_HDR) - 1), &sig_len);
+    if (!raw_ip || ip_len <= 0 || ip_len >= 64 || !raw_ts || ts_len <= 0 || ts_len > 20 ||
+        !raw_sig || sig_len != 64)
+        return -1;
+
+    int64_t ts = 0;
+    if (esi_parse_ts_header(raw_ts, ts_len, &ts) != 0)
+        return -1;
+    int64_t now = (int64_t)time(NULL);
+    if (ts > now) {
+        if (ts - now > ESI_SIG_MAX_SKEW_SECS)
+            return -1;
+    } else {
+        if (now - ts > ESI_SIG_MAX_SKEW_SECS)
+            return -1;
+    }
+    char ts_copy[24];
+    memcpy(ts_copy, raw_ts, (size_t)ts_len);
+    ts_copy[ts_len] = '\0';
+
+    char ip_copy[64];
+    memcpy(ip_copy, raw_ip, (size_t)ip_len);
+    ip_copy[ip_len] = '\0';
+    char norm_ip[64];
+    if (htaccess_ip_normalize(ip_copy, norm_ip, sizeof(norm_ip)) != 0)
+        return -1;
+
+    int host_len = 0;
+    const char *raw_host = lsi_session_get_req_header_by_name(session, "Host", 4, &host_len);
+    if (!raw_host || host_len <= 0 || host_len >= 256)
+        return -1;
+    char host_raw[256];
+    memcpy(host_raw, raw_host, (size_t)host_len);
+    host_raw[host_len] = '\0';
+    if (!valid_host_hdr(host_raw))
+        return -1;
+    char host_norm[256];
+    esi_normalize_host(host_raw, (size_t)host_len, host_norm, sizeof(host_norm));
+
+    /* Prefer raw original request-target (includes query string and survives
+     * internal rewrites); fall back to uri + query_string if unavailable. */
+    char full_uri[4096];
+    const char *path = NULL;
+    size_t path_len = 0;
+    const char *qs = "";
+    size_t qs_len = 0;
+    int org_n = lsi_session_get_org_uri(session, full_uri, (int)sizeof(full_uri));
+    if (org_n == -2)
+        return -1;
+    if (org_n > 0) {
+        const char *q = (const char *)memchr(full_uri, '?', (size_t)org_n);
+        if (q) {
+            path = full_uri;
+            path_len = (size_t)(q - full_uri);
+            qs = q + 1;
+            qs_len = (size_t)((full_uri + org_n) - qs);
+        } else {
+            path = full_uri;
+            path_len = (size_t)org_n;
+        }
+    } else {
+        int uri_len = 0;
+        const char *uri = lsi_session_get_uri(session, &uri_len);
+        if (!uri || uri_len <= 0 || uri_len >= (int)sizeof(full_uri))
+            return -1;
+        memcpy(full_uri, uri, (size_t)uri_len);
+        full_uri[uri_len] = '\0';
+        const char *q = (const char *)memchr(full_uri, '?', (size_t)uri_len);
+        if (q) {
+            path = full_uri;
+            path_len = (size_t)(q - full_uri);
+            qs = q + 1;
+            qs_len = (size_t)((full_uri + uri_len) - qs);
+            int s_qlen = 0;
+            const char *s_qs = lsi_session_get_query_string(session, &s_qlen);
+            if (s_qs && s_qlen > 0 && ((size_t)s_qlen != qs_len || memcmp(s_qs, qs, qs_len) != 0))
+                return -1;
+        } else {
+            path = full_uri;
+            path_len = (size_t)uri_len;
+            int s_qlen = 0;
+            const char *s_qs = lsi_session_get_query_string(session, &s_qlen);
+            if (s_qs && s_qlen > 0) {
+                qs = s_qs;
+                qs_len = (size_t)s_qlen;
+            }
+        }
+    }
+    if (!path || path_len == 0 || path[0] != '/')
+        return -1;
+
+    char expected_hex[65];
+    if (esi_compute_subreq_sig(norm_ip, host_norm, path, path_len, qs, qs_len, ts_copy,
+                               expected_hex) != 0)
+        return -1;
+    if (bc_cteq((const uint8_t *)raw_sig, (const uint8_t *)expected_hex, 64) != 1)
+        return -1;
+
+    size_t nlen = strlen(norm_ip);
+    if (nlen >= out_cap)
+        return -1;
+    memcpy(out_ip, norm_ip, nlen + 1u);
+    return 0;
+}
+
+char *esi_dyn_fetch_with_client_ip(const char *uri, const char *host_hdr, const char *cookie_hdr,
+                                   const char *parent_client_ip, int deadline_ms)
 {
     if (!uri || uri[0] != '/')
         return NULL;
@@ -348,6 +565,35 @@ char *esi_dyn_fetch_default(const char *uri, const char *host_hdr, const char *c
         goto fail_log;
     }
 
+    const char *effective_host = (host_hdr && host_hdr[0]) ? host_hdr : "localhost";
+    char sig_hdr_buf[256];
+    sig_hdr_buf[0] = '\0';
+    if (parent_client_ip && parent_client_ip[0]) {
+        char norm_ip[64];
+        char host_norm[256];
+        char ts_str[24];
+        char sig_hex[65];
+        int64_t now_ts = (int64_t)time(NULL);
+        snprintf(ts_str, sizeof(ts_str), "%lld", (long long)now_ts);
+        esi_normalize_host(effective_host, strlen(effective_host), host_norm, sizeof(host_norm));
+        const char *q = strchr(uri, '?');
+        size_t path_len = q ? (size_t)(q - uri) : strlen(uri);
+        const char *qs = q ? (q + 1) : "";
+        size_t qs_len = q ? strlen(qs) : 0;
+        if (htaccess_ip_normalize(parent_client_ip, norm_ip, sizeof(norm_ip)) != 0 ||
+            esi_compute_subreq_sig(norm_ip, host_norm, uri, path_len, qs, qs_len, ts_str,
+                                   sig_hex) != 0) {
+            snprintf(esi_fail_why, sizeof(esi_fail_why), "subreq sign failed");
+            goto fail_log;
+        }
+        int sn = snprintf(sig_hdr_buf, sizeof(sig_hdr_buf), "%s: %s\r\n%s: %s\r\n%s: %s\r\n",
+                          ESI_CLIENT_IP_HDR, norm_ip, ESI_TS_HDR, ts_str, ESI_SIG_HDR, sig_hex);
+        if (sn <= 0 || (size_t)sn >= sizeof(sig_hdr_buf)) {
+            snprintf(esi_fail_why, sizeof(esi_fail_why), "subreq sig hdr overflow");
+            goto fail_log;
+        }
+    }
+
     struct sockaddr_storage addr;
     socklen_t addr_len = 0;
     if (loopback_addr(&addr, &addr_len) != 0) {
@@ -364,18 +610,19 @@ char *esi_dyn_fetch_default(const char *uri, const char *host_hdr, const char *c
         goto fail_log;
     }
 
-    int req_n = snprintf(fsc->req, sizeof(fsc->req),
-                         "GET %s HTTP/1.1\r\n"
-                         "Host: %s\r\n"
-                         "Accept-Encoding: identity\r\n"
-                         "X-LiteHttpd-Esi-Subrequest: 1\r\n"
-                         "Connection: close\r\n"
-                         "%s%s%s"
-                         "\r\n",
-                         uri, (host_hdr && host_hdr[0]) ? host_hdr : "localhost",
-                         (cookie_hdr && cookie_hdr[0]) ? "Cookie: " : "",
-                         (cookie_hdr && cookie_hdr[0]) ? cookie_hdr : "",
-                         (cookie_hdr && cookie_hdr[0]) ? "\r\n" : "");
+    int req_n =
+        snprintf(fsc->req, sizeof(fsc->req),
+                 "GET %s HTTP/1.1\r\n"
+                 "Host: %s\r\n"
+                 "Accept-Encoding: identity\r\n"
+                 "X-LiteHttpd-Esi-Subrequest: 1\r\n"
+                 "%s"
+                 "Connection: close\r\n"
+                 "%s%s%s"
+                 "\r\n",
+                 uri, effective_host, sig_hdr_buf, (cookie_hdr && cookie_hdr[0]) ? "Cookie: " : "",
+                 (cookie_hdr && cookie_hdr[0]) ? cookie_hdr : "",
+                 (cookie_hdr && cookie_hdr[0]) ? "\r\n" : "");
     if (req_n <= 0 || req_n >= (int)sizeof(fsc->req)) {
         free(fsc);
         snprintf(esi_fail_why, sizeof(esi_fail_why), "request build overflow");
@@ -537,8 +784,15 @@ fail_log:
     return NULL;
 }
 
+char *esi_dyn_fetch_default(const char *uri, const char *host_hdr, const char *cookie_hdr,
+                            int deadline_ms)
+{
+    return esi_dyn_fetch_with_client_ip(uri, host_hdr, cookie_hdr, NULL, deadline_ms);
+}
+
 __attribute__((constructor)) static void esi_fetch_init(void)
 {
     if (!esi_dyn_fetch_fn)
         esi_dyn_fetch_fn = esi_dyn_fetch_default;
+    htaccess_esi_subreq_set_verifier(esi_subreq_verify_cb);
 }

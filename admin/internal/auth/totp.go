@@ -957,8 +957,14 @@ func (m *Manager) AdminResetTOTP(username string) error {
 // verifies the secret exists (fail-closed) and returns a bound in-memory challenge token.
 func (m *Manager) AuthenticateLogin(username, password, originKey, userAgent string) (LoginResult, error) {
 	username = strings.TrimSpace(username)
-	snap, err := m.verifyPasswordSnapshot(username, password)
+	if m.isLoginBackoffActive(originKey, username, m.nowFn()) {
+		return LoginResult{}, ErrRateLimited
+	}
+	snap, userExists, err := m.verifyPasswordSnapshotWithSemEx(username, password, m.acquireLoginPBKDF2, m.releaseLoginPBKDF2)
 	if err != nil {
+		if errors.Is(err, ErrInvalidCreds) && userExists {
+			m.recordLoginFailure(originKey, username, m.nowFn())
+		}
 		return LoginResult{}, err
 	}
 	var now time.Time
@@ -995,6 +1001,7 @@ func (m *Manager) AuthenticateLogin(username, password, originKey, userAgent str
 		return LoginResult{}, err
 	}
 	if !mfaReq {
+		m.resetLoginBackoff(originKey, username)
 		rawCookie, sess, serr := m.createSessionForUser(verifiedUser, originKey, userAgent, AuthMethodPassword)
 		if serr != nil {
 			return LoginResult{}, serr
@@ -1006,6 +1013,7 @@ func (m *Manager) AuthenticateLogin(username, password, originKey, userAgent str
 		}, nil
 	}
 
+	m.resetLoginBackoff(originKey, username)
 	rawTok, exp, terr := m.issueMFAChallenge(verifiedUser, originKey, now)
 	if terr != nil {
 		return LoginResult{}, terr
@@ -1163,33 +1171,42 @@ func isASCIIAllDigits(s string, exactLen int) bool {
 }
 
 func (m *Manager) verifyPasswordSnapshot(username, password string) (UserRecord, error) {
-	if err := m.acquirePBKDF2(); err != nil {
-		return UserRecord{}, err
+	rec, _, err := m.verifyPasswordSnapshotWithSemEx(username, password, m.acquireAuthOpPBKDF2, m.releaseAuthOpPBKDF2)
+	return rec, err
+}
+
+func (m *Manager) verifyPasswordSnapshotWithSemEx(username, password string, acquire func() error, release func()) (UserRecord, bool, error) {
+	if err := acquire(); err != nil {
+		return UserRecord{}, false, err
 	}
-	defer m.releasePBKDF2()
+	defer release()
 
 	us, err := m.loadUsersStoreLocked()
 	if err != nil {
 		_, _ = pbkdf2.Key(sha256.New, password, m.dummySalt, PBKDF2Iterations, PBKDF2KeyLen) //nolint:errcheck // timing equalization
-		return UserRecord{}, ErrInvalidCreds
+		return UserRecord{}, false, ErrInvalidCreds
 	}
 	rec, ok := us.Users[username]
-	if !ok || !rec.Enabled {
+	if !ok {
 		_, _ = pbkdf2.Key(sha256.New, password, m.dummySalt, PBKDF2Iterations, PBKDF2KeyLen) //nolint:errcheck // timing equalization
-		return UserRecord{}, ErrInvalidCreds
+		return UserRecord{}, false, ErrInvalidCreds
+	}
+	if !rec.Enabled {
+		_, _ = pbkdf2.Key(sha256.New, password, m.dummySalt, PBKDF2Iterations, PBKDF2KeyLen) //nolint:errcheck // timing equalization
+		return UserRecord{}, true, ErrInvalidCreds
 	}
 	salt, err1 := hex.DecodeString(rec.SaltHex)
 	want, err2 := hex.DecodeString(rec.HashHex)
 	iters := rec.Iterations
 	if err1 != nil || err2 != nil || iters < 100000 || len(want) != PBKDF2KeyLen {
 		_, _ = pbkdf2.Key(sha256.New, password, m.dummySalt, PBKDF2Iterations, PBKDF2KeyLen) //nolint:errcheck // timing equalization
-		return UserRecord{}, ErrInvalidCreds
+		return UserRecord{}, true, ErrInvalidCreds
 	}
 	got, err := pbkdf2.Key(sha256.New, password, salt, iters, PBKDF2KeyLen)
 	if err != nil || subtle.ConstantTimeCompare(got, want) != 1 {
-		return UserRecord{}, ErrInvalidCreds
+		return UserRecord{}, true, ErrInvalidCreds
 	}
-	return rec, nil
+	return rec, true, nil
 }
 
 func (m *Manager) peekMFAChallenge(chKey, originKey string, now time.Time) (mfaChallengeEntry, bool) {

@@ -607,6 +607,11 @@ int lsi_session_remove_req_header(lsi_session_t *session, const char *name, int 
     return LSI_OK;
 }
 
+int lsi_session_can_strip_raw_req_headers(void)
+{
+    return 1;
+}
+
 const char *lsi_session_get_resp_header_by_name(lsi_session_t *session, const char *name,
                                                 int name_len, int *val_len)
 {

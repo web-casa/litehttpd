@@ -3,9 +3,8 @@ name: Release
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   # Let `gh` resolve the repo without needing a git checkout (create-release
-  # has no checkout step) and authenticate with the workflow token.
+  # has no checkout step). Grant GH_TOKEN per job (never globally).
   GH_REPO: ${{ github.repository }}
-  GH_TOKEN: ${{ github.token }}
 
 on:
   push:
@@ -16,10 +15,12 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   preflight:
+    permissions:
+      contents: read
     runs-on: ubuntu-22.04
     outputs:
       can_publish: ${{ steps.gate.outputs.can_publish }}
@@ -106,6 +107,8 @@ jobs:
   # Actions artifact-storage quota, so releases never get blocked by it.
   create-release:
     needs: [preflight]
+    permissions:
+      contents: write
     runs-on: ubuntu-22.04
     env:
       GH_TOKEN: ${{ github.token }}
@@ -122,7 +125,7 @@ jobs:
           cat > /tmp/notes.md <<'NOTES'
           ## litehttpd v__VERSION__
 
-          Apache .htaccess compatibility module for OpenLiteSpeed (135 directive types, full CI/release-gate coverage).
+          Apache .htaccess compatibility module for OpenLiteSpeed (137 directive types, full CI/release-gate coverage).
 
           ### Quick Install (Unified RPM + APT Repository)
 
@@ -275,6 +278,8 @@ jobs:
             pkg_cmd: "apt-get update && apt-get install -y cmake gcc g++ git cargo rustc libcrypt-dev libpcre2-dev"
 
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -348,6 +353,8 @@ jobs:
             pkg_cmd: "dnf -y install rpm-build cmake gcc gcc-c++ git-core cargo rust systemd-rpm-macros libxcrypt-devel pcre2-devel"
 
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -442,6 +449,8 @@ jobs:
             asset_arch: aarch64
 
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
     timeout-minutes: 180
     env:
       GH_TOKEN: ${{ github.token }}
@@ -680,6 +689,8 @@ jobs:
   # ── Build litehttpd-admin Svelte 5 UI bundle (SHA256-verified Source1) ──
   build-admin-webui:
     needs: [create-release]
+    permissions:
+      contents: write
     runs-on: ubuntu-22.04
     env:
       GH_TOKEN: ${{ github.token }}
@@ -790,6 +801,8 @@ jobs:
             pkg_cmd: "dnf -y install rpm-build systemd-rpm-macros binutils tar gzip"
 
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -906,6 +919,8 @@ jobs:
             go_arch: arm64
             go_sha256: 6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
     timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
@@ -987,6 +1002,8 @@ jobs:
 
   # ── Run tests ──────────────────────────────────────────────────────
   test:
+    permissions:
+      contents: read
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
@@ -1018,9 +1035,13 @@ jobs:
     # verified live on rpms.litehttpd.com) instead of failing red.
     if: ${{ always() && !cancelled() && needs.preflight.outputs.can_publish == 'true' && needs.build-rpm-module.result == 'success' && needs.build-rpm-ols.result == 'success' && needs.build-admin-rpm.result == 'success' && needs.test.result == 'success' && (needs.build-deb-ols-amd64.result == 'success' || needs.build-deb-ols-amd64.result == 'skipped') && (needs.build-deb-ols-arm64.result == 'success' || needs.build-deb-ols-arm64.result == 'skipped') && (needs.build-deb-module.result == 'success' || needs.build-deb-module.result == 'skipped') && (needs.build-admin-deb.result == 'success' || needs.build-admin-deb.result == 'skipped') }}
     runs-on: ubuntu-22.04
+    # GitHub API requires contents: write to read/download assets from a draft release.
+    permissions:
+      contents: write
     env:
       GH_TOKEN: ${{ github.token }}
       HAS_DEB_PACKAGING: ${{ needs.preflight.outputs.has_deb_packaging }}
+      EXPECTED_GPG_FPR: 968585603CE000E95358AA13A7FCE4474D334226
     steps:
       - uses: actions/checkout@v5
 
@@ -1042,8 +1063,7 @@ jobs:
 
       - name: Install tools
         run: |
-          sudo apt-get update && sudo apt-get install -y createrepo-c rpm gnupg2 dpkg-dev apt-utils
-          pip install awscli
+          sudo apt-get update && sudo apt-get install -y createrepo-c rpm gnupg2 dpkg-dev apt-utils awscli
 
       - name: Validate RPM repository inputs
         run: REPO_REQUIRE_FULL_MATRIX=1 bash scripts/check-rpm-repo-dry-run.sh artifacts
@@ -1053,27 +1073,35 @@ jobs:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
-          # Import key into isolated GNUPGHOME
+          set -euo pipefail
+          # Import key into isolated 0700 GNUPGHOME
           GNUPGHOME="$(mktemp -d)"
+          chmod 0700 "$GNUPGHOME"
           export GNUPGHOME
           printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+
+          # Fail closed if the imported secret key does not match the pinned 40-char fingerprint.
+          if ! gpg --batch --list-secret-keys --with-colons --with-fingerprint | \
+            awk -F: '$1 == "fpr" { print toupper($10) }' | grep -Fxq "$EXPECTED_GPG_FPR"; then
+            echo "FATAL: imported GPG secret key does not match pinned fingerprint $EXPECTED_GPG_FPR" >&2
+            rm -rf "$GNUPGHOME"
+            exit 1
+          fi
 
           # Configure gpg-agent for passphrase (avoids command-line exposure)
           echo "allow-loopback-pinentry" >> "$GNUPGHOME/gpg-agent.conf"
           gpg-connect-agent reloadagent /bye 2>/dev/null || true
 
-          # Save GNUPGHOME for subsequent steps
+          # Save GNUPGHOME for subsequent steps (wiped by if: always() cleanup step)
           echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
 
           # Write passphrase to a temp file for gpg (avoids command-line exposure)
           printf '%s\n' "$GPG_PASSPHRASE" > "$GNUPGHOME/passphrase"
           chmod 600 "$GNUPGHOME/passphrase"
 
-          # RPM signing macros
-          cat > ~/.rpmmacros << MACROS
-          %_gpg_name WebCasaRPM
-          %__gpg_sign_cmd %{__gpg} gpg --batch --yes --no-armor --digest-algo SHA256 --pinentry-mode loopback --passphrase-file $GNUPGHOME/passphrase -u '%{_gpg_name}' -sbo %{__signature_filename} %{__plaintext_filename}
-          MACROS
+          # RPM signing macros pinned to exact 40-char primary GPG fingerprint
+          printf '%%_gpg_name %s\n' "$EXPECTED_GPG_FPR" > ~/.rpmmacros
+          printf '%%__gpg_sign_cmd %%{__gpg} gpg --batch --yes --no-armor --digest-algo SHA256 --pinentry-mode loopback --passphrase-file %s/passphrase -u '\''%%{_gpg_name}'\'' -sbo %%{__signature_filename} %%{__plaintext_filename}\n' "$GNUPGHOME" >> ~/.rpmmacros
 
       - name: Pull existing R2 package pools (retain all historical versions)
         env:
@@ -1143,6 +1171,7 @@ jobs:
               # Sign repomd.xml (enables repo_gpgcheck=1 on client)
               gpg --batch --yes --digest-algo SHA256 --pinentry-mode loopback \
                 --passphrase-file "$GNUPGHOME/passphrase" \
+                -u "$EXPECTED_GPG_FPR" \
                 --detach-sign --armor \
                 "repo/$dist/$arch/repodata/repomd.xml"
 
@@ -1173,7 +1202,7 @@ jobs:
               --repo-root repo \
               --deb-dir artifacts \
               --gpg-key-asc packaging/RPM-GPG-KEY-litehttpd \
-              --gpg-uid WebCasaRPM \
+              --gpg-uid "$EXPECTED_GPG_FPR" \
               --gpg-passphrase-file "$GNUPGHOME/passphrase"
             for suite in trixie resolute; do
               for arch in amd64 arm64; do
@@ -1196,6 +1225,7 @@ jobs:
           test -s repo/SHA256SUMS
           gpg --batch --yes --digest-algo SHA256 --pinentry-mode loopback \
             --passphrase-file "$GNUPGHOME/passphrase" \
+            -u "$EXPECTED_GPG_FPR" \
             --detach-sign --armor \
             -o repo/SHA256SUMS.asc repo/SHA256SUMS
 
@@ -1309,10 +1339,20 @@ jobs:
           echo "=== Published to https://rpms.litehttpd.com/ ==="
           echo "Users can now run: curl -fsSL https://rpms.litehttpd.com/setup.sh | sudo bash"
 
+      - name: Cleanup temporary GNUPGHOME
+        if: always()
+        run: |
+          if [ -n "${GNUPGHOME:-}" ] && [ -d "$GNUPGHOME" ]; then
+            rm -rf "$GNUPGHOME"
+          fi
+          rm -f ~/.rpmmacros
+
   # ── Build openlitespeed-litehttpd DEB (Debian 13 / Ubuntu 26.04, amd64) ──
   build-deb-ols-amd64:
     needs: [preflight, build-rpm-ols]
     if: needs.preflight.outputs.has_deb_packaging == 'true'
+    permissions:
+      contents: write
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     env:
@@ -1362,6 +1402,8 @@ jobs:
   build-deb-ols-arm64:
     needs: [preflight, build-rpm-ols]
     if: needs.preflight.outputs.has_deb_packaging == 'true'
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     env:
@@ -1430,6 +1472,8 @@ jobs:
             dist: ubuntu2604
             arch: arm64
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
     timeout-minutes: 45
     env:
       GH_TOKEN: ${{ github.token }}
@@ -1478,18 +1522,25 @@ jobs:
   finalize-release:
     needs: [preflight, build-module, build-rpm-module, build-rpm-ols, build-admin-rpm, publish-rpm-repo, build-deb-ols-amd64, build-deb-ols-arm64, build-deb-module, build-admin-deb, test]
     if: ${{ always() && !cancelled() && needs.build-module.result == 'success' && needs.build-rpm-module.result == 'success' && needs.build-rpm-ols.result == 'success' && needs.build-admin-rpm.result == 'success' && needs.test.result == 'success' && (needs.publish-rpm-repo.result == 'success' || needs.publish-rpm-repo.result == 'skipped') && (needs.build-deb-ols-amd64.result == 'success' || needs.build-deb-ols-amd64.result == 'skipped') && (needs.build-deb-ols-arm64.result == 'success' || needs.build-deb-ols-arm64.result == 'skipped') && (needs.build-deb-module.result == 'success' || needs.build-deb-module.result == 'skipped') && (needs.build-admin-deb.result == 'success' || needs.build-admin-deb.result == 'skipped') }}
+    permissions:
+      contents: write
     runs-on: ubuntu-22.04
     env:
       GH_TOKEN: ${{ github.token }}
       EXPECT_DEB: ${{ needs.preflight.outputs.has_deb_packaging == 'true' && '1' || '0' }}
+      EXPECTED_GPG_FPR: 968585603CE000E95358AA13A7FCE4474D334226
     steps:
       - uses: actions/checkout@v5
 
       - name: Install validation tools
-        run: sudo apt-get update && sudo apt-get install -y rpm dpkg
+        run: sudo apt-get update && sudo apt-get install -y rpm dpkg gnupg2
 
-      - name: Attach patches, generate SHA256SUMS, publish
+      - name: Attach patches, generate signed SHA256SUMS, publish
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
+          set -euo pipefail
           # Attach the OLS patches (from the repo, not a build artifact)
           uploaded=0
           for i in 1 2 3; do
@@ -1511,14 +1562,40 @@ jobs:
             bash scripts/check-release-artifacts.sh rel
           (
             cd rel
-            rm -f SHA256SUMS
+            rm -f SHA256SUMS SHA256SUMS.asc
             tmp_sum="$(mktemp)"
-            find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\0' |
+            find . -maxdepth 1 -type f ! -name SHA256SUMS ! -name SHA256SUMS.asc -printf '%P\0' |
               sort -z |
               xargs -0 sha256sum > "$tmp_sum"
             mv "$tmp_sum" SHA256SUMS
           )
           gh release upload "$GITHUB_REF_NAME" rel/SHA256SUMS --clobber
+
+          if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
+            gpg_home="$(mktemp -d)"
+            chmod 0700 "$gpg_home"
+            trap 'rm -rf "$gpg_home"' EXIT
+            printf '%s\n' "$GPG_PRIVATE_KEY" | GNUPGHOME="$gpg_home" gpg --batch --import
+            if ! GNUPGHOME="$gpg_home" gpg --batch --list-secret-keys --with-colons --with-fingerprint | \
+              awk -F: '$1 == "fpr" { print toupper($10) }' | grep -Fxq "$EXPECTED_GPG_FPR"; then
+              echo "FATAL: finalize-release GPG secret key does not match pinned fingerprint $EXPECTED_GPG_FPR" >&2
+              exit 1
+            fi
+            echo "allow-loopback-pinentry" >> "$gpg_home/gpg-agent.conf"
+            GNUPGHOME="$gpg_home" gpg-connect-agent reloadagent /bye 2>/dev/null || true
+            (
+              umask 077
+              printf '%s\n' "${GPG_PASSPHRASE:-}" > "$gpg_home/passphrase"
+            )
+            GNUPGHOME="$gpg_home" gpg --batch --yes --digest-algo SHA256 --pinentry-mode loopback \
+              --passphrase-file "$gpg_home/passphrase" \
+              -u "$EXPECTED_GPG_FPR" \
+              --detach-sign --armor \
+              -o rel/SHA256SUMS.asc rel/SHA256SUMS
+            gh release upload "$GITHUB_REF_NAME" rel/SHA256SUMS.asc --clobber
+            rm -rf "$gpg_home"
+            trap - EXIT
+          fi
 
           # Publish (remove draft flag)
           gh release edit "$GITHUB_REF_NAME" --draft=false

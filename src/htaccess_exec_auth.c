@@ -838,10 +838,11 @@ int auth_open_confined_secret_file(lsi_session_t *session, const char *path, con
     int secret_start = 1;
     int count = secret_start;
 
-    /* 1. Standard outside-webroot secret directories (if present on disk). */
+    /* 1. Standard outside-webroot secret directories (if present on disk).
+     * Never include broad multi-tenant directories (/usr/local/lsws/conf or
+     * /usr/local/lsws/conf/vhosts) by default; operators opt in explicitly
+     * via LITEHTTPD_AUTH_ALLOWED_DIRS. */
     static const char *const default_secret_roots[] = {
-        "/usr/local/lsws/conf/vhosts",
-        "/usr/local/lsws/conf",
         "/etc/litehttpd",
         NULL,
     };

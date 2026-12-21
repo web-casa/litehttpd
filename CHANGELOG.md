@@ -2,6 +2,31 @@
 
 All notable changes to litehttpd will be documented in this file.
 
+## [3.4.1] - 2026-12-21
+
+Full-stack security hardening release across OLS patch `0001`, C11 engine, pure-`std` Rust crates (`litehttpd-core`, `litehttpd-policy`, `litehttpd-firewalld`), Go `litehttpd-admin`, RPM/DEB packaging, systemd, and CI/CD, advancing LiteHTTPD to **137 `DIR_*` `.htaccess` directives** (0 consistency gaps).
+
+### OLS `0001` Patch & C11 Engine (`litehttpd_htaccess.so`)
+- **`EdgeAuth` Raw Request-Header Stripping & Fail-Closed**: Added raw `HttpReq` header removal in `0001-lsiapi-phpconfig.patch` with post-removal re-read verification so spoofed `X-LiteHTTPD-EdgeAuth-*` headers are stripped completely; fails closed (`403`) on unpatched OLS where raw stripping is unavailable, and adds an `edge_auth_cache_lock` fallback guard.
+- **Internal Env Prefix & Client IP Hardening**: Blocked `LITEHTTPD_` (and related internal prefixes) from `.htaccess` env writes; unified multi-hop `X-Forwarded-For` / `PROXY_REMOTE_ADDR` client IP resolution in `htaccess_client_ip.c`.
+- **Keyed SHM v4 & Fail-Closed Defense Gates**: Switched SHM v4 hashing to SipHash-2-4 keyed digests, made `AltchaIf` and `BotChallengeIf` fail closed on expression/internal errors, capped `rws_append` at 64 KiB, and rejected `\t`/C0 control characters in redirect targets.
+- **2 New Backward-Compatible ESI Security Directives (`135 -> 137` `DIR_*`, 0 consistency gaps)**: Added `EsiRequireResponseHeader` (`On|Off`, requires upstream `X-LiteSpeed-ESI: on`) and `EsiIncludeAllowPrefix` (`<prefix>|Off`, restricts `<esi:include src="...">` prefixes), plus `esi-subreq-v2` HMAC client-IP binding on loopback dynamic ESI subrequests and fail-closed `/proc/self/fd` `readlink` verification.
+- **`EdgeJwtVerify` Secret-Root Confinement**: Confined default `hs256:file:` secret reads strictly to `/etc/litehttpd` (no longer trusting multi-tenant `<olsRoot>/conf` by default); operators opt into additional directories explicitly via `LITEHTTPD_AUTH_ALLOWED_DIRS`.
+
+### Rust Core, Policy & Firewalld (`litehttpd-core`, `litehttpd-policy`, `litehttpd-firewalld`)
+- **`litehttpd-firewalld` UDS & Privilege Hardening**: Added admin-reserved UDS connection slots, slow-drip request deadlines and empty-line caps, non-admin finite TTL / source allowlist / 80% capacity ceiling / anti-weakening checks, `O_NOFOLLOW|O_NONBLOCK` DB loading, and trusted absolute `nft`/`iptables` binary paths.
+- **Crypto & Key Hygiene (`litehttpd-core`, `litehttpd-policy`)**: Enforced `0600` mode checks on private key files and switched `scoped_cookie_mac` to full-length MAC output.
+
+### Go Control Plane (`litehttpd-admin`)
+- **Multi-Tenant RBAC & Reflection Invariants**: Tightened RBAC field guards on `/sites/{name}/detail` and `/proxies/{name}`, added `archcheck` `RULE-09`/`RULE-10` static checks and `rbac_invariant_test.go` reflection tests.
+- **SSRF, Bundle & Config Confinement**: Added unified UDS allowlist validation (`netguard/uds.go`), cloud IMDS and obfuscated numeric IP SSRF blocking, `BundleV1` relative static subpath confinement, `ExtraAllowedRoots` per-transaction isolation with crash recovery, and rejection of `<<<` single-line heredocs.
+- **Auth & Token Hardening**: Split PBKDF2 semaphores with `(IP, username)` backoff, role-aware session eviction, and fail-closed `tokens.json` caching.
+
+### Packaging, Systemd, CI/CD & Governance
+- **Maintainer Scriptlet & Service Hardening**: Dropped privileges via `runuser -u lsadm` inside service-owned directories, enforced `umask 077` and stdin/temp-file password hashing in `postinst`, preserved `/etc/tmpfiles.d/` overrides, and hardened `litehttpd-firewalld.service` with EL8-compatible capability/sandbox directives.
+- **GPG-Pinned Repository Setup (`packaging/setup-repo.sh`)**: Enforced strict `https://` URLs (TLS 1.2+, 1 MiB cap, no userinfo/control chars), single-primary-key 40-char GPG fingerprint and SHA-256 pinning, and `--dry-run` preview mode.
+- **CI/CD & Public Mirror Hygiene**: Restricted `release.yml` to least-privilege `contents: read` (except draft upload), switched to `apt` `awscli`, added `$GNUPGHOME` `if: always()` cleanup and `SHA256SUMS.asc`, hardened `public-repo/sync.sh` with `git archive` + secret scanning, added `scripts/security-guard.sh`, `SECURITY.md`, `AGENTS.md` §7 security invariants, and resolved 16 Dependabot advisories in `docs/`.
+
 ## [3.4.0] - 2026-12-21
 
 Major security, multi-admin governance, native edge-authentication, and ecosystem release advancing LiteHTTPD to **135 `DIR_*` `.htaccess` directives** (0 consistency gaps), **Rust FFI ABI v7**, **8 built-in ACME DNS-01 providers**, and **135 OpenAPI 3.1.0 routes**.

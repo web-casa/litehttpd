@@ -11,6 +11,7 @@
  */
 
 #include "mod_htaccess_internal.h"
+#include "htaccess_client_ip.h"
 
 /* ------------------------------------------------------------------ */
 /*  Constants                                                          */
@@ -617,11 +618,15 @@ static int on_uri_map_early(lsi_session_t *session)
         ea_early_veto = 1;
         if (rctx)
             rctx->edge_auth_cache_lock = 1;
-        if (edge_auth_strip_spoofed_headers(session) != 0) {
-            lsi_session_set_status(session, 500);
+        int strip_rc = edge_auth_strip_spoofed_headers(session);
+        if (strip_rc != 0) {
+            int deny_status = (strip_rc == -2) ? 403 : 500;
+            const char *deny_reason = (strip_rc == -2) ? "spoofed-header" : "strip-failed";
+            lsi_session_set_status(session, deny_status);
             (void)edge_auth_apply_resp_isolation(session, rctx);
             (void)cache_bridge_apply_veto_env(session, 1);
-            lsi_session_set_resp_header(session, "X-LiteHTTPD-EdgeAuth", 20, "strip-failed", 12);
+            lsi_session_set_resp_header(session, "X-LiteHTTPD-EdgeAuth", 20, deny_reason,
+                                        (int)strlen(deny_reason));
             LHT_METRICS_INC(edge_auth_deny);
             lsi_session_end_resp(session);
             htaccess_active_plan_pop(prev_re_ctx, prev_re_fn);
@@ -2103,11 +2108,31 @@ static int finalize_internal_uri_change(lsi_session_t *session, htaccess_req_ctx
                         *plan_io = NULL;
                         return LSI_DENY;
                     }
-                } else if (d->type == DIR_PHP_ADMIN_VALUE)
-                    exec_php_admin_value(session, d);
-                else if (d->type == DIR_PHP_ADMIN_FLAG)
-                    exec_php_admin_flag(session, d);
-                else if (d->type == DIR_REQUEST_HEADER_SET || d->type == DIR_REQUEST_HEADER_UNSET)
+                } else if (d->type == DIR_PHP_ADMIN_VALUE) {
+                    if (exec_php_admin_value(session, d) != LSI_OK) {
+                        HOP_POP_PLAN();
+                        lsi_session_set_status(session, 500);
+                        lsi_session_end_resp(session);
+                        free(dec);
+                        free(*target_dir_io);
+                        *target_dir_io = NULL;
+                        htaccess_dir_plan_release(*plan_io);
+                        *plan_io = NULL;
+                        return LSI_DENY;
+                    }
+                } else if (d->type == DIR_PHP_ADMIN_FLAG) {
+                    if (exec_php_admin_flag(session, d) != LSI_OK) {
+                        HOP_POP_PLAN();
+                        lsi_session_set_status(session, 500);
+                        lsi_session_end_resp(session);
+                        free(dec);
+                        free(*target_dir_io);
+                        *target_dir_io = NULL;
+                        htaccess_dir_plan_release(*plan_io);
+                        *plan_io = NULL;
+                        return LSI_DENY;
+                    }
+                } else if (d->type == DIR_REQUEST_HEADER_SET || d->type == DIR_REQUEST_HEADER_UNSET)
                     exec_request_header(session, d);
                 else if (d->type == DIR_OPTIONS) {
                     exec_options(session, d);
@@ -2431,6 +2456,39 @@ static int on_uri_map(lsi_session_t *session)
         }
     }
 
+    /* Early loopback ESI subrequest authentication (fail closed with 403 before
+     * any IP-dependent ACL, Require, expr, SetEnvIf, RateLimit, or BruteForce). */
+    if (!rctx->has_esi_parent_ip) {
+        char esi_peer[64];
+        int esi_poisoned = 0;
+        if (htaccess_resolve_tcp_peer(session, esi_peer, sizeof(esi_peer), &esi_poisoned) == 0) {
+            char esi_parent[64];
+            int esi_rc =
+                htaccess_esi_subreq_guard(session, esi_peer, esi_parent, sizeof(esi_parent));
+            if (esi_rc < 0) {
+                lsi_log(session, LSI_LOG_WARN,
+                        "mod_htaccess: rejected forged loopback ESI subrequest (403)");
+                htaccess_dir_plan_release(handoff_plan);
+                lht_scratch_release(sc);
+                lsi_session_set_status(session, 403);
+                lsi_session_end_resp(session);
+                return LSI_DENY;
+            }
+            if (esi_rc > 0) {
+                size_t elen = strlen(esi_parent);
+                if (elen >= sizeof(rctx->esi_parent_ip)) {
+                    htaccess_dir_plan_release(handoff_plan);
+                    lht_scratch_release(sc);
+                    lsi_session_set_status(session, 403);
+                    lsi_session_end_resp(session);
+                    return LSI_DENY;
+                }
+                memcpy(rctx->esi_parent_ip, esi_parent, elen + 1u);
+                rctx->has_esi_parent_ip = 1;
+            }
+        }
+    }
+
     /* Decode original/current URI once for .ht*, traversal, and uploads checks. */
     char decoded[4096];
     int di = 0;
@@ -2440,13 +2498,35 @@ static int on_uri_map(lsi_session_t *session)
         if (g_api && g_api->get_req_org_uri) {
             org_uri = sc->parent;
             org_len = g_api->get_req_org_uri(session, org_uri, (int)(sizeof(sc->parent) - 1u));
+            if (org_len >= (int)(sizeof(sc->parent) - 1u)) {
+                htaccess_dir_plan_release(handoff_plan);
+                lht_scratch_release(sc);
+                lsi_session_set_status(session, 414);
+                lsi_session_end_resp(session);
+                return LSI_DENY;
+            }
             if (org_len > 0)
                 org_uri[org_len] = '\0';
         }
         const char *check_uri = (org_uri && org_len > 0) ? org_uri : uri;
         int check_len = (org_uri && org_len > 0) ? org_len : uri_len;
 
-        for (int i = 0; i < check_len && di < (int)sizeof(decoded) - 1; i++) {
+        if (check_len >= (int)sizeof(decoded)) {
+            htaccess_dir_plan_release(handoff_plan);
+            lht_scratch_release(sc);
+            lsi_session_set_status(session, 414);
+            lsi_session_end_resp(session);
+            return LSI_DENY;
+        }
+
+        for (int i = 0; i < check_len; i++) {
+            if (di >= (int)sizeof(decoded) - 1) {
+                htaccess_dir_plan_release(handoff_plan);
+                lht_scratch_release(sc);
+                lsi_session_set_status(session, 414);
+                lsi_session_end_resp(session);
+                return LSI_DENY;
+            }
             if (check_uri[i] == '%' && i + 2 < check_len) {
                 int hi = check_uri[i + 1];
                 int lo = check_uri[i + 2];
@@ -2665,17 +2745,17 @@ static int on_uri_map(lsi_session_t *session)
         return LSI_DENY;
     }
 
-    /* Extract client IP once */
+    /* Extract effective client IP once (ESI-subrequest-aware) */
     int ip_len = 0;
-    const char *raw_client_ip = lsi_session_get_client_ip(session, &ip_len);
+    int esi_forged = 0;
     char client_ip_buf[64] = {0};
-    const char *client_ip = NULL;
-    if (raw_client_ip && ip_len > 0) {
-        size_t copy_len =
-            (size_t)ip_len < sizeof(client_ip_buf) - 1 ? (size_t)ip_len : sizeof(client_ip_buf) - 1;
-        memcpy(client_ip_buf, raw_client_ip, copy_len);
-        client_ip_buf[copy_len] = '\0';
-        client_ip = client_ip_buf;
+    const char *client_ip = htaccess_get_effective_remote_addr(
+        session, client_ip_buf, sizeof(client_ip_buf), &ip_len, &esi_forged);
+    if (esi_forged) {
+        lsi_session_set_status(session, 403);
+        lsi_session_end_resp(session);
+        MAIN_CLEANUP();
+        return LSI_DENY;
     }
 
     auth_cfg_t top_auth_cfg;

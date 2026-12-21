@@ -225,6 +225,7 @@ func TestFullHTTP01FlowBadNonceRetryAndHotReload(t *testing.T) {
 	oldFP := cm.Fingerprint()
 
 	client := NewClient(st, chDir, srv.URL+"/directory", "ops@example.test")
+	client.HTTPClient = srv.Client()
 	client.PollInterval = 10 * time.Millisecond
 	client.OnCertUpdated = func(_, certPath, keyPath string) error {
 		cp, _ := os.ReadFile(certPath)
@@ -375,6 +376,7 @@ func TestClientSetConfigAndEnsureAccountConcurrencyAndCorruptKey(t *testing.T) {
 	})
 
 	c := NewClient(st, filepath.Join(dir, "ch"), srv.URL+"/dir1", "a@example.test")
+	c.HTTPClient = srv.Client()
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
@@ -411,6 +413,7 @@ func TestClientSetConfigAndEnsureAccountConcurrencyAndCorruptKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	cc := NewClient(cst, filepath.Join(corruptDir, "ch"), srv.URL+"/dir1", "a@example.test")
+	cc.HTTPClient = srv.Client()
 	keyPath := filepath.Join(cst.Dir(), "acme", cc.accountKeyFilename(srv.URL+"/dir1"))
 	if werr := store.AtomicWrite(keyPath, []byte("not-a-valid-pem-key"), 0o600); werr != nil {
 		t.Fatal(werr)

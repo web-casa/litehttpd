@@ -94,7 +94,7 @@ for managed_dir in $managed_dirs; do
     fi
 done
 
-for file in .gitattributes CMakeLists.txt CHANGELOG.md COMPATIBILITY.md COMPATIBILITY_SCOREBOARD.md LICENSE README.md README_CN.md AGENTS.md; do
+for file in .gitattributes CMakeLists.txt CHANGELOG.md COMPATIBILITY.md COMPATIBILITY_SCOREBOARD.md LICENSE README.md README_CN.md AGENTS.md SECURITY.md; do
     if [ -e "$tmpdir/private/$file" ]; then
         cp -a "$tmpdir/private/$file" "$tmpdir/after/"
     fi
@@ -114,12 +114,11 @@ find "$tmpdir/after" -name .git -prune -o -type d \
 find "$tmpdir/after" -name .git -prune -o -type f \
     \( -name '*.so' -o -name '*.o' -o -name '*.a' -o -name '*.dylib' \
        -o -name '*.gcda' -o -name '*.gcno' -o -name '*.gcov' -o -name '*.pyc' \
-       -o -name '*.rpm' -o -name '*.deb' -o -name '*.tar.*' -o -name '.env' \
-       -o -name '*.token' \) \
+       -o -name '*.rpm' -o -name '*.deb' -o -name '*.tgz' -o -name '*.tar.*' \
+       -o -name '*.key' -o -name '*.pem' -o -name '*.p12' -o -name '*.pfx' -o -name '*.jks' \
+       -o -name '.env' -o -name '.env.*' -o -name '*.token' \
+       -o -name 'adminpasswd' -o -name 'htpasswd' \) \
     -exec rm -f {} +
-if [ -d "$tmpdir/after/admin" ]; then
-    find "$tmpdir/after/admin" -type f \( -name '*.key' -o -name '*.pem' \) -exec rm -f {} +
-fi
 
 # Direct private-leak scan on the existing public mirror tree (independent of
 # before->after diff so any previously leaked private-packaging files are caught).
@@ -129,11 +128,14 @@ leaked_public="$(
            -o -path "$tmpdir/before/packaging/debian" -o -path "$tmpdir/before/packaging/debian/*" \
            -o -path "$tmpdir/before/admin/bin" -o -path "$tmpdir/before/admin/bin/*" \
            -o -path "$tmpdir/before/admin/internal/webui/dist" -o -path "$tmpdir/before/admin/internal/webui/dist/*" \
-           -o \( -path "$tmpdir/before/admin/*" \( -name '*.key' -o -name '*.pem' \) \) \
+           -o -path "$tmpdir/before/docs/rpm-build-lessons.md" \
            -o -name 'build-*-deb.sh' -o -name 'verify-deb-in-container.sh' \
            -o -name 'build-apt-repo.sh' -o -name 'verify-apt-repo-in-container.sh' \
            -o -name 'vm-e2e-round.sh' -o -name '.bench-baseline*' \
-           -o -name '*.deb' -o -name '.env' -o -name '*.token' \) \
+           -o -name '*.key' -o -name '*.pem' -o -name '*.p12' -o -name '*.pfx' -o -name '*.jks' \
+           -o -name '*.tgz' -o -name '*.tar.*' -o -name '*.rpm' -o -name '*.deb' \
+           -o -name '.env' -o -name '.env.*' -o -name '*.token' \
+           -o -name 'adminpasswd' -o -name 'htpasswd' \) \
         -print
 )"
 if [ -n "$leaked_public" ]; then
@@ -141,7 +143,7 @@ if [ -n "$leaked_public" ]; then
     exit 1
 fi
 
-# Content-level anti-leak scan using private-only blocklist (never synced publicly).
+# Content-level anti-leak scan using private-only blocklist (case-insensitive).
 blocklist="$tmpdir/private/private-packaging/public-sync-blocklist.regex"
 if [ ! -f "$blocklist" ]; then
     fail "missing private anti-leak blocklist at $REF_SHA: private-packaging/public-sync-blocklist.regex"
@@ -149,14 +151,14 @@ fi
 tr -d '\r' <"$blocklist" | grep -Ev '^[[:space:]]*(#|$)' >"$tmpdir/blocklist.ere" || true
 [ -s "$tmpdir/blocklist.ere" ] || fail "anti-leak blocklist is empty at $REF_SHA"
 pat_rc=0
-grep -E -f "$tmpdir/blocklist.ere" /dev/null >/dev/null 2>&1 || pat_rc=$?
+grep -Ei -f "$tmpdir/blocklist.ere" /dev/null >/dev/null 2>&1 || pat_rc=$?
 if [ "$pat_rc" -gt 1 ]; then
     fail "invalid regex in anti-leak blocklist at $REF_SHA (grep rc=$pat_rc)"
 fi
 for scan_root in "$tmpdir/before" "$tmpdir/after"; do
     scan_rc=0
     infra_hits="$(
-        grep -rnEI --exclude-dir=.git -f "$tmpdir/blocklist.ere" "$scan_root"
+        grep -rnEIi --exclude-dir=.git -f "$tmpdir/blocklist.ere" "$scan_root"
     )" || scan_rc=$?
     if [ "$scan_rc" -gt 1 ]; then
         fail "anti-leak grep failed on $scan_root (rc=$scan_rc)"
@@ -164,6 +166,23 @@ for scan_root in "$tmpdir/before" "$tmpdir/after"; do
     if [ "$scan_rc" -eq 0 ] && [ -n "$infra_hits" ]; then
         printf 'FATAL: internal infrastructure references present in %s (file:line):\n' "$scan_root" >&2
         printf '%s\n' "$infra_hits" | cut -d: -f1,2 | sed 's/^/  /' >&2
+        exit 1
+    fi
+
+    # Generic secret-pattern scan (excludes documented synthetic UI/AWS docs placeholders).
+    secret_rc=0
+    secret_hits="$(
+        grep -rnEI --exclude-dir=.git \
+            'BEGIN (RSA |EC |OPENSSH |PGP )?PRIVATE[[:space:]]KEY|AKIA[0-9A-Z]{16}|ghp[_][A-Za-z0-9]{36}|github_pat[_][A-Za-z0-9_]{10,}' \
+            "$scan_root" | \
+            grep -Ev 'AKIAIOSFODNN7EXAMPLE|placeholder="-----BEGIN PRIVATE KEY-----"'
+    )" || secret_rc=$?
+    if [ "$secret_rc" -gt 1 ]; then
+        fail "generic secret grep failed on $scan_root (rc=$secret_rc)"
+    fi
+    if [ "$secret_rc" -eq 0 ] && [ -n "$secret_hits" ]; then
+        printf 'FATAL: potential secret material present in %s (file:line):\n' "$scan_root" >&2
+        printf '%s\n' "$secret_hits" | cut -d: -f1,2 | sed 's/^/  /' >&2
         exit 1
     fi
 done

@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           litehttpd-admin
-Version:        3.4.0
+Version:        3.4.1
 Release:        1%{?dist}
 Summary:        Standalone zero-PHP HTTPS/UDS control panel for LiteHTTPD
 
@@ -117,6 +117,8 @@ else
     echo "To enable and initialize litehttpd-admin:"
     echo "  sudo systemctl enable --now litehttpd-admin && sudo litehttpd-admin setup-token"
 fi
+echo "Security: prefer binding loopback (\"listen_addr\": \"127.0.0.1:7080\"), configuring"
+echo "  \"ip_allowlist\", or accessing via SSH tunnel instead of exposing :7080 publicly."
 echo ""
 
 %preun
@@ -132,6 +134,14 @@ echo ""
 %dir %attr(0700,root,root) /var/lib/litehttpd-admin
 
 %changelog
+* Mon Dec 21 2026 LiteHTTPD <noreply@litehttpd.com> - 3.4.1-1
+- Release litehttpd-admin 3.4.1 (security hardening): multi-tenant RBAC field
+  guards on /sites/{name}/detail & /proxies/{name}, BundleV1 relative static
+  subpath confinement, unified UDS allowlist & IMDS/obfuscated numeric IP SSRF
+  blocking, ExtraAllowedRoots per-tx isolation & crash recovery, <<< single-line
+  heredoc rejection, split PBKDF2 semaphores with (IP, username) backoff &
+  role-aware session eviction, fail-closed tokens.json cache, and archcheck
+  RULE-09/10 + RBAC reflection invariant tests
 * Mon Dec 21 2026 LiteHTTPD <noreply@litehttpd.com> - 3.4.0-1
 - Release litehttpd-admin 3.4.0: pure-stdlib RFC 6238/4226 TOTP 2FA with SVG
   QR code and recovery codes (plus reset-totp CLI), Schema v2 Multi-Admin RBAC

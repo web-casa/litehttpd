@@ -89,20 +89,21 @@ func (m *Manager) BindAccessList(ctx context.Context, siteName string, list *acc
 }
 
 type bindUndo struct {
-	idx          int
-	site         Site
-	prevSite     Site
-	snapshotID   string
-	vhConfPath   string
-	prevVH       []byte
-	htpasswdPath string
-	hadHT        bool
-	prevHT       []byte
-	docRoot      string
-	htChanged    bool
-	hadHTAccess  bool
-	prevHTAccess []byte
-	workerGID    int
+	idx               int
+	site              Site
+	prevSite          Site
+	snapshotID        string
+	vhConfPath        string
+	prevVH            []byte
+	htpasswdPath      string
+	hadHT             bool
+	prevHT            []byte
+	docRoot           string
+	extraAllowedRoots []string
+	htChanged         bool
+	hadHTAccess       bool
+	prevHTAccess      []byte
+	workerGID         int
 }
 
 // SyncAccessListToSites propagates an updated AccessList to every managed site bound to list.ID.
@@ -170,7 +171,7 @@ func (m *Manager) rollbackSyncedSites(ctx context.Context, sites []Site, applied
 
 func (m *Manager) restoreUndoRecord(rbCtx context.Context, rec bindUndo) error {
 	if m.Tx != nil && rec.snapshotID != "" {
-		_, rbErr := m.Tx.RollbackMulti(rbCtx, rec.snapshotID)
+		_, rbErr := m.Tx.RollbackMultiWithExtraRoots(rbCtx, rec.snapshotID, rec.extraAllowedRoots)
 		return rbErr
 	}
 	return m.restoreBackupFilesWithLock(
@@ -221,24 +222,25 @@ func (m *Manager) bindAccessListLocked(ctx context.Context, sites []Site, idx in
 }
 
 type accessListSyncPlan struct {
-	prevSite         Site
-	site             Site
-	vhBytes          []byte
-	origVHETag       string
-	vhConf           string
-	htpasswdPath     string
-	needHtpasswd     bool
-	htpasswdContent  []byte
-	workerGID        int
-	docRootClean     string
-	htaccessPath     string
-	hadHTAccess      bool
-	prevHTAccess     []byte
-	origHTAccessETag string
-	nextHTAccess     []byte
-	htChanged        bool
-	changes          []olsconf.FileChange
-	note             string
+	prevSite          Site
+	site              Site
+	vhBytes           []byte
+	origVHETag        string
+	vhConf            string
+	htpasswdPath      string
+	needHtpasswd      bool
+	htpasswdContent   []byte
+	workerGID         int
+	docRootClean      string
+	extraAllowedRoots []string
+	htaccessPath      string
+	hadHTAccess       bool
+	prevHTAccess      []byte
+	origHTAccessETag  string
+	nextHTAccess      []byte
+	htChanged         bool
+	changes           []olsconf.FileChange
+	note              string
 }
 
 func (m *Manager) bindAccessListLockedWithUndo(ctx context.Context, sites []Site, idx int, list *accesslist.AccessList) (bindUndo, error) {
@@ -271,20 +273,21 @@ func (m *Manager) bindAccessListLockedWithUndo(ctx context.Context, sites []Site
 	}
 	enrichCertDaysLeft(&nextSite)
 	return bindUndo{
-		idx:          idx,
-		site:         nextSite,
-		prevSite:     plan.prevSite,
-		snapshotID:   applyRes.SnapshotID,
-		vhConfPath:   plan.site.VHConfPath,
-		prevVH:       plan.vhBytes,
-		htpasswdPath: plan.htpasswdPath,
-		hadHT:        hadHT,
-		prevHT:       prevHT,
-		docRoot:      plan.docRootClean,
-		htChanged:    plan.htChanged,
-		hadHTAccess:  plan.hadHTAccess,
-		prevHTAccess: plan.prevHTAccess,
-		workerGID:    plan.workerGID,
+		idx:               idx,
+		site:              nextSite,
+		prevSite:          plan.prevSite,
+		snapshotID:        applyRes.SnapshotID,
+		vhConfPath:        plan.site.VHConfPath,
+		prevVH:            plan.vhBytes,
+		htpasswdPath:      plan.htpasswdPath,
+		hadHT:             hadHT,
+		prevHT:            prevHT,
+		docRoot:           plan.docRootClean,
+		htChanged:         plan.htChanged,
+		hadHTAccess:       plan.hadHTAccess,
+		prevHTAccess:      plan.prevHTAccess,
+		workerGID:         plan.workerGID,
+		extraAllowedRoots: append([]string(nil), plan.extraAllowedRoots...),
 	}, nil
 }
 
@@ -452,14 +455,10 @@ func readExistingHtaccess(docRootClean string, allowMissingDocRoot bool) (data [
 }
 
 func (m *Manager) appendTxHtaccessChange(plan *accessListSyncPlan, docRootClean string) error {
-	if len(m.Tx.AllowedRoots) == 0 && strings.TrimSpace(m.Tx.OLSRoot) != "" {
-		if aerr := m.Tx.EnsureAllowedRoot(filepath.Join(filepath.Clean(m.Tx.OLSRoot), "conf")); aerr != nil {
-			return aerr
-		}
+	if !filepath.IsAbs(docRootClean) {
+		return validationf("edge auth document root must be absolute: %q", docRootClean)
 	}
-	if aerr := m.Tx.EnsureAllowedRoot(docRootClean); aerr != nil {
-		return aerr
-	}
+	plan.extraAllowedRoots = []string{filepath.Clean(docRootClean)}
 	fc := olsconf.FileChange{
 		Path:    plan.htaccessPath,
 		Content: plan.nextHTAccess,
@@ -482,9 +481,10 @@ func (m *Manager) applyAccessListChanges(ctx context.Context, plan accessListSyn
 			prevHT = oldHT
 		}
 		applyRes, err = m.Tx.ApplyMulti(ctx, olsconf.MultiApplyRequest{
-			Changes:    plan.changes,
-			Note:       plan.note,
-			SkipReload: m.Tx.SkipReload,
+			Changes:           plan.changes,
+			Note:              plan.note,
+			SkipReload:        m.Tx.SkipReload,
+			ExtraAllowedRoots: plan.extraAllowedRoots,
 		})
 		return applyRes, hadHT, prevHT, err
 	}
@@ -576,7 +576,7 @@ func (m *Manager) rollbackAccessListChanges(ctx context.Context, plan accessList
 	if m.Tx != nil && snapshotID != "" {
 		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer rbCancel()
-		_, rbErr := m.Tx.RollbackMulti(rbCtx, snapshotID)
+		_, rbErr := m.Tx.RollbackMultiWithExtraRoots(rbCtx, snapshotID, plan.extraAllowedRoots)
 		return rbErr
 	}
 	return m.restoreBackupFilesWithLock(

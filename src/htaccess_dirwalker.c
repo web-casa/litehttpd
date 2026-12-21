@@ -421,6 +421,8 @@ static int directives_match_for_override(const htaccess_directive_t *a,
     case DIR_RATE_LIMIT:
     case DIR_SEC_RULE_ENGINE:
     case DIR_ESI_ENABLE:
+    case DIR_ESI_REQUIRE_RESPONSE_HEADER:
+    case DIR_ESI_INCLUDE_ALLOW_PREFIX:
     case DIR_BOT_CHALLENGE:
     case DIR_BOT_CHALLENGE_TTL:
     case DIR_BOT_CHALLENGE_DIFFICULTY:

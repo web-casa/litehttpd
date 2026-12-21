@@ -56,11 +56,12 @@ type CheckStep struct {
 
 // MultiApplyRequest describes a multi-file atomic OLS config transaction.
 type MultiApplyRequest struct {
-	Changes     []FileChange `json:"changes"`
-	Note        string       `json:"note,omitempty"`
-	StrictAudit bool         `json:"strict_audit,omitempty"`
-	SkipReload  bool         `json:"skip_reload,omitempty"`
-	IsRollback  bool         `json:"is_rollback,omitempty"`
+	Changes           []FileChange `json:"changes"`
+	Note              string       `json:"note,omitempty"`
+	StrictAudit       bool         `json:"strict_audit,omitempty"`
+	SkipReload        bool         `json:"skip_reload,omitempty"`
+	IsRollback        bool         `json:"is_rollback,omitempty"`
+	ExtraAllowedRoots []string     `json:"-"`
 }
 
 // MultiApplyResult summarizes the outcome of Transaction.ApplyMulti.
@@ -140,7 +141,7 @@ func (t *Transaction) ApplyMulti(ctx context.Context, req MultiApplyRequest) (Mu
 		Files:      make([]string, 0, len(req.Changes)),
 		CheckSteps: []CheckStep{},
 	}
-	roots, err := t.allowedRoots()
+	roots, err := t.allowedRootsWithExtra(req.ExtraAllowedRoots)
 	if err != nil {
 		res.Error = err.Error()
 		return res, err
@@ -167,8 +168,17 @@ func (t *Transaction) ApplyMulti(ctx context.Context, req MultiApplyRequest) (Mu
 }
 
 // RollbackMulti restores every file captured in a multi-file snapshot bundle.
+// Roots returned by ExtraRootsProvider are scoped solely to this rollback call
+// without widening AllowedRoots for normal writes.
 func (t *Transaction) RollbackMulti(ctx context.Context, snapshotID string) (MultiApplyResult, error) {
-	bundle, err := t.LoadMultiSnapshot(snapshotID)
+	return t.RollbackMultiWithExtraRoots(ctx, snapshotID, t.extraRootsFromProvider())
+}
+
+// RollbackMultiWithExtraRoots restores every file captured in a multi-file snapshot
+// bundle, scoping extraRoots strictly to this single rollback call without widening
+// t.AllowedRoots.
+func (t *Transaction) RollbackMultiWithExtraRoots(ctx context.Context, snapshotID string, extraRoots []string) (MultiApplyResult, error) {
+	bundle, err := t.LoadMultiSnapshotWithExtraRoots(snapshotID, extraRoots)
 	if err != nil {
 		return MultiApplyResult{Error: err.Error()}, err
 	}
@@ -188,10 +198,11 @@ func (t *Transaction) RollbackMulti(ctx context.Context, snapshotID string) (Mul
 		})
 	}
 	return t.ApplyMulti(ctx, MultiApplyRequest{
-		Changes:    changes,
-		Note:       "rollback multi snapshot " + snapshotID,
-		SkipReload: t.SkipReload,
-		IsRollback: true,
+		Changes:           changes,
+		Note:              "rollback multi snapshot " + snapshotID,
+		SkipReload:        t.SkipReload,
+		IsRollback:        true,
+		ExtraAllowedRoots: extraRoots,
 	})
 }
 
@@ -826,14 +837,15 @@ func (t *Transaction) RecoverPendingMultiTx() (RecoveryReport, error) {
 }
 
 func (t *Transaction) recoverCommittedOrVerifyingLocked(j MultiTxJournal, rep *RecoveryReport) error {
-	roots, err := t.allowedRoots()
+	extra := t.extraRootsFromProvider()
+	roots, err := t.allowedRootsWithExtra(extra)
 	if err != nil {
 		t.txRecoveryBlocked.Store(true)
 		rep.Blocked = true
 		rep.Error = err.Error()
 		return err
 	}
-	bundle, err := t.LoadMultiSnapshot(j.SnapshotID)
+	bundle, err := t.LoadMultiSnapshotWithExtraRoots(j.SnapshotID, extra)
 	if err != nil {
 		t.txRecoveryBlocked.Store(true)
 		rep.Blocked = true
@@ -965,12 +977,19 @@ func (t *Transaction) saveMultiSnapshot(files []MultiSnapshotFile, note string) 
 }
 
 // LoadMultiSnapshot loads and verifies a multi-file snapshot bundle by ID,
-// enforcing allowed-root confinement, duplicate rejection, and SHA-256 checksums.
+// enforcing allowed-root confinement (including validated ExtraRootsProvider
+// roots for managed site docRoots), duplicate rejection, and SHA-256 checksums.
 func (t *Transaction) LoadMultiSnapshot(id string) (MultiSnapshotBundle, error) {
+	return t.LoadMultiSnapshotWithExtraRoots(id, t.extraRootsFromProvider())
+}
+
+// LoadMultiSnapshotWithExtraRoots is like LoadMultiSnapshot, scoping extraRoots
+// strictly to this single validation call without widening t.AllowedRoots.
+func (t *Transaction) LoadMultiSnapshotWithExtraRoots(id string, extraRoots []string) (MultiSnapshotBundle, error) {
 	if !multiSnapIDRE.MatchString(id) {
 		return MultiSnapshotBundle{}, store.ErrBadID
 	}
-	roots, err := t.allowedRoots()
+	roots, err := t.allowedRootsWithExtra(extraRoots)
 	if err != nil {
 		return MultiSnapshotBundle{}, err
 	}

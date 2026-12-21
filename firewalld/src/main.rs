@@ -15,12 +15,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
-use crate::auth::{allowed_peer_uid, bind_secure_socket, sock_group_gid};
+use crate::auth::{allowed_peer_uid, bind_secure_socket, peer_auth, sock_group_gid};
 use crate::cli::{
     print_usage, run_allow_cli, run_ban_cli, run_flush_cli, run_metrics_cli, run_status_cli,
     run_unallow_cli, run_unban_cli, run_whitelist_cli, DEFAULT_SOCK_PATH, VERSION,
 };
-use crate::protocol::handle_conn;
+use crate::protocol::handle_conn_with_auth;
 use crate::state::{
     build_aggregate_snapshot, lock_state, new_totals, parse_max_entries_env,
     publish_aggregate_snapshot, restore_entries, restore_whitelist, snapshot_whitelist,
@@ -28,14 +28,89 @@ use crate::state::{
 };
 
 const MAX_CONCURRENT_CONNS: usize = 64;
+const ADMIN_RESERVED_CONNS: usize = 8;
+
+struct ConnPool {
+    total_active: AtomicUsize,
+    non_admin_active: AtomicUsize,
+}
 
 struct ConnSlot {
-    active: Arc<AtomicUsize>,
+    pool: Arc<ConnPool>,
+    is_admin: bool,
 }
 
 impl Drop for ConnSlot {
     fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::AcqRel);
+        if !self.is_admin {
+            self.pool.non_admin_active.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.pool.total_active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl ConnPool {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            total_active: AtomicUsize::new(0),
+            non_admin_active: AtomicUsize::new(0),
+        })
+    }
+
+    fn total_active(&self) -> usize {
+        self.total_active.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn non_admin_active(&self) -> usize {
+        self.non_admin_active.load(Ordering::Acquire)
+    }
+
+    fn try_acquire(self: &Arc<Self>, is_admin: bool) -> Option<ConnSlot> {
+        self.try_acquire_with_limits(is_admin, MAX_CONCURRENT_CONNS, ADMIN_RESERVED_CONNS)
+    }
+
+    fn try_acquire_with_limits(
+        self: &Arc<Self>,
+        is_admin: bool,
+        max_total: usize,
+        admin_reserved: usize,
+    ) -> Option<ConnSlot> {
+        let max_non_admin = max_total.saturating_sub(admin_reserved);
+        if !is_admin {
+            loop {
+                let cur = self.non_admin_active.load(Ordering::Acquire);
+                if cur >= max_non_admin {
+                    return None;
+                }
+                if self
+                    .non_admin_active
+                    .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+        }
+        loop {
+            let cur = self.total_active.load(Ordering::Acquire);
+            if cur >= max_total {
+                if !is_admin {
+                    self.non_admin_active.fetch_sub(1, Ordering::AcqRel);
+                }
+                return None;
+            }
+            if self
+                .total_active
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(ConnSlot {
+                    pool: self.clone(),
+                    is_admin,
+                });
+            }
+        }
     }
 }
 
@@ -163,7 +238,7 @@ fn main() {
         started_at: now,
     };
     let shutdown = Arc::new(AtomicBool::new(false));
-    let active_conns = Arc::new(AtomicUsize::new(0));
+    let conn_pool = ConnPool::new();
 
     let http_handle = match metrics_listen_addr {
         Some(listen_addr) => {
@@ -255,20 +330,24 @@ fn main() {
         match listener.accept() {
             Ok((mut s, _)) => {
                 let _ = s.set_nonblocking(false);
-                let prev = active_conns.fetch_add(1, Ordering::AcqRel);
-                if prev >= MAX_CONCURRENT_CONNS {
-                    active_conns.fetch_sub(1, Ordering::AcqRel);
+                let auth = peer_auth(&s, &ctx);
+                if !auth.allowed {
                     let _ = s.set_write_timeout(Some(Duration::from_millis(200)));
-                    let _ = s.write_all(b"err busy\n");
+                    let _ = s.write_all(b"err unauthorized\n");
                     continue;
                 }
-                let slot = ConnSlot {
-                    active: active_conns.clone(),
+                let slot = match conn_pool.try_acquire(auth.is_admin) {
+                    Some(slot) => slot,
+                    None => {
+                        let _ = s.set_write_timeout(Some(Duration::from_millis(200)));
+                        let _ = s.write_all(b"err busy\n");
+                        continue;
+                    }
                 };
                 let c = ctx.clone();
                 std::thread::spawn(move || {
                     let _slot = slot;
-                    handle_conn(s, &c);
+                    handle_conn_with_auth(s, &c, auth);
                 });
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -284,7 +363,7 @@ fn main() {
     shutdown.store(true, Ordering::SeqCst);
     // Drain in-flight UDS connection handlers (bounded to 2.5s) before final DB flush.
     for _ in 0..125 {
-        if active_conns.load(Ordering::Acquire) == 0 {
+        if conn_pool.total_active() == 0 {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -309,9 +388,50 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
+    use super::{ConnPool, ADMIN_RESERVED_CONNS, MAX_CONCURRENT_CONNS};
     use crate::auth::bind_secure_socket;
     use crate::protocol::{handle_conn, MAX_LINE_BYTES};
     use crate::state::test_support::{make_test_ctx, MockBackend};
+
+    #[test]
+    fn conn_pool_reserves_admin_slots_and_releases_on_drop() {
+        let pool = ConnPool::new();
+        let mut non_admin_slots = Vec::new();
+        let max_non_admin = MAX_CONCURRENT_CONNS - ADMIN_RESERVED_CONNS;
+        for _ in 0..max_non_admin {
+            non_admin_slots.push(
+                pool.try_acquire(false)
+                    .expect("non-admin slot should be available"),
+            );
+        }
+        assert_eq!(pool.non_admin_active(), max_non_admin);
+        assert_eq!(pool.total_active(), max_non_admin);
+        // Non-admin pool exhausted: 57th non-admin is rejected while admin slots remain open.
+        assert!(pool.try_acquire(false).is_none());
+
+        let mut admin_slots = Vec::new();
+        for _ in 0..ADMIN_RESERVED_CONNS {
+            admin_slots.push(
+                pool.try_acquire(true)
+                    .expect("reserved admin slot should be available"),
+            );
+        }
+        assert_eq!(pool.total_active(), MAX_CONCURRENT_CONNS);
+        assert!(pool.try_acquire(true).is_none());
+        assert!(pool.try_acquire(false).is_none());
+
+        // Dropping one admin slot frees capacity for another admin, still blocked for non-admin.
+        admin_slots.pop();
+        assert_eq!(pool.total_active(), MAX_CONCURRENT_CONNS - 1);
+        assert!(pool.try_acquire(false).is_none());
+        admin_slots.push(pool.try_acquire(true).expect("admin slot freed"));
+
+        // Dropping all slots returns both counters to zero.
+        drop(non_admin_slots);
+        drop(admin_slots);
+        assert_eq!(pool.non_admin_active(), 0);
+        assert_eq!(pool.total_active(), 0);
+    }
 
     #[test]
     fn fragmented_uds_command_preserves_ttl_and_rejects_oversize_line() {

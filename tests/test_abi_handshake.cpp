@@ -34,6 +34,7 @@ namespace {
 litehttpd_abi_info_t g_test_info{};
 int g_legacy_ret = 0;
 int g_set_req_header_calls = 0;
+int g_last_req_hdr_op = -1;
 std::string g_last_req_hdr_name;
 std::string g_last_req_hdr_val;
 int g_set_req_env_calls = 0;
@@ -68,9 +69,10 @@ int stub_get_php_cfg(const lsi_session_t *, const char *, char *, int)
 }
 
 int stub_set_req_header(const lsi_session_t *, const char *name, int name_len, const char *val,
-                        int val_len, int)
+                        int val_len, int op)
 {
     g_set_req_header_calls++;
+    g_last_req_hdr_op = op;
     g_last_req_hdr_name.assign(name, static_cast<size_t>(name_len));
     g_last_req_hdr_val.assign(val ? val : "", static_cast<size_t>(val_len));
     return 0;
@@ -119,6 +121,7 @@ class AbiHandshakeTest : public ::testing::Test {
         memset(&g_test_info, 0, sizeof(g_test_info));
         g_legacy_ret = 0;
         g_set_req_header_calls = 0;
+        g_last_req_hdr_op = -1;
         g_last_req_hdr_name.clear();
         g_last_req_hdr_val.clear();
         g_set_req_env_calls = 0;
@@ -183,6 +186,21 @@ TEST_F(AbiHandshakeTest, ValidFullAbiEnablesAllFeaturesAndRemovesAutoIndexHack)
     EXPECT_EQ(g_set_req_header_calls, 0);
     EXPECT_EQ(g_last_env_name, "DIR_OPT_Indexes");
     EXPECT_EQ(g_last_env_val, "0");
+
+    /* Without LITEHTTPD_FEAT_REQ_HEADER_DELETE, can_strip_raw_req_headers() must be 0 */
+    EXPECT_EQ(lsi_session_can_strip_raw_req_headers(), 0);
+
+    /* remove_req_header must pass LSI_HEADEROP_DELETE */
+    g_set_req_header_calls = 0;
+    EXPECT_EQ(lsi_session_remove_req_header(sess, "X-LiteHTTPD-EdgeAuth-Key", 24), 0);
+    EXPECT_EQ(g_set_req_header_calls, 1);
+    EXPECT_EQ(g_last_req_hdr_op, LSI_HEADEROP_DELETE);
+    EXPECT_EQ(g_last_req_hdr_name, "X-LiteHTTPD-EdgeAuth-Key");
+
+    /* With LITEHTTPD_FEAT_REQ_HEADER_DELETE, can_strip_raw_req_headers() returns 1 */
+    lsiapi_abi_reset_for_test();
+    g_test_info.feature_bitmap |= LITEHTTPD_FEAT_REQ_HEADER_DELETE;
+    EXPECT_EQ(lsi_session_can_strip_raw_req_headers(), 1);
 }
 
 TEST_F(AbiHandshakeTest, PartialPatch0001OnlyRespectsPerFeatureStructSize)

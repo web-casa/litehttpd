@@ -22,6 +22,7 @@
 #endif
 #include "htaccess_expr.h"
 #include "htaccess_cidr.h"
+#include "htaccess_client_ip.h"
 #include "htaccess_exec_dirindex.h"
 #include "litehttpd_rs.h"
 
@@ -164,7 +165,14 @@ const char *expr_expand_var(lsi_session_t *session, const char *var_ref)
         EXPR_COPY_VAL(v, val_len);
     }
     if (strcmp(name, "REMOTE_ADDR") == 0) {
-        const char *v = lsi_session_get_client_ip(session, &val_len);
+        char ip_buf[64];
+        int esi_forged = 0;
+        const char *v = htaccess_get_effective_remote_addr(session, ip_buf, sizeof(ip_buf),
+                                                           &val_len, &esi_forged);
+        if (esi_forged) {
+            g_expr_var_overflow = 1;
+            return "";
+        }
         EXPR_COPY_VAL(v, val_len);
     }
     if (strcmp(name, "SERVER_PORT") == 0) {
@@ -795,8 +803,13 @@ static int eval_ipmatch(lsi_session_t *session, const expr_node_t *node)
         if (g_expr_var_overflow)
             return -1;
         if (session) {
+            char ip_buf[64];
             int len = 0;
-            const char *raw = lsi_session_get_client_ip(session, &len);
+            int esi_forged = 0;
+            const char *raw = htaccess_get_effective_remote_addr(session, ip_buf, sizeof(ip_buf),
+                                                                 &len, &esi_forged);
+            if (esi_forged)
+                return -1;
             if (raw && len > 0) {
                 ip_dup = strndup(raw, (size_t)len);
                 ip_str = ip_dup;

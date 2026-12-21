@@ -1250,6 +1250,24 @@ static int print_directive(strbuf_t *sb, const htaccess_directive_t *d)
         }
         break;
 
+    case DIR_ESI_REQUIRE_RESPONSE_HEADER:
+        if (strbuf_append(sb, "EsiRequireResponseHeader ") != 0)
+            return -1;
+        if (d->value) {
+            if (strbuf_append(sb, d->value) != 0)
+                return -1;
+        }
+        break;
+
+    case DIR_ESI_INCLUDE_ALLOW_PREFIX:
+        if (strbuf_append(sb, "EsiIncludeAllowPrefix ") != 0)
+            return -1;
+        if (d->value) {
+            if (strbuf_append(sb, d->value) != 0)
+                return -1;
+        }
+        break;
+
     /* --- ModSecurity bridge --- */
     case DIR_SEC_RULE_ENGINE:
         if (strbuf_append(sb, "SecRuleEngine ") != 0)

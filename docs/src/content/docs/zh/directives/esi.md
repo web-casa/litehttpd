@@ -12,6 +12,15 @@ ESI 处理按目录通过 `EsiEnable` 开启。开启后，**处理器输出**�
 | 指令 | 语法 | 默认 |
 |------|------|------|
 | `EsiEnable` | `On\|Off` | Off |
+| `EsiRequireResponseHeader` | `On\|Off` | Off |
+| `EsiIncludeAllowPrefix` | `<prefix>\|Off` | Off（不限制） |
+
+- **`EsiRequireResponseHeader On`**（`v3.4.1+`）：要求上游响应同时携带
+  `X-LiteSpeed-ESI: on` 响应头才触发 ESI 标签处理，避免在用户可控 HTML
+  响应中误触发 ESI 执行。
+- **`EsiIncludeAllowPrefix <prefix>`**（`v3.4.1+`）：将 `<esi:include src="...">`
+  目标限制为匹配 `<prefix>` 的路径（不以 `/` 结尾的前缀按路径段边界匹配
+  结束符、`/` 或 `?`）。传入 `Off` 可清除继承的前缀限制。
 
 ## 支持的标签
 
@@ -88,9 +97,12 @@ EsiEnable On
   `LITEHTTPD_ESI_DYN_TIMEOUT_MS` / `LITEHTTPD_ESI_DYN_TOTAL_MS`）、
   每页 16 个片段、每片段响应体 64 KB。任何超限都移除标签并照常完成
   页面（fail-open）。
-- **防递归**：片段请求携带 `X-LiteHttpd-Esi-Subrequest: 1`（PHP 可在
-  `$_SERVER` 中看到）；带标记的请求拒绝进一步的**动态** include——
-  片段内的静态 ESI 照常工作。
+- **防递归与 HMAC 客户端 IP 绑定（`esi-subreq-v2`，`v3.4.1+`）**：片段请求
+  携带 `X-LiteHttpd-Esi-Subrequest: 1`（PHP 可在 `$_SERVER` 中看到）以及绑定
+  时间戳、Host、请求目标与客户端 IP 的 HMAC-SHA256 签名；带标记的请求拒绝
+  进一步的**动态** include——片段内的静态 ESI 照常工作。
+- **`/proc/self/fd` fail-closed 复核（`v3.4.1+`）**：静态片段读取在 Linux
+  `readlink("/proc/self/fd/<fd>")` 失败或越出已解析文档根时严格拒绝。
 - **处理器文件绝不作为源码内联**：`.php` 等后缀无条件跳过静态快径。
 - **动态分块响应支持（v2.8.0+）**：回环动态片段支持 `Transfer-Encoding: chunked`
   （如 PHP `ob_flush()`/`flush()`、Node.js、Python 流式输出）。纯 `std` Rust 增量

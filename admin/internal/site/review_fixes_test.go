@@ -41,7 +41,7 @@ func TestConfigInjectionValidationAndSafeHeredoc(t *testing.T) {
 	if _, err := normalizeBackends([]Backend{{Scheme: "http", Address: "127.0.0.1\n#inj", Port: 3000, Enabled: true}}); !errors.Is(err, ErrValidation) {
 		t.Fatalf("expected ErrValidation for injected backend address, got %v", err)
 	}
-	if _, err := normalizeBackends([]Backend{{Scheme: "uds", Address: "/run/ok.sock", Port: 80, Enabled: true}}); !errors.Is(err, ErrValidation) {
+	if _, err := normalizeBackends([]Backend{{Scheme: "uds", Address: "/run/php/ok.sock", Port: 80, Enabled: true}}); !errors.Is(err, ErrValidation) {
 		t.Fatalf("expected ErrValidation for uds backend with non-zero port, got %v", err)
 	}
 
@@ -471,4 +471,90 @@ func TestVersionedCustomSSLAndHtaccessLocking(t *testing.T) {
 		t.Fatal("expected ListCertificates error on corrupt httpd_config.conf")
 	}
 	_ = os.WriteFile(cfg.OLSConfigPath(), origHTTPD, 0o644)
+}
+
+func TestCrossReviewStaticHostAndCertConfinement(t *testing.T) {
+	// 1. validateHost rejects obfuscated numeric/hex/octal IPv4 hostnames.
+	for _, badHost := range []string{"2852039166", "0xa9fea9fe", "0251.0376.0251.0376", "169.254.43518", "127.1"} {
+		if err := validateHost(badHost); !errors.Is(err, ErrValidation) {
+			t.Errorf("validateHost(%q) expected ErrValidation, got %v", badHost, err)
+		}
+	}
+
+	// 2. validateStaticTarget rejects $VH_ROOT/logs, $VH_ROOT/conf, and relative target without docRoot.
+	for _, bad := range []string{"$VH_ROOT/logs", "$VH_ROOT/logs/access.log", "$VH_ROOT/conf", "$VH_ROOT/conf/secret"} {
+		if err := validateStaticTarget(bad, "/tmp/vh", "/tmp/vh/public"); !errors.Is(err, ErrValidation) {
+			t.Errorf("validateStaticTarget(%q) expected ErrValidation, got %v", bad, err)
+		}
+	}
+	if err := validateStaticTarget("assets", "", ""); !errors.Is(err, ErrValidation) {
+		t.Fatalf("expected relative static target without docRoot to fail, got %v", err)
+	}
+
+	// 3. prepareCreateSite computes expected vhRoot/docRoot so valid static route succeeds.
+	mgr, cfg, _ := newTestManager(t, "httpdWorkers 2\n")
+	ctx := context.Background()
+	s, err := mgr.Create(ctx, CreateRequest{
+		Name:     "static-ok",
+		Domain:   "static-ok.example.test",
+		Template: TemplateStatic,
+		Routes: []Route{
+			{Path: "/assets/", Action: "static", Target: "assets"},
+			{Path: "/pub/", Action: "static", Target: "$VH_ROOT/public/sub"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create with valid static routes failed: %v", err)
+	}
+	if _, cerr := mgr.Create(ctx, CreateRequest{
+		Name:     "static-bad-logs",
+		Domain:   "static-bad-logs.example.test",
+		Template: TemplateStatic,
+		Routes:   []Route{{Path: "/logs/", Action: "static", Target: "$VH_ROOT/logs"}},
+	}); !errors.Is(cerr, ErrValidation) {
+		t.Fatalf("expected $VH_ROOT/logs static route rejected, got %v", cerr)
+	}
+
+	// 4. ConfineCertPath resolves final file symlink and rejects escape.
+	allowedDir := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.pem")
+	if werr := os.WriteFile(outsideFile, []byte("secret"), 0o600); werr != nil {
+		t.Fatal(werr)
+	}
+	escapeLink := filepath.Join(allowedDir, "cert.pem")
+	if serr := os.Symlink(outsideFile, escapeLink); serr != nil {
+		t.Fatal(serr)
+	}
+	if _, cerr := ConfineCertPath(escapeLink, []string{allowedDir}); cerr == nil {
+		t.Fatal("expected ConfineCertPath to reject final-file symlink escaping allowed root")
+	}
+
+	// 5. UpdateSiteDetail permits unchanged legacy out-of-root cert paths while rejecting changes to them.
+	legacyDir := filepath.Join(t.TempDir(), "legacy-certs")
+	if merr := os.MkdirAll(legacyDir, 0o700); merr != nil {
+		t.Fatal(merr)
+	}
+	legacyCert := filepath.Join(legacyDir, "fullchain.pem")
+	legacyKey := filepath.Join(legacyDir, "privkey.pem")
+	vhRaw := "docRoot " + s.DocRoot + "\nvhssl {\n  certFile " + legacyCert + "\n  keyFile " + legacyKey + "\n}\n"
+	if werr := os.WriteFile(s.VHConfPath, []byte(vhRaw), 0o644); werr != nil {
+		t.Fatal(werr)
+	}
+	det, err := mgr.GetSiteDetail(ctx, s.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	det.Detail.General.EnableGzip = "0"
+	if _, _, uerr := mgr.UpdateSiteDetail(ctx, s.Name, SiteDetailUpdate{Detail: det.Detail}); uerr != nil {
+		t.Fatalf("expected unchanged legacy cert path to pass UpdateSiteDetail, got %v (stateDir=%s)", uerr, cfg.StateDir)
+	}
+	det2, err := mgr.GetSiteDetail(ctx, s.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	det2.Detail.SSL.CertFile = filepath.Join(outsideDir, "new-evil.pem")
+	if _, _, uerr := mgr.UpdateSiteDetail(ctx, s.Name, SiteDetailUpdate{Detail: det2.Detail}); !errors.Is(uerr, ErrValidation) {
+		t.Fatalf("expected changed out-of-root cert path to fail UpdateSiteDetail, got %v", uerr)
+	}
 }

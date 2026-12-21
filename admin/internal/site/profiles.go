@@ -4,13 +4,18 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/web-casa/litehttpd/admin/internal/netguard"
 )
 
 var (
@@ -299,6 +304,9 @@ func defaultProfileForTemplate(tpl string) string {
 }
 
 func hasUnsafeConfigChars(s string) bool {
+	if strings.Contains(s, "<<<") {
+		return true
+	}
 	for _, r := range s {
 		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.IsSpace(r) || r == '{' || r == '}' || r == '#' {
 			return true
@@ -320,6 +328,9 @@ func validateHost(host string) error {
 	}
 	if ip := net.ParseIP(trimmed); ip != nil {
 		return nil
+	}
+	if netguard.IsObfuscatedNumericHost(trimmed) {
+		return validationf("invalid obfuscated numeric host %q", host)
 	}
 	if strings.Contains(trimmed, ":") {
 		return validationf("invalid host %q", host)
@@ -349,11 +360,8 @@ func validateUDSSocketPath(sockPath string) error {
 	if sockPath == "" || hasUnsafeConfigChars(sockPath) {
 		return validationf("invalid unix socket path %q", sockPath)
 	}
-	if !strings.HasPrefix(sockPath, "/") {
-		return validationf("unix socket path %q must be absolute", sockPath)
-	}
-	if strings.Contains("/"+sockPath+"/", "/../") {
-		return validationf("unix socket path %q must not contain parent traversal", sockPath)
+	if _, err := netguard.ValidateUDSPathConfig(sockPath, nil); err != nil {
+		return validationf("%w", err)
 	}
 	return nil
 }
@@ -385,7 +393,7 @@ func validateExtraHeaders(raw string) error {
 		}
 	}
 	trimmed := strings.TrimSpace(raw)
-	if trimmed != "" && !strings.Contains(trimmed, "\n") && strings.ContainsAny(trimmed, "{}#") {
+	if trimmed != "" && !strings.Contains(trimmed, "\n") && (strings.ContainsAny(trimmed, "{}#") || strings.Contains(trimmed, "<<<")) {
 		return validationf("single-line extra_headers contains forbidden character")
 	}
 	return nil
@@ -421,6 +429,9 @@ func parseWSTarget(raw string) (Backend, error) {
 	host := u.Hostname()
 	if err := validateHost(host); err != nil {
 		return Backend{}, err
+	}
+	if netguard.IsCloudMetadataHost(host) {
+		return Backend{}, validationf("websocket target host %q is blocked (cloud metadata endpoint)", host)
 	}
 	port := 0
 	if ps := u.Port(); ps != "" {
@@ -473,7 +484,150 @@ func validateRedirectTarget(raw string) error {
 	return nil
 }
 
+func pathInsideOrEqual(target string, roots []string) bool {
+	cleanTarget := filepath.Clean(target)
+	for _, r := range roots {
+		if strings.TrimSpace(r) == "" {
+			continue
+		}
+		cleanRoot := filepath.Clean(r)
+		rel, err := filepath.Rel(cleanRoot, cleanTarget)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && !filepath.IsAbs(rel) {
+			return true
+		}
+	}
+	return false
+}
+
+func checkStaticSymlinkContainment(candidate string, roots []string) error {
+	resolvedRoots := make([]string, 0, len(roots)*2)
+	for _, r := range roots {
+		if strings.TrimSpace(r) == "" {
+			continue
+		}
+		cr := filepath.Clean(r)
+		resolvedRoots = append(resolvedRoots, cr)
+		if rr, err := filepath.EvalSymlinks(cr); err == nil {
+			resolvedRoots = append(resolvedRoots, rr)
+		}
+	}
+	if resolved, err := filepath.EvalSymlinks(candidate); err == nil {
+		if !pathInsideOrEqual(resolved, resolvedRoots) {
+			return validationf("static target %q escapes site root via symlink", candidate)
+		}
+		return nil
+	}
+	if resolvedDir, derr := filepath.EvalSymlinks(filepath.Dir(candidate)); derr == nil {
+		resolvedPath := filepath.Join(resolvedDir, filepath.Base(candidate))
+		if !pathInsideOrEqual(resolvedPath, resolvedRoots) {
+			return validationf("static target %q escapes site root via symlink", candidate)
+		}
+	}
+	return nil
+}
+
+func validateStaticTarget(target, vhRoot, docRoot string) error {
+	if target == "" {
+		return nil
+	}
+	if hasUnsafeConfigChars(target) || strings.ContainsAny(target, `\:`) {
+		return validationf("static target %q contains forbidden characters", target)
+	}
+	if strings.HasPrefix(target, "$SERVER_ROOT") {
+		return validationf("static target %q must not reference $SERVER_ROOT", target)
+	}
+	if strings.HasPrefix(target, "$VH_ROOT/") {
+		rel := strings.TrimPrefix(target, "$VH_ROOT/")
+		if rel == "" || strings.Contains(rel, "$") {
+			return validationf("static target %q must reference a clean subpath under $VH_ROOT/", target)
+		}
+		if err := checkCleanSubpathSegments(rel); err != nil {
+			return validationf("static target %q: %w", target, err)
+		}
+		firstSeg := strings.SplitN(strings.TrimLeft(rel, "/"), "/", 2)[0]
+		if strings.EqualFold(firstSeg, "logs") || strings.EqualFold(firstSeg, "conf") {
+			return validationf("static target %q must not reference $VH_ROOT/%s", target, firstSeg)
+		}
+		if vhRoot != "" {
+			expanded := filepath.Join(filepath.Clean(vhRoot), filepath.FromSlash(rel))
+			if !pathInsideOrEqual(expanded, []string{vhRoot}) {
+				return validationf("static target %q escapes $VH_ROOT", target)
+			}
+			if err := checkStaticSymlinkContainment(expanded, []string{vhRoot}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if strings.Contains(target, "$") {
+		return validationf("static target %q must not contain unsupported OLS variables", target)
+	}
+	if strings.HasPrefix(target, "/") {
+		for _, seg := range strings.Split(target, "/") {
+			if seg == ".." {
+				return validationf("static target %q must not contain parent traversal", target)
+			}
+		}
+		var roots []string
+		if strings.TrimSpace(vhRoot) != "" {
+			roots = append(roots, vhRoot)
+		}
+		if strings.TrimSpace(docRoot) != "" {
+			roots = append(roots, docRoot)
+		}
+		if len(roots) == 0 {
+			return validationf("static target %q must use $VH_ROOT/ or a relative subpath within docRoot", target)
+		}
+		clean := filepath.Clean(target)
+		if !pathInsideOrEqual(clean, roots) {
+			return validationf("static target %q must stay within site vh_root/doc_root", target)
+		}
+		return checkStaticSymlinkContainment(clean, roots)
+	}
+	if err := checkCleanSubpathSegments(target); err != nil {
+		return validationf("static target %q: %w", target, err)
+	}
+	if strings.TrimSpace(docRoot) != "" {
+		resolved := filepath.Join(filepath.Clean(docRoot), filepath.FromSlash(target))
+		if !pathInsideOrEqual(resolved, []string{docRoot}) {
+			return validationf("static target %q escapes doc_root", target)
+		}
+		return checkStaticSymlinkContainment(resolved, []string{docRoot})
+	}
+	return validationf("static target %q requires a site doc_root", target)
+}
+
+func checkCleanSubpathSegments(rel string) error {
+	trimmed := strings.TrimRight(rel, "/")
+	if trimmed == "" || trimmed == "." {
+		return errors.New("subpath must not be empty or '.'")
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("invalid path segment %q", seg)
+		}
+	}
+	return nil
+}
+
+func resolveStaticRouteLocation(target, vhRoot, docRoot string) (string, error) {
+	if target == "" {
+		return docRoot, nil
+	}
+	if err := validateStaticTarget(target, vhRoot, docRoot); err != nil {
+		return "", err
+	}
+	if strings.HasPrefix(target, "$VH_ROOT/") || strings.HasPrefix(target, "/") {
+		return target, nil
+	}
+	return filepath.Join(filepath.Clean(docRoot), filepath.FromSlash(strings.TrimRight(target, "/"))), nil
+}
+
 func validateRoutes(routes []Route) ([]Route, error) {
+	return validateRoutesForSite(routes, "", "")
+}
+
+func validateRoutesForSite(routes []Route, vhRoot, docRoot string) ([]Route, error) {
 	if routes == nil {
 		return nil, nil
 	}
@@ -523,13 +677,8 @@ func validateRoutes(routes []Route) ([]Route, error) {
 					return nil, validationf("route[%d]: %w", i, err)
 				}
 			case "static":
-				if !strings.HasPrefix(rt.Target, "/") &&
-					!strings.HasPrefix(rt.Target, "$VH_ROOT/") &&
-					!strings.HasPrefix(rt.Target, "$SERVER_ROOT/") {
-					return nil, validationf("route[%d] static target %q must be absolute or start with $VH_ROOT/ or $SERVER_ROOT/", i, rt.Target)
-				}
-				if strings.Contains("/"+rt.Target+"/", "/../") {
-					return nil, validationf("route[%d] static target %q must not contain parent traversal", i, rt.Target)
+				if err := validateStaticTarget(rt.Target, vhRoot, docRoot); err != nil {
+					return nil, validationf("route[%d]: %w", i, err)
 				}
 			}
 		}
@@ -595,6 +744,9 @@ func ParseTarget(raw string) (Backend, error) {
 	host := u.Hostname()
 	if err := validateHost(host); err != nil {
 		return Backend{}, err
+	}
+	if netguard.IsCloudMetadataHost(host) {
+		return Backend{}, validationf("upstream target host %q is blocked (cloud metadata endpoint)", host)
 	}
 	port := 0
 	if ps := u.Port(); ps != "" {
@@ -822,6 +974,9 @@ func normalizeBackends(in []Backend) ([]Backend, error) {
 		} else {
 			if err := validateHost(addr); err != nil {
 				return nil, validationf("backend[%d]: %w", i, err)
+			}
+			if netguard.IsCloudMetadataHost(addr) {
+				return nil, validationf("backend[%d]: target host %q is blocked (cloud metadata endpoint)", i, addr)
 			}
 			if port == 0 {
 				if scheme == "https" {

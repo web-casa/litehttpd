@@ -1,11 +1,11 @@
 ---
 title: 简介
-description: 了解 LiteHTTPD 的双轨 C11 + Rust 架构如何为 OpenLiteSpeed 带来 135 条 .htaccess 指令与原生边缘防御。
+description: 了解 LiteHTTPD 的双轨 C11 + Rust 架构如何为 OpenLiteSpeed 带来 137 条 .htaccess 指令与原生边缘防御。
 ---
 
 LiteHTTPD 是面向 [OpenLiteSpeed](https://openlitespeed.org/) 的开源 Apache `.htaccess` 兼容与原生边缘防御引擎，由精简 C11 LSIAPI 模块（`litehttpd_htaccess.so`）、零外部依赖纯 `std` Rust 安全内核（`litehttpd-core`，**ABI v7**），以及 Full 版中针对 OpenLiteSpeed `1.9.6` 的 3 个零偏移补丁共同组成。
 
-当前 `v3.4.0` 支持 **135** 种 `DIR_*` 指令类型（解析器、打印器、执行器与生成器 0 缺口；**76/76** 真实 Apache 2.4 差分一致性与扩展套件全通过），并原生内置边缘鉴权（`EdgeApiKey`/`EdgeApiKeyHeader`/`EdgeJwtVerify`）、5D `BotChallenge`、ALTCHA v1 PoW、`AIPolicy`、RFC 9421 爬虫验签、Ed25519 `.htaccess` 防篡改签名，以及默认开启的 **TLS 1.3 & HTTP/3 抗量子混合密钥交换（`X25519MLKEM768`）**。
+当前 `v3.4.1` 支持 **137** 种 `DIR_*` 指令类型（解析器、打印器、执行器与生成器 0 缺口；**76/76** 真实 Apache 2.4 差分一致性与扩展套件全通过），并原生内置边缘鉴权（`EdgeApiKey`/`EdgeApiKeyHeader`/`EdgeJwtVerify`）、5D `BotChallenge`、ALTCHA v1 PoW、`AIPolicy`、RFC 9421 爬虫验签、Ed25519 `.htaccess` 防篡改签名，以及默认开启的 **TLS 1.3 & HTTP/3 抗量子混合密钥交换（`X25519MLKEM768`）**。
 
 ## 为什么选择 LiteHTTPD？
 
@@ -13,7 +13,7 @@ OpenLiteSpeed 轻快免费，但原版会静默忽略 `.htaccess` 中的 `Requir
 
 | 特性 | Apache httpd 2.4 | 原版 OLS 1.9.6 | LiteHTTPD `v2.14.0` |
 | :--- | :--- | :--- | :--- |
-| 真 Apache 2.4 差分一致性套件 | 基准参照 | ACL/Header/Auth 失效 | **76/76 全通过（135 种 `DIR_*` 指令）** |
+| 真 Apache 2.4 差分一致性套件 | 基准参照 | ACL/Header/Auth 失效 | **76/76 全通过（137 种 `DIR_*` 指令）** |
 | `RewriteRule [R=301]` *（OLS 1.9.6，4 核绑核）* | 67,097 RPS | 396,150 RPS | **87,579 RPS（较 Apache +30.5%）** |
 | 200 行 WP `.htaccess` P99 *（4 核绑核）* | 133.24 ms | *规则静默忽略* | **4.43 ms（尾延迟低 30.1 倍）** |
 | 200 行 `.htaccess` 峰值 RSS 内存 | 87.1 MB | 48.1 MB *（规则未执行）* | **55.5 MB（较 Apache 省 36.3%）** |

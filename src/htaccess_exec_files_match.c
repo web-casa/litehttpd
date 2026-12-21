@@ -161,6 +161,8 @@ static int dispatch_child(lsi_session_t *session, const htaccess_directive_t *ch
     case DIR_CACHE_LOOKUP:
     case DIR_LITEMAGE:
     case DIR_ESI_ENABLE:
+    case DIR_ESI_REQUIRE_RESPONSE_HEADER:
+    case DIR_ESI_INCLUDE_ALLOW_PREFIX:
         return LSI_OK;
 
     default:

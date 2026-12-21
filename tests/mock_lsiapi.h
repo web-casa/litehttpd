@@ -205,6 +205,9 @@ int lsi_session_get_req_headers_all(lsi_session_t *session, struct iovec *names,
 int lsi_session_set_req_header(lsi_session_t *session, const char *name, int name_len,
                                const char *val, int val_len);
 int lsi_session_remove_req_header(lsi_session_t *session, const char *name, int name_len);
+int lsi_session_can_strip_raw_req_headers(void);
+void mock_set_can_strip_raw_req_headers(int enabled);
+void mock_set_remove_req_header_noop(int noop);
 
 /* Response headers */
 const char *lsi_session_get_resp_header_by_name(lsi_session_t *session, const char *name,

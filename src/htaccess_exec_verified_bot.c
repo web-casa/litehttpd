@@ -7,6 +7,7 @@
 #endif
 
 #include "htaccess_exec_verified_bot.h"
+#include "htaccess_client_ip.h"
 #include "htaccess_metrics.h"
 #include "htaccess_policy_integrity.h"
 
@@ -605,7 +606,15 @@ int exec_verified_bot_evaluate(lsi_session_t *session, const htaccess_directive_
      *    before overwriting m_pClientInfo. Reject OS environ PROXY_REMOTE_ADDR
      *    shadowing (OLS get_req_env falls back to getenv when unset) and always
      *    recover PROXY_REMOTE_ADDR as the authoritative TCP peer! */
-    if (getenv("PROXY_REMOTE_ADDR") != NULL) {
+    char tcp_peer_buf[64];
+    int env_poisoned = 0;
+    const char *peer_ip = "";
+    int peer_len = 0;
+    if (htaccess_resolve_tcp_peer(session, tcp_peer_buf, sizeof(tcp_peer_buf), &env_poisoned) ==
+        0) {
+        peer_ip = tcp_peer_buf;
+        peer_len = (int)strlen(tcp_peer_buf);
+    } else if (env_poisoned) {
         lsi_log(session, LSI_LOG_ERROR,
                 "[verified-bot] Forbidden OS environment variable PROXY_REMOTE_ADDR set — "
                 "failing closed");
@@ -613,29 +622,16 @@ int exec_verified_bot_evaluate(lsi_session_t *session, const htaccess_directive_
         out->eval_error = 1;
         LHT_METRICS_INC(verified_bot_sig_failed_total);
         return -1;
-    }
-
-    char tcp_peer_buf[64];
-    const char *peer_ip = NULL;
-    int peer_len = 0;
-    int proxy_peer_len = 0;
-    const char *proxy_peer = lsi_session_get_env(session, "PROXY_REMOTE_ADDR", 17, &proxy_peer_len);
-    if (proxy_peer && proxy_peer_len > 0) {
-        if ((size_t)proxy_peer_len >= sizeof(tcp_peer_buf)) {
+    } else if (getenv("PROXY_REMOTE_ADDR") == NULL) {
+        /* Distinguish oversized PROXY_REMOTE_ADDR from genuinely empty client IP. */
+        int proxy_peer_len = 0;
+        const char *proxy_peer =
+            lsi_session_get_env(session, "PROXY_REMOTE_ADDR", 17, &proxy_peer_len);
+        if (proxy_peer && (size_t)proxy_peer_len >= sizeof(tcp_peer_buf)) {
             free(sc);
             out->eval_error = 1;
             LHT_METRICS_INC(verified_bot_sig_failed_total);
             return -1;
-        }
-        memcpy(tcp_peer_buf, proxy_peer, (size_t)proxy_peer_len);
-        tcp_peer_buf[proxy_peer_len] = '\0';
-        peer_ip = tcp_peer_buf;
-        peer_len = proxy_peer_len;
-    } else {
-        peer_ip = lsi_session_get_client_ip(session, &peer_len);
-        if (!peer_ip || peer_len <= 0) {
-            peer_ip = "";
-            peer_len = 0;
         }
     }
 

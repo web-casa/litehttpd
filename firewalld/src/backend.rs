@@ -25,6 +25,7 @@
 
 use std::io::Read;
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -47,6 +48,35 @@ pub struct NftablesBackend;
 pub struct IptablesBackend;
 pub struct NoopBackend;
 
+const ALLOWED_FW_BINS: [&str; 3] = ["nft", "iptables", "ip6tables"];
+const TRUSTED_BIN_DIRS: [&str; 4] = ["/usr/sbin", "/sbin", "/usr/bin", "/bin"];
+
+pub(crate) fn resolve_bin_in_dirs(name: &str, dirs: &[&str]) -> Result<PathBuf, String> {
+    if !ALLOWED_FW_BINS.contains(&name) {
+        return Err(format!("refusing non-allowlisted binary '{}'", name));
+    }
+    for dir in dirs {
+        let candidate = Path::new(dir).join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "firewall binary '{}' not found in trusted system directories",
+        name
+    ))
+}
+
+pub(crate) fn resolve_trusted_bin(name: &str) -> Result<PathBuf, String> {
+    resolve_bin_in_dirs(name, &TRUSTED_BIN_DIRS)
+}
+
+fn run_trusted_cmd(bin_name: &str, args: &[&str], timeout: Duration) -> Result<Output, String> {
+    let bin_path = resolve_trusted_bin(bin_name)?;
+    let bin_str = bin_path.to_string_lossy();
+    run_cmd_bounded(&bin_str, args, timeout)
+}
+
 /// Run a child firewall binary with a strict wall-clock timeout and bounded
 /// pipe draining so a wedged `nft`/`iptables` call can never stall `op_lock`.
 pub(crate) fn run_cmd_bounded(
@@ -54,6 +84,9 @@ pub(crate) fn run_cmd_bounded(
     args: &[&str],
     timeout: Duration,
 ) -> Result<Output, String> {
+    if !Path::new(bin).is_absolute() {
+        return Err(format!("refusing non-absolute executable path '{}'", bin));
+    }
     let mut child = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
@@ -125,7 +158,7 @@ pub(crate) fn run_cmd_bounded(
 /// where `File exists` / `already exists` means the object is already in place.
 /// NEVER use this for `add element` (see [`nft_add_element_strict`]).
 fn nft_ensure_object(args: &[&str]) -> Result<(), String> {
-    let out = run_cmd_bounded("nft", args, BACKEND_CMD_TIMEOUT)?;
+    let out = run_trusted_cmd("nft", args, BACKEND_CMD_TIMEOUT)?;
     if out.status.success() {
         return Ok(());
     }
@@ -141,7 +174,7 @@ fn nft_ensure_object(args: &[&str]) -> Result<(), String> {
 /// or overlapping interval conflict) is returned as an error so a failed delete
 /// or kernel conflict can never silently fail open.
 fn nft_add_element_strict(args: &[&str]) -> Result<(), String> {
-    let out = run_cmd_bounded("nft", args, BACKEND_CMD_TIMEOUT)?;
+    let out = run_trusted_cmd("nft", args, BACKEND_CMD_TIMEOUT)?;
     if out.status.success() {
         return Ok(());
     }
@@ -157,7 +190,7 @@ fn nft_add_element_strict(args: &[&str]) -> Result<(), String> {
 /// missing-element/missing-set errors; real errors fail explicitly.
 fn nft_delete_element(set: &str, elem: &str) -> Result<(), String> {
     let element = format!("{{ {} }}", elem);
-    let out = run_cmd_bounded(
+    let out = run_trusted_cmd(
         "nft",
         &["delete", "element", "inet", "litehttpd", set, &element],
         BACKEND_CMD_TIMEOUT,
@@ -216,7 +249,7 @@ pub(crate) fn chain_has_drop_rule(chain_listing: &str, family: &str, set: &str) 
 /// Ensure a drop rule for `@set` exists once in `chain` (prevents unbounded
 /// rule duplication across daemon restarts).
 fn nft_ensure_drop_rule(chain: &str, family: &str, set: &str) -> Result<(), String> {
-    let existing = run_cmd_bounded(
+    let existing = run_trusted_cmd(
         "nft",
         &["list", "chain", "inet", "litehttpd", chain],
         BACKEND_CMD_TIMEOUT,
@@ -493,7 +526,7 @@ impl FirewallBackend for NftablesBackend {
 const IPTABLES_CHAINS: [&str; 2] = ["INPUT", "FORWARD"];
 
 fn iptables_block_chain(bin: &str, chain: &str, spec: &str) -> Result<(), String> {
-    if run_cmd_bounded(
+    if run_trusted_cmd(
         bin,
         &["-C", chain, "-s", spec, "-j", "DROP"],
         BACKEND_CMD_TIMEOUT,
@@ -503,7 +536,7 @@ fn iptables_block_chain(bin: &str, chain: &str, spec: &str) -> Result<(), String
     {
         return Ok(());
     }
-    let out = run_cmd_bounded(
+    let out = run_trusted_cmd(
         bin,
         &["-I", chain, "-s", spec, "-j", "DROP"],
         BACKEND_CMD_TIMEOUT,
@@ -517,7 +550,7 @@ fn iptables_block_chain(bin: &str, chain: &str, spec: &str) -> Result<(), String
 
 fn iptables_unblock_chain(bin: &str, chain: &str, spec: &str) -> Result<(), String> {
     for _ in 0..32 {
-        let out = run_cmd_bounded(
+        let out = run_trusted_cmd(
             bin,
             &["-D", chain, "-s", spec, "-j", "DROP"],
             BACKEND_CMD_TIMEOUT,
@@ -591,12 +624,12 @@ impl FirewallBackend for NoopBackend {
 }
 
 pub fn detect() -> Box<dyn FirewallBackend + Send + Sync> {
-    if run_cmd_bounded("nft", &["list", "tables"], BACKEND_CMD_TIMEOUT)
+    if run_trusted_cmd("nft", &["list", "tables"], BACKEND_CMD_TIMEOUT)
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
         Box::new(NftablesBackend)
-    } else if run_cmd_bounded("iptables", &["-L"], BACKEND_CMD_TIMEOUT)
+    } else if run_trusted_cmd("iptables", &["-L"], BACKEND_CMD_TIMEOUT)
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
@@ -739,5 +772,36 @@ table inet litehttpd {
         let err =
             run_cmd_bounded("/bin/sh", &["-c", "sleep 5"], Duration::from_millis(120)).unwrap_err();
         assert!(err.contains("timed out"), "unexpected err: {}", err);
+
+        let rel_err =
+            run_cmd_bounded("sh", &["-c", "echo hi"], Duration::from_secs(1)).unwrap_err();
+        assert!(
+            rel_err.contains("non-absolute"),
+            "unexpected err: {}",
+            rel_err
+        );
+    }
+
+    #[test]
+    fn trusted_bin_resolver_enforces_allowlist_and_fixed_dirs() {
+        let base = std::env::temp_dir().join(format!("litehttpd-fw-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let d1 = base.join("d1");
+        let d2 = base.join("d2");
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::create_dir_all(&d2).unwrap();
+        let fake_nft = d2.join("nft");
+        std::fs::write(&fake_nft, b"").unwrap();
+
+        let d1s = d1.to_string_lossy().into_owned();
+        let d2s = d2.to_string_lossy().into_owned();
+        assert_eq!(resolve_bin_in_dirs("nft", &[&d1s, &d2s]).unwrap(), fake_nft);
+        assert!(resolve_bin_in_dirs("iptables", &[&d1s, &d2s]).is_err());
+        assert!(resolve_bin_in_dirs("../nft", &[&d1s, &d2s]).is_err());
+        assert!(resolve_bin_in_dirs("/usr/sbin/nft", &[&d1s, &d2s]).is_err());
+        assert!(resolve_bin_in_dirs("sh", &[&d1s, &d2s]).is_err());
+        assert!(resolve_trusted_bin("sh").is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

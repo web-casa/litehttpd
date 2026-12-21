@@ -614,7 +614,12 @@ func (m *Manager) prepareCreateSite(req CreateRequest, streamingExplicit, wsExpl
 	if werr := validateWebSocketPath(req.WebSocketPath); werr != nil {
 		return Site{}, false, nil, werr
 	}
-	routes, rerr := validateRoutes(req.Routes)
+	var expectedVHRoot, expectedDocRoot string
+	if strings.TrimSpace(m.Cfg.SitesRoot) != "" {
+		expectedVHRoot = filepath.Join(m.Cfg.SitesRoot, name)
+		expectedDocRoot = filepath.Join(expectedVHRoot, "public")
+	}
+	routes, rerr := validateRoutesForSite(req.Routes, expectedVHRoot, expectedDocRoot)
 	if rerr != nil {
 		return Site{}, false, nil, rerr
 	}
@@ -1714,9 +1719,9 @@ func writeRouteBlock(b *strings.Builder, s Site, rt Route, spec ProfileSpec, han
 		b.WriteString("}\n")
 		return "", nil
 	case "static":
-		loc := rt.Target
-		if loc == "" {
-			loc = s.DocRoot
+		loc, err := resolveStaticRouteLocation(rt.Target, s.VHRoot, s.DocRoot)
+		if err != nil {
+			return "", err
 		}
 		fmt.Fprintf(b, "\ncontext %s {\n", path)
 		b.WriteString("  type                    static\n")

@@ -9,6 +9,9 @@ name: E2E (OLS container)
 # Covers what unit tests cannot: real OLS hook dispatch, real LSI API
 # tables, real libmodsecurity, real nftables kernel path.
 
+permissions:
+  contents: read
+
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   # Upstream drift smoke check only — not a substitute for pinned OLS 1.9.6 release acceptance.

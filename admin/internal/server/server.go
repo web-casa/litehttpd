@@ -182,6 +182,19 @@ func New(cfg config.Config, version string) (*Server, error) {
 		Cfg:   cfg,
 		Tx:    tx,
 	}
+	tx.ExtraRootsProvider = func() []string {
+		sites, lerr := siteMgr.List()
+		if lerr != nil {
+			return nil
+		}
+		roots := make([]string, 0, len(sites))
+		for _, st := range sites {
+			if dr := strings.TrimSpace(st.DocRoot); dr != "" && filepath.IsAbs(dr) {
+				roots = append(roots, filepath.Clean(dr))
+			}
+		}
+		return roots
+	}
 	accessListMgr := &accesslist.Manager{
 		Store: st,
 		OnChange: func(ctx context.Context, list *accesslist.AccessList) error {
@@ -2079,6 +2092,14 @@ func (s *Server) handleSitesSSL(w http.ResponseWriter, r *http.Request, principa
 		}
 	}
 	if principal.IsSiteRestricted() {
+		if challenge == acme.ChallengeDNS01 || strings.TrimSpace(req.DNSProviderID) != "" {
+			s.audit(principal.AuditActor(), "auth.scope_denied", safeAuditTarget(r.Method+" "+r.URL.Path), "denied", clientIP(r), "required_scope="+auth.ScopeAdmin+" reason=dns01_provider")
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":          "site-restricted operators cannot use global DNS-01 providers",
+				"required_scope": auth.ScopeAdmin,
+			})
+			return
+		}
 		if req.IncludeWildcard {
 			s.audit(principal.AuditActor(), "auth.site_denied", safeAuditTarget(r.Method+" "+r.URL.Path), "denied", clientIP(r), "wildcard_cert_denied")
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "restricted users cannot issue wildcard certificates"})

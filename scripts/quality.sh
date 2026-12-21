@@ -29,7 +29,7 @@ usage() {
 Usage: bash scripts/quality.sh <command>
 
 Commands:
-  blocking       Patch consistency, release matrix, ShellCheck, clang-format dry-run, and Go quality gate.
+  blocking       Patch consistency, release matrix, security guard, ShellCheck, clang-format dry-run, and Go quality gate.
   release-preflight
                  Release scope, matrix, artifact report, RPM repo dry-run, and patch checks.
   release-ready  Strict release scope, full artifacts, full RPM repo, and patch checks.
@@ -72,6 +72,7 @@ Commands:
   format-check   clang-format dry-run only.
   format         clang-format in-place.
   shellcheck     ShellCheck only.
+  security-guard Packaging, systemd, CI least-privilege, and C11 security invariant checks.
   go-quality     Run scripts/quality-go.sh [blocking|full] for admin/.
   patch-check    Patch and directive consistency checks only.
 
@@ -273,6 +274,11 @@ run_release_matrix_check() {
     bash scripts/check-release-matrix.sh
 }
 
+run_security_guard() {
+    log "==> Security guard"
+    bash scripts/security-guard.sh
+}
+
 run_shellcheck() {
     local files=()
     need_tool shellcheck || return 0
@@ -417,6 +423,7 @@ run_go_quality() {
 run_blocking() {
     run_patch_checks
     run_release_matrix_check
+    run_security_guard
     run_shellcheck
     run_clang_format_check
     run_go_quality blocking
@@ -545,6 +552,9 @@ case "$command" in
         ;;
     shellcheck)
         run_shellcheck
+        ;;
+    security-guard)
+        run_security_guard
         ;;
     go-quality)
         run_go_quality "$@"

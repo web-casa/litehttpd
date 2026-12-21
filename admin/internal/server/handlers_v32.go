@@ -106,60 +106,11 @@ func (s *Server) handleDiagTLS(w http.ResponseWriter, r *http.Request, principal
 }
 
 func (s *Server) allowedCertRoots() []string {
-	var roots []string
-	if s.Cfg.StateDir != "" {
-		roots = append(roots,
-			filepath.Join(s.Cfg.StateDir, "acme"),
-			filepath.Join(s.Cfg.StateDir, "certs"),
-			filepath.Join(s.Cfg.StateDir, "tls"),
-		)
-	}
-	if s.Cfg.OLSRoot != "" {
-		roots = append(roots, filepath.Join(s.Cfg.OLSRoot, "conf"))
-	}
-	roots = append(roots, "/etc/letsencrypt", "/etc/pki", "/etc/ssl")
-	return roots
-}
-
-func isPathStrictlyInside(target string, roots []string) bool {
-	for _, r := range roots {
-		cr := filepath.Clean(r)
-		rel, err := filepath.Rel(cr, target)
-		if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && !filepath.IsAbs(rel) {
-			return true
-		}
-	}
-	return false
+	return site.AllowedCertRoots(s.Cfg.StateDir, s.Cfg.OLSRoot)
 }
 
 func (s *Server) confineCertPath(rawPath string) (string, error) {
-	if !filepath.IsAbs(rawPath) || strings.ContainsRune(rawPath, 0) {
-		return "", errors.New("cert_path must be an absolute path")
-	}
-	for _, seg := range strings.FieldsFunc(rawPath, func(r rune) bool { return r == '/' || r == filepath.Separator }) {
-		if seg == ".." {
-			return "", errors.New("cert_path must not contain '..'")
-		}
-	}
-	clean := filepath.Clean(rawPath)
-	roots := s.allowedCertRoots()
-	if !isPathStrictlyInside(clean, roots) {
-		return "", errors.New("cert_path is outside allowed certificate directories")
-	}
-	if resolvedDir, derr := filepath.EvalSymlinks(filepath.Dir(clean)); derr == nil {
-		resolvedPath := filepath.Join(resolvedDir, filepath.Base(clean))
-		resolvedRoots := make([]string, 0, len(roots)*2)
-		for _, r := range roots {
-			resolvedRoots = append(resolvedRoots, r)
-			if rr, rerr := filepath.EvalSymlinks(r); rerr == nil {
-				resolvedRoots = append(resolvedRoots, rr)
-			}
-		}
-		if !isPathStrictlyInside(resolvedPath, resolvedRoots) {
-			return "", errors.New("cert_path escapes allowed certificate directories via symlink")
-		}
-	}
-	return clean, nil
+	return site.ConfineCertPath(rawPath, s.allowedCertRoots())
 }
 
 func (s *Server) populateTLSAuditFromSite(r *http.Request, siteName string, auditReq *diag.AuditTLSRequest) error {
@@ -386,6 +337,14 @@ func (s *Server) handleCertsIssue(w http.ResponseWriter, r *http.Request, princi
 		} else {
 			challenge = acme.ChallengeHTTP01
 		}
+	}
+	if principal.IsSiteRestricted() && (challenge == acme.ChallengeDNS01 || strings.TrimSpace(req.DNSProviderID) != "") {
+		s.audit(principal.AuditActor(), "auth.scope_denied", safeAuditTarget(r.Method+" "+r.URL.Path), "denied", clientIP(r), "required_scope="+auth.ScopeAdmin+" reason=dns01_provider")
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error":          "site-restricted operators cannot use global DNS-01 providers",
+			"required_scope": auth.ScopeAdmin,
+		})
+		return
 	}
 	acmeClient, cerr := s.resolveACMEClientForRequest(req.Staging, req.Email)
 	if cerr != nil {

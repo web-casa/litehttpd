@@ -16,7 +16,9 @@
  * containing 17+ SetEnvIf / RewriteCond / RedirectMatch patterns. */
 #define HTRE_CACHE_SLOTS 64
 #define HTRE_PAT_MAX 512
+#ifndef HTRE_SUBJECT_MAX
 #define HTRE_SUBJECT_MAX 8192
+#endif
 #define HTRE_MATCH_LIMIT 100000
 #define HTRE_DEPTH_LIMIT 1000
 

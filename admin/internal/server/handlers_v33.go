@@ -983,8 +983,8 @@ func (s *Server) handleAlertHistory(w http.ResponseWriter, r *http.Request, _ au
 // --- 7. Snapshots Unified Diff & Multi-File Snapshots ---
 
 func (s *Server) allowedOLSConfigRoots() []string {
-	if s.OLS != nil && len(s.OLS.AllowedRoots) > 0 {
-		return s.OLS.AllowedRoots
+	if roots := s.OLS.GetAllowedRoots(); len(roots) > 0 {
+		return roots
 	}
 	if strings.TrimSpace(s.Cfg.OLSRoot) != "" {
 		return []string{filepath.Join(filepath.Clean(s.Cfg.OLSRoot), "conf")}
@@ -1102,6 +1102,15 @@ func (s *Server) handleOLSMultiSnapshotsList(w http.ResponseWriter, _ *http.Requ
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
+func (s *Server) allowedMultiSnapshotRoots() []string {
+	if s.OLS != nil {
+		if roots := s.OLS.SnapshotAllowedRoots(); len(roots) > 0 {
+			return roots
+		}
+	}
+	return s.allowedOLSConfigRoots()
+}
+
 func (s *Server) handleOLSMultiSnapshotDiff(w http.ResponseWriter, r *http.Request, _ auth.Principal) {
 	id := r.PathValue("id")
 	b, err := s.OLS.LoadMultiSnapshot(id)
@@ -1113,7 +1122,7 @@ func (s *Server) handleOLSMultiSnapshotDiff(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
-	roots := s.allowedOLSConfigRoots()
+	roots := s.allowedMultiSnapshotRoots()
 	type fileDiffItem struct {
 		Path   string      `json:"path"`
 		Status string      `json:"status"`
@@ -1727,6 +1736,21 @@ type bundleSingleSnap struct {
 	etag string
 }
 
+type bundleMultiSnap struct {
+	id         string
+	extraRoots []string
+}
+
+type bundleFileBackup struct {
+	path         string
+	data         []byte
+	existed      bool
+	perm         os.FileMode
+	uid          int
+	gid          int
+	hasOwnership bool
+}
+
 type bundleHtaccessBackup struct {
 	docRoot string
 	data    []byte
@@ -1773,17 +1797,24 @@ func (a *lockedBundleApplier) ApplyBundle(ctx context.Context, b bundle.BundleV1
 	prevSitesBytes, prevSitesExists := readOptionalStateFile(a.st.Path(bundleSitesFileName))
 	prevAlertBytes, prevAlertExists := readOptionalStateFile(a.st.Path(bundleAlertRulesFile))
 	var (
-		appliedMultiSnaps  []string
+		appliedMultiSnaps  []bundleMultiSnap
 		appliedSingleSnaps []bundleSingleSnap
 		createdDirs        []string
 		htBackups          []bundleHtaccessBackup
+		nonTxBackups       []bundleFileBackup
 	)
 
 	rollback := func(cause error) error {
 		var rbErrs []string
-		restoreOptionalStateFile(a.st.Path(accesslist.StoreFile), prevALBytes, prevALExists)
-		restoreOptionalStateFile(a.st.Path(bundleSitesFileName), prevSitesBytes, prevSitesExists)
-		restoreOptionalStateFile(a.st.Path(bundleAlertRulesFile), prevAlertBytes, prevAlertExists)
+		if rerr := restoreOptionalStateFile(a.st.Path(accesslist.StoreFile), prevALBytes, prevALExists); rerr != nil {
+			rbErrs = append(rbErrs, "access_lists restore: "+rerr.Error())
+		}
+		if rerr := restoreOptionalStateFile(a.st.Path(bundleSitesFileName), prevSitesBytes, prevSitesExists); rerr != nil {
+			rbErrs = append(rbErrs, "sites restore: "+rerr.Error())
+		}
+		if rerr := restoreOptionalStateFile(a.st.Path(bundleAlertRulesFile), prevAlertBytes, prevAlertExists); rerr != nil {
+			rbErrs = append(rbErrs, "alert_rules restore: "+rerr.Error())
+		}
 		if len(htBackups) > 0 {
 			if rerr := a.restoreHtaccessBackups(htBackups); rerr != nil {
 				rbErrs = append(rbErrs, "htaccess restore: "+rerr.Error())
@@ -1794,6 +1825,11 @@ func (a *lockedBundleApplier) ApplyBundle(ctx context.Context, b bundle.BundleV1
 				}
 			}
 		}
+		if len(nonTxBackups) > 0 {
+			if rerr := restoreBundleFileBackups(nonTxBackups); rerr != nil {
+				rbErrs = append(rbErrs, "non-tx file restore: "+rerr.Error())
+			}
+		}
 		if a.tx != nil {
 			for i := len(appliedSingleSnaps) - 1; i >= 0; i-- {
 				snap := appliedSingleSnaps[i]
@@ -1802,8 +1838,9 @@ func (a *lockedBundleApplier) ApplyBundle(ctx context.Context, b bundle.BundleV1
 				}
 			}
 			for i := len(appliedMultiSnaps) - 1; i >= 0; i-- {
-				if _, rerr := a.tx.RollbackMulti(context.WithoutCancel(ctx), appliedMultiSnaps[i]); rerr != nil {
-					rbErrs = append(rbErrs, "rollback-multi "+appliedMultiSnaps[i]+": "+rerr.Error())
+				snap := appliedMultiSnaps[i]
+				if _, rerr := a.tx.RollbackMultiWithExtraRoots(context.WithoutCancel(ctx), snap.id, snap.extraRoots); rerr != nil {
+					rbErrs = append(rbErrs, "rollback-multi "+snap.id+": "+rerr.Error())
 				}
 			}
 		}
@@ -1826,8 +1863,9 @@ func (a *lockedBundleApplier) ApplyBundle(ctx context.Context, b bundle.BundleV1
 
 	siteApplyRes, serr := a.applySitesLocked(ctx, b.Sites, appliedALs)
 	appliedSiteRecords := siteApplyRes.records
-	appliedMultiSnaps = siteApplyRes.snapIDs
+	appliedMultiSnaps = siteApplyRes.multiSnaps
 	createdDirs = siteApplyRes.createdDirs
+	nonTxBackups = siteApplyRes.nonTxBackups
 	htBackups = make([]bundleHtaccessBackup, 0, len(siteApplyRes.htBackups))
 	htBackups = append(htBackups, siteApplyRes.htBackups...)
 	if serr != nil {
@@ -2074,16 +2112,75 @@ func readOptionalStateFile(path string) ([]byte, bool) {
 	return data, true
 }
 
-func restoreOptionalStateFile(path string, data []byte, existed bool) {
+func restoreOptionalStateFile(path string, data []byte, existed bool) error {
 	if !existed {
 		dir := filepath.Dir(path)
-		if root, err := os.OpenRoot(dir); err == nil {
-			_ = root.Remove(filepath.Base(path)) //nolint:errcheck // best-effort rollback cleanup
-			_ = root.Close()                     //nolint:errcheck // best-effort root close
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
 		}
-		return
+		defer func() { _ = root.Close() }() //nolint:errcheck // best-effort root close
+		if err := root.Remove(filepath.Base(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
 	}
-	_ = store.AtomicWrite(path, data, 0o600) //nolint:errcheck // best-effort rollback restore
+	return store.AtomicWrite(path, data, 0o600)
+}
+
+func captureBundleFileBackup(path string) (bundleFileBackup, error) {
+	data, info, err := store.ReadRegularBounded(path, olsconf.MaxConfigBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return bundleFileBackup{path: path, existed: false, perm: 0o644}, nil
+		}
+		return bundleFileBackup{}, err
+	}
+	bk := bundleFileBackup{
+		path:    path,
+		data:    data,
+		existed: true,
+		perm:    info.Mode().Perm(),
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		bk.uid = int(st.Uid)
+		bk.gid = int(st.Gid)
+		bk.hasOwnership = true
+	}
+	return bk, nil
+}
+
+func restoreBundleFileBackups(backups []bundleFileBackup) error {
+	var errs []string
+	for i := len(backups) - 1; i >= 0; i-- {
+		bk := backups[i]
+		if !bk.existed {
+			if rerr := os.Remove(bk.path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				errs = append(errs, fmt.Sprintf("remove %s: %v", bk.path, rerr))
+			}
+			continue
+		}
+		perm := bk.perm
+		if perm == 0 {
+			perm = 0o644
+		}
+		if bk.hasOwnership && os.Geteuid() == 0 {
+			if werr := store.AtomicWriteOwner(bk.path, bk.data, perm, bk.uid, bk.gid); werr != nil {
+				errs = append(errs, fmt.Sprintf("restore %s: %v", bk.path, werr))
+			}
+			continue
+		}
+		if werr := store.AtomicWrite(bk.path, bk.data, perm); werr != nil {
+			errs = append(errs, fmt.Sprintf("restore %s: %v", bk.path, werr))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, "; "))
+	}
+	return nil
 }
 
 func (a *lockedBundleApplier) applyAccessListsLocked(incoming []bundle.ExportedAccessList, credPolicy string) (map[string]accesslist.AccessList, error) {
@@ -2118,9 +2215,10 @@ func (a *lockedBundleApplier) applyAccessListsLocked(incoming []bundle.ExportedA
 
 type bundleSitesApplyResult struct {
 	records       map[string]bundleSiteDiskRecord
-	snapIDs       []string
+	multiSnaps    []bundleMultiSnap
 	createdDirs   []string
 	htBackups     []bundleHtaccessBackup
+	nonTxBackups  []bundleFileBackup
 	edgeHTChanged bool
 }
 
@@ -2165,12 +2263,15 @@ func (a *lockedBundleApplier) applySitesLocked(ctx context.Context, incoming []b
 		}
 
 		nextRec := buildBundleSiteRecord(rec, exists, in, docRoot, vhRoot, vhConfPath)
-		snapID, siteHTBackup, htMod, aerr := a.applyBundleSiteOLS(ctx, nextRec, !exists, alMap)
-		if snapID != "" {
-			out.snapIDs = append(out.snapIDs, snapID)
+		snap, siteHTBackup, siteNonTxBackups, htMod, aerr := a.applyBundleSiteOLS(ctx, nextRec, !exists, alMap)
+		if snap.id != "" {
+			out.multiSnaps = append(out.multiSnaps, snap)
 		}
 		if siteHTBackup != nil {
 			out.htBackups = append(out.htBackups, *siteHTBackup)
+		}
+		if len(siteNonTxBackups) > 0 {
+			out.nonTxBackups = append(out.nonTxBackups, siteNonTxBackups...)
 		}
 		if htMod {
 			out.edgeHTChanged = true
@@ -2269,7 +2370,7 @@ func buildBundleSiteRecord(prev bundleSiteDiskRecord, exists bool, in bundle.Exp
 	return rec
 }
 
-func (a *lockedBundleApplier) applyBundleSiteOLS(ctx context.Context, rec bundleSiteDiskRecord, isNew bool, alMap map[string]accesslist.AccessList) (snapID string, htBackup *bundleHtaccessBackup, edgeHTChanged bool, err error) {
+func (a *lockedBundleApplier) applyBundleSiteOLS(ctx context.Context, rec bundleSiteDiskRecord, isNew bool, alMap map[string]accesslist.AccessList) (snap bundleMultiSnap, htBackup *bundleHtaccessBackup, nonTxBackups []bundleFileBackup, edgeHTChanged bool, err error) {
 	var prevVHDoc *olsconf.Document
 	if !isNew && rec.VHConfPath != "" {
 		if existing, _, _, rerr := olsconf.ReadConfigWithETag(rec.VHConfPath); rerr == nil {
@@ -2287,7 +2388,7 @@ func (a *lockedBundleApplier) applyBundleSiteOLS(ctx context.Context, rec bundle
 	}
 	vhDoc, berr := buildBundleVHConf(rec, prevVHDoc, alPtr, a.cfg.EffectiveACMEWebroot())
 	if berr != nil {
-		return "", nil, false, berr
+		return bundleMultiSnap{}, nil, nil, false, berr
 	}
 	vhRendered := olsconf.Render(vhDoc)
 	changes := []olsconf.FileChange{{
@@ -2300,7 +2401,7 @@ func (a *lockedBundleApplier) applyBundleSiteOLS(ctx context.Context, rec bundle
 		workerGID := site.ResolveOLSWorkerGID(a.cfg.OLSRoot)
 		if a.cfg.OLSRoot != "" {
 			if herr := site.HardenVHostAuthDir(a.cfg.OLSRoot, htPath, workerGID); herr != nil {
-				return "", nil, false, herr
+				return bundleMultiSnap{}, nil, nil, false, herr
 			}
 		}
 		changes = append(changes, olsconf.FileChange{
@@ -2321,25 +2422,25 @@ func (a *lockedBundleApplier) applyBundleSiteOLS(ctx context.Context, rec bundle
 
 	edgePlan, eerr := a.prepareBundleEdgeAuthHtaccess(rec, alPtr)
 	if eerr != nil {
-		return "", nil, false, eerr
+		return bundleMultiSnap{}, nil, nil, false, eerr
 	}
 
 	httpdPath := a.cfg.OLSConfigPath()
 	hBytes, hETag, _, herr := olsconf.ReadConfigWithETag(httpdPath)
 	if herr != nil && !errors.Is(herr, os.ErrNotExist) {
-		return "", nil, false, herr
+		return bundleMultiSnap{}, nil, nil, false, herr
 	}
 	hDoc, perr := olsconf.Parse(string(hBytes))
 	if perr != nil {
-		return "", nil, false, perr
+		return bundleMultiSnap{}, nil, nil, false, perr
 	}
 	if hDoc.FindBlock("virtualhost", rec.Name) == nil {
 		if aerr := hDoc.AddVHostBlockChecked(rec.Name, rec.VHRoot, rec.VHConfPath); aerr != nil {
-			return "", nil, false, aerr
+			return bundleMultiSnap{}, nil, nil, false, aerr
 		}
 	}
 	if lerr := bindBundleSiteListeners(hDoc, rec); lerr != nil {
-		return "", nil, false, lerr
+		return bundleMultiSnap{}, nil, nil, false, lerr
 	}
 	hRendered := olsconf.Render(hDoc)
 	if isNew || hRendered != string(hBytes) {
@@ -2352,18 +2453,15 @@ func (a *lockedBundleApplier) applyBundleSiteOLS(ctx context.Context, rec bundle
 	}
 
 	if a.tx == nil {
-		bk, werr := a.applyBundleSiteNonTx(changes, edgePlan)
-		return "", bk, edgePlan.changed && werr == nil, werr
+		bk, fBackups, werr := a.applyBundleSiteNonTx(changes, edgePlan)
+		return bundleMultiSnap{}, bk, fBackups, edgePlan.changed && werr == nil, werr
 	}
+	var extraRoots []string
 	if edgePlan.changed {
-		if len(a.tx.AllowedRoots) == 0 && strings.TrimSpace(a.tx.OLSRoot) != "" {
-			if aerr := a.tx.EnsureAllowedRoot(filepath.Join(filepath.Clean(a.tx.OLSRoot), "conf")); aerr != nil {
-				return "", nil, false, aerr
-			}
+		if !filepath.IsAbs(edgePlan.docRoot) {
+			return bundleMultiSnap{}, nil, nil, false, fmt.Errorf("edge auth document root must be absolute: %q", edgePlan.docRoot)
 		}
-		if aerr := a.tx.EnsureAllowedRoot(edgePlan.docRoot); aerr != nil {
-			return "", nil, false, aerr
-		}
+		extraRoots = []string{filepath.Clean(edgePlan.docRoot)}
 		fc := olsconf.FileChange{
 			Path:    filepath.Join(edgePlan.docRoot, ".htaccess"),
 			Content: edgePlan.merged,
@@ -2377,31 +2475,52 @@ func (a *lockedBundleApplier) applyBundleSiteOLS(ctx context.Context, rec bundle
 		changes = append(changes, fc)
 	}
 	res, err := a.tx.ApplyMulti(ctx, olsconf.MultiApplyRequest{
-		Changes:    changes,
-		Note:       "config bundle import site " + rec.Name,
-		SkipReload: a.tx.SkipReload,
+		Changes:           changes,
+		Note:              "config bundle import site " + rec.Name,
+		SkipReload:        a.tx.SkipReload,
+		ExtraAllowedRoots: extraRoots,
 	})
-	return res.SnapshotID, nil, edgePlan.changed && err == nil, err
+	return bundleMultiSnap{id: res.SnapshotID, extraRoots: extraRoots}, nil, nil, edgePlan.changed && err == nil, err
 }
 
-func (a *lockedBundleApplier) applyBundleSiteNonTx(changes []olsconf.FileChange, edgePlan bundleEdgeHTPlan) (*bundleHtaccessBackup, error) {
-	var bk *bundleHtaccessBackup
+func (a *lockedBundleApplier) applyBundleSiteNonTx(changes []olsconf.FileChange, edgePlan bundleEdgeHTPlan) (*bundleHtaccessBackup, []bundleFileBackup, error) {
+	backups := make([]bundleFileBackup, 0, len(changes))
 	for _, ch := range changes {
+		bk, berr := captureBundleFileBackup(ch.Path)
+		if berr != nil {
+			return nil, backups, berr
+		}
+		backups = append(backups, bk)
+	}
+	var touched []bundleFileBackup
+	for i, ch := range changes {
 		if ch.Delete {
 			if rerr := os.Remove(ch.Path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-				return nil, rerr
+				if rbErr := restoreBundleFileBackups(touched); rbErr != nil {
+					return nil, nil, fmt.Errorf("%w (non-tx rollback failed: %w)", rerr, rbErr)
+				}
+				return nil, nil, rerr
 			}
+			touched = append(touched, backups[i])
 			continue
 		}
 		if werr := store.AtomicWrite(ch.Path, ch.Content, ch.Perm); werr != nil {
-			return nil, werr
+			if rbErr := restoreBundleFileBackups(touched); rbErr != nil {
+				return nil, nil, fmt.Errorf("%w (non-tx rollback failed: %w)", werr, rbErr)
+			}
+			return nil, nil, werr
 		}
+		touched = append(touched, backups[i])
 		if ch.HasOwnership && os.Geteuid() == 0 {
 			if cerr := os.Chown(ch.Path, ch.UID, ch.GID); cerr != nil {
-				return nil, cerr
+				if rbErr := restoreBundleFileBackups(touched); rbErr != nil {
+					return nil, nil, fmt.Errorf("%w (non-tx rollback failed: %w)", cerr, rbErr)
+				}
+				return nil, nil, cerr
 			}
 		}
 	}
+	var bk *bundleHtaccessBackup
 	if edgePlan.changed {
 		err := a.st.LockFile(bundleHtaccessLockName, func() error {
 			cur, rerr := site.ReadConfinedFile(edgePlan.docRoot, ".htaccess", site.MaxHtaccessBytes)
@@ -2425,10 +2544,10 @@ func (a *lockedBundleApplier) applyBundleSiteNonTx(changes []olsconf.FileChange,
 			return site.WriteConfinedHtaccess(edgePlan.docRoot, ".htaccess", edgePlan.merged)
 		})
 		if err != nil {
-			return bk, err
+			return bk, touched, err
 		}
 	}
-	return bk, nil
+	return bk, touched, nil
 }
 
 func buildBundleVHConf(rec bundleSiteDiskRecord, prevVHDoc *olsconf.Document, al *accesslist.AccessList, acmeChallengeDir string) (*olsconf.Document, error) {
@@ -2966,6 +3085,34 @@ func applyBundleAccessGateToContext(doc *olsconf.Document, rec bundleSiteDiskRec
 	return nil
 }
 
+func resolveBundleStaticLocation(siteName, docRoot, target string) (string, error) {
+	if target == "" {
+		return docRoot, nil
+	}
+	if verr := bundle.ValidateStaticSubpath(target); verr != nil {
+		return "", fmt.Errorf("%w: site %q %w", bundle.ErrInvalidBundle, siteName, verr)
+	}
+	docClean := filepath.Clean(docRoot)
+	cand := filepath.Join(docClean, filepath.FromSlash(strings.TrimRight(target, "/")))
+	rel, rerr := filepath.Rel(docClean, cand)
+	if rerr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("%w: site %q static/spa target %q escapes docRoot", bundle.ErrInvalidBundle, siteName, target)
+	}
+	if docReal, derr := filepath.EvalSymlinks(docClean); derr == nil {
+		checkPath := cand
+		if candReal, cerr := filepath.EvalSymlinks(cand); cerr == nil {
+			checkPath = candReal
+		} else if parentReal, perr := filepath.EvalSymlinks(filepath.Dir(cand)); perr == nil {
+			checkPath = filepath.Join(parentReal, filepath.Base(cand))
+		}
+		rrel, rerr2 := filepath.Rel(docReal, checkPath)
+		if rerr2 != nil || rrel == ".." || strings.HasPrefix(rrel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rrel) {
+			return "", fmt.Errorf("%w: site %q static/spa target %q escapes docRoot via symlink", bundle.ErrInvalidBundle, siteName, target)
+		}
+	}
+	return cand, nil
+}
+
 func writeBundleProxyBlocks(b *strings.Builder, rec bundleSiteDiskRecord) ([]string, error) {
 	lbHandlers := make(map[string]bool, len(rec.Upstreams))
 	for _, up := range rec.Upstreams {
@@ -3026,9 +3173,9 @@ func writeBundleProxyBlocks(b *strings.Builder, rec bundleSiteDiskRecord) ([]str
 			}
 			routeBuf.WriteString("}\n")
 		case "static", "spa":
-			loc := rt.Target
-			if loc == "" {
-				loc = rec.DocRoot
+			loc, lerr := resolveBundleStaticLocation(rec.Name, rec.DocRoot, rt.Target)
+			if lerr != nil {
+				return nil, lerr
 			}
 			fmt.Fprintf(&routeBuf, "\ncontext %s {\n  type                    static\n  location                %s\n  allowBrowse             1\n}\n", path, loc)
 		case "deny":

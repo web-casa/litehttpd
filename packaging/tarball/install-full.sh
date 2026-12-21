@@ -119,13 +119,27 @@ else
 fi
 echo TGZ > "$PREFIX/PLAT"
 
+validate_worker_group() {
+    _grp="$1"
+    case "$_grp" in
+        ''|root|wheel|sudo|adm|shadow|disk|kmem|tty|docker|lxd|libvirt|systemd-journal|crontab|mail|staff)
+            return 1
+            ;;
+    esac
+    _gid="$(getent group "$_grp" 2>/dev/null | awk -F: '{print $3; exit}' || true)"
+    case "$_gid" in
+        ''|0|*[!0-9]*) return 1 ;;
+    esac
+    return 0
+}
+
 # ── Enable litehttpd module + rewrite + index.php (matches RPM %post) ──
 CONF="$PREFIX/conf/httpd_config.conf"
-if [ -f "$CONF" ] && ! grep -q '^module litehttpd_htaccess' "$CONF"; then
+if [ ! -L "$CONF" ] && [ -f "$CONF" ] && ! grep -Eq '^[[:space:]]*module[[:space:]]+litehttpd_htaccess\b' "$CONF"; then
     printf '\nmodule litehttpd_htaccess {\n  ls_enabled 1\n}\n' >> "$CONF"
 fi
 VHCONF="$PREFIX/conf/vhosts/Example/vhconf.conf"
-if [ -f "$VHCONF" ]; then
+if [ ! -L "$VHCONF" ] && [ -f "$VHCONF" ]; then
     sed -i '/^rewrite[[:space:]]*{/,/^}/s/enable 0/enable 1/' "$VHCONF" || true
     sed -i '/indexFiles/{ /index\.php/!s/indexFiles.*/indexFiles index.php, index.html/ }' "$VHCONF" || true
 fi
@@ -142,17 +156,17 @@ WS_GROUP="${WS_GROUP:-nogroup}"
 if ! getent passwd "$WS_USER" >/dev/null 2>&1; then
     WS_USER="nobody"
 fi
-if ! getent group "$WS_GROUP" >/dev/null 2>&1; then
-    if getent group nogroup >/dev/null 2>&1; then
+if ! validate_worker_group "$WS_GROUP"; then
+    if validate_worker_group nogroup; then
         WS_GROUP="nogroup"
-    elif getent group nobody >/dev/null 2>&1; then
+    elif validate_worker_group nobody; then
         WS_GROUP="nobody"
     else
         WS_GROUP="root"
     fi
     # Cross-distro tarball (built on EL8 with `group nobody`) on Debian/Ubuntu (`nogroup`):
     # update httpd_config.conf so OLS 1.9.6 starts out of the box.
-    if [ -f "$CONF" ]; then
+    if [ ! -L "$CONF" ] && [ -f "$CONF" ]; then
         sed -i -E "s|^([[:space:]]*group[[:space:]]+)[^[:space:]]+|\\1${WS_GROUP}|" "$CONF"
     fi
 fi
@@ -232,6 +246,9 @@ ExecStart=$PREFIX/bin/lswsctrl start
 ExecStop=$PREFIX/bin/lswsctrl stop
 ExecReload=$PREFIX/bin/lswsctrl restart
 Restart=on-failure
+RestartSec=5
+LimitCORE=0
+ProtectKernelModules=yes
 
 [Install]
 WantedBy=multi-user.target
@@ -250,14 +267,16 @@ BCDIR=/run/litehttpd
 BCGROUP="$WS_GROUP"
 if [ ! -L "$BCDIR" ]; then
     install -d -m 0750 -o root -g "$BCGROUP" "$BCDIR"
-    chown root:"$BCGROUP" "$BCDIR" 2>/dev/null || true
+    chown -h root:"$BCGROUP" "$BCDIR" 2>/dev/null || true
     chmod 0750 "$BCDIR" 2>/dev/null || true
 fi
 if [ -d /etc/tmpfiles.d ] || [ -d /run/systemd/system ]; then
     mkdir -p /etc/tmpfiles.d 2>/dev/null || true
-    cat > /etc/tmpfiles.d/litehttpd.conf <<TMPF 2>/dev/null || true
+    if [ ! -e /etc/tmpfiles.d/litehttpd.conf ] && [ ! -L /etc/tmpfiles.d/litehttpd.conf ]; then
+        cat > /etc/tmpfiles.d/litehttpd.conf <<TMPF 2>/dev/null || true
 d $BCDIR 0750 root $BCGROUP -
 TMPF
+    fi
 fi
 
 echo ""

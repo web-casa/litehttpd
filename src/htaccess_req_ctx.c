@@ -2,6 +2,7 @@
  * htaccess_req_ctx.c - Per-request HTTP session context (OLS LSI_DATA_HTTP)
  */
 #include "htaccess_req_ctx.h"
+#include "htaccess_client_ip.h"
 #include "htaccess_dir_plan.h"
 #include "htaccess_shm.h"
 
@@ -541,6 +542,25 @@ int htaccess_req_ctx_release(void *data)
     htaccess_req_ctx_set_uri_map_tdir(ctx, NULL);
     free(ctx);
     return 0;
+}
+
+static int req_ctx_get_cached_esi_ip(lsi_session_t *session, char *out_ip, size_t out_cap)
+{
+    if (!session || !out_ip || out_cap < 2)
+        return 0;
+    htaccess_req_ctx_t *ctx = htaccess_req_ctx_get(session, 0);
+    if (!ctx || !ctx->has_esi_parent_ip || !ctx->esi_parent_ip[0])
+        return 0;
+    size_t len = strlen(ctx->esi_parent_ip);
+    if (len >= out_cap)
+        return -1;
+    memcpy(out_ip, ctx->esi_parent_ip, len + 1u);
+    return 1;
+}
+
+__attribute__((constructor)) static void req_ctx_esi_ip_init(void)
+{
+    htaccess_esi_subreq_set_cached_ip_getter(req_ctx_get_cached_esi_ip);
 }
 
 int htaccess_req_ctx_init_module(const lsi_module_t *module)

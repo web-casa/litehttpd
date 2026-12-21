@@ -491,3 +491,35 @@ func TestBundleRedactsEdgeJWTSecretFileAndMatchesAccessListValidation(t *testing
 		})
 	}
 }
+
+func TestValidateBackendsBlocksMetadataAndObfuscatedIPs(t *testing.T) {
+	for _, addr := range []string{
+		"169.254.169.254",
+		"169.254.170.2",
+		"169.254.1.2",
+		"100.100.100.200",
+		"::ffff:169.254.169.254",
+		"::ffff:100.100.100.200",
+		"fd00:ec2::254",
+		"metadata.google.internal",
+		"metadata.goog",
+		"metadata",
+		"instance-data",
+		"instance-data.ec2.internal",
+		"2852039166",
+		"0xa9fea9fe",
+		"0251.0376.0251.0376",
+		"169.254.43518",
+	} {
+		err := validateBackends("s1", []ExportedBackend{{
+			Scheme:  "http",
+			Address: addr,
+			Port:    80,
+			Weight:  1,
+			Enabled: true,
+		}})
+		if !errors.Is(err, ErrInvalidBundle) {
+			t.Errorf("validateBackends(%q) expected ErrInvalidBundle, got %v", addr, err)
+		}
+	}
+}

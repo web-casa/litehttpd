@@ -24,10 +24,27 @@ RuntimeDirectoryMode=0750
 StateDirectory=litehttpd
 StateDirectoryMode=0700
 ReadOnlyPaths=-/run/litehttpd
+UMask=0077
+LimitCORE=0
 NoNewPrivileges=yes
+# Retain CAP_CHOWN so root firewalld can lchown its RuntimeDirectory and socket to root:<worker_group>.
+# Retain CAP_DAC_READ_SEARCH so root firewalld can read 0640 root:nobody /run/litehttpd/metrics.shm.
+# Systemd 242+/244+/245+-only keys (RestrictSUIDSGID, ProtectKernelLogs, ProtectClock,
+# ProtectHostname) are intentionally omitted to keep this shared unit EL8 (systemd 239) clean.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN CAP_DAC_READ_SEARCH
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 
 [Install]
 WantedBy=multi-user.target

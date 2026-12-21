@@ -44,7 +44,7 @@ extern "C" {
 #endif
 
 /* Compile-time guard: update feature_mask mapping whenever DIR_* changes. */
-#define LHT_DIR_COUNT_EXPECTED 135
+#define LHT_DIR_COUNT_EXPECTED 137
 
 /* 64-bit recursive directive-family feature mask bits */
 #define LHT_FEAT_HEADER (1ULL << 0)

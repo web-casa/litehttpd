@@ -226,6 +226,10 @@ void esi_ctx_free(esi_ctx_t *ctx)
     ctx->dyn_count = 0;
     ctx->hold_len = 0;
 
+    free(ctx->include_allow_prefix);
+    ctx->include_allow_prefix = NULL;
+    ctx->include_allow_prefix_len = 0;
+
     esi_ctx_set_vars(ctx, NULL);
 }
 
@@ -295,6 +299,21 @@ static int esi_emit_cb(void *user, const uint8_t *data, size_t len)
     return (buf_append(ctx, (const char *)data, len) == 0) ? LHT_RS_OK : LHT_RS_ERR_BUF;
 }
 
+int esi_src_matches_allow_prefix(const char *src, const char *prefix)
+{
+    if (!prefix || !prefix[0] || strcasecmp(prefix, "off") == 0 || strcasecmp(prefix, "none") == 0)
+        return 1;
+    if (!src || src[0] != '/')
+        return 0;
+    size_t plen = strlen(prefix);
+    if (strncmp(src, prefix, plen) != 0)
+        return 0;
+    if (prefix[plen - 1u] == '/')
+        return 1;
+    char next = src[plen];
+    return (next == '\0' || next == '/' || next == '?') ? 1 : 0;
+}
+
 static int esi_include_cb(void *user, const uint8_t *src_bytes, size_t src_len, size_t max_avail,
                           size_t *out_emitted)
 {
@@ -309,6 +328,13 @@ static int esi_include_cb(void *user, const uint8_t *src_bytes, size_t src_len, 
         return LHT_RS_ERR_BUF;
     memcpy(src, src_bytes, src_len);
     src[src_len] = '\0';
+
+    if (ctx->include_allow_prefix &&
+        !esi_src_matches_allow_prefix(src, ctx->include_allow_prefix)) {
+        LHT_METRICS_INC(esi_includes_failed_total);
+        free(src);
+        return LHT_RS_OK;
+    }
 
     size_t inc_len = 0;
     char *file_part = src;
@@ -749,15 +775,15 @@ char *esi_include_read(const char *src, const char *docroot, size_t docroot_len,
         goto done;
 
 #ifdef __linux__
-    /* TOCTOU re-verification via /proc/self/fd */
+    /* TOCTOU re-verification via /proc/self/fd — fail closed if readlink fails */
     char fdlink[64];
     snprintf(fdlink, sizeof(fdlink), "/proc/self/fd/%d", fd);
     ssize_t rl = readlink(fdlink, sc->fdpath, sizeof(sc->fdpath) - 1);
-    if (rl > 0) {
-        sc->fdpath[rl] = '\0';
-        if (!esi_path_within_root(sc->fdpath, sc->resolved_docroot))
-            goto done;
-    }
+    if (rl <= 0)
+        goto done;
+    sc->fdpath[rl] = '\0';
+    if (!esi_path_within_root(sc->fdpath, sc->resolved_docroot))
+        goto done;
 #endif
 
     size_t size = (size_t)st.st_size;

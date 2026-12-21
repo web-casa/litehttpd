@@ -296,6 +296,7 @@ func TestRenewManagedCertsDNS01HTTP01AndSkipsCustomCerts(t *testing.T) {
 
 	srv, _ := newMockDNS01ACMEServer(t, fakeDNS, false)
 	c := NewClient(st, filepath.Join(dir, "ch"), srv.URL+"/directory", "ops@example.com")
+	c.HTTPClient = srv.Client()
 	c.PollInterval = 5 * time.Millisecond
 	c.DNSPollInterval = 5 * time.Millisecond
 	c.DNSPollTimeout = 30 * time.Millisecond

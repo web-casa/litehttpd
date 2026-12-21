@@ -438,7 +438,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		status := http.StatusUnauthorized
 		switch {
-		case errors.Is(err, auth.ErrAuthBusy), errors.Is(err, auth.ErrTOTPUnavailable):
+		case errors.Is(err, auth.ErrAuthBusy), errors.Is(err, auth.ErrTOTPUnavailable), errors.Is(err, auth.ErrSessionLimitReached):
 			status = http.StatusServiceUnavailable
 		case errors.Is(err, auth.ErrRateLimited):
 			status = http.StatusTooManyRequests
@@ -492,7 +492,7 @@ func (s *Server) handleMFAVerify(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, auth.ErrRateLimited):
 			status = http.StatusTooManyRequests
-		case errors.Is(err, auth.ErrTOTPUnavailable):
+		case errors.Is(err, auth.ErrTOTPUnavailable), errors.Is(err, auth.ErrSessionLimitReached), errors.Is(err, auth.ErrAuthBusy):
 			status = http.StatusServiceUnavailable
 		case errors.Is(err, auth.ErrInvalidMFAChallenge), errors.Is(err, auth.ErrInvalidMFACode):
 			status = http.StatusUnauthorized

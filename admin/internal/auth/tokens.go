@@ -480,9 +480,12 @@ func (m *Manager) validateBearerToken(bearerValue string, now time.Time) (Princi
 	candidateDigest := store.SHA256Hex([]byte(bearerValue))
 
 	m.tokenMu.Lock()
-	m.refreshTokensCacheLocked()
+	rerr := m.refreshTokensCacheLocked()
 	rec, found := m.tokensCache[id]
 	m.tokenMu.Unlock()
+	if rerr != nil {
+		return Principal{}, ErrInvalidToken
+	}
 
 	if !found {
 		_ = subtle.ConstantTimeCompare([]byte(candidateDigest), []byte(dummyTokenDigest))
@@ -606,35 +609,64 @@ func (m *Manager) FlushTokenUsage() error {
 	return err
 }
 
-func (m *Manager) refreshTokensCacheLocked() {
+func (m *Manager) refreshTokensCacheLocked() error {
 	info, err := os.Stat(m.store.Path(apiTokensFile))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			m.tokensExists = false
 			m.tokensCache = nil
 			m.tokensLoaded = true
+			m.tokensErr = nil
 			m.tokensModTime = time.Time{}
 			m.tokensSize = 0
 			m.tokensIno = 0
 			m.tokensDev = 0
+			return nil
 		}
-		return
+		m.tokensExists = false
+		m.tokensCache = nil
+		m.tokensLoaded = false
+		m.tokensErr = err
+		m.tokensModTime = time.Time{}
+		m.tokensSize = 0
+		m.tokensIno = 0
+		m.tokensDev = 0
+		return err
 	}
 	var ino, dev uint64
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		ino = uint64(st.Ino) //nolint:unconvert // cross-platform: Stat_t.Ino/Dev width differs on darwin/arm64
 		dev = uint64(st.Dev) //nolint:unconvert // cross-platform: Stat_t.Dev is int32 on darwin/arm64
 	}
-	if m.tokensLoaded && m.tokensExists &&
+	if m.tokensLoaded && m.tokensExists && m.tokensErr == nil &&
 		info.ModTime().Equal(m.tokensModTime) &&
 		info.Size() == m.tokensSize &&
 		ino == m.tokensIno &&
 		dev == m.tokensDev {
-		return
+		return nil
 	}
 	var ts apiTokensStore
 	if rerr := m.store.ReadJSON(apiTokensFile, &ts); rerr != nil {
-		return
+		if errors.Is(rerr, store.ErrNotFound) {
+			m.tokensExists = false
+			m.tokensCache = nil
+			m.tokensLoaded = true
+			m.tokensErr = nil
+			m.tokensModTime = time.Time{}
+			m.tokensSize = 0
+			m.tokensIno = 0
+			m.tokensDev = 0
+			return nil
+		}
+		m.tokensExists = false
+		m.tokensCache = nil
+		m.tokensLoaded = false
+		m.tokensErr = rerr
+		m.tokensModTime = time.Time{}
+		m.tokensSize = 0
+		m.tokensIno = 0
+		m.tokensDev = 0
+		return rerr
 	}
 	cache := make(map[string]apiTokenRecord, len(ts.Tokens))
 	for _, rec := range ts.Tokens {
@@ -643,8 +675,10 @@ func (m *Manager) refreshTokensCacheLocked() {
 	m.tokensCache = cache
 	m.tokensExists = true
 	m.tokensLoaded = true
+	m.tokensErr = nil
 	m.tokensModTime = info.ModTime()
 	m.tokensSize = info.Size()
 	m.tokensIno = ino
 	m.tokensDev = dev
+	return nil
 }

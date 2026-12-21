@@ -174,6 +174,7 @@ target_sources(test_ratelimit PRIVATE ../src/htaccess_exec_ratelimit.c
                                       ../src/htaccess_shm.c
                                       ../src/ols_native_api.c
                                       ../src/htaccess_cidr.c
+                                      ../src/htaccess_client_ip.c
                                       ${MOCK_SOURCES})
 target_include_directories(test_ratelimit PRIVATE ../include)
 target_link_libraries(test_ratelimit gtest_main pthread rt crypt)

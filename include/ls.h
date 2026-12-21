@@ -94,7 +94,13 @@ enum { LSI_DATA_HTTP = 0, LSI_DATA_FILE, LSI_DATA_IP, LSI_DATA_VHOST, LSI_DATA_L
 /*  Header operation constants                                         */
 /* ------------------------------------------------------------------ */
 
-enum { LSI_HEADEROP_SET = 0, LSI_HEADEROP_APPEND, LSI_HEADEROP_MERGE, LSI_HEADEROP_ADD };
+enum {
+    LSI_HEADEROP_SET = 0,
+    LSI_HEADEROP_APPEND,
+    LSI_HEADEROP_MERGE,
+    LSI_HEADEROP_ADD,
+    LSI_HEADEROP_DELETE = 4
+};
 
 /* ------------------------------------------------------------------ */
 /*  Response header IDs                                                */
@@ -459,6 +465,7 @@ struct lsi_api_s {
 #define LITEHTTPD_FEAT_PHP_CONFIG (1u << 0)
 #define LITEHTTPD_FEAT_REWRITE (1u << 1)
 #define LITEHTTPD_FEAT_REQ_HEADER (1u << 2)
+#define LITEHTTPD_FEAT_REQ_HEADER_DELETE (1u << 3)
 
 #ifndef LITEHTTPD_ABI_INFO_DEFINED
 #define LITEHTTPD_ABI_INFO_DEFINED
@@ -599,6 +606,10 @@ int lsiapi_has_custom_extensions(void);
 uint32_t lsiapi_feature_bitmap(void);
 int lsiapi_has_php_config_extensions(void);
 int lsiapi_has_req_header_extensions(void);
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((visibility("hidden")))
+#endif
+int lsi_session_can_strip_raw_req_headers(void);
 int lsiapi_has_rewrite_extensions(void);
 void *lsiapi_parse_rewrite_rules(const char *rules_text, int text_len);
 int lsiapi_exec_rewrite_rules(lsi_session_t *session, void *handle, const char *base, int base_len);

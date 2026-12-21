@@ -583,6 +583,8 @@ fn is_supported_simple_directive(name_lower: &str) -> bool {
             | "cachemaxexpire"
             | "cachedefaultexpire"
             | "esienable"
+            | "esirequireresponseheader"
+            | "esiincludeallowprefix"
             | "botchallenge"
             | "botchallengeexempt"
             | "botchallengetrustedproxy"
@@ -3889,8 +3891,8 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
         }
         assert_eq!(
             enum_names.len(),
-            135,
-            "expected 135 DIR_* items in htaccess_directive.h; update classification table if new directives were added"
+            137,
+            "expected 137 DIR_* items in htaccess_directive.h; update classification table if new directives were added"
         );
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4053,6 +4055,12 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
                 "DIR_RATE_LIMIT" => ("RateLimit 60/60s", Expected::Supported),
                 "DIR_SEC_RULE_ENGINE" => ("SecRuleEngine On", Expected::Supported),
                 "DIR_ESI_ENABLE" => ("EsiEnable On", Expected::Supported),
+                "DIR_ESI_REQUIRE_RESPONSE_HEADER" => {
+                    ("EsiRequireResponseHeader On", Expected::Supported)
+                }
+                "DIR_ESI_INCLUDE_ALLOW_PREFIX" => {
+                    ("EsiIncludeAllowPrefix /esi/", Expected::Supported)
+                }
                 "DIR_BOT_CHALLENGE" => ("BotChallenge On", Expected::Supported),
                 "DIR_BOT_CHALLENGE_TTL" => ("BotChallengeTTL 3600", Expected::Supported),
                 "DIR_BOT_CHALLENGE_DIFFICULTY" => {

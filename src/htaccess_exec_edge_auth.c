@@ -708,22 +708,58 @@ int edge_auth_strip_spoofed_headers(lsi_session_t *session)
         return -1;
     }
     int rc = 0;
-    int n = lsi_session_get_req_headers_all(session, names, vals, EDGE_AUTH_MAX_REQ_HEADERS);
-    if (n < 0 || n >= EDGE_AUTH_MAX_REQ_HEADERS) {
-        rc = -1;
-    } else if (n > 0) {
-        static const char k_prefix[] = "X-LiteHTTPD-EdgeAuth-";
-        const size_t k_plen = sizeof(k_prefix) - 1u;
+    static const char k_prefix[] = "X-LiteHTTPD-EdgeAuth-";
+    const size_t k_plen = sizeof(k_prefix) - 1u;
+
+    for (int iter = 0; iter <= EDGE_AUTH_MAX_REQ_HEADERS; iter++) {
+        int n = lsi_session_get_req_headers_all(session, names, vals, EDGE_AUTH_MAX_REQ_HEADERS);
+        if (n < 0 || n >= EDGE_AUTH_MAX_REQ_HEADERS) {
+            rc = -1;
+            break;
+        }
+        int found_idx = -1;
         for (int i = 0; i < n; i++) {
             const char *hn = (const char *)names[i].iov_base;
             size_t hlen = names[i].iov_len;
             if (hn && hlen >= k_plen && strncasecmp(hn, k_prefix, k_plen) == 0) {
-                if (hlen > (size_t)INT_MAX ||
-                    lsi_session_remove_req_header(session, hn, (int)hlen) != 0) {
-                    rc = -1;
-                    break;
-                }
+                found_idx = i;
+                break;
             }
+        }
+        if (found_idx < 0)
+            break; /* Zero spoofed headers remain */
+
+        if (iter == EDGE_AUTH_MAX_REQ_HEADERS) {
+            rc = -2;
+            break;
+        }
+        if (!lsi_session_can_strip_raw_req_headers()) {
+            /* Unpatched OLS cannot strip raw request headers — fail closed (403). */
+            rc = -2;
+            break;
+        }
+
+        const char *hn = (const char *)names[found_idx].iov_base;
+        size_t hlen = names[found_idx].iov_len;
+        char hcopy[512];
+        if (hlen >= sizeof(hcopy) || hlen > (size_t)INT_MAX) {
+            rc = -2;
+            break;
+        }
+        memcpy(hcopy, hn, hlen);
+        hcopy[hlen] = '\0';
+
+        if (lsi_session_remove_req_header(session, hcopy, (int)hlen) != 0) {
+            rc = -2;
+            break;
+        }
+        /* Re-read verification: raw header MUST be gone after removal. */
+        int verify_len = 0;
+        const char *still_there =
+            lsi_session_get_req_header_by_name(session, hcopy, (int)hlen, &verify_len);
+        if (still_there != NULL) {
+            rc = -2;
+            break;
         }
     }
     free(names);
@@ -1146,10 +1182,12 @@ int exec_edge_auth(lsi_session_t *session, htaccess_req_ctx_t *rctx,
     if (!edge_auth_tree_has_any(directives))
         return LSI_OK;
 
-    if (edge_auth_strip_spoofed_headers(session) != 0) {
+    int strip_rc = edge_auth_strip_spoofed_headers(session);
+    if (strip_rc != 0) {
         if (rctx)
             rctx->edge_auth_cache_lock = 1;
-        ea_fail_resp(session, rctx, 500, "strip-failed", 0, 0);
+        ea_fail_resp(session, rctx, (strip_rc == -2) ? 403 : 500,
+                     (strip_rc == -2) ? "spoofed-header" : "strip-failed", 0, 0);
         return LSI_ERROR;
     }
 

@@ -196,7 +196,11 @@ fn read_urandom(buf: &mut [u8]) -> Result<(), String> {
         .map_err(|e| format!("read /dev/urandom: {e}"))
 }
 
-fn read_regular_nofollow(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+fn read_regular_nofollow_ex(
+    path: &Path,
+    max_bytes: u64,
+    reject_mode_mask: u32,
+) -> Result<Vec<u8>, String> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -210,6 +214,16 @@ fn read_regular_nofollow(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String>
     if !meta_before.file_type().is_file() {
         return Err(format!("{}: not a regular file", path.display()));
     }
+    #[cfg(unix)]
+    if reject_mode_mask != 0 && (meta_before.mode() & reject_mode_mask) != 0 {
+        return Err(format!(
+            "{}: insecure private key permissions {:04o} (must not be group/world accessible; run chmod 600)",
+            path.display(),
+            meta_before.mode() & 0o7777
+        ));
+    }
+    #[cfg(not(unix))]
+    let _ = reject_mode_mask;
     if meta_before.len() > max_bytes {
         return Err(format!(
             "{}: file size {} exceeds limit {}",
@@ -254,6 +268,10 @@ fn read_regular_nofollow(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String>
         }
     }
     Ok(data)
+}
+
+fn read_regular_nofollow(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    read_regular_nofollow_ex(path, max_bytes, 0)
 }
 
 /// Atomically write `content` to `dest` via a unique same-directory temp file
@@ -350,7 +368,7 @@ impl Drop for PrivateKey {
 }
 
 fn load_private_key_ex(path: &Path, allow_long_kid: bool) -> Result<PrivateKey, String> {
-    let mut raw = read_regular_nofollow(path, 4096)?;
+    let mut raw = read_regular_nofollow_ex(path, 4096, 0o077)?;
     let res = (|| -> Result<PrivateKey, String> {
         let text = core::str::from_utf8(&raw)
             .map_err(|_| format!("{}: non-UTF-8 key file", path.display()))?;
@@ -1860,6 +1878,29 @@ mod tests {
             ]),
             2
         );
+
+        // Private key with group/world-accessible mode MUST be refused.
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&priv_key, fs::Permissions::from_mode(0o640)).unwrap();
+            let err640 = load_private_key_ex(&priv_key, false)
+                .err()
+                .expect("0640 key should be rejected");
+            assert!(
+                err640.contains("insecure private key permissions"),
+                "got: {err640}"
+            );
+            fs::set_permissions(&priv_key, fs::Permissions::from_mode(0o644)).unwrap();
+            let err644 = load_private_key_ex(&priv_key, false)
+                .err()
+                .expect("0644 key should be rejected");
+            assert!(
+                err644.contains("insecure private key permissions"),
+                "got: {err644}"
+            );
+            fs::set_permissions(&priv_key, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(load_private_key_ex(&priv_key, false).is_ok());
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

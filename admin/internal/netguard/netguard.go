@@ -31,7 +31,9 @@ const (
 )
 
 var (
-	awsIPv6IMDS = netip.MustParseAddr("fd00:ec2::254")
+	awsIPv6IMDS       = netip.MustParseAddr("fd00:ec2::254")
+	alibabaMetadataIP = netip.MustParseAddr("100.100.100.200")
+	linkLocalIPv4     = netip.MustParsePrefix("169.254.0.0/16")
 
 	alwaysBlockedPrefixes = []struct {
 		prefix netip.Prefix
@@ -45,6 +47,18 @@ var (
 		{netip.MustParsePrefix("198.18.0.0/15"), "benchmarking"},
 		{netip.MustParsePrefix("240.0.0.0/4"), "reserved"},
 		{netip.MustParsePrefix("255.255.255.255/32"), "broadcast"},
+		{netip.MustParsePrefix("64:ff9b::/96"), "NAT64 well-known prefix"},
+		{netip.MustParsePrefix("64:ff9b:1::/48"), "NAT64 local-use prefix"},
+		{netip.MustParsePrefix("2002::/16"), "6to4"},
+		{netip.MustParsePrefix("2001::/32"), "Teredo"},
+	}
+
+	cloudMetadataHostnames = map[string]bool{
+		"metadata.google.internal":   true,
+		"metadata.goog":              true,
+		"metadata":                   true,
+		"instance-data":              true,
+		"instance-data.ec2.internal": true,
 	}
 
 	nonPublicPrefixes = []struct {
@@ -123,6 +137,74 @@ func checkPublicOnly(ip, bare netip.Addr) error {
 
 func isExactLoopbackHostname(host string) bool {
 	return host == "127.0.0.1" || host == "::1" || host == "localhost"
+}
+
+// IsObfuscatedNumericHost reports whether host uses a non-canonical numeric IPv4
+// representation such as pure decimal integers ("2852039166"), hex integers
+// ("0xa9fea9fe"), octal-prefixed dotted labels ("0251.0376.0251.0376"), or
+// shorthand dotted numeric forms ("169.254.43518", "127.1").
+// Valid canonical IP literals accepted by netip.ParseAddr return false.
+func IsObfuscatedNumericHost(host string) bool {
+	trimmed := strings.TrimSuffix(strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]")), ".")
+	if trimmed == "" {
+		return false
+	}
+	if _, err := netip.ParseAddr(trimmed); err == nil {
+		return false
+	}
+	labels := strings.Split(trimmed, ".")
+	for _, label := range labels {
+		if !isNumericHostLabel(label) {
+			return false
+		}
+	}
+	return true
+}
+
+func isNumericHostLabel(label string) bool {
+	if label == "" {
+		return false
+	}
+	if strings.HasPrefix(label, "0x") {
+		if len(label) <= 2 {
+			return false
+		}
+		for i := 2; i < len(label); i++ {
+			c := label[i]
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(label); i++ {
+		if label[i] < '0' || label[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// IsCloudMetadataHost reports whether host refers to a well-known cloud instance
+// metadata endpoint (link-local IPv4 range 169.254.0.0/16, Alibaba 100.100.100.200,
+// IPv4-mapped IPv6 equivalents, AWS IPv6 IMDS fd00:ec2::254, known metadata hostnames)
+// or an obfuscated numeric/hex/octal IPv4 hostname.
+func IsCloudMetadataHost(host string) bool {
+	trimmed := strings.TrimSuffix(strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]")), ".")
+	if trimmed == "" {
+		return false
+	}
+	if cloudMetadataHostnames[trimmed] {
+		return true
+	}
+	if ip, err := netip.ParseAddr(trimmed); err == nil {
+		bare := ip.Unmap().WithZone("")
+		if bare.Is4() && linkLocalIPv4.Contains(bare) {
+			return true
+		}
+		return bare == alibabaMetadataIP || bare == awsIPv6IMDS
+	}
+	return IsObfuscatedNumericHost(trimmed)
 }
 
 func parseAndCheckBaseHTTPURL(rawURL string) (u *url.URL, scheme, host string, err error) {

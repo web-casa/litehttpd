@@ -197,6 +197,16 @@ inline rc::Gen<TaggedLine> taggedDirectiveLine()
         rc::gen::map(
             rc::gen::element("On", "Off"),
             [](const std::string &v) -> TaggedLine { return {"EsiEnable " + v, DIR_ESI_ENABLE}; }),
+        /* EsiRequireResponseHeader On|Off */
+        rc::gen::map(rc::gen::element("On", "Off"),
+                     [](const std::string &v) -> TaggedLine {
+                         return {"EsiRequireResponseHeader " + v, DIR_ESI_REQUIRE_RESPONSE_HEADER};
+                     }),
+        /* EsiIncludeAllowPrefix /esi/|Off */
+        rc::gen::map(rc::gen::element("/esi/", "/fragments", "Off"),
+                     [](const std::string &v) -> TaggedLine {
+                         return {"EsiIncludeAllowPrefix " + v, DIR_ESI_INCLUDE_ALLOW_PREFIX};
+                     }),
         /* SecRuleEngine On|Off|DetectionOnly */
         rc::gen::map(rc::gen::element("On", "Off", "DetectionOnly"),
                      [](const std::string &v) -> TaggedLine {

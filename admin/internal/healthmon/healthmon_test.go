@@ -112,7 +112,9 @@ func TestHTTPHeadFallbackToGetAndUDSProbe(t *testing.T) {
 	}
 
 	// Test UDS probe with HEAD 501 -> GET 204.
-	sockPath := filepath.Join(t.TempDir(), "app.sock")
+	sockDir := t.TempDir()
+	mgr.AllowedUDSRoots = []string{sockDir}
+	sockPath := filepath.Join(sockDir, "app.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatal(err)
@@ -666,5 +668,77 @@ func TestHealthMonPrunesStaleAndEmptyBackendHistory(t *testing.T) {
 		if h.BackendID == "" || h.BackendID == "be_oldstale" {
 			t.Fatalf("stale or empty backend leaked into history: %+v", h)
 		}
+	}
+}
+
+func TestProbeUDSPolicyRejectionDoesNotAutoEject(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1700000000, 0).UTC()
+	s := site.Site{
+		Name:       "uds-pol",
+		Template:   site.TemplateProxy,
+		Enabled:    true,
+		Generation: 1,
+		Upstreams: []site.Upstream{{
+			Name: "proxy_uds_pol",
+			Backends: []site.Backend{
+				{ID: "be_denied", Scheme: "uds", Address: "/usr/local/lsws/admin/cgid/cgid.sock", Enabled: true},
+				{ID: "be_ok", Scheme: "http", Address: "127.0.0.1", Port: 19101, Enabled: true},
+			},
+		}},
+	}
+	provider := &fakeSiteProvider{
+		sites: []site.Site{s},
+		etag:  "etag-1",
+	}
+	var gotAlerts []AlertEvent
+	mgr := &Manager{
+		Store: st,
+		Sites: provider,
+		Clock: func() time.Time { return now },
+		OnAlert: func(ev AlertEvent) {
+			gotAlerts = append(gotAlerts, ev)
+		},
+	}
+	cfg := DefaultSiteConfig()
+	cfg.AutoEject = true
+	cfg.FailThreshold = 1
+	if _, serr := mgr.SetConfig(context.Background(), s.Name, cfg); serr != nil {
+		t.Fatal(serr)
+	}
+	// Run ProbeBackend directly for be_denied to verify PolicyBlocked flag.
+	res := mgr.probeBackend(context.Background(), s.Upstreams[0].Backends[0], cfg)
+	if res.Healthy || !res.PolicyBlocked {
+		t.Fatalf("expected PolicyBlocked=true for denied UDS path, got %+v", res)
+	}
+	// Run full ProbeSite cycles exceeding FailThreshold; be_denied MUST NOT be auto-ejected.
+	mgr.ProbeFunc = func(_ context.Context, be site.Backend, c SiteConfig) ProbeResult {
+		if be.ID == "be_denied" {
+			return mgr.probeBackend(context.Background(), be, c)
+		}
+		return ProbeResult{Healthy: true, StatusCode: 200, RTMs: 1, CheckedAt: now.Format(time.RFC3339)}
+	}
+	for i := 0; i < 3; i++ {
+		if _, perr := mgr.ProbeSite(context.Background(), s.Name); perr != nil {
+			t.Fatalf("ProbeSite #%d failed: %v", i, perr)
+		}
+	}
+	provider.mu.Lock()
+	calls := provider.applyCalls
+	provider.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("expected 0 auto-eject calls on UDS policy rejection, got %d", calls)
+	}
+	sawPolicyAlert := false
+	for _, ev := range gotAlerts {
+		if ev.Kind == "upstream_policy_blocked" {
+			sawPolicyAlert = true
+		}
+	}
+	if !sawPolicyAlert {
+		t.Fatalf("expected upstream_policy_blocked alert, got %+v", gotAlerts)
 	}
 }

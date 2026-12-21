@@ -799,6 +799,10 @@ LHT_INTERNAL const char *directive_type_str(directive_type_t type)
         return "SecRuleEngine";
     case DIR_ESI_ENABLE:
         return "EsiEnable";
+    case DIR_ESI_REQUIRE_RESPONSE_HEADER:
+        return "EsiRequireResponseHeader";
+    case DIR_ESI_INCLUDE_ALLOW_PREFIX:
+        return "EsiIncludeAllowPrefix";
     case DIR_BOT_CHALLENGE:
         return "BotChallenge";
     case DIR_BOT_CHALLENGE_TTL:
@@ -2513,6 +2517,8 @@ static int is_cache_or_esi_policy_directive(const htaccess_directive_t *d)
     case DIR_CACHE_DEFAULT_EXPIRE:
     case DIR_CACHE_LOOKUP:
     case DIR_ESI_ENABLE:
+    case DIR_ESI_REQUIRE_RESPONSE_HEADER:
+    case DIR_ESI_INCLUDE_ALLOW_PREFIX:
         return 1;
     default:
         return (htaccess_is_header_directive(d->type) &&

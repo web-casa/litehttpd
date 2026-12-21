@@ -4,6 +4,7 @@
  * Validates: Requirements 11.1, 11.2, 11.3, 11.4, 11.5, 11.6
  */
 #include "htaccess_exec_env.h"
+#include "htaccess_client_ip.h"
 #include <ctype.h>
 #include <string.h>
 #include <strings.h>
@@ -157,6 +158,8 @@ int is_env_blacklisted(const char *name)
         return 1;
     if (strncasecmp(name, "HTACCESS_", 9) == 0)
         return 1;
+    if (strncasecmp(name, "LITEHTTPD_", 10) == 0)
+        return 1;
     if (strncasecmp(name, "LITESPEED_", 10) == 0)
         return 1;
     if (strncasecmp(name, "LSAPI_", 6) == 0)
@@ -246,14 +249,18 @@ int htaccess_env_is_blacklisted(const char *name)
     return is_env_blacklisted(name);
 }
 
-static const char *get_attribute_value(lsi_session_t *session, const char *attribute, int *out_len)
+static const char *get_attribute_value(lsi_session_t *session, const char *attribute, char *ip_buf,
+                                       size_t ip_buf_cap, int *out_len, int *out_esi_forged)
 {
+    if (out_esi_forged)
+        *out_esi_forged = 0;
     if (!attribute || !out_len)
         return NULL;
     /* Case-insensitive built-in attributes per Apache mod_setenvif: prevents
      * SetEnvIf REMOTE_ADDR from falling back to a spoofable HTTP header. */
     if (strcasecmp(attribute, "Remote_Addr") == 0)
-        return lsi_session_get_client_ip(session, out_len);
+        return htaccess_get_effective_remote_addr(session, ip_buf, ip_buf_cap, out_len,
+                                                  out_esi_forged);
     if (strcasecmp(attribute, "Request_URI") == 0)
         return lsi_session_get_uri(session, out_len);
     if (strcasecmp(attribute, "Query_String") == 0)
@@ -691,7 +698,14 @@ int exec_setenvif(lsi_session_t *session, const htaccess_directive_t *dir)
         return LSI_ERROR;
     if (!dir->data.envif.attribute)
         return LSI_ERROR;
-    attr_value = get_attribute_value(session, dir->data.envif.attribute, &attr_len);
+    char ip_buf[64];
+    int esi_forged = 0;
+    attr_value = get_attribute_value(session, dir->data.envif.attribute, ip_buf, sizeof(ip_buf),
+                                     &attr_len, &esi_forged);
+    if (esi_forged) {
+        lsi_session_set_status(session, 403);
+        return LSI_ERROR;
+    }
     /* Allow empty string to match patterns like ^$ */
     if (!attr_value || attr_len < 0) {
         attr_value = "";

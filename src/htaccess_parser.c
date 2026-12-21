@@ -1546,6 +1546,59 @@ static htaccess_directive_t *parse_esi_enable(const char *args, int line)
     return d;
 }
 
+static htaccess_directive_t *parse_esi_require_response_header(const char *args, int line)
+{
+    const char *p = skip_ws(args);
+    char *val = next_token(&p);
+    if (!val)
+        return NULL;
+
+    for (char *q = val; *q; q++)
+        *q = (char)tolower((unsigned char)*q);
+
+    if (strcmp(val, "on") != 0 && strcmp(val, "off") != 0) {
+        free(val);
+        return NULL;
+    }
+
+    htaccess_directive_t *d = alloc_directive(DIR_ESI_REQUIRE_RESPONSE_HEADER, line);
+    if (!d) {
+        free(val);
+        return NULL;
+    }
+    d->value = val;
+    return d;
+}
+
+static htaccess_directive_t *parse_esi_include_allow_prefix(const char *args, int line)
+{
+    const char *p = skip_ws(args);
+    char *val = next_token(&p);
+    if (!val)
+        return NULL;
+
+    if (strcasecmp(val, "off") != 0 && strcasecmp(val, "none") != 0) {
+        if (val[0] != '/' || strstr(val, "..") != NULL) {
+            free(val);
+            return NULL;
+        }
+        for (const unsigned char *q = (const unsigned char *)val; *q; q++) {
+            if (*q <= 0x20u || *q == 0x7fu || *q == '\\') {
+                free(val);
+                return NULL;
+            }
+        }
+    }
+
+    htaccess_directive_t *d = alloc_directive(DIR_ESI_INCLUDE_ALLOW_PREFIX, line);
+    if (!d) {
+        free(val);
+        return NULL;
+    }
+    d->value = val;
+    return d;
+}
+
 /**
  * Parse: BotChallenge On|Off
  */
@@ -2927,10 +2980,16 @@ static htaccess_directive_t *parse_line(const char *line, int line_num)
     if (after)
         return parse_sec_rule_engine(after, line_num);
 
-    /* EsiEnable */
+    /* EsiEnable / EsiRequireResponseHeader / EsiIncludeAllowPrefix */
     after = match_kw(p, "EsiEnable");
     if (after)
         return parse_esi_enable(after, line_num);
+    after = match_kw(p, "EsiRequireResponseHeader");
+    if (after)
+        return parse_esi_require_response_header(after, line_num);
+    after = match_kw(p, "EsiIncludeAllowPrefix");
+    if (after)
+        return parse_esi_include_allow_prefix(after, line_num);
 
     /* BotChallenge & ALTCHA family */
     after = match_kw(p, "BotChallenge");
@@ -4887,6 +4946,8 @@ static int is_known_directive_kw(const char *p)
         "RateLimit",
         "SecRuleEngine",
         "EsiEnable",
+        "EsiRequireResponseHeader",
+        "EsiIncludeAllowPrefix",
         "BotChallenge",
         "BotChallengeTTL",
         "BotChallengeDifficulty",

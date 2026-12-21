@@ -7,7 +7,7 @@
 
 | Dimension | Count / Result | Scope |
 |---|---|---|
-| **1. Internal `DIR_*` Directive Types** | `135` | Total `directive_type_t` enumerators in `include/htaccess_directive.h` (0 consistency gaps) |
+| **1. Internal `DIR_*` Directive Types** | `137` | Total `directive_type_t` enumerators in `include/htaccess_directive.h` (0 consistency gaps) |
 | **2. Apache 2.4 Differential Families (L1/L2/L3)** | `9/9` families passing | Real Apache 2.4 vs LiteHTTPD normalized side-by-side comparison |
 | **3. Differential Test Cases (`shared`)** | `67/70` exact match (+ `3` documented intentional divergences, `0` failures) | L1: `22/22` · L2: `37/37` · L3: `11/11` |
 | **4. LiteHTTPD Native Extensions (`litehttpd_only`)** | `6/6` passing | Edge defense (`BotChallenge`, `RateLimit`), `CacheEnable`, `SecRuleEngine`, `EsiEnable` |

@@ -11,6 +11,7 @@
  */
 #include "htaccess_exec_require.h"
 #include "htaccess_cidr.h"
+#include "htaccess_client_ip.h"
 #include "htaccess_expr.h"
 
 #include <string.h>
@@ -572,7 +573,28 @@ int exec_require_with_auth(lsi_session_t *session, const htaccess_directive_t *d
     memset(&ctx, 0, sizeof(ctx));
     ctx.session = session;
 
-    if (needs_ip && parse_client_ip_for_require(client_ip, &ctx) != 0) {
+    char esi_ip_buf[64];
+    const char *eff_ip = client_ip;
+    {
+        char peer_buf[64];
+        int poisoned = 0;
+        const char *guard_peer =
+            (htaccess_resolve_tcp_peer(session, peer_buf, sizeof(peer_buf), &poisoned) == 0)
+                ? peer_buf
+                : client_ip;
+        if (poisoned) {
+            lsi_session_set_status(session, 403);
+            return LSI_ERROR;
+        }
+        int esi_rc = htaccess_esi_subreq_guard(session, guard_peer, esi_ip_buf, sizeof(esi_ip_buf));
+        if (esi_rc < 0) {
+            lsi_session_set_status(session, 403);
+            return LSI_ERROR;
+        }
+        if (esi_rc > 0)
+            eff_ip = esi_ip_buf;
+    }
+    if (needs_ip && parse_client_ip_for_require(eff_ip, &ctx) != 0) {
         lsi_session_set_status(session, 403);
         return LSI_ERROR;
     }
@@ -667,7 +689,28 @@ int exec_require(lsi_session_t *session, const htaccess_directive_t *directives,
     ctx.legacy_auth_ok = auth_ok ? 1 : 0;
     ctx.auth_status = AUTH_STATUS_NONE;
 
-    if (needs_ip && parse_client_ip_for_require(client_ip, &ctx) != 0) {
+    char esi_ip_buf[64];
+    const char *eff_ip = client_ip;
+    {
+        char peer_buf[64];
+        int poisoned = 0;
+        const char *guard_peer =
+            (htaccess_resolve_tcp_peer(session, peer_buf, sizeof(peer_buf), &poisoned) == 0)
+                ? peer_buf
+                : client_ip;
+        if (poisoned) {
+            lsi_session_set_status(session, 403);
+            return LSI_ERROR;
+        }
+        int esi_rc = htaccess_esi_subreq_guard(session, guard_peer, esi_ip_buf, sizeof(esi_ip_buf));
+        if (esi_rc < 0) {
+            lsi_session_set_status(session, 403);
+            return LSI_ERROR;
+        }
+        if (esi_rc > 0)
+            eff_ip = esi_ip_buf;
+    }
+    if (needs_ip && parse_client_ip_for_require(eff_ip, &ctx) != 0) {
         lsi_session_set_status(session, 403);
         return LSI_ERROR;
     }

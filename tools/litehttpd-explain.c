@@ -4139,6 +4139,14 @@ int main(int argc, char **argv)
                     record_event(rep, "response", d->line_number, "EsiEnable", "HIT", "exact",
                                  "ESI enabled");
                 break;
+            case DIR_ESI_REQUIRE_RESPONSE_HEADER:
+                record_event(rep, "response", d->line_number, "EsiRequireResponseHeader", "HIT",
+                             "exact", d->value ? d->value : "");
+                break;
+            case DIR_ESI_INCLUDE_ALLOW_PREFIX:
+                record_event(rep, "response", d->line_number, "EsiIncludeAllowPrefix", "HIT",
+                             "exact", d->value ? d->value : "");
+                break;
             case DIR_CACHE_LOOKUP:
                 record_event(rep, "response", d->line_number, "CacheLookup", "HIT", "exact",
                              d->value ? d->value : "");

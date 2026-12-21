@@ -33,6 +33,7 @@ import (
 
 	"github.com/web-casa/litehttpd/admin/internal/auth"
 	"github.com/web-casa/litehttpd/admin/internal/config"
+	"github.com/web-casa/litehttpd/admin/internal/netguard"
 	"github.com/web-casa/litehttpd/admin/internal/store"
 )
 
@@ -334,9 +335,7 @@ func NewClient(st *store.Store, challengeDir, dirURL, email string) *Client {
 		DirectoryURL: dirURL,
 		Email:        email,
 		ChallengeDir: challengeDir,
-		HTTPClient: &http.Client{
-			Timeout: 30 * time.Second,
-		},
+		HTTPClient:   netguard.NewHTTPClient(netguard.PolicyPublicOnly, 30*time.Second, nil),
 		PollInterval: 2 * time.Second,
 		PollTimeout:  90 * time.Second,
 	}

@@ -11,7 +11,7 @@ use crate::{cidr, metrics, persist};
 
 pub(crate) const DEFAULT_SOCK_PATH: &str = "/run/litehttpd-firewalld/firewall.sock";
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
-const MAX_STATUS_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_STATUS_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const CLI_MUTATION_TIMEOUT: Duration = Duration::from_secs(10);
 const CLI_FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -53,10 +53,13 @@ fn render_status_table_filtered(
             sub.find('}').map(|end| &sub[..end])
         })
         .unwrap_or("");
+    let ai = extract_json_val(totals_slice, "ai-policy").unwrap_or("0");
     let bf = extract_json_val(totals_slice, "brute-force").unwrap_or("0");
     let rl = extract_json_val(totals_slice, "rate-limit").unwrap_or("0");
     let bc = extract_json_val(totals_slice, "bot-challenge").unwrap_or("0");
     let man = extract_json_val(totals_slice, "manual").unwrap_or("0");
+    let waf = extract_json_val(totals_slice, "waf").unwrap_or("0");
+    let wrk = extract_json_val(totals_slice, "worker").unwrap_or("0");
 
     let mut out = String::new();
     out.push_str("LiteHTTPD Firewalld Status\n");
@@ -68,8 +71,8 @@ fn render_status_table_filtered(
         out.push_str(&format!("  Active bans:  {}\n", active));
     }
     out.push_str(&format!(
-        "  Totals:       brute-force={}  rate-limit={}  bot-challenge={}  manual={}\n",
-        bf, rl, bc, man
+        "  Totals:       ai-policy={}  brute-force={}  rate-limit={}  bot-challenge={}  waf={}  worker={}  manual={}\n",
+        ai, bf, rl, bc, waf, wrk, man
     ));
 
     let entries_slice = trimmed
@@ -320,6 +323,9 @@ pub(crate) fn parse_aggregate_from_json(
             sub.find('}').map(|end| &sub[..end])
         })
         .unwrap_or("");
+    let total_ai_policy = extract_json_val(totals_slice, "ai-policy")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
     let total_bot_challenge = extract_json_val(totals_slice, "bot-challenge")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
@@ -332,16 +338,25 @@ pub(crate) fn parse_aggregate_from_json(
     let total_manual = extract_json_val(totals_slice, "manual")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
+    let total_waf = extract_json_val(totals_slice, "waf")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let total_worker = extract_json_val(totals_slice, "worker")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
     Some(metrics::FirewalldAggregateSnapshot {
         available: true,
         backend,
         uptime_secs,
         active_bans,
         active_cidr_bans,
+        total_ai_policy,
         total_bot_challenge,
         total_brute_force,
         total_rate_limit,
         total_manual,
+        total_waf,
+        total_worker,
     })
 }
 
@@ -361,7 +376,7 @@ fn query_aggregate_snapshot(sock_path: &Path) -> metrics::FirewalldAggregateSnap
 
 pub(crate) fn print_usage() {
     eprintln!(
-        "litehttpd-firewalld {}\n\nUsage:\n  litehttpd-firewalld                                         Run firewall daemon\n  litehttpd-firewalld status [OPTIONS]                        Query active bans and source totals\n  litehttpd-firewalld metrics [OPTIONS]                       Read OLS SHM & firewalld aggregate metrics\n  litehttpd-firewalld ban <IP|CIDR> [TTL] [OPTIONS]           Block an IPv4/IPv6 address or canonical CIDR (CIDR: admin only)\n  litehttpd-firewalld unban <IP|CIDR> [OPTIONS]               Unblock an IPv4/IPv6 address or canonical CIDR (admin only)\n  litehttpd-firewalld allow <IP|CIDR> [OPTIONS]               Add IP/CIDR to dynamic whitelist (admin only)\n  litehttpd-firewalld unallow <IP|CIDR> [OPTIONS]             Remove IP/CIDR from dynamic whitelist (admin only)\n  litehttpd-firewalld whitelist [OPTIONS]                     List static and dynamic whitelist entries (admin only)\n  litehttpd-firewalld flush (--source <SRC> | --all --yes)    Flush bans by source or all (admin only)\n\nStatus options:\n  --source <SRC>          Filter displayed entries by source tag\n  --json                  Emit raw JSON status from daemon (UDS 'sj' command)\n  --sock <PATH>           Override Unix domain socket path (default: $LITEHTTPD_FW_SOCK or {})\n\nMetrics options:\n  --prometheus            Emit Prometheus text format (default)\n  --json                  Emit JSON metrics (no IP lists)\n  --metrics-shm <PATH>    Override OLS SHM metrics path (default: $LITEHTTPD_METRICS_PATH or {})\n  --sock <PATH>           Override Unix domain socket path\n\nBan / Unban / Allow / Unallow / Whitelist / Flush options:\n  --source <SRC>          Source tag: bot-challenge, brute-force, manual, rate-limit\n  --ttl <SECS>            Optional ban duration in seconds (1..={}, omit for permanent)\n  --note <TEXT>           Optional whitelist note (no commas/control chars, max {} bytes)\n  --force                 Allow 'allow' to unban a broader parent CIDR ban\n  --json                  Emit raw JSON whitelist from daemon (UDS 'wlj' command)\n  --all                   Flush all active bans (requires --yes)\n  --yes                   Confirm destructive 'flush --all'\n  --sock <PATH>           Override Unix domain socket path\n\nGeneral options:\n  -V, --version           Print version\n  -h, --help              Show this help message",
+        "litehttpd-firewalld {}\n\nUsage:\n  litehttpd-firewalld                                         Run firewall daemon\n  litehttpd-firewalld status [OPTIONS]                        Query active bans and source totals\n  litehttpd-firewalld metrics [OPTIONS]                       Read OLS SHM & firewalld aggregate metrics\n  litehttpd-firewalld ban <IP|CIDR> [TTL] [OPTIONS]           Block an IPv4/IPv6 address or canonical CIDR (CIDR: admin only)\n  litehttpd-firewalld unban <IP|CIDR> [OPTIONS]               Unblock an IPv4/IPv6 address or canonical CIDR (admin only)\n  litehttpd-firewalld allow <IP|CIDR> [OPTIONS]               Add IP/CIDR to dynamic whitelist (admin only)\n  litehttpd-firewalld unallow <IP|CIDR> [OPTIONS]             Remove IP/CIDR from dynamic whitelist (admin only)\n  litehttpd-firewalld whitelist [OPTIONS]                     List static and dynamic whitelist entries (admin only)\n  litehttpd-firewalld flush (--source <SRC> | --all --yes)    Flush bans by source or all (admin only)\n\nStatus options:\n  --source <SRC>          Filter displayed entries by source tag\n  --json                  Emit raw JSON status from daemon (UDS 'sj' command)\n  --sock <PATH>           Override Unix domain socket path (default: $LITEHTTPD_FW_SOCK or {})\n\nMetrics options:\n  --prometheus            Emit Prometheus text format (default)\n  --json                  Emit JSON metrics (no IP lists)\n  --metrics-shm <PATH>    Override OLS SHM metrics path (default: $LITEHTTPD_METRICS_PATH or {})\n  --sock <PATH>           Override Unix domain socket path\n\nBan / Unban / Allow / Unallow / Whitelist / Flush options:\n  --source <SRC>          Source tag: ai-policy, bot-challenge, brute-force, manual, rate-limit, waf, worker\n  --ttl <SECS>            Optional ban duration in seconds (1..={}, omit for permanent)\n  --note <TEXT>           Optional whitelist note (no commas/control chars, max {} bytes)\n  --force                 Allow 'allow' to unban a broader parent CIDR ban\n  --json                  Emit raw JSON whitelist from daemon (UDS 'wlj' command)\n  --all                   Flush all active bans (requires --yes)\n  --yes                   Confirm destructive 'flush --all'\n  --sock <PATH>           Override Unix domain socket path\n\nGeneral options:\n  -V, --version           Print version\n  -h, --help              Show this help message",
         VERSION,
         DEFAULT_SOCK_PATH,
         metrics::DEFAULT_METRICS_SHM_PATH,
@@ -1427,6 +1442,9 @@ mod tests {
         assert!(table.contains("203.0.113.10"));
         assert!(table.contains("bot-challenge"));
         assert!(table.contains("brute-force=1"));
+        assert!(table.contains("ai-policy=0"));
+        assert!(table.contains("waf=0"));
+        assert!(table.contains("worker=0"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

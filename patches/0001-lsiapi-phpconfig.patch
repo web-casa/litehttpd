@@ -1,8 +1,21 @@
 diff --git a/include/ls.h b/include/ls.h
-index b0033ad..562ae09 100644
+index b0033ad..c14c714 100644
 --- a/include/ls.h
 +++ b/include/ls.h
-@@ -3982,8 +3982,39 @@ struct lsi_api_s
+@@ -954,7 +954,11 @@ enum LSI_HEADER_OP
+     /**
+      * Add a new line
+      */
+-    LSI_HEADEROP_ADD
++    LSI_HEADEROP_ADD,
++    /**
++     * Delete the header (and remove from raw request header buffer).
++     */
++    LSI_HEADEROP_DELETE = 4
+ };
+ 
+ 
+@@ -3982,8 +3986,40 @@ struct lsi_api_s
      void (*register_thread_cleanup)(const lsi_module_t *module,
                                      void (*routine)(void *), void * arg);
  
@@ -28,6 +41,7 @@ index b0033ad..562ae09 100644
 +#define LITEHTTPD_FEAT_PHP_CONFIG (1u << 0)
 +#define LITEHTTPD_FEAT_REWRITE    (1u << 1)
 +#define LITEHTTPD_FEAT_REQ_HEADER (1u << 2)
++#define LITEHTTPD_FEAT_REQ_HEADER_DELETE (1u << 3)
 +#ifndef LITEHTTPD_ABI_INFO_DEFINED
 +#define LITEHTTPD_ABI_INFO_DEFINED
 +typedef struct litehttpd_abi_info_s {
@@ -142,7 +156,7 @@ index 4b5171e..b020073 100644
      void incRedirects()                     {   ++m_iRedirects;             }
      short getRedirects() const              {   return m_iRedirects;        }
 diff --git a/src/lsiapi/lsiapilib.cpp b/src/lsiapi/lsiapilib.cpp
-index ce79331..8c69c7a 100644
+index ce79331..d64d393 100644
 --- a/src/lsiapi/lsiapilib.cpp
 +++ b/src/lsiapi/lsiapilib.cpp
 @@ -1,3 +1,30 @@
@@ -176,14 +190,15 @@ index ce79331..8c69c7a 100644
  /*****************************************************************************
  *    Open LiteSpeed is an open source HTTP server.                           *
  *    Copyright (C) 2013 - 2022  LiteSpeed Technologies, Inc.                 *
-@@ -3838,6 +3865,117 @@ void lsiapi_init_server_api()
+@@ -3838,6 +3865,147 @@ void lsiapi_init_server_api()
      pApi->schedule_remove_session_cbs_event = schedule_remove_session_cbs_event;
      pApi->register_thread_cleanup = register_thread_cleanup_ts;
  
 +    /* litehttpd: populate versioned ABI handshake descriptor */
 +    g_litehttpd_abi_info.api_struct_size = (uint32_t)sizeof(lsi_api_t);
 +    g_litehttpd_abi_info.feature_bitmap |=
-+        (LITEHTTPD_FEAT_PHP_CONFIG | LITEHTTPD_FEAT_REQ_HEADER);
++        (LITEHTTPD_FEAT_PHP_CONFIG | LITEHTTPD_FEAT_REQ_HEADER |
++         LITEHTTPD_FEAT_REQ_HEADER_DELETE);
 +
 +    /* litehttpd: per-request PHPConfig LSIAPI extensions (never mutates shared HttpContext) */
 +    pApi->set_php_config_value = [](const lsi_session_t *session,
@@ -265,28 +280,57 @@ index ce79331..8c69c7a 100644
 +                              const char *name, int name_len,
 +                              const char *value, int value_len,
 +                              int op) -> int {
-+        (void)op;
 +        if (!session || !name || name_len <= 0 || value_len < 0 ||
 +            (value_len > 0 && !value))
 +            return -1;
++        if (op != LSI_HEADEROP_SET && op != LSI_HEADEROP_APPEND &&
++            op != LSI_HEADEROP_MERGE && op != LSI_HEADEROP_ADD &&
++            op != LSI_HEADEROP_DELETE)
++            return -1;
 +        if (name_len > 480) return -1;
 +        char envKey[512];
-+        memcpy(envKey, "HTTP_", 5);
++        envKey[0] = '!';
++        memcpy(envKey + 1, "HTTP_", 5);
 +        for (int i = 0; i < name_len; ++i) {
 +            unsigned char c = (unsigned char)name[i];
 +            if (c == '-') c = '_';
 +            else if (c >= 'a' && c <= 'z') c = (unsigned char)(c - ('a' - 'A'));
 +            else if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
 +                return -1;
-+            envKey[5 + i] = (char)c;
++            envKey[6 + i] = (char)c;
 +        }
-+        envKey[5 + name_len] = '\0';
++        envKey[6 + name_len] = '\0';
 +        for (int i = 0; i < value_len; ++i) {
 +            if (value[i] == '\r' || value[i] == '\n' || value[i] == '\0')
 +                return -1;
 +        }
 +        HttpSession *pSess = (HttpSession *)((LsiSession *)session);
-+        RequestVars::setEnv(pSess, envKey, (unsigned int)(5 + name_len),
++        HttpReq *pReq = pSess->getReq();
++        if (!pReq) return -1;
++        size_t hdrIdx = HttpHeader::getIndex(name, name_len);
++        if (op == LSI_HEADEROP_DELETE ||
++            (op == LSI_HEADEROP_SET && value_len == 0)) {
++            if (hdrIdx < HttpHeader::H_HEADER_END)
++                pReq->dropReqHeader((int)hdrIdx);
++            pReq->dropUnknownReqHeader(name, name_len);
++            RequestVars::setEnv(pSess, envKey, (unsigned int)(6 + name_len),
++                                "", 0);
++            return 0;
++        }
++        if (op == LSI_HEADEROP_SET) {
++            if (hdrIdx < HttpHeader::H_TE) {
++                pReq->updateReqHeader((int)hdrIdx, value, value_len);
++                pReq->dropUnknownReqHeader(name, name_len);
++            } else {
++                if (hdrIdx < HttpHeader::H_HEADER_END)
++                    pReq->dropReqHeader((int)hdrIdx);
++                pReq->dropUnknownReqHeader(name, name_len);
++                pReq->appendReqHeader(name, name_len, value, value_len);
++            }
++        } else if (op == LSI_HEADEROP_ADD || op == LSI_HEADEROP_APPEND) {
++            pReq->appendReqHeader(name, name_len, value, value_len);
++        }
++        RequestVars::setEnv(pSess, envKey + 1, (unsigned int)(5 + name_len),
 +                            value ? value : "", value_len);
 +        return 0;
 +    };

@@ -40,7 +40,7 @@ _Static_assert(LHT_DIR_COUNT == LHT_DIR_COUNT_EXPECTED,
 #define PLAN_AI_EXEMPT_TAG 8
 
 /* ------------------------------------------------------------------ */
-/*  Feature mask: exhaustive mapping for all 135 DIR_* types           */
+/*  Feature mask: exhaustive mapping for all 137 DIR_* types           */
 /* ------------------------------------------------------------------ */
 
 LHT_INTERNAL uint64_t htaccess_directive_feature_bit(directive_type_t type)
@@ -195,6 +195,8 @@ LHT_INTERNAL uint64_t htaccess_directive_feature_bit(directive_type_t type)
         return LHT_FEAT_MODSEC;
 
     case DIR_ESI_ENABLE:
+    case DIR_ESI_REQUIRE_RESPONSE_HEADER:
+    case DIR_ESI_INCLUDE_ALLOW_PREFIX:
         return LHT_FEAT_ESI;
 
     case DIR_BOT_CHALLENGE:
