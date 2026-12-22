@@ -56,6 +56,8 @@ extern "C" {
 extern lsi_module_t MNAME;
 int mod_htaccess_cleanup(lsi_module_t *module);
 int on_recv_resp_body_esi_hook(lsi_param_t *param);
+typedef int (*ht_stream_write_fn_t)(lsi_param_t *, const char *, int);
+extern ht_stream_write_fn_t ht_stream_write_test_fn;
 }
 
 namespace fs = std::filesystem;
@@ -68,11 +70,6 @@ static int capture_stream_write(lsi_param_t *, const char *buf, int len)
     if (buf && len > 0)
         g_esi_capture.append(buf, static_cast<size_t>(len));
     return len;
-}
-
-extern "C" {
-typedef int (*ht_stream_write_fn_t)(lsi_param_t *, const char *, int);
-extern ht_stream_write_fn_t ht_stream_write_test_fn;
 }
 
 std::string hex_encode_tb(const uint8_t *data, size_t len)

@@ -79,7 +79,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Validate inputs
         env:
@@ -269,7 +269,7 @@ jobs:
             echo "Reusing existing one-shot OLS module runtime image."
           fi
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         if: (steps.resolve.outputs.should_build_apache == '1' && steps.existing.outputs.apache_exists != '1') || (steps.resolve.outputs.should_build_ols_module == '1' && steps.existing.outputs.ols_module_exists != '1')
 
       - name: Build Apache runtime image
@@ -330,7 +330,7 @@ jobs:
           - mediawiki
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Filter scenario
         id: filter
@@ -371,7 +371,7 @@ jobs:
 
       - name: Cache apps-matrix downloads
         if: steps.filter.outputs.run == 'true'
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/apps-matrix-cache/downloads
           key: apps-matrix-heavy-downloads-${{ hashFiles('tests/e2e/apps-matrix/config/versions.env') }}
@@ -381,7 +381,7 @@ jobs:
 
       - name: Cache Composer packages
         if: steps.filter.outputs.run == 'true'
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ~/.composer/cache
           key: apps-matrix-heavy-composer-${{ runner.os }}-${{ hashFiles('tests/e2e/apps-matrix/config/versions.env') }}
@@ -488,7 +488,7 @@ jobs:
           - mediawiki
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Filter scenario
         id: filter
@@ -522,7 +522,7 @@ jobs:
 
       - name: Cache apps-matrix downloads
         if: steps.filter.outputs.run == 'true'
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/apps-matrix-cache/downloads
           key: apps-matrix-heavy-downloads-${{ hashFiles('tests/e2e/apps-matrix/config/versions.env') }}
@@ -532,7 +532,7 @@ jobs:
 
       - name: Cache Composer packages
         if: steps.filter.outputs.run == 'true'
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ~/.composer/cache
           key: apps-matrix-heavy-composer-${{ runner.os }}-${{ hashFiles('tests/e2e/apps-matrix/config/versions.env') }}
@@ -618,7 +618,7 @@ jobs:
           - mediawiki
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Filter scenario
         id: filter
@@ -653,7 +653,7 @@ jobs:
 
       - name: Download install handoff
         if: steps.filter.outputs.run == 'true'
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v8
         with:
           name: apps-matrix-heavy-install-${{ matrix.scenario }}
           path: ${{ runner.temp }}/apps-matrix-heavy-verify/${{ matrix.scenario }}

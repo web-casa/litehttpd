@@ -485,7 +485,7 @@ func (m *Manager) ConsumeSetup(token, username, password string) error {
 }
 
 // Authenticate verifies username & password using constant-time PBKDF2-SHA256
-// guarded by a concurrency semaphore of size MaxPBKDF2InFlight.
+// guarded by a concurrency semaphore of size MaxAuthOpPBKDF2InFlight.
 // Disabled accounts still run full PBKDF2 and return generic ErrInvalidCreds.
 func (m *Manager) Authenticate(username, password string) error {
 	username = strings.TrimSpace(username)

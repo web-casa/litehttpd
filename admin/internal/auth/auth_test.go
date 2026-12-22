@@ -80,10 +80,11 @@ func TestSetupTokenPersistenceLockoutAndConsume(t *testing.T) {
 		t.Fatalf("expected ErrSetupConsumed, got %v", err)
 	}
 
-	// Password login + concurrent PBKDF2 safety (match semaphore cap so slow
-	// 2-vCPU CI -race runners never hit the 2s ErrAuthBusy DoS guard).
+	// Password login + concurrent PBKDF2 safety (match Authenticate's
+	// authOpPBKDF2Sem cap so slow 2-vCPU CI -race runners never hit the 2s
+	// ErrAuthBusy DoS guard).
 	var wg sync.WaitGroup
-	for i := 0; i < MaxPBKDF2InFlight; i++ {
+	for i := 0; i < MaxAuthOpPBKDF2InFlight; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

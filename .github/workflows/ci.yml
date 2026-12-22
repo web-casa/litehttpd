@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -38,7 +38,7 @@ jobs:
     continue-on-error: true
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -67,7 +67,7 @@ jobs:
         build_type: [Debug, Release]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake g++ libpcre2-dev ninja-build pkg-config
@@ -117,7 +117,7 @@ jobs:
     timeout-minutes: 25
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Apache 2.4, PHP, and build dependencies
         run: |
@@ -253,7 +253,7 @@ jobs:
     needs: build-and-test
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install build deps
         run: sudo apt-get update && sudo apt-get install -y cmake g++ libpcre2-dev ninja-build pkg-config
@@ -302,7 +302,7 @@ jobs:
     needs: build-and-test
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install deps
         run: sudo apt-get update && sudo apt-get install -y cmake g++ libpcre2-dev ninja-build pkg-config
@@ -333,7 +333,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -363,7 +363,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Setup Rust 1.75.0 (MSRV)
         uses: dtolnay/rust-toolchain@1.75.0
@@ -383,7 +383,7 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Clang libFuzzer dependencies
         run: sudo apt-get update && sudo apt-get install -y clang cmake libpcre2-dev ninja-build pkg-config
@@ -422,7 +422,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install official Go 1.27.5 (verified SHA256)
         run: |
@@ -438,7 +438,7 @@ jobs:
           /usr/local/go/bin/go version
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
@@ -506,7 +506,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Run directive support consistency check
         run: bash tests/check_consistency.sh
@@ -519,7 +519,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install apps-matrix smoke deps
         run: sudo apt-get update && sudo apt-get install -y curl shellcheck
@@ -546,7 +546,7 @@ jobs:
     continue-on-error: true
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install coverage tools
         run: sudo apt-get update && sudo apt-get install -y cmake g++ libpcre2-dev ninja-build pkg-config gcovr

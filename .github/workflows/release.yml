@@ -44,7 +44,7 @@ jobs:
             echo "can_publish=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -283,7 +283,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Build .so
         run: |
@@ -358,7 +358,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Extract version from spec
         id: ver
@@ -455,7 +455,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Download OLS source
         run: |
@@ -695,10 +695,10 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
@@ -806,7 +806,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Extract version from spec
         id: ver
@@ -925,7 +925,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Extract version from spec
         id: ver
@@ -1006,7 +1006,7 @@ jobs:
       contents: read
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install deps
         run: sudo apt-get update && sudo apt-get install -y cmake g++ libpcre2-dev ninja-build pkg-config
@@ -1043,7 +1043,7 @@ jobs:
       HAS_DEB_PACKAGING: ${{ needs.preflight.outputs.has_deb_packaging }}
       EXPECTED_GPG_FPR: 968585603CE000E95358AA13A7FCE4474D334226
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Free runner disk space
         run: |
@@ -1358,7 +1358,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Download x86_64 OLS full tarball
         run: |
@@ -1409,7 +1409,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Download aarch64 OLS full tarball
         run: |
@@ -1478,7 +1478,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Build and verify standalone module DEB
         run: |
@@ -1530,7 +1530,7 @@ jobs:
       EXPECT_DEB: ${{ needs.preflight.outputs.has_deb_packaging == 'true' && '1' || '0' }}
       EXPECTED_GPG_FPR: 968585603CE000E95358AA13A7FCE4474D334226
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install validation tools
         run: sudo apt-get update && sudo apt-get install -y rpm dpkg gnupg2

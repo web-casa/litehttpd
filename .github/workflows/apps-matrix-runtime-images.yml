@@ -209,7 +209,7 @@ jobs:
             echo "Apache runtime image build is required."
           fi
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         if: steps.existing.outputs.exists != '1'
 
       - name: Build Apache runtime image
@@ -271,7 +271,7 @@ jobs:
             echo "Patched OLS runtime image build is required."
           fi
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         if: steps.existing.outputs.exists != '1'
 
       - name: Build patched OLS runtime image

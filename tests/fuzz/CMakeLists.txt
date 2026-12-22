@@ -20,6 +20,7 @@ add_library(htaccess_fuzz_core STATIC
     ../../src/htaccess_directive.c
     ../../src/htaccess_expires.c
     ../../src/htaccess_cidr.c
+    ../../src/htaccess_client_ip.c
     ../../src/htaccess_expr.c
     ../../src/htaccess_regex.c
     ../../src/htaccess_metrics.c
