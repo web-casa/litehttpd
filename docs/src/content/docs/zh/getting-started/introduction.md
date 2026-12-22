@@ -5,7 +5,7 @@ description: 了解 LiteHTTPD 的双轨 C11 + Rust 架构如何为 OpenLiteSpeed
 
 LiteHTTPD 是面向 [OpenLiteSpeed](https://openlitespeed.org/) 的开源 Apache `.htaccess` 兼容与原生边缘防御引擎，由精简 C11 LSIAPI 模块（`litehttpd_htaccess.so`）、零外部依赖纯 `std` Rust 安全内核（`litehttpd-core`，**ABI v7**），以及 Full 版中针对 OpenLiteSpeed `1.9.6` 的 3 个零偏移补丁共同组成。
 
-当前 `v3.4.1` 支持 **137** 种 `DIR_*` 指令类型（解析器、打印器、执行器与生成器 0 缺口；**76/76** 真实 Apache 2.4 差分一致性与扩展套件全通过），并原生内置边缘鉴权（`EdgeApiKey`/`EdgeApiKeyHeader`/`EdgeJwtVerify`）、5D `BotChallenge`、ALTCHA v1 PoW、`AIPolicy`、RFC 9421 爬虫验签、Ed25519 `.htaccess` 防篡改签名，以及默认开启的 **TLS 1.3 & HTTP/3 抗量子混合密钥交换（`X25519MLKEM768`）**。
+当前 `v3.4.2` 支持 **137** 种 `DIR_*` 指令类型（解析器、打印器、执行器与生成器 0 缺口；**76/76** 真实 Apache 2.4 差分一致性与扩展套件全通过），并原生内置边缘鉴权（`EdgeApiKey`/`EdgeApiKeyHeader`/`EdgeJwtVerify`）、5D `BotChallenge`、ALTCHA v1 PoW、`AIPolicy`、RFC 9421 爬虫验签、Ed25519 `.htaccess` 防篡改签名，以及默认开启的 **TLS 1.3 & HTTP/3 抗量子混合密钥交换（`X25519MLKEM768`）**。
 
 ## 为什么选择 LiteHTTPD？
 

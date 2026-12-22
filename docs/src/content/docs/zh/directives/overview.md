@@ -3,7 +3,7 @@ title: 指令概览
 description: 全部 137 种支持的 .htaccess DIR_* 指令类型与 19 个分类。
 ---
 
-LiteHTTPD `v3.4.1` 支持 **137** 种 Apache 及 LiteHTTPD 原生 `.htaccess` `DIR_*` 指令类型，涵盖 **19 个功能类别**（解析器、打印器、执行器、目录遍历器、释放与生成器 0 缺口），并通过真实 Apache httpd 2.4 差分一致性记分板 [`COMPATIBILITY_SCOREBOARD.md`](https://github.com/web-casa/litehttpd/blob/main/COMPATIBILITY_SCOREBOARD.md)（76 项全通过：70 项双引擎对照 + 6 项原生扩展）持续验证。
+LiteHTTPD `v3.4.2` 支持 **137** 种 Apache 及 LiteHTTPD 原生 `.htaccess` `DIR_*` 指令类型，涵盖 **19 个功能类别**（解析器、打印器、执行器、目录遍历器、释放与生成器 0 缺口），并通过真实 Apache httpd 2.4 差分一致性记分板 [`COMPATIBILITY_SCOREBOARD.md`](https://github.com/web-casa/litehttpd/blob/main/COMPATIBILITY_SCOREBOARD.md)（76 项全通过：70 项双引擎对照 + 6 项原生扩展）持续验证。
 
 | 分类 | 数量 | 页面与核心指令 |
 | :--- | ---: | :--- |

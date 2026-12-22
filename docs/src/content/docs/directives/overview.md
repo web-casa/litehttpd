@@ -3,7 +3,7 @@ title: Directive Overview
 description: All 137 supported .htaccess DIR_* directive types across 19 categories.
 ---
 
-LiteHTTPD `v3.4.1` supports **137** Apache and LiteHTTPD-native `.htaccess` `DIR_*` directive types organized into **19 categories** (0 consistency gaps across parser, printer, executor, dirwalker, free, and generator), continuously verified against live Apache httpd 2.4 via [`COMPATIBILITY_SCOREBOARD.md`](https://github.com/web-casa/litehttpd/blob/main/COMPATIBILITY_SCOREBOARD.md) (76 cases passing: 70 shared + 6 native extensions).
+LiteHTTPD `v3.4.2` supports **137** Apache and LiteHTTPD-native `.htaccess` `DIR_*` directive types organized into **19 categories** (0 consistency gaps across parser, printer, executor, dirwalker, free, and generator), continuously verified against live Apache httpd 2.4 via [`COMPATIBILITY_SCOREBOARD.md`](https://github.com/web-casa/litehttpd/blob/main/COMPATIBILITY_SCOREBOARD.md) (76 cases passing: 70 shared + 6 native extensions).
 
 | Category | Count | Page & Key Directives |
 | :--- | ---: | :--- |

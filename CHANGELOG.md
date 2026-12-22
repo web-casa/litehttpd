@@ -2,6 +2,33 @@
 
 All notable changes to litehttpd will be documented in this file.
 
+## [3.4.2] - 2026-12-22
+
+Apache `.htaccess` parity, real OpenLiteSpeed 1.9.6 multi-line response header fix (`Set-Cookie` / `Link`), and security/CodeQL hardening release (all **137 `DIR_*` directives**, 0 consistency gaps, 0 open Code Scanning alerts across C/C++ and Go).
+
+### Real OpenLiteSpeed 1.9.6 Response Header Engine Fix (`lsiapi_shim.c`)
+- **Fixed Upstream OLS `set_resp_header()` Enum Mismatch (`ADD=0`, `APPEND=2`)**: OpenLiteSpeed's `lsiapilib.cpp:set_resp_header()` forwards `add_method` verbatim to `HttpRespHeaders::add()`, which uses OLS's internal `src/http/httpheader.h` enum (`LSI_HEADER_ADD=0`, `SET=1`, `APPEND=2`, `MERGE=3`) rather than public `include/ls.h` `LSI_HEADEROP_*` (`SET=0`, `APPEND=1`, `MERGE=2`, `ADD=3`). Passing OLS's internal op values directly in `lsi_session_add_resp_header()` and `lsi_session_append_resp_header()` ensures repeated `Set-Cookie` and `Link` headers emit true separate HTTP field lines (instead of being comma-merged into a single line) on both stock and patched OLS 1.8/1.9, locked in by `AbiHandshakeTest.RespHeaderAddAndAppendMatchOlsInternalHeaderOps` and verified live against PHP on OLS 1.9.6.
+
+### Apache `.htaccess` Compatibility & Fail-Open Fixes (`litehttpd_htaccess.so` + `litehttpd-audit`)
+- **Multi-Line `Header edit`, Quote Unescaping, `RequestHeader env=` & Fail-Closed `expr=`**:
+  - `Header [always] edit|edit*` now edits each repeated field line individually via `lsi_session_get_resp_header_lines()`, preserving multiple `Set-Cookie` / `Link` headers across consecutive edits.
+  - Quoted `Header`/`RequestHeader` values properly unescape `\"` and `\\`, ignore `env=` inside quotes, handle case-insensitive/tab-delimited `env=[!]VAR`, and round-trip cleanly through `htaccess_print()`.
+  - `RequestHeader set|unset` now evaluates `env=[!]VAR` conditions and expands `%{VAR}e` references (with CRLF rejection after expansion).
+  - Unsupported `expr=` conditions on `Header` and `RequestHeader` are rejected as syntax errors (fail-closed) rather than leaked into header values, mirrored in `litehttpd-audit` (`LHT-HDR-001`).
+- **ACL `env=[!]VAR`, Partial IPv4 Prefixes, Dotted Netmasks & Apache Default `Order`**:
+  - Added `cidr_parse_host_spec()` supporting 1–3 octet partial IPv4 prefixes (`10`, `10.1`, `192.168.`) and dotted netmasks (`10.1.0.0/255.255.0.0`) across both `Allow/Deny from` and `Require [not] ip`.
+  - Evaluated `Allow/Deny from env=[!]VAR` (closing a fail-open gap for `SetEnvIf` + `Deny from env=bad_bot`) and added parse-time warnings for unmatchable hostnames or empty `env=`/`env=!` (without warning on `all`).
+  - **Behaviour Change (Apache `mod_access_compat` Parity)**: Default `Order` when omitted is now `Order Deny,Allow` (previously `Order Allow,Deny`). A lone `Deny from 1.2.3.4` no longer locks out all clients; a lone `Allow from X` without `Order`/`Deny` now matches Apache and allows all clients.
+- **Backslash Line Continuations (`\`)**: Folded trailing-backslash physical line continuations (LF, CRLF, and EOF `\\\n`) in-place in `htaccess_parse_ex()` while preserving the first physical line number, closing fail-open truncation on multi-line `Deny from` lists and multi-line CSP headers.
+- **Sibling Non-Shadowing in `htaccess_dirwalker.c`**: Replaced `merge_directives()`'s self-scanning merge loop with deterministic inherited-vs-child tracking (separate child-append list + in-place replacement tracking), fixing repeated `Header add Link`, conditional `Header set ... env=`, and multi-rule `Redirect` in child `.htaccess` files when a parent `.htaccess` exists.
+- **`Redirect` / `RedirectMatch` RFC 3986 Percent-Encoding & Fragment Fix**: Re-encoded decoded URI tails and regex captures in `Location` (preventing decoded `%3F`/`%23` from injecting queries or fragments while preserving explicit length tracking for control-character checks), and stopped treating `?` inside `#fragment` as a target query string.
+- **`Expires` Duration Parity**: Added `week`/`weeks` (`604800s`), optional `plus`, and the `now` base alias in `parse_expires_duration()`.
+
+### Security & Tooling Hardening (`litehttpd-admin`, `litehttpd-confconv`, CodeQL)
+- **`litehttpd-admin` Hardening**: Hardened `serveSPA` redirect canonicalization against leading `/\` backslash protocol-relative URLs (`/%5Cevil.com/`), switched webhook HMAC-SHA256 signing (`dns01_webhook.go`, `alerts/notify.go`) to streaming `mac.Write()`, and simplified `site.validationf()` with Go multi-`%w` wrapping.
+- **`litehttpd-confconv` Hardening**: Replaced `fopen(..., "w")` with symlink-safe `O_NOFOLLOW | O_CLOEXEC` `0644` output file creation (`ols_fopen_write`) and cleaned redundant null checks.
+- **CodeQL C/C++ + Go `security-extended`**: Switched `.github/workflows/codeql.yml` to `security-extended` and added Go 1.27.5 (`litehttpd-admin`) analysis, bringing public Code Scanning alerts to **0 open**.
+
 ## [3.4.1] - 2026-12-21
 
 Full-stack security hardening release across OLS patch `0001`, C11 engine, pure-`std` Rust crates (`litehttpd-core`, `litehttpd-policy`, `litehttpd-firewalld`), Go `litehttpd-admin`, RPM/DEB packaging, systemd, and CI/CD, advancing LiteHTTPD to **137 `DIR_*` `.htaccess` directives** (0 consistency gaps).

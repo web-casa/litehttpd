@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           litehttpd-admin
-Version:        3.4.1
+Version:        3.4.2
 Release:        1%{?dist}
 Summary:        Standalone zero-PHP HTTPS/UDS control panel for LiteHTTPD
 
@@ -134,6 +134,11 @@ echo ""
 %dir %attr(0700,root,root) /var/lib/litehttpd-admin
 
 %changelog
+* Tue Dec 22 2026 LiteHTTPD <noreply@litehttpd.com> - 3.4.2-1
+- Release litehttpd-admin 3.4.2: harden serveSPA redirect canonicalization
+  against leading /\ backslash protocol-relative URLs, switch webhook HMAC
+  signing to zero-prealloc streaming mac.Write(), simplify validationf() error
+  multi-wrapping, and enable CodeQL Go security-extended scanning (0 alerts)
 * Mon Dec 21 2026 LiteHTTPD <noreply@litehttpd.com> - 3.4.1-1
 - Release litehttpd-admin 3.4.1 (security hardening): multi-tenant RBAC field
   guards on /sites/{name}/detail & /proxies/{name}, BundleV1 relative static

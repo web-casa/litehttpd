@@ -1,5 +1,5 @@
 %global ols_version  1.9.6
-%global litehttpd_version 3.4.1
+%global litehttpd_version 3.4.2
 %global install_dir  /usr/local/lsws
 %global third_party_commit 0ef87715ec57d67d01964cb45e21532b0c97a12b
 %global php_version 7.4.33
@@ -46,7 +46,7 @@
 
 Name:           openlitespeed-litehttpd
 Version:        %{ols_version}
-Release:        10.litehttpd%{?dist}
+Release:        11.litehttpd%{?dist}
 Summary:        OpenLiteSpeed with LiteHTTPD patches (fully static, like official)
 AutoReqProv:    no
 
@@ -1736,6 +1736,23 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Tue Dec 22 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.6-11.litehttpd
+- Release LiteHTTPD 3.4.2 on OpenLiteSpeed 1.9.6 (Apache .htaccess parity,
+  real OLS 1.9.6 multi-line response header fix, and security/CodeQL hardening):
+  - OLS 1.9.6 lsiapi_shim: fix set_resp_header() enum mismatch between OLS
+    include/ls.h and HttpRespHeaders::add() internal ops (ADD=0, APPEND=2),
+    preserving separate Set-Cookie and Link header lines on stock & patched OLS
+  - Apache .htaccess parity & fail-open fixes: Expires weeks/optional plus/now;
+    Allow/Deny env=[!]VAR, partial IPv4 prefixes & dotted netmasks, unmatchable
+    host warnings, and Apache default Order Deny,Allow; backslash line
+    continuations; deterministic child-sibling non-shadowing in dirwalker;
+    RFC 3986 percent-encoding of decoded Redirect/RedirectMatch paths +
+    #fragment?query fix; multi-line Header edit (Set-Cookie/Link), quote
+    unescaping & printer round-trip, RequestHeader env= & %{VAR}e, and
+    fail-closed expr= rejection (aligned with litehttpd-audit LHT-HDR-001)
+  - Hardening: litehttpd-confconv O_NOFOLLOW+0644 output creation, Go admin
+    SPA backslash redirect guard & streaming HMAC signing, CodeQL C/C++ + Go
+    security-extended (0 open alerts)
 * Mon Dec 21 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.6-10.litehttpd
 - Release LiteHTTPD 3.4.1 on OpenLiteSpeed 1.9.6 (full-stack security hardening,
   137 DIR_* directives adding EsiRequireResponseHeader & EsiIncludeAllowPrefix):

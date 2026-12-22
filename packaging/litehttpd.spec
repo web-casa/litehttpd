@@ -5,7 +5,7 @@
 %global _lto_cflags %{nil}
 
 Name:           litehttpd
-Version:        3.4.1
+Version:        3.4.2
 Release:        1%{?dist}
 Summary:        Apache .htaccess compatibility module for OpenLiteSpeed
 
@@ -266,6 +266,12 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Tue Dec 22 2026 LiteHTTPD <noreply@litehttpd.com> - 3.4.2-1
+- Release LiteHTTPD 3.4.2 aligned with litehttpd-admin 3.4.2 (OLS 1.9.6
+  lsiapi_shim multi-line Set-Cookie/Link header op fix, 6 Apache .htaccess
+  parity & fail-open fixes across Expires/ACL/continuations/dirwalker/Redirect/
+  Header/RequestHeader, Apache default Order Deny,Allow, litehttpd-audit expr=
+  parity, and litehttpd-confconv O_NOFOLLOW+0644 hardening)
 * Mon Dec 21 2026 LiteHTTPD <noreply@litehttpd.com> - 3.4.1-1
 - Release LiteHTTPD 3.4.1 aligned with litehttpd-admin 3.4.1 (full-stack
   security hardening, 137 DIR_* directives adding EsiRequireResponseHeader &
