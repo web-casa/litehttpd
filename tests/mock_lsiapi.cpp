@@ -630,6 +630,26 @@ int lsi_session_get_resp_header_count(lsi_session_t *session, const char *name, 
     return static_cast<int>(it->second.size());
 }
 
+int lsi_session_get_resp_header_lines(lsi_session_t *session, const char *name, int name_len,
+                                      struct iovec *lines, int max)
+{
+    auto *m = to_mock(session);
+    if (m->fail_resp_header_read_)
+        return -1;
+    auto it = m->resp_headers_.find(make_str(name, name_len));
+    if (it == m->resp_headers_.end())
+        return 0;
+    int n = 0;
+    for (std::string &v : it->second) {
+        if (n >= max)
+            break;
+        lines[n].iov_base = &v[0];
+        lines[n].iov_len = v.size();
+        n++;
+    }
+    return n;
+}
+
 /* ---- Environment variables ---- */
 
 const char *lsi_session_get_env(lsi_session_t *session, const char *name, int name_len,

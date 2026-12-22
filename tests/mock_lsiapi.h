@@ -224,6 +224,8 @@ int lsi_session_remove_resp_header(lsi_session_t *session, const char *name, int
 
 /* Get count of response headers with a given name */
 int lsi_session_get_resp_header_count(lsi_session_t *session, const char *name, int name_len);
+int lsi_session_get_resp_header_lines(lsi_session_t *session, const char *name, int name_len,
+                                      struct iovec *lines, int max);
 
 /* Environment variables */
 const char *lsi_session_get_env(lsi_session_t *session, const char *name, int name_len,
@@ -490,6 +492,8 @@ class MockSession {
                                                 int);
     friend int ::lsi_session_remove_resp_header(lsi_session_t *, const char *, int);
     friend int ::lsi_session_get_resp_header_count(lsi_session_t *, const char *, int);
+    friend int ::lsi_session_get_resp_header_lines(lsi_session_t *, const char *, int,
+                                                   struct iovec *, int);
     friend const char * ::lsi_session_get_env(lsi_session_t *, const char *, int, int *);
     friend int ::lsi_session_set_env(lsi_session_t *, const char *, int, const char *, int);
     friend int ::lsi_session_get_status(lsi_session_t *);

@@ -146,9 +146,24 @@ TEST(ExpiresParse, MissingAccess_ReturnsError)
     EXPECT_EQ(parse_expires_duration("plus 1 hour"), -1L);
 }
 
-TEST(ExpiresParse, MissingPlus_ReturnsError)
+/* Apache mod_expires: "The plus keyword is optional." */
+TEST(ExpiresParse, PlusKeywordIsOptional)
 {
-    EXPECT_EQ(parse_expires_duration("access 1 hour"), -1L);
+    EXPECT_EQ(parse_expires_duration("access 1 hour"), 3600L);
+    EXPECT_EQ(parse_expires_duration("access 1 month 2 days"), 2764800L);
+}
+
+TEST(ExpiresParse, Weeks)
+{
+    EXPECT_EQ(parse_expires_duration("access plus 1 week"), 604800L);
+    EXPECT_EQ(parse_expires_duration("access plus 2 WEEKS"), 1209600L);
+    EXPECT_EQ(parse_expires_duration("modification plus 1 week 1 day"), 691200L);
+}
+
+TEST(ExpiresParse, NowIsAnAliasForAccess)
+{
+    EXPECT_EQ(parse_expires_duration("now plus 1 day"), 86400L);
+    EXPECT_EQ(parse_expires_duration("nowhere plus 1 day"), -1L);
 }
 
 TEST(ExpiresParse, MissingNumber_ReturnsError)

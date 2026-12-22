@@ -8,6 +8,7 @@
  * Validates: Requirements 2.1, 2.2, 2.3, 9.1
  */
 #include "htaccess_parser.h"
+#include "htaccess_cidr.h"
 #include "htaccess_expires.h"
 #include "htaccess_expr.h"
 #include "htaccess_regex.h"
@@ -247,21 +248,14 @@ static char *extract_env_condition(char *value)
     if (last_quote)
         search_start = last_quote + 1;
 
-    /* Find " env=" in the suffix area only */
-    char *env_pos = strstr(search_start, " env=");
-    if (!env_pos) {
-        /* Also check without leading space if search_start is at beginning */
-        if (search_start == value) {
-            /* No quotes at all — search the whole string */
-            char *s = value;
-            while ((s = strstr(s, " env=")) != NULL) {
-                env_pos = s;
-                s += 5;
-            }
-        }
-        if (!env_pos)
-            return NULL;
+    /* Find the last whitespace-preceded case-insensitive "env=" in the suffix area. */
+    char *env_pos = NULL;
+    for (char *s = search_start; *s; s++) {
+        if ((s[0] == ' ' || s[0] == '\t') && strncasecmp(s + 1, "env=", 4) == 0)
+            env_pos = s;
     }
+    if (!env_pos)
+        return NULL;
 
     /* Extract the var name (everything after "env=") */
     char *var_start = env_pos + 5; /* skip " env=" */
@@ -297,6 +291,95 @@ static char *extract_env_condition(char *value)
     }
 
     return condition;
+}
+
+/**
+ * Parse the optional trailing condition of Header/RequestHeader: `env=[!]VAR`.
+ * `expr=` conditions are not implemented; reporting them as a syntax error skips
+ * the line, whereas ignoring them would apply the header unconditionally.
+ *
+ * @return 0 when p is empty or a valid env= condition (*out_env may be set),
+ *         -1 for an unsupported expr= condition, 1 for anything else.
+ */
+static int parse_header_condition(const char *p, char **out_env)
+{
+    p = skip_ws(p);
+    if (!*p)
+        return 0;
+    if (strncasecmp((*p == '"' || *p == '\'') ? p + 1 : p, "expr=", 5) == 0)
+        return -1;
+    if (strncasecmp(p, "env=", 4) != 0)
+        return 1;
+    const char *var = p + 4;
+    size_t n = trimmed_len(var, strlen(var));
+    if (n == 0)
+        return 1;
+    for (size_t i = 0; i < n; i++) {
+        if (isspace((unsigned char)var[i]))
+            return 1;
+    }
+    *out_env = strndup(var, n);
+    return *out_env ? 0 : -1;
+}
+
+/**
+ * Parse the value (and optional condition) of Header/RequestHeader set & co.
+ *
+ * A quoted value ends at the first unescaped matching quote; `\\"` and `\\\\`
+ * inside it are unescaped like Apache's ap_getword_conf(). Lines that do not
+ * have the form `value [condition]` keep the historical rest-of-line handling
+ * (unquoted multi-word values).
+ *
+ * @return malloc'd value, or NULL on error.
+ */
+static char *parse_header_value(const char *p, char **out_env)
+{
+    p = skip_ws(p);
+    if (*p == '"' || *p == '\'') {
+        char q = *p;
+        char *val = (char *)malloc(strlen(p));
+        if (!val)
+            return NULL;
+        size_t n = 0;
+        const char *s = p + 1;
+        while (*s && *s != q) {
+            if (*s == '\\' && (s[1] == '\\' || s[1] == q))
+                s++;
+            val[n++] = *s++;
+        }
+        val[n] = '\0';
+        if (*s == q && (s[1] == '\0' || isspace((unsigned char)s[1]))) {
+            int crc = parse_header_condition(s + 1, out_env);
+            if (crc == 0)
+                return val;
+            if (crc < 0) {
+                free(val);
+                return NULL;
+            }
+        }
+        free(val);
+    } else {
+        const char *s = p;
+        while (*s && !isspace((unsigned char)*s))
+            s++;
+        while (*s) {
+            s = skip_ws(s);
+            if (!*s)
+                break;
+            char *env = NULL;
+            int crc = parse_header_condition(s, &env);
+            free(env); /* extract_env_condition() below handles env= */
+            if (crc < 0)
+                return NULL;
+            while (*s && !isspace((unsigned char)*s))
+                s++;
+        }
+    }
+
+    char *value = rest_of_line(&p);
+    if (value)
+        *out_env = extract_env_condition(value);
+    return value;
 }
 
 /**
@@ -368,40 +451,21 @@ static htaccess_directive_t *parse_header(const char *args, int line)
             free(edit_pattern);
             return NULL;
         }
-        /* Check remaining for env= condition */
-        const char *remaining = skip_ws(p);
-        if (remaining && strncasecmp(remaining, "env=", 4) == 0) {
-            const char *var = remaining + 4;
-            if (*var != '\0') {
-                /* Trim trailing whitespace */
-                size_t vlen = strlen(var);
-                while (vlen > 0 && isspace((unsigned char)var[vlen - 1]))
-                    vlen--;
-                if (vlen > 0)
-                    env_cond = strndup(var, vlen);
-            }
+        if (parse_header_condition(p, &env_cond) < 0) {
+            free(name);
+            free(edit_pattern);
+            free(value);
+            return NULL;
         }
     } else if (needs_value) {
-        value = rest_of_line(&p);
+        value = parse_header_value(p, &env_cond);
         if (!value) {
             free(name);
             return NULL;
         }
-        env_cond = extract_env_condition(value);
-    } else {
-        /* unset: check rest of line for env= condition */
-        const char *remaining = skip_ws(p);
-        if (remaining && strncasecmp(remaining, "env=", 4) == 0) {
-            const char *var = remaining + 4;
-            if (*var != '\0') {
-                /* Trim trailing whitespace from var */
-                size_t vlen = strlen(var);
-                while (vlen > 0 && isspace((unsigned char)var[vlen - 1]))
-                    vlen--;
-                if (vlen > 0)
-                    env_cond = strndup(var, vlen);
-            }
-        }
+    } else if (parse_header_condition(p, &env_cond) < 0) {
+        free(name);
+        return NULL;
     }
 
     htaccess_directive_t *d = alloc_directive(type, line);
@@ -421,7 +485,7 @@ static htaccess_directive_t *parse_header(const char *args, int line)
 }
 
 /**
- * Parse: RequestHeader set|unset <name> [<value>]
+ * Parse: RequestHeader set|unset <name> [<value>] [env=[!]VAR]
  */
 static htaccess_directive_t *parse_request_header(const char *args, int line)
 {
@@ -449,22 +513,28 @@ static htaccess_directive_t *parse_request_header(const char *args, int line)
         return NULL;
 
     char *value = NULL;
+    char *env_cond = NULL;
     if (needs_value) {
-        value = rest_of_line(&p);
+        value = parse_header_value(p, &env_cond);
         if (!value) {
             free(name);
             return NULL;
         }
+    } else if (parse_header_condition(p, &env_cond) < 0) {
+        free(name);
+        return NULL;
     }
 
     htaccess_directive_t *d = alloc_directive(type, line);
     if (!d) {
         free(name);
         free(value);
+        free(env_cond);
         return NULL;
     }
     d->name = name;
     d->value = value;
+    d->env_condition = env_cond;
     return d;
 }
 
@@ -612,6 +682,32 @@ static htaccess_directive_t *parse_order(const char *args, int line)
 }
 
 /**
+ * Warn once per (re)parse about Allow/Deny hosts that can never match, such as
+ * host names (reverse DNS is not performed) or typos. Without this, a dropped
+ * `Deny from bad.example.com` is indistinguishable from a working rule.
+ */
+static void warn_unmatchable_acl_host(const char *directive, const char *value, int line)
+{
+    cidr_v4_t v4;
+    cidr_v6_t v6;
+    if (strcasecmp(value, "all") == 0)
+        return;
+    if (strncasecmp(value, "env=", 4) == 0) {
+        const char *var = value + 4;
+        if (*var == '!')
+            var++;
+        if (*var != '\0')
+            return;
+    }
+    if (cidr_parse_host_spec(value, &v4) == 0 || cidr_v6_parse(value, &v6) == 0)
+        return;
+    lsi_log(NULL, LSI_LOG_WARN,
+            "[htaccess] line %d: '%s from %s' is not an address, CIDR, netmask, 'all', or env= "
+            "rule and will never match (host names are not supported)",
+            line, directive, value);
+}
+
+/**
  * Parse: Allow from <cidr|all> [<cidr|all> ...]
  * Emits one DIR_ALLOW_FROM node per host/CIDR token (Apache multi-host syntax).
  */
@@ -633,6 +729,7 @@ static htaccess_directive_t *parse_allow_from(const char *args, int line)
             htaccess_directives_free(list_head);
             return NULL;
         }
+        warn_unmatchable_acl_host("Allow", value, line);
         d->value = value;
         append_directive(&list_head, &list_tail, d);
     }
@@ -661,6 +758,7 @@ static htaccess_directive_t *parse_deny_from(const char *args, int line)
             htaccess_directives_free(list_head);
             return NULL;
         }
+        warn_unmatchable_acl_host("Deny", value, line);
         d->value = value;
         append_directive(&list_head, &list_tail, d);
     }
@@ -5324,12 +5422,34 @@ htaccess_parse_status_t htaccess_parse_ex(const char *content, size_t len, const
     /* Length-bounded line splitting (immune to embedded NUL truncation) */
     char *cur = buf;
     char *buf_end = buf + len;
+    int next_line_num = 1;
     while (cur < buf_end && !oom_hit) {
-        line_num++;
+        line_num = next_line_num;
 
-        char *eol = (char *)memchr(cur, '\n', (size_t)(buf_end - cur));
-        size_t raw_len = eol ? (size_t)(eol - cur) : (size_t)(buf_end - cur);
-        char *next_cur = eol ? eol + 1 : buf_end;
+        /* Fold Apache line continuations: a '\\' immediately before the newline
+         * joins the next physical line. Segments are compacted leftwards inside
+         * buf, so each byte moves at most once. line_num stays the first
+         * physical line of the logical line. */
+        char *eol;
+        size_t raw_len = 0;
+        char *next_cur = cur;
+        for (;;) {
+            char *seg = next_cur;
+            eol = (char *)memchr(seg, '\n', (size_t)(buf_end - seg));
+            size_t seg_len = eol ? (size_t)(eol - seg) : (size_t)(buf_end - seg);
+            next_cur = eol ? eol + 1 : buf_end;
+            next_line_num++;
+            if (seg != cur + raw_len)
+                memmove(cur + raw_len, seg, seg_len);
+            raw_len += seg_len;
+
+            size_t strip = (seg_len > 0 && cur[raw_len - 1] == '\r') ? 1 : 0;
+            if (!eol || seg_len <= strip || cur[raw_len - 1 - strip] != '\\')
+                break;
+            raw_len -= strip + 1;
+            if (next_cur >= buf_end)
+                break;
+        }
 
         /* Reject any line containing an embedded NUL byte (H8) */
         if (memchr(cur, '\0', raw_len) != NULL) {
@@ -5340,8 +5460,7 @@ htaccess_parse_status_t htaccess_parse_ex(const char *content, size_t len, const
             continue;
         }
 
-        if (eol)
-            *eol = '\0';
+        cur[raw_len] = '\0'; /* newline, NUL terminator, or already-consumed byte */
 
         /* Trim trailing \r (Windows line endings) and whitespace */
         size_t llen = raw_len;

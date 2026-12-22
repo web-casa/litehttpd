@@ -21,22 +21,8 @@
 #include <stdio.h>
 
 /**
- * Count dots in a string (for Apache-style prefix length derivation).
- */
-static int count_dots(const char *s)
-{
-    int n = 0;
-    for (; *s; s++)
-        if (*s == '.')
-            n++;
-    return n;
-}
-
-/**
  * Check if client IP (v4) matches a space-separated list of CIDR ranges.
- * Supports Apache-style prefix matching: if a token has no '/', auto-derive
- * the prefix length from the number of dots:
- *   0 dots → /8, 1 dot → /16, 2 dots → /24, 3 dots → /32
+ * Partial addresses ("10.1") and netmasks are handled by cidr_parse_host_spec().
  * Returns 1 if any CIDR matches, 0 otherwise.
  */
 static int ip_in_cidr_list_v4(uint32_t client_ip, const char *cidr_list)
@@ -53,53 +39,10 @@ static int ip_in_cidr_list_v4(uint32_t client_ip, const char *cidr_list)
     char *saveptr = NULL;
     char *tok = strtok_r(buf, " \t", &saveptr);
     while (tok) {
-        /* If no slash, try Apache-style prefix derivation for IPv4 */
-        if (!strchr(tok, '/') && !strchr(tok, ':') && strcasecmp(tok, "all") != 0) {
-            int dots = count_dots(tok);
-            int prefix;
-            switch (dots) {
-            case 0:
-                prefix = 8;
-                break;
-            case 1:
-                prefix = 16;
-                break;
-            case 2:
-                prefix = 24;
-                break;
-            default:
-                prefix = 32;
-                break;
-            }
-            /* Pad incomplete address with .0 and append /prefix */
-            char cidr_buf[64];
-            int pad = 3 - dots; /* number of ".0" to append */
-            char padded[48];
-            snprintf(padded, sizeof(padded), "%s", tok);
-            for (int p = 0; p < pad; p++) {
-                size_t plen = strlen(padded);
-                if (plen + 2 >= sizeof(padded))
-                    break;
-                padded[plen] = '.';
-                padded[plen + 1] = '0';
-                padded[plen + 2] = '\0';
-            }
-            snprintf(cidr_buf, sizeof(cidr_buf), "%s/%d", padded, prefix);
-            cidr_v4_t cidr;
-            if (cidr_parse(cidr_buf, &cidr) == 0) {
-                if (cidr_match(&cidr, client_ip)) {
-                    matched = 1;
-                    break;
-                }
-            }
-        } else {
-            cidr_v4_t cidr;
-            if (cidr_parse(tok, &cidr) == 0) {
-                if (cidr_match(&cidr, client_ip)) {
-                    matched = 1;
-                    break;
-                }
-            }
+        cidr_v4_t cidr;
+        if (cidr_parse_host_spec(tok, &cidr) == 0 && cidr_match(&cidr, client_ip)) {
+            matched = 1;
+            break;
         }
         tok = strtok_r(NULL, " \t", &saveptr);
     }

@@ -132,6 +132,42 @@ static int strbuf_append_rw_token(strbuf_t *sb, const char *s)
     return strbuf_append_n(sb, &q, 1);
 }
 
+static int contains_ws_keyword_ci(const char *s, const char *kw)
+{
+    size_t kw_len = strlen(kw);
+    for (const char *p = s; *p; p++) {
+        if ((*p == ' ' || *p == '\t') && strncasecmp(p + 1, kw, kw_len) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/**
+ * Print a Header/RequestHeader value. It is quoted (with `"` and `\\` escaped)
+ * only when the bare text would be parsed back differently.
+ */
+static int strbuf_append_header_value(strbuf_t *sb, const char *s, int quote_spaces)
+{
+    if (!s)
+        return 0;
+    size_t len = strlen(s);
+    int need_quote = len == 0 || s[0] == '"' || s[0] == '\'' || isspace((unsigned char)s[0]) ||
+                     isspace((unsigned char)s[len - 1]) || s[len - 1] == '\\' ||
+                     contains_ws_keyword_ci(s, "env=") || strcasestr(s, "expr=") != NULL ||
+                     (quote_spaces && (strchr(s, ' ') != NULL || strchr(s, '\t') != NULL));
+    if (!need_quote)
+        return strbuf_append(sb, s);
+    if (strbuf_append_n(sb, "\"", 1) != 0)
+        return -1;
+    for (const char *p = s; *p; p++) {
+        if ((*p == '"' || *p == '\\') && strbuf_append_n(sb, "\\", 1) != 0)
+            return -1;
+        if (strbuf_append_n(sb, p, 1) != 0)
+            return -1;
+    }
+    return strbuf_append_n(sb, "\"", 1);
+}
+
 /* ------------------------------------------------------------------ */
 /*  Per-directive printers                                             */
 /* ------------------------------------------------------------------ */
@@ -168,7 +204,7 @@ static int print_directive(strbuf_t *sb, const htaccess_directive_t *d)
             return -1;
         if (strbuf_append(sb, " ") != 0)
             return -1;
-        if (strbuf_append(sb, d->value) != 0)
+        if (strbuf_append_header_value(sb, d->value, 0) != 0)
             return -1;
         if (print_env_suffix(sb, d) != 0)
             return -1;
@@ -190,7 +226,7 @@ static int print_directive(strbuf_t *sb, const htaccess_directive_t *d)
             return -1;
         if (strbuf_append(sb, " ") != 0)
             return -1;
-        if (strbuf_append(sb, d->value) != 0)
+        if (strbuf_append_header_value(sb, d->value, 0) != 0)
             return -1;
         if (print_env_suffix(sb, d) != 0)
             return -1;
@@ -203,7 +239,7 @@ static int print_directive(strbuf_t *sb, const htaccess_directive_t *d)
             return -1;
         if (strbuf_append(sb, " ") != 0)
             return -1;
-        if (strbuf_append(sb, d->value) != 0)
+        if (strbuf_append_header_value(sb, d->value, 0) != 0)
             return -1;
         if (print_env_suffix(sb, d) != 0)
             return -1;
@@ -216,7 +252,7 @@ static int print_directive(strbuf_t *sb, const htaccess_directive_t *d)
             return -1;
         if (strbuf_append(sb, " ") != 0)
             return -1;
-        if (strbuf_append(sb, d->value) != 0)
+        if (strbuf_append_header_value(sb, d->value, 0) != 0)
             return -1;
         if (print_env_suffix(sb, d) != 0)
             return -1;
@@ -229,22 +265,21 @@ static int print_directive(strbuf_t *sb, const htaccess_directive_t *d)
         if (strbuf_append(sb, d->name) != 0)
             return -1;
         if (d->value) {
-            int q = (strchr(d->value, ' ') != NULL);
             if (strbuf_append(sb, " ") != 0)
                 return -1;
-            if (q && strbuf_append(sb, "\"") != 0)
-                return -1;
-            if (strbuf_append(sb, d->value) != 0)
-                return -1;
-            if (q && strbuf_append(sb, "\"") != 0)
+            if (strbuf_append_header_value(sb, d->value, 1) != 0)
                 return -1;
         }
+        if (print_env_suffix(sb, d) != 0)
+            return -1;
         break;
 
     case DIR_REQUEST_HEADER_UNSET:
         if (strbuf_append(sb, "RequestHeader unset ") != 0)
             return -1;
         if (strbuf_append(sb, d->name) != 0)
+            return -1;
+        if (print_env_suffix(sb, d) != 0)
             return -1;
         break;
 
@@ -497,7 +532,7 @@ static int print_directive(strbuf_t *sb, const htaccess_directive_t *d)
             return -1;
         if (strbuf_append(sb, " ") != 0)
             return -1;
-        if (strbuf_append(sb, d->value) != 0)
+        if (strbuf_append_header_value(sb, d->value, 0) != 0)
             return -1;
         if (print_env_suffix(sb, d) != 0)
             return -1;
@@ -519,7 +554,7 @@ static int print_directive(strbuf_t *sb, const htaccess_directive_t *d)
             return -1;
         if (strbuf_append(sb, " ") != 0)
             return -1;
-        if (strbuf_append(sb, d->value) != 0)
+        if (strbuf_append_header_value(sb, d->value, 0) != 0)
             return -1;
         if (print_env_suffix(sb, d) != 0)
             return -1;
@@ -532,7 +567,7 @@ static int print_directive(strbuf_t *sb, const htaccess_directive_t *d)
             return -1;
         if (strbuf_append(sb, " ") != 0)
             return -1;
-        if (strbuf_append(sb, d->value) != 0)
+        if (strbuf_append_header_value(sb, d->value, 0) != 0)
             return -1;
         if (print_env_suffix(sb, d) != 0)
             return -1;
@@ -545,7 +580,7 @@ static int print_directive(strbuf_t *sb, const htaccess_directive_t *d)
             return -1;
         if (strbuf_append(sb, " ") != 0)
             return -1;
-        if (strbuf_append(sb, d->value) != 0)
+        if (strbuf_append_header_value(sb, d->value, 0) != 0)
             return -1;
         if (print_env_suffix(sb, d) != 0)
             return -1;

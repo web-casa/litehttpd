@@ -1988,14 +1988,41 @@ fn audit_content_with_inherited(
                             .to_string(),
                 });
             }
-            "header" => {
+            "header" | "requestheader" => {
                 let mut has_early = false;
-                for t in tokens.iter().skip(1) {
+                let mut has_expr = false;
+                let mut idx = 1usize;
+                if name_lower == "header" {
+                    if let Some(tok) = tokens.get(idx) {
+                        if tok.eq_ignore_ascii_case("always")
+                            || tok.eq_ignore_ascii_case("onsuccess")
+                        {
+                            idx += 1;
+                        }
+                    }
+                }
+                let action_lower = tokens
+                    .get(idx)
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let cond_start = match action_lower.as_str() {
+                    "unset" => idx + 2,
+                    "edit" | "edit*" => idx + 4,
+                    _ => idx + 3,
+                };
+                for (pos, t) in tokens.iter().enumerate().skip(1) {
                     if t.starts_with('#') {
                         break;
                     }
                     if t.eq_ignore_ascii_case("early") {
                         has_early = true;
+                        break;
+                    }
+                    if pos >= cond_start
+                        && t.len() >= 5
+                        && t.as_bytes()[..5].eq_ignore_ascii_case(b"expr=")
+                    {
+                        has_expr = true;
                         break;
                     }
                 }
@@ -2005,12 +2032,30 @@ fn audit_content_with_inherited(
                         line: l.line_no,
                         status: FindingStatus::Partial,
                         rule_id: "LHT-HDR-001",
-                        directive: "Header early".to_string(),
+                        directive: format!("{} early", name),
                         raw: trimmed.to_string(),
-                        message: "'early' condition on Header is not supported by LiteHTTPD."
-                            .to_string(),
+                        message: format!(
+                            "'early' condition on {} is not supported by LiteHTTPD.",
+                            name
+                        ),
                         suggestion:
                             "Use 'Header always set ...' or 'Header set ...' without 'early'."
+                                .to_string(),
+                    });
+                } else if has_expr {
+                    report.partial += 1;
+                    report.findings.push(Finding {
+                        line: l.line_no,
+                        status: FindingStatus::Partial,
+                        rule_id: "LHT-HDR-001",
+                        directive: format!("{} expr=", name),
+                        raw: trimmed.to_string(),
+                        message: format!(
+                            "'expr=' condition on {} is not supported by LiteHTTPD and is rejected by the runtime parser.",
+                            name
+                        ),
+                        suggestion:
+                            "Wrap the directive in '<If \"...\">' or use 'SetEnvIf' with 'env=VAR'."
                                 .to_string(),
                     });
                 } else {
@@ -4239,6 +4284,22 @@ AltchaIf %{REQUEST_METHOD} == 'POST' && -R '203.0.113.0/24'
             assert!(err.contains("symlink"));
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn flags_header_and_requestheader_expr_conditions() {
+        let rep = audit_content(
+            "hdr-expr/.htaccess",
+            "Header set X-A \"v\" \"expr=%{REQUEST_STATUS} == 200\"\n\
+             Header unset X-B expr=true\n\
+             RequestHeader set X-C v expr=true\n\
+             Header set X-Literal \"expr=value\"\n\
+             RequestHeader set X-Ok \"v\" env=IS_TLS\n",
+        );
+        assert_eq!(rep.partial, 3);
+        assert_eq!(rep.supported, 2);
+        assert_eq!(rep.unsupported, 0);
+        assert!(rep.findings.iter().all(|f| f.rule_id == "LHT-HDR-001"));
     }
 
     #[test]

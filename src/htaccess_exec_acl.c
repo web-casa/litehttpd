@@ -21,6 +21,7 @@
  *   - "all"           → matches any IP
  *   - "A.B.C.D"       → matches a single IP (/32)
  *   - "A.B.C.D/N"     → matches a CIDR range
+ *   - "A.B.C.D/M.M.M.M", "A", "A.B", "A.B.C" (Apache netmask / partial address)
  *
  * @param rule_value  The Allow/Deny rule string (e.g. "192.168.1.0/24").
  * @param client_ip   Client IP as uint32_t in host byte order.
@@ -38,7 +39,7 @@ static int ip_matches_rule_v4(const char *rule_value, uint32_t client_ip)
         return 1;
 
     /* Parse CIDR/IP and match */
-    if (cidr_parse(rule_value, &cidr) != 0)
+    if (cidr_parse_host_spec(rule_value, &cidr) != 0)
         return 0; /* Invalid rule — skip */
 
     return cidr_match(&cidr, client_ip);
@@ -67,10 +68,30 @@ static int ip_matches_rule_v6(const char *rule_value, const uint8_t client_v6[16
     return cidr_v6_match(&cidr, client_v6);
 }
 
+/**
+ * Evaluate the `env=VAR` / `env=!VAR` form of Allow/Deny.
+ *
+ * @return 1 or 0 for match / no match, -1 if rule_value is not an env rule.
+ */
+static int env_matches_rule(lsi_session_t *session, const char *rule_value)
+{
+    if (strncasecmp(rule_value, "env=", 4) != 0)
+        return -1;
+    const char *var = rule_value + 4;
+    int negated = (*var == '!');
+    if (negated)
+        var++;
+    if (!*var)
+        return 0;
+    int len = 0;
+    int is_set = (lsi_session_get_env(session, var, (int)strlen(var), &len) != NULL);
+    return negated ? !is_set : is_set;
+}
+
 int exec_access_control(lsi_session_t *session, const htaccess_directive_t *directives)
 {
     const htaccess_directive_t *dir;
-    acl_order_t order = ORDER_ALLOW_DENY; /* default */
+    acl_order_t order = ORDER_DENY_ALLOW; /* mod_access_compat default */
     int have_order = 0;
     int allow_matched = 0;
     int deny_matched = 0;
@@ -150,15 +171,16 @@ int exec_access_control(lsi_session_t *session, const htaccess_directive_t *dire
 
     /* Check all Allow and Deny rules */
     for (dir = directives; dir; dir = dir->next) {
-        if (dir->type == DIR_ALLOW_FROM && dir->value) {
-            int m = is_ipv6 ? ip_matches_rule_v6(dir->value, client_v6)
-                            : ip_matches_rule_v4(dir->value, client_ip);
-            if (m)
+        if ((dir->type != DIR_ALLOW_FROM && dir->type != DIR_DENY_FROM) || !dir->value)
+            continue;
+        int m = env_matches_rule(session, dir->value);
+        if (m < 0)
+            m = is_ipv6 ? ip_matches_rule_v6(dir->value, client_v6)
+                        : ip_matches_rule_v4(dir->value, client_ip);
+        if (m > 0) {
+            if (dir->type == DIR_ALLOW_FROM)
                 allow_matched = 1;
-        } else if (dir->type == DIR_DENY_FROM && dir->value) {
-            int m = is_ipv6 ? ip_matches_rule_v6(dir->value, client_v6)
-                            : ip_matches_rule_v4(dir->value, client_ip);
-            if (m)
+            else
                 deny_matched = 1;
         }
     }

@@ -771,4 +771,57 @@ TEST_F(AbiHandshakeTest, NullVhostSkipsVhostDependentReqVarCalls)
     api_.get_mapped_context_uri = orig_get_mapped_context_uri;
 }
 
+TEST_F(AbiHandshakeTest, RespHeaderAddAndAppendMatchOlsInternalHeaderOps)
+{
+    static int last_op = -1;
+    static std::string last_name;
+    static std::string last_val;
+    last_op = -1;
+    last_name.clear();
+    last_val.clear();
+
+    api_.set_resp_header = [](const lsi_session_t *, unsigned int, const char *name, int name_len,
+                              const char *val, int val_len, int op) -> int {
+        last_op = op;
+        last_name.assign(name ? name : "", name ? static_cast<size_t>(name_len) : 0u);
+        last_val.assign(val ? val : "", val ? static_cast<size_t>(val_len) : 0u);
+        return 0;
+    };
+    api_.get_resp_header = [](const lsi_session_t *, unsigned int, const char *, int,
+                              struct iovec *iov, int max_iov) -> int {
+        static char c1[] = "a=1";
+        static char c2[] = "b=2";
+        if (max_iov >= 2) {
+            iov[0].iov_base = c1;
+            iov[0].iov_len = 3;
+            iov[1].iov_base = c2;
+            iov[1].iov_len = 3;
+        }
+        return 2;
+    };
+
+    int dummy = 0;
+    auto *sess = reinterpret_cast<lsi_session_t *>(&dummy);
+
+    /* OLS HttpRespHeaders::add() uses LSI_HEADER_ADD=0 (separate line), NOT LSI_HEADEROP_ADD=3
+     * (which OLS treats as LSI_HEADER_MERGE and collapses Set-Cookie with commas). */
+    EXPECT_EQ(lsi_session_add_resp_header(sess, "Set-Cookie", 10, "a=1", 3), 0);
+    EXPECT_EQ(last_op, 0);
+    EXPECT_EQ(last_name, "Set-Cookie");
+    EXPECT_EQ(last_val, "a=1");
+
+    /* OLS HttpRespHeaders::add() uses LSI_HEADER_APPEND=2 (comma append), NOT LSI_HEADEROP_APPEND=1
+     * (which OLS treats as LSI_HEADER_SET and overwrites the existing value). */
+    EXPECT_EQ(lsi_session_append_resp_header(sess, "Link", 4, "</a>; rel=preload", 17), 0);
+    EXPECT_EQ(last_op, 2);
+    EXPECT_EQ(last_name, "Link");
+    EXPECT_EQ(last_val, "</a>; rel=preload");
+
+    struct iovec lines[4];
+    int n = lsi_session_get_resp_header_lines(sess, "Set-Cookie", 10, lines, 4);
+    ASSERT_EQ(n, 2);
+    EXPECT_EQ(std::string(static_cast<const char *>(lines[0].iov_base), lines[0].iov_len), "a=1");
+    EXPECT_EQ(std::string(static_cast<const char *>(lines[1].iov_base), lines[1].iov_len), "b=2");
+}
+
 } // namespace

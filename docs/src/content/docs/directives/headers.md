@@ -16,8 +16,8 @@ The Headers directives allow you to set, modify, and remove HTTP response header
 | `Header add` | `Header [always] add name value` | Add a header, even if one with the same name exists |
 | `Header edit` | `Header [always] edit name regex replacement` | Edit a header value using a regex (first match only) |
 | `Header edit*` | `Header [always] edit* name regex replacement` | Edit a header value using a regex (all matches) |
-| `RequestHeader set` | `RequestHeader set name value` | Set a request header passed to the backend |
-| `RequestHeader unset` | `RequestHeader unset name` | Remove a request header before it reaches the backend |
+| `RequestHeader set` | `RequestHeader set name value [env=VAR]` | Set a request header passed to the backend |
+| `RequestHeader unset` | `RequestHeader unset name [env=VAR]` | Remove a request header before it reaches the backend |
 
 The optional `always` keyword applies the header operation on all responses, including error responses (4xx, 5xx). Without `always`, headers are only applied to successful responses.
 

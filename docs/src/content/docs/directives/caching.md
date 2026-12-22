@@ -8,8 +8,8 @@ description: Expires and cache control directives
 | Directive | Syntax |
 |-----------|--------|
 | `ExpiresActive` | `ExpiresActive On\|Off` |
-| `ExpiresByType` | `ExpiresByType MIME-type "base plus num unit"` |
-| `ExpiresDefault` | `ExpiresDefault "base plus num unit"` |
+| `ExpiresByType` | `ExpiresByType MIME-type "base [plus] num unit"` |
+| `ExpiresDefault` | `ExpiresDefault "base [plus] num unit"` |
 
 ## Time Units
 
@@ -20,6 +20,7 @@ description: Expires and cache control directives
 | Base | Meaning |
 |------|---------|
 | `access` | Time of client access (request time) |
+| `now` | Alias for `access` (Apache `mod_expires`) |
 | `modification` | File modification time (treated as access in OLS) |
 
 ## Examples

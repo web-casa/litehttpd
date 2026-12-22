@@ -10,8 +10,8 @@ description: 访问控制指令参考
 | 指令 | 语法 | 说明 |
 |------|------|------|
 | `Order` | `Order Allow,Deny` 或 `Order Deny,Allow` | 设置 Allow/Deny 规则的评估顺序 |
-| `Allow from` | `Allow from ip\|cidr\|all` | 允许来自指定地址的访问 |
-| `Deny from` | `Deny from ip\|cidr\|all` | 拒绝来自指定地址的访问 |
+| `Allow from` | `Allow from ip\|partial-ip\|cidr\|net/mask\|env=[!]VAR\|all` | 允许来自指定地址的访问 |
+| `Deny from` | `Deny from ip\|partial-ip\|cidr\|net/mask\|env=[!]VAR\|all` | 拒绝来自指定地址的访问 |
 | `Require all granted` | `Require all granted` | 允许所有人访问（现代语法） |
 | `Require all denied` | `Require all denied` | 拒绝所有人访问（现代语法） |
 | `Require ip` | `Require ip ip\|cidr [...]` | 允许来自指定 IP 或 CIDR 范围的访问 |

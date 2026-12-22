@@ -129,6 +129,55 @@ int cidr_parse(const char *cidr_str, cidr_v4_t *out)
     return 0;
 }
 
+int cidr_parse_host_spec(const char *spec, cidr_v4_t *out)
+{
+    if (!spec || !out)
+        return -1;
+    if (cidr_parse(spec, out) == 0)
+        return 0;
+
+    /* network/netmask */
+    const char *slash = strchr(spec, '/');
+    if (slash) {
+        uint32_t net = 0;
+        uint32_t mask = 0;
+        const char *end = NULL;
+        if (parse_ipv4(spec, &net, &end) != 0 || end != slash ||
+            parse_ipv4(slash + 1, &mask, &end) != 0 || *end != '\0')
+            return -1;
+        out->mask = mask;
+        out->network = net & mask;
+        return 0;
+    }
+
+    /* Partial address: 1-3 octets, optional trailing dot. Pad with ".0" octets
+     * so parse_ipv4() keeps validating every octet the same way. */
+    char buf[32];
+    size_t len = strlen(spec);
+    if (len > 0 && spec[len - 1] == '.')
+        len--;
+    if (len == 0 || len > 11) /* "255.255.255" */
+        return -1;
+    memcpy(buf, spec, len);
+    buf[len] = '\0';
+    int octets = 1;
+    for (size_t i = 0; i < len; i++)
+        octets += (buf[i] == '.');
+    if (octets > 3)
+        return -1;
+    for (int i = octets; i < 4; i++) {
+        memcpy(buf + len, ".0", 3);
+        len += 2;
+    }
+    uint32_t net = 0;
+    const char *end = NULL;
+    if (parse_ipv4(buf, &net, &end) != 0 || *end != '\0')
+        return -1;
+    out->mask = prefix_to_mask(octets * 8);
+    out->network = net & out->mask;
+    return 0;
+}
+
 int cidr_match(const cidr_v4_t *cidr, uint32_t ip)
 {
     if (!cidr)

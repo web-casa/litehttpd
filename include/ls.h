@@ -508,6 +508,11 @@ int lsi_session_append_resp_header(lsi_session_t *session, const char *name, int
                                    const char *val, int val_len);
 int lsi_session_remove_resp_header(lsi_session_t *session, const char *name, int name_len);
 int lsi_session_get_resp_header_count(lsi_session_t *session, const char *name, int name_len);
+/* Fetch each field line of a (possibly repeated) response header separately, without
+ * joining. The returned slices are only valid until the next response header write.
+ * Returns the number of slices written (<= max), or -1 on error. */
+int lsi_session_get_resp_header_lines(lsi_session_t *session, const char *name, int name_len,
+                                      struct iovec *lines, int max);
 
 /* Environment variables */
 const char *lsi_session_get_env(lsi_session_t *session, const char *name, int name_len,

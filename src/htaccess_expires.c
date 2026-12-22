@@ -17,6 +17,7 @@
 #define SECS_PER_MINUTE 60L
 #define SECS_PER_HOUR 3600L
 #define SECS_PER_DAY 86400L
+#define SECS_PER_WEEK 604800L
 #define SECS_PER_MONTH 2592000L /* 30 days */
 #define SECS_PER_YEAR 31536000L /* 365 days */
 
@@ -65,8 +66,10 @@ static long unit_to_seconds(const char *unit, size_t unit_len)
         size_t base_len; /* length of singular form */
         long multiplier;
     } units[] = {
-        {"second", 6, SECS_PER_SECOND}, {"minute", 6, SECS_PER_MINUTE}, {"hour", 4, SECS_PER_HOUR},
-        {"day", 3, SECS_PER_DAY},       {"month", 5, SECS_PER_MONTH},   {"year", 4, SECS_PER_YEAR},
+        {"second", 6, SECS_PER_SECOND}, {"minute", 6, SECS_PER_MINUTE},
+        {"hour", 4, SECS_PER_HOUR},     {"day", 3, SECS_PER_DAY},
+        {"week", 4, SECS_PER_WEEK},     {"month", 5, SECS_PER_MONTH},
+        {"year", 4, SECS_PER_YEAR},
     };
     size_t i;
 
@@ -110,11 +113,13 @@ long parse_expires_duration(const char *duration_str)
             return secs;
     }
 
-    /* Verbose format: "access plus N unit" or "modification plus N unit"
+    /* Verbose format: "<access|now|modification> [plus] N unit [N unit ...]"
      * Note: OLS cannot retrieve file mtime, so "modification" is treated
      * the same as "access" (from current time). This matches CyberPanel
      * and avoids rejecting valid Apache .htaccess files. */
     const char *pp = match_keyword(p, "access");
+    if (!pp)
+        pp = match_keyword(p, "now"); /* Apache alias for "access" */
     if (!pp)
         pp = match_keyword(p, "modification");
     if (!pp)
@@ -123,10 +128,10 @@ long parse_expires_duration(const char *duration_str)
 
     p = skip_ws(p);
 
-    /* Expect "plus" keyword */
-    p = match_keyword(p, "plus");
-    if (!p)
-        return -1;
+    /* The "plus" keyword is optional (Apache mod_expires) */
+    pp = match_keyword(p, "plus");
+    if (pp)
+        p = pp;
 
     p = skip_ws(p);
 

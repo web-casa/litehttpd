@@ -2,7 +2,7 @@
  * htaccess_expires.h - Expires duration parsing for OLS .htaccess module
  *
  * Parses Apache-style expiration duration strings of the form
- * "access plus N seconds/minutes/hours/days/months/years" into
+ * "access plus N seconds/minutes/hours/days/weeks/months/years" into
  * a total number of seconds. Supports combined formats such as
  * "access plus 1 month 2 days".
  *
@@ -19,10 +19,10 @@ extern "C" {
  * Parse an Apache-style expiration duration string.
  *
  * Accepted format:
- *   "access plus <N unit> [<N unit> ...]"
+ *   "<access|now|modification> [plus] <N unit> [<N unit> ...]"
  *
  * Where each <N unit> is an integer followed by one of:
- *   second(s), minute(s), hour(s), day(s), month(s), year(s)
+ *   second(s), minute(s), hour(s), day(s), week(s), month(s), year(s)
  *
  * Keywords ("access", "plus", unit names) are case-insensitive.
  * Both singular and plural unit forms are accepted.
@@ -32,6 +32,7 @@ extern "C" {
  *   minute  = 60
  *   hour    = 3600
  *   day     = 86400
+ *   week    = 604800
  *   month   = 2592000  (30 days)
  *   year    = 31536000 (365 days)
  *

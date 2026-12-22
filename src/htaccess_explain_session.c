@@ -799,6 +799,24 @@ int lsi_session_get_resp_header_count(lsi_session_t *session, const char *name, 
     return count;
 }
 
+int lsi_session_get_resp_header_lines(lsi_session_t *session, const char *name, int name_len,
+                                      struct iovec *lines, int max)
+{
+    explain_session_t *es = as_es(session);
+    if (!es || !name || name_len <= 0 || !lines || max <= 0)
+        return -1;
+    int n = 0;
+    for (explain_kv_t *cur = es->resp_headers; cur && n < max; cur = cur->next) {
+        if (strlen(cur->name) == (size_t)name_len &&
+            strncasecmp(cur->name, name, (size_t)name_len) == 0) {
+            lines[n].iov_base = cur->value;
+            lines[n].iov_len = strlen(cur->value);
+            n++;
+        }
+    }
+    return n;
+}
+
 const char *lsi_session_get_env(lsi_session_t *session, const char *name, int name_len,
                                 int *val_len)
 {

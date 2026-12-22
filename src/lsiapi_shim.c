@@ -768,6 +768,15 @@ const char *lsi_session_get_resp_content_type(lsi_session_t *session, int *val_l
     return lsi_session_get_resp_header_by_name(session, "Content-Type", 12, val_len);
 }
 
+/* Upstream OpenLiteSpeed (1.8.x / 1.9.6) passes set_resp_header()'s add_method
+ * straight to HttpRespHeaders::add() without translating public LSI_HEADEROP_*
+ * (SET=0, APPEND=1, MERGE=2, ADD=3 in include/ls.h) to OLS's internal enum in
+ * src/http/httpheader.h (LSI_HEADER_ADD=0, SET=1, APPEND=2, MERGE=3).
+ * Passing the internal values directly ensures repeated headers (Set-Cookie,
+ * Link) emit separate field lines and append truly appends on stock & patched OLS. */
+#define OLS_RESP_HEADER_OP_ADD 0
+#define OLS_RESP_HEADER_OP_APPEND 2
+
 int lsi_session_add_resp_header(lsi_session_t *session, const char *name, int name_len,
                                 const char *val, int val_len)
 {
@@ -777,7 +786,7 @@ int lsi_session_add_resp_header(lsi_session_t *session, const char *name, int na
     unsigned int id = response_header_id_for_name(name, name_len);
     return g_api->set_resp_header(
         (const lsi_session_t *)session, id, id == LSI_RSPHDR_UNKNOWN ? name : NULL,
-        id == LSI_RSPHDR_UNKNOWN ? name_len : 0, val, val_len, LSI_HEADEROP_ADD);
+        id == LSI_RSPHDR_UNKNOWN ? name_len : 0, val, val_len, OLS_RESP_HEADER_OP_ADD);
 }
 
 int lsi_session_append_resp_header(lsi_session_t *session, const char *name, int name_len,
@@ -789,7 +798,7 @@ int lsi_session_append_resp_header(lsi_session_t *session, const char *name, int
     unsigned int id = response_header_id_for_name(name, name_len);
     return g_api->set_resp_header(
         (const lsi_session_t *)session, id, id == LSI_RSPHDR_UNKNOWN ? name : NULL,
-        id == LSI_RSPHDR_UNKNOWN ? name_len : 0, val, val_len, LSI_HEADEROP_APPEND);
+        id == LSI_RSPHDR_UNKNOWN ? name_len : 0, val, val_len, OLS_RESP_HEADER_OP_APPEND);
 }
 
 int lsi_session_remove_resp_header(lsi_session_t *session, const char *name, int name_len)
@@ -813,6 +822,19 @@ int lsi_session_get_resp_header_count(lsi_session_t *session, const char *name, 
     struct iovec iov[16];
     return g_api->get_resp_header((const lsi_session_t *)session, LSI_RSPHDR_UNKNOWN, name,
                                   name_len, iov, 16);
+}
+
+int lsi_session_get_resp_header_lines(lsi_session_t *session, const char *name, int name_len,
+                                      struct iovec *lines, int max)
+{
+    GUARD_API_INT();
+    if (!name || name_len <= 0 || !lines || max <= 0)
+        return -1;
+    unsigned int id = response_header_id_for_name(name, name_len);
+    int n = g_api->get_resp_header((const lsi_session_t *)session, id,
+                                   (id == LSI_RSPHDR_UNKNOWN) ? name : NULL,
+                                   (id == LSI_RSPHDR_UNKNOWN) ? name_len : 0, lines, max);
+    return (n > max) ? max : n;
 }
 
 /* ------------------------------------------------------------------ */

@@ -30,7 +30,39 @@
 #define REDIR_REGEX_TAG 0
 
 /**
+ * Append request-path text to a URL buffer, percent-encoding everything that is
+ * not valid in an RFC 3986 path. OLS exposes the percent-DECODED path, so a raw
+ * copy would emit spaces/UTF-8 bytes in Location and let a decoded %3F or %23
+ * start a query or fragment.
+ *
+ * Control characters and '\\' are copied verbatim on purpose: they are handled
+ * by redirect_has_ctl_char() (400) and normalize_relative_redirect().
+ *
+ * @return 0 on success, -1 if the result (plus NUL) does not fit.
+ */
+static int append_escaped_path(char *out, size_t cap, size_t *pos, const char *s, size_t len)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        int raw = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c < 0x20u || c == 0x7fu || strchr("-._~!$&'()*+,;=:@/\\", c) != NULL;
+        if (*pos + (raw ? 1u : 3u) >= cap)
+            return -1;
+        if (raw) {
+            out[(*pos)++] = (char)c;
+        } else {
+            out[(*pos)++] = '%';
+            out[(*pos)++] = hex[c >> 4];
+            out[(*pos)++] = hex[c & 0x0fu];
+        }
+    }
+    return 0;
+}
+
+/**
  * Substitute $N backreferences in a template string with captured values.
+ * Captured request text is percent-encoded (see append_escaped_path()).
  *
  * @param tmpl      Template string containing $1, $2, etc.
  * @param uri       The original URI that was matched.
@@ -41,7 +73,7 @@
  * @return 0 on success, -1 if output would overflow.
  */
 static int substitute_backrefs(const char *tmpl, const char *uri, const htre_match_t *matches,
-                               size_t nmatch, char *out, size_t out_size)
+                               size_t nmatch, char *out, size_t out_size, int *out_len)
 {
     size_t pos = 0;
     const char *p = tmpl;
@@ -57,10 +89,8 @@ static int substitute_backrefs(const char *tmpl, const char *uri, const htre_mat
                     continue;
                 }
                 size_t cap_len = (size_t)(matches[idx].eo - matches[idx].so);
-                if (pos + cap_len >= out_size)
+                if (append_escaped_path(out, out_size, &pos, uri + matches[idx].so, cap_len) != 0)
                     return -1;
-                memcpy(out + pos, uri + matches[idx].so, cap_len);
-                pos += cap_len;
             }
             /* If index out of range, $N is simply removed */
         } else {
@@ -72,6 +102,8 @@ static int substitute_backrefs(const char *tmpl, const char *uri, const htre_mat
         return -1;
 
     out[pos] = '\0';
+    if (out_len)
+        *out_len = (int)pos;
     return 0;
 }
 
@@ -116,7 +148,9 @@ static int append_redirect_query_string(lsi_session_t *session, char *url_buf, s
 {
     if (!url_buf || !url_len || *url_len < 0)
         return 0;
-    if (memchr(url_buf, '?', (size_t)*url_len))
+    char *hash = (char *)memchr(url_buf, '#', (size_t)*url_len);
+    /* A '?' after '#' belongs to the fragment, not to a query string */
+    if (memchr(url_buf, '?', hash ? (size_t)(hash - url_buf) : (size_t)*url_len))
         return 0;
 
     int qs_len = 0;
@@ -133,7 +167,6 @@ static int append_redirect_query_string(lsi_session_t *session, char *url_buf, s
         return -1;
     }
 
-    char *hash = (char *)memchr(url_buf, '#', (size_t)*url_len);
     if (hash) {
         size_t frag_len = (size_t)(url_buf + *url_len - hash);
         memmove(hash + 1 + qs_len, hash, frag_len + 1);
@@ -208,24 +241,20 @@ int exec_redirect(lsi_session_t *session, const htaccess_directive_t *dir)
         char url_buf[4096];
         int url_len;
 
-        if (tail_len > 0) {
-            const char *target = dir->value;
-            const char *qf = strchr(target, '?');
-            if (!qf)
-                qf = strchr(target, '#');
+        const char *target = dir->value;
+        size_t target_len = strlen(target);
+        size_t path_len = (tail_len > 0) ? strcspn(target, "?#") : target_len;
+        size_t suffix_len = target_len - path_len;
+        size_t pos = path_len;
+        int overflow = path_len >= sizeof(url_buf);
 
-            if (qf) {
-                int path_len = (int)(qf - target);
-                url_len = snprintf(url_buf, sizeof(url_buf), "%.*s%.*s%s", path_len, target,
-                                   tail_len, tail, qf);
-            } else {
-                url_len = snprintf(url_buf, sizeof(url_buf), "%s%.*s", target, tail_len, tail);
-            }
-        } else {
-            url_len = snprintf(url_buf, sizeof(url_buf), "%s", dir->value);
+        if (!overflow) {
+            memcpy(url_buf, target, path_len);
+            overflow = append_escaped_path(url_buf, sizeof(url_buf), &pos, tail,
+                                           tail_len > 0 ? (size_t)tail_len : 0) != 0 ||
+                       suffix_len >= sizeof(url_buf) - pos;
         }
-
-        if (url_len < 0 || url_len >= (int)sizeof(url_buf)) {
+        if (overflow) {
             /* Matched redirect failed URL construction — fail closed (414) so
              * an attacker cannot bypass a Redirect by sending a long tail/query. */
             lsi_log(session, LSI_LOG_WARN,
@@ -234,6 +263,8 @@ int exec_redirect(lsi_session_t *session, const htaccess_directive_t *dir)
             lsi_session_end_resp(session);
             return 1;
         }
+        memcpy(url_buf + pos, target + path_len, suffix_len + 1);
+        url_len = (int)(pos + suffix_len);
 
         /* Preserve incoming query string (Apache mod_alias semantics) unless
          * the target URL already contains '?' */
@@ -353,7 +384,7 @@ int exec_redirect_match(lsi_session_t *session, const htaccess_directive_t *dir)
 
     /* Substitute $N backreferences in the target URL template */
     if (substitute_backrefs(dir->value, sc->uri_nul, matches, MAX_CAPTURES, sc->url_buf,
-                            sizeof(sc->url_buf)) != 0) {
+                            sizeof(sc->url_buf), &url_len) != 0) {
         free(sc);
         lsi_log(session, LSI_LOG_WARN,
                 "[htaccess] RedirectMatch target URL exceeded buffer limit — rejecting (414)");
@@ -361,8 +392,6 @@ int exec_redirect_match(lsi_session_t *session, const htaccess_directive_t *dir)
         lsi_session_end_resp(session);
         return 1; /* Fail-closed short-circuit */
     }
-
-    url_len = (int)strlen(sc->url_buf);
 
     /* Preserve incoming query string (Apache mod_alias semantics) unless
      * the target URL already contains '?' */

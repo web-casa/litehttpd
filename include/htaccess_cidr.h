@@ -61,6 +61,17 @@ int cidr_match(const cidr_v4_t *cidr, uint32_t ip);
  */
 int ip_parse(const char *ip_str, uint32_t *out_ip);
 
+/**
+ * Parse an IPv4 host spec as accepted by Apache's `Allow/Deny from` and
+ * `Require ip`. On top of the cidr_parse() formats this supports:
+ *   - partial addresses, 1-3 octets with an optional trailing dot
+ *     ("10", "10.1", "10.1." -> /8, /16, /16)
+ *   - network/netmask pairs ("10.1.0.0/255.255.0.0")
+ *
+ * @return 0 on success, -1 on error.
+ */
+__attribute__((visibility("hidden"))) int cidr_parse_host_spec(const char *spec, cidr_v4_t *out);
+
 /* ------------------------------------------------------------------ */
 /*  IPv6 CIDR support                                                  */
 /* ------------------------------------------------------------------ */

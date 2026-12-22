@@ -260,6 +260,168 @@ static int check_env_condition(lsi_session_t *session, const htaccess_directive_
     return negated ? !is_set : is_set;
 }
 
+/** Size of the per-value edit buffers (input and output, including NUL). */
+#define HDR_EDIT_BUF 4096
+/** Upper bound for repeated field lines handled by one `Header edit`. */
+#define HDR_EDIT_MAX_LINES 64
+
+/**
+ * Apply an edit regex to one NUL-terminated header value.
+ *
+ * @param cur        Current value (NUL-terminated, cur_len bytes).
+ * @param result     Output buffer of HDR_EDIT_BUF bytes.
+ * @param result_len Receives the output length.
+ * @param global     1 for edit* (replace all), 0 for edit (first only).
+ * @return HTRE_MATCH when edited, HTRE_NO_MATCH when unchanged (result is then
+ *         a copy of cur), HTRE_HIT_LIMIT on a regex limit, HTRE_ERROR on overflow.
+ */
+static int edit_one_value(htre_regex_t *rep, const char *replacement, const char *cur, int cur_len,
+                          int global, char *result, size_t *result_len)
+{
+    size_t rlen = 0;
+    int matched = 0;
+    const char *src = cur;
+    int src_len = cur_len;
+    htre_match_t matches[10]; /* $0..$9 */
+
+    while (src_len > 0) {
+        for (int k = 0; k < 10; k++) {
+            matches[k].so = -1;
+            matches[k].eo = -1;
+        }
+        int hrc = htre_exec(rep, src, 10, matches);
+        if (hrc == HTRE_HIT_LIMIT || hrc == HTRE_ERROR)
+            return HTRE_HIT_LIMIT;
+        if (hrc != HTRE_MATCH || matches[0].so < 0 || matches[0].eo < 0)
+            break;
+        matched = 1;
+
+        /* Copy text before match */
+        size_t before_len = (size_t)matches[0].so;
+        if (rlen + before_len >= HDR_EDIT_BUF - 1)
+            return HTRE_ERROR;
+        memcpy(result + rlen, src, before_len);
+        rlen += before_len;
+
+        /* Copy replacement with $N backreference expansion */
+        const char *rp = replacement;
+        while (*rp && rlen < HDR_EDIT_BUF - 1) {
+            if (*rp == '$' && rp[1] >= '0' && rp[1] <= '9') {
+                int idx = rp[1] - '0';
+                rp += 2;
+                if (matches[idx].so >= 0 && matches[idx].eo > matches[idx].so) {
+                    size_t cap_len = (size_t)(matches[idx].eo - matches[idx].so);
+                    if (rlen + cap_len >= HDR_EDIT_BUF - 1)
+                        return HTRE_ERROR;
+                    memcpy(result + rlen, src + matches[idx].so, cap_len);
+                    rlen += cap_len;
+                }
+            } else {
+                result[rlen++] = *rp++;
+            }
+        }
+        if (*rp)
+            return HTRE_ERROR; /* replacement not fully consumed */
+
+        /* Advance past match */
+        src += matches[0].eo;
+        src_len -= matches[0].eo;
+
+        /* Prevent infinite loop on zero-length match */
+        if (matches[0].so == matches[0].eo && src_len > 0) {
+            if (rlen >= HDR_EDIT_BUF - 1)
+                return HTRE_ERROR;
+            result[rlen++] = *src++;
+            src_len--;
+        }
+
+        if (!global)
+            break; /* edit: first match only */
+    }
+
+    /* Copy remaining text */
+    if (src_len > 0) {
+        if (rlen + (size_t)src_len >= HDR_EDIT_BUF - 1)
+            return HTRE_ERROR;
+        memcpy(result + rlen, src, (size_t)src_len);
+        rlen += (size_t)src_len;
+    }
+    result[rlen] = '\0';
+    *result_len = rlen;
+    return matched ? HTRE_MATCH : HTRE_NO_MATCH;
+}
+
+/**
+ * Edit a header that is present on several field lines, keeping the lines
+ * separate. Joining them with ", " (as for a single logical value) corrupts
+ * Set-Cookie: RFC 6265 forbids folding, and browsers would only see the first
+ * cookie. Nothing is written unless every line was processed successfully.
+ */
+static int edit_header_lines(lsi_session_t *session, const htaccess_directive_t *dir,
+                             htre_regex_t *rep, const char *replacement, int global,
+                             const struct iovec *lines, int count)
+{
+    int name_len = (int)strlen(dir->name);
+    char *out[HDR_EDIT_MAX_LINES] = {NULL};
+    size_t out_len[HDR_EDIT_MAX_LINES] = {0};
+    int changed = 0;
+    int rc = LSI_OK;
+    struct {
+        char cur[HDR_EDIT_BUF];
+        char result[HDR_EDIT_BUF];
+    } *ed = malloc(sizeof(*ed));
+    if (!ed)
+        return LSI_ERROR;
+
+    for (int i = 0; i < count; i++) {
+        size_t len = lines[i].iov_len;
+        if (len >= sizeof(ed->cur)) {
+            rc = LSI_ERROR;
+            goto done;
+        }
+        if (len > 0)
+            memcpy(ed->cur, lines[i].iov_base, len);
+        ed->cur[len] = '\0';
+        int erc =
+            edit_one_value(rep, replacement, ed->cur, (int)len, global, ed->result, &out_len[i]);
+        if (erc == HTRE_HIT_LIMIT) {
+            lsi_log(session, LSI_LOG_WARN,
+                    "[htaccess] Header edit: regex limit hit for %s, header left unedited",
+                    dir->data.header_ext.edit_pattern);
+            goto done;
+        }
+        if (erc == HTRE_ERROR) {
+            rc = LSI_ERROR;
+            goto done;
+        }
+        if (erc == HTRE_MATCH)
+            changed = 1;
+        out[i] = malloc(out_len[i] + 1);
+        if (!out[i]) {
+            rc = LSI_ERROR;
+            goto done;
+        }
+        memcpy(out[i], ed->result, out_len[i] + 1);
+    }
+
+    if (changed) {
+        /* The joined shadow copy is stale now; later directives re-read OLS. */
+        shadow_remove(session, dir->name, name_len);
+        lsi_session_remove_resp_header(session, dir->name, name_len);
+        for (int i = 0; i < count; i++) {
+            if (lsi_session_add_resp_header(session, dir->name, name_len, out[i],
+                                            (int)out_len[i]) != LSI_OK)
+                rc = LSI_ERROR;
+        }
+    }
+
+done:
+    for (int i = 0; i < count; i++)
+        free(out[i]);
+    free(ed);
+    return rc;
+}
+
 /**
  * Perform regex-based header value editing.
  * For edit: replaces the first match.
@@ -277,6 +439,29 @@ static int exec_header_edit(lsi_session_t *session, const htaccess_directive_t *
 
     int name_len = (int)strlen(dir->name);
 
+    /* Compile regex (cached) */
+    if (strlen(dir->data.header_ext.edit_pattern) > 512)
+        return LSI_ERROR; /* ReDoS prevention */
+    htre_regex_t *rep =
+        htre_get_cached(HDR_REGEX_TAG, dir->data.header_ext.edit_pattern, 0, NULL, 0);
+    if (!rep)
+        return LSI_ERROR;
+
+    /* Expand %{VAR}e and reject CR/LF in replacement (header injection defense). */
+    int repl_len = (int)strlen(dir->value);
+    const char *replacement = expand_env_vars(session, dir->value, &repl_len);
+    if (memchr(replacement, '\r', (size_t)repl_len) || memchr(replacement, '\n', (size_t)repl_len))
+        return LSI_ERROR;
+
+    /* Repeated field lines (Set-Cookie, Link, ...) are edited one by one */
+    struct iovec lines[HDR_EDIT_MAX_LINES + 1];
+    int nlines = lsi_session_get_resp_header_lines(session, dir->name, name_len, lines,
+                                                   HDR_EDIT_MAX_LINES + 1);
+    if (nlines > HDR_EDIT_MAX_LINES)
+        return LSI_ERROR;
+    if (nlines > 1)
+        return edit_header_lines(session, dir, rep, replacement, global, lines, nlines);
+
     /* Get current header value (prefer per-session shadow set earlier in this pass) */
     int cur_len = 0;
     const char *cur_val = shadow_get(session, dir->name, name_len, &cur_len);
@@ -288,29 +473,10 @@ static int exec_header_edit(lsi_session_t *session, const htaccess_directive_t *
     if (!cur_val || cur_len <= 0)
         return LSI_OK; /* Header not present — nothing to edit */
 
-    /* Compile regex (cached) */
-    if (strlen(dir->data.header_ext.edit_pattern) > 512)
-        return LSI_ERROR; /* ReDoS prevention */
-    htre_regex_t *rep =
-        htre_get_cached(HDR_REGEX_TAG, dir->data.header_ext.edit_pattern, 0, NULL, 0);
-    if (!rep)
-        return LSI_ERROR;
-
-    /* Build result by replacing matches with dir->value (replacement).
-     * Support $1..$9 backreferences in replacement text.
-     * Expand %{VAR}e and reject CR/LF in replacement (header injection defense). */
-    const char *replacement = dir->value;
-    int repl_len = replacement ? (int)strlen(replacement) : 0;
-    if (replacement) {
-        replacement = expand_env_vars(session, replacement, &repl_len);
-        if (memchr(replacement, '\r', repl_len) || memchr(replacement, '\n', repl_len))
-            return LSI_ERROR;
-    }
-
     /* Heap scratch keeps stack frame < 4 KB (AGENTS.md §4.3). */
     struct {
-        char cur_buf[4096];
-        char result[4096];
+        char cur_buf[HDR_EDIT_BUF];
+        char result[HDR_EDIT_BUF];
     } *ed = malloc(sizeof(*ed));
     if (!ed)
         return LSI_ERROR;
@@ -321,74 +487,10 @@ static int exec_header_edit(lsi_session_t *session, const htaccess_directive_t *
     memcpy(ed->cur_buf, cur_val, (size_t)cur_len);
     ed->cur_buf[cur_len] = '\0';
 
-    int overflow = 0;
     size_t result_len = 0;
-    const char *src = ed->cur_buf;
-    int src_len = cur_len;
-    htre_match_t matches[10]; /* $0..$9 */
-
-    int hrc = HTRE_NO_MATCH;
-    while (src_len > 0) {
-        for (int k = 0; k < 10; k++) {
-            matches[k].so = -1;
-            matches[k].eo = -1;
-        }
-        hrc = htre_exec(rep, src, 10, matches);
-        if (hrc != HTRE_MATCH)
-            break;
-        if (matches[0].so < 0 || matches[0].eo < 0)
-            break;
-
-        /* Copy text before match */
-        size_t before_len = (size_t)matches[0].so;
-        if (result_len + before_len >= sizeof(ed->result) - 1) {
-            overflow = 1;
-            break;
-        }
-        memcpy(ed->result + result_len, src, before_len);
-        result_len += before_len;
-
-        /* Copy replacement with $N backreference expansion */
-        const char *rp = replacement ? replacement : "";
-        while (*rp && result_len < sizeof(ed->result) - 1) {
-            if (*rp == '$' && rp[1] >= '0' && rp[1] <= '9') {
-                int idx = rp[1] - '0';
-                rp += 2;
-                if (idx < 10 && matches[idx].so >= 0 && matches[idx].eo > matches[idx].so) {
-                    size_t cap_len = (size_t)(matches[idx].eo - matches[idx].so);
-                    if (result_len + cap_len < sizeof(ed->result) - 1) {
-                        memcpy(ed->result + result_len, src + matches[idx].so, cap_len);
-                        result_len += cap_len;
-                    } else {
-                        overflow = 1;
-                    }
-                }
-            } else {
-                ed->result[result_len++] = *rp++;
-            }
-        }
-        if (*rp)
-            overflow = 1; /* replacement not fully consumed */
-
-        /* Advance past match */
-        src += matches[0].eo;
-        src_len -= matches[0].eo;
-
-        /* Prevent infinite loop on zero-length match */
-        if (matches[0].so == matches[0].eo) {
-            if (src_len > 0) {
-                if (result_len < sizeof(ed->result) - 1)
-                    ed->result[result_len++] = *src;
-                src++;
-                src_len--;
-            }
-        }
-
-        if (!global)
-            break; /* edit: first match only */
-    }
-
-    if (hrc == HTRE_HIT_LIMIT || hrc == HTRE_ERROR) {
+    int erc =
+        edit_one_value(rep, replacement, ed->cur_buf, cur_len, global, ed->result, &result_len);
+    if (erc == HTRE_HIT_LIMIT) {
         /* Enable-class rule: log and leave header unedited. */
         free(ed);
         lsi_log(session, LSI_LOG_WARN,
@@ -396,17 +498,7 @@ static int exec_header_edit(lsi_session_t *session, const htaccess_directive_t *
                 dir->data.header_ext.edit_pattern);
         return LSI_OK;
     }
-
-    /* Copy remaining text */
-    if (src_len > 0 && result_len + (size_t)src_len < sizeof(ed->result) - 1) {
-        memcpy(ed->result + result_len, src, (size_t)src_len);
-        result_len += (size_t)src_len;
-    } else if (src_len > 0) {
-        overflow = 1;
-    }
-    ed->result[result_len] = '\0';
-
-    if (overflow) {
+    if (erc == HTRE_ERROR) {
         free(ed);
         return LSI_ERROR;
     }
@@ -633,17 +725,21 @@ int exec_request_header(lsi_session_t *session, const htaccess_directive_t *dir)
         }
     }
 
+    if (!check_env_condition(session, dir))
+        return LSI_OK; /* env= condition not met */
+
     int name_len = (int)strlen(dir->name);
 
     switch (dir->type) {
     case DIR_REQUEST_HEADER_SET: {
         if (!dir->value)
             return LSI_ERROR;
-        /* Reject CRLF injection in header value */
-        if (strchr(dir->value, '\r') || strchr(dir->value, '\n'))
-            return LSI_ERROR;
         int val_len = (int)strlen(dir->value);
-        return lsi_session_set_req_header(session, dir->name, name_len, dir->value, val_len);
+        const char *value = expand_env_vars(session, dir->value, &val_len);
+        /* Reject CRLF injection in header value */
+        if (memchr(value, '\r', (size_t)val_len) || memchr(value, '\n', (size_t)val_len))
+            return LSI_ERROR;
+        return lsi_session_set_req_header(session, dir->name, name_len, value, val_len);
     }
 
     case DIR_REQUEST_HEADER_UNSET:

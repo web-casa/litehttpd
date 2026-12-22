@@ -8,8 +8,8 @@ description: 缓存指令参考
 | 指令 | 语法 |
 |------|------|
 | `ExpiresActive` | `ExpiresActive On\|Off` |
-| `ExpiresByType` | `ExpiresByType MIME-type "base plus num unit"` |
-| `ExpiresDefault` | `ExpiresDefault "base plus num unit"` |
+| `ExpiresByType` | `ExpiresByType MIME-type "base [plus] num unit"` |
+| `ExpiresDefault` | `ExpiresDefault "base [plus] num unit"` |
 
 ## 时间单位
 
@@ -20,6 +20,7 @@ description: 缓存指令参考
 | 基准 | 含义 |
 |------|------|
 | `access` | 客户端访问时间（请求时间） |
+| `now` | `access` 的别名（Apache `mod_expires`） |
 | `modification` | 文件修改时间（在 OLS 中按 access 处理） |
 
 ## 示例

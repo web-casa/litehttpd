@@ -833,10 +833,21 @@ static htaccess_directive_t *merge_directives(htaccess_directive_t *parent,
         return res;
     }
 
-    /* Pre-compute tail pointer to avoid O(n) scan on each append */
+    /* Pre-compute tail pointer to avoid O(n) scan on each append.
+     * Keep newly appended child siblings in a separate list and record any
+     * in-place child replacements so siblings from the same child .htaccess can
+     * never shadow each other (even for synthetic ASTs with source_hash == 0). */
     htaccess_directive_t *merge_tail = parent;
     while (merge_tail->next)
         merge_tail = merge_tail->next;
+
+    htaccess_directive_t *child_append_head = NULL;
+    htaccess_directive_t *child_append_tail = NULL;
+    htaccess_directive_t *replaced_stack[32];
+    htaccess_directive_t **replaced_nodes = replaced_stack;
+    size_t replaced_count = 0;
+    size_t replaced_cap = sizeof(replaced_stack) / sizeof(replaced_stack[0]);
+    int replaced_oom = 0;
 
     for (const htaccess_directive_t *c = child; c; c = c->next) {
         /* Override ALL matching inherited parent directives (first replaced
@@ -846,7 +857,18 @@ static htaccess_directive_t *merge_directives(htaccess_directive_t *parent,
         htaccess_directive_t *p = parent;
         while (p) {
             htaccess_directive_t *next = p->next;
-            if (directives_match_for_override(p, c)) {
+            int from_this_child = 0;
+            for (size_t ri = 0; ri < replaced_count; ri++) {
+                if (replaced_nodes[ri] == p) {
+                    from_this_child = 1;
+                    break;
+                }
+            }
+            if (!from_this_child && replaced_oom && c->source_hash != 0 &&
+                p->source_hash == c->source_hash) {
+                from_this_child = 1;
+            }
+            if (!from_this_child && directives_match_for_override(p, c)) {
                 if (!replaced) {
                     htaccess_directive_t *replacement = copy_directive(c);
                     if (!replacement)
@@ -862,6 +884,24 @@ static htaccess_directive_t *merge_directives(htaccess_directive_t *parent,
                         merge_tail = replacement;
                     p->next = NULL;
                     htaccess_directives_free(p);
+                    if (replaced_count == replaced_cap) {
+                        size_t new_cap = replaced_cap * 2;
+                        htaccess_directive_t **grown =
+                            (replaced_nodes == replaced_stack)
+                                ? (htaccess_directive_t **)malloc(new_cap * sizeof(*grown))
+                                : (htaccess_directive_t **)realloc(replaced_nodes,
+                                                                   new_cap * sizeof(*grown));
+                        if (grown) {
+                            if (replaced_nodes == replaced_stack)
+                                memcpy(grown, replaced_stack, replaced_count * sizeof(*grown));
+                            replaced_nodes = grown;
+                            replaced_cap = new_cap;
+                        } else {
+                            replaced_oom = 1;
+                        }
+                    }
+                    if (replaced_count < replaced_cap)
+                        replaced_nodes[replaced_count++] = replacement;
                     prev = replacement;
                     replaced = 1;
                 } else {
@@ -883,12 +923,30 @@ static htaccess_directive_t *merge_directives(htaccess_directive_t *parent,
         }
 
         if (!replaced) {
-            /* Append child directive to end of parent list */
+            /* Stage child sibling separately until inherited parent overrides finish */
             htaccess_directive_t *copy = copy_directive(c);
             if (!copy)
                 continue;
-            merge_tail->next = copy;
-            merge_tail = copy;
+            if (!child_append_head) {
+                child_append_head = copy;
+                child_append_tail = copy;
+            } else {
+                child_append_tail->next = copy;
+                child_append_tail = copy;
+            }
+        }
+    }
+
+    if (replaced_nodes != replaced_stack)
+        free(replaced_nodes);
+
+    if (child_append_head) {
+        if (merge_tail) {
+            merge_tail->next = child_append_head;
+            merge_tail = child_append_tail;
+        } else {
+            parent = child_append_head;
+            merge_tail = child_append_tail;
         }
     }
 

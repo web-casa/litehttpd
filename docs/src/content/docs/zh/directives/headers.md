@@ -16,8 +16,8 @@ Headers 指令允许你设置、修改和删除 HTTP 响应头和请求头。这
 | `Header add` | `Header [always] add name value` | 添加响应头，即使同名头已存在 |
 | `Header edit` | `Header [always] edit name regex replacement` | 使用正则表达式编辑响应头的值（仅匹配第一个） |
 | `Header edit*` | `Header [always] edit* name regex replacement` | 使用正则表达式编辑响应头的值（匹配所有） |
-| `RequestHeader set` | `RequestHeader set name value` | 设置传递给后端的请求头 |
-| `RequestHeader unset` | `RequestHeader unset name` | 在请求到达后端之前删除请求头 |
+| `RequestHeader set` | `RequestHeader set name value [env=VAR]` | 设置传递给后端的请求头 |
+| `RequestHeader unset` | `RequestHeader unset name [env=VAR]` | 在请求到达后端之前删除请求头 |
 
 可选的 `always` 关键字会将头操作应用于所有响应，包括错误响应（4xx、5xx）。不使用 `always` 时，头仅应用于成功的响应。
 

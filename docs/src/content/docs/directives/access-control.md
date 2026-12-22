@@ -10,8 +10,8 @@ Access control directives restrict who can access your site or specific director
 | Directive | Syntax | Description |
 |-----------|--------|-------------|
 | `Order` | `Order Allow,Deny` or `Order Deny,Allow` | Set the evaluation order for Allow/Deny rules |
-| `Allow from` | `Allow from ip\|cidr\|all` | Allow access from specified addresses |
-| `Deny from` | `Deny from ip\|cidr\|all` | Deny access from specified addresses |
+| `Allow from` | `Allow from ip\|partial-ip\|cidr\|net/mask\|env=[!]VAR\|all` | Allow access from specified addresses |
+| `Deny from` | `Deny from ip\|partial-ip\|cidr\|net/mask\|env=[!]VAR\|all` | Deny access from specified addresses |
 | `Require all granted` | `Require all granted` | Allow access to everyone (modern syntax) |
 | `Require all denied` | `Require all denied` | Deny access to everyone (modern syntax) |
 | `Require ip` | `Require ip ip\|cidr [...]` | Allow access from specified IPs or CIDR ranges |
