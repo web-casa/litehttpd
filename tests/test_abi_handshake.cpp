@@ -187,20 +187,48 @@ TEST_F(AbiHandshakeTest, ValidFullAbiEnablesAllFeaturesAndRemovesAutoIndexHack)
     EXPECT_EQ(g_last_env_name, "DIR_OPT_Indexes");
     EXPECT_EQ(g_last_env_val, "0");
 
-    /* Without LITEHTTPD_FEAT_REQ_HEADER_DELETE, can_strip_raw_req_headers() must be 0 */
+    /* Without LITEHTTPD_FEAT_REQ_HEADER_DELETE, can_strip_raw_req_headers() must be 0
+     * and remove_req_header must fall back to LSI_HEADEROP_SET("", 0) + HTTP_* = "". */
     EXPECT_EQ(lsi_session_can_strip_raw_req_headers(), 0);
-
-    /* remove_req_header must pass LSI_HEADEROP_DELETE */
     g_set_req_header_calls = 0;
+    g_set_req_env_calls = 0;
+    EXPECT_EQ(lsi_session_remove_req_header(sess, "X-Secret-Drop", 13), 0);
+    EXPECT_EQ(g_set_req_header_calls, 1);
+    EXPECT_EQ(g_last_req_hdr_op, LSI_HEADEROP_SET);
+    EXPECT_EQ(g_last_req_hdr_name, "X-Secret-Drop");
+    EXPECT_EQ(g_last_req_hdr_val, "");
+    EXPECT_EQ(g_set_req_env_calls, 1);
+    EXPECT_EQ(g_last_env_name, "HTTP_X_SECRET_DROP");
+    EXPECT_EQ(g_last_env_val, "");
+
+    /* With LITEHTTPD_FEAT_REQ_HEADER_DELETE, can_strip_raw_req_headers() returns 1
+     * and remove_req_header must pass LSI_HEADEROP_DELETE without re-creating HTTP_*. */
+    lsiapi_abi_reset_for_test();
+    g_test_info.feature_bitmap |= LITEHTTPD_FEAT_REQ_HEADER_DELETE;
+    EXPECT_EQ(lsi_session_can_strip_raw_req_headers(), 1);
+    g_set_req_header_calls = 0;
+    g_set_req_env_calls = 0;
     EXPECT_EQ(lsi_session_remove_req_header(sess, "X-LiteHTTPD-EdgeAuth-Key", 24), 0);
     EXPECT_EQ(g_set_req_header_calls, 1);
     EXPECT_EQ(g_last_req_hdr_op, LSI_HEADEROP_DELETE);
     EXPECT_EQ(g_last_req_hdr_name, "X-LiteHTTPD-EdgeAuth-Key");
+    EXPECT_EQ(g_set_req_env_calls, 0);
+}
 
-    /* With LITEHTTPD_FEAT_REQ_HEADER_DELETE, can_strip_raw_req_headers() returns 1 */
-    lsiapi_abi_reset_for_test();
-    g_test_info.feature_bitmap |= LITEHTTPD_FEAT_REQ_HEADER_DELETE;
-    EXPECT_EQ(lsi_session_can_strip_raw_req_headers(), 1);
+TEST_F(AbiHandshakeTest, StockOlsRemoveReqHeaderOverwritesHttpEnvToEmpty)
+{
+    /* Stock OLS (no custom extensions) cannot drop raw headers via "!HTTP_*";
+     * overwriting HTTP_<NAME> with "" neutralizes the client-supplied value. */
+    EXPECT_EQ(lsiapi_has_req_header_extensions(), 0);
+    EXPECT_EQ(lsi_session_can_strip_raw_req_headers(), 0);
+
+    int dummy = 0;
+    auto *sess = reinterpret_cast<lsi_session_t *>(&dummy);
+    EXPECT_EQ(lsi_session_remove_req_header(sess, "X-Secret-Drop", 13), 0);
+    EXPECT_EQ(g_set_req_header_calls, 0);
+    EXPECT_EQ(g_set_req_env_calls, 1);
+    EXPECT_EQ(g_last_env_name, "HTTP_X_SECRET_DROP");
+    EXPECT_EQ(g_last_env_val, "");
 }
 
 TEST_F(AbiHandshakeTest, PartialPatch0001OnlyRespectsPerFeatureStructSize)

@@ -545,23 +545,33 @@ int lsi_session_remove_req_header(lsi_session_t *session, const char *name, int 
     }
     env_name[prefix_len + name_len] = '\0';
 
-    if (lsiapi_has_req_header_extensions()) {
+    if (lsi_session_can_strip_raw_req_headers()) {
         if (g_api->set_req_header((const lsi_session_t *)session, name, name_len, "", 0,
                                   LSI_HEADEROP_DELETE) != 0) {
             return -1;
         }
-        /* Patch 0001 LSI_HEADEROP_DELETE already calls RequestVars::setEnv("!HTTP_...", "", 0);
-         * calling set_req_env("HTTP_...", "", 0) would re-create an empty HTTP_* var. */
+        /* Patch 0001 LSI_HEADEROP_DELETE already drops the raw header and calls
+         * RequestVars::setEnv("!HTTP_...", "", 0); calling set_req_env("HTTP_...", "", 0)
+         * would re-create an empty HTTP_* var. */
         return 0;
     }
 
-    if (g_api->set_req_env) {
-        char unset_name[513];
-        unset_name[0] = '!';
-        memcpy(unset_name + 1, env_name, (size_t)(prefix_len + name_len) + 1u);
-        g_api->set_req_env((const lsi_session_t *)session, unset_name, prefix_len + name_len + 1,
-                           "", 0);
+    if (lsiapi_has_req_header_extensions()) {
+        /* Older patched OLS without LITEHTTPD_FEAT_REQ_HEADER_DELETE rejects
+         * LSI_HEADEROP_DELETE; clear via LSI_HEADEROP_SET with empty value. */
+        if (g_api->set_req_header((const lsi_session_t *)session, name, name_len, "", 0,
+                                  LSI_HEADEROP_SET) != 0) {
+            return -1;
+        }
     }
+
+    /* Stock OLS (and older patched OLS) cannot drop raw request headers via "!HTTP_*",
+     * which only clears custom env overrides and leaves incoming HTTP_* intact for PHP/LSAPI.
+     * Overwriting HTTP_<NAME> with "" neutralizes the client-supplied value (EdgeAuth
+     * separately requires lsi_session_can_strip_raw_req_headers() and fails closed). */
+    if (!g_api->set_req_env)
+        return -1;
+    g_api->set_req_env((const lsi_session_t *)session, env_name, prefix_len + name_len, "", 0);
     return 0;
 }
 
