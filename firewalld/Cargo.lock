@@ -4,4 +4,4 @@ version = 3
 
 [[package]]
 name = "litehttpd-firewalld"
-version = "3.4.2"
+version = "3.4.3"

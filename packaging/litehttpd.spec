@@ -5,7 +5,7 @@
 %global _lto_cflags %{nil}
 
 Name:           litehttpd
-Version:        3.4.2
+Version:        3.4.3
 Release:        1%{?dist}
 Summary:        Apache .htaccess compatibility module for OpenLiteSpeed
 
@@ -266,6 +266,12 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Tue Dec 22 2026 LiteHTTPD <noreply@litehttpd.com> - 3.4.3-1
+- Release LiteHTTPD 3.4.3 aligned with litehttpd-admin 3.4.3 (restore
+  three-tier lsi_session_remove_req_header() dispatch for RequestHeader unset
+  on stock unpatched OLS while preserving LSI_HEADEROP_DELETE and EdgeAuth
+  fail-closed 403 on patched OLS 1.9.6+, fix GCC 13/14 & Clang libFuzzer
+  linking, align Go auth race test concurrency, and upgrade Actions to node24)
 * Tue Dec 22 2026 LiteHTTPD <noreply@litehttpd.com> - 3.4.2-1
 - Release LiteHTTPD 3.4.2 aligned with litehttpd-admin 3.4.2 (OLS 1.9.6
   lsiapi_shim multi-line Set-Cookie/Link header op fix, 6 Apache .htaccess

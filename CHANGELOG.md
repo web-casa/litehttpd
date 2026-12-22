@@ -2,6 +2,18 @@
 
 All notable changes to litehttpd will be documented in this file.
 
+## [3.4.3] - 2026-12-22
+
+Patch release fixing the stock OpenLiteSpeed `RequestHeader unset` regression, GCC 13/14 and libFuzzer linking, Go admin `-race` concurrency alignment on 2-vCPU CI runners, and upgrading all GitHub Actions workflows to native `node24`.
+
+### Stock OpenLiteSpeed `RequestHeader unset` Regression Fix (`src/lsiapi_shim.c`)
+- **Restored Three-Tier `lsi_session_remove_req_header()` Dispatch**: On stock unpatched OpenLiteSpeed, `lsi_session_remove_req_header()` now overwrites `HTTP_<NAME>` with `""` (fixing the `v3.4.1`/`v3.4.2` regression where `!HTTP_*` failed to neutralize client-supplied headers for PHP/LSAPI backends). Older patched OLS without `LITEHTTPD_FEAT_REQ_HEADER_DELETE` falls back to `LSI_HEADEROP_SET("", 0)` + `HTTP_<NAME>=""`, while patched OLS 1.9.6+ (`LITEHTTPD_FEAT_REQ_HEADER_DELETE`) continues using `LSI_HEADEROP_DELETE` (preserving `EdgeAuth` fail-closed `403` enforcement). Verified by `AbiHandshakeTest` regression coverage and live Apache 2.4 differential conformance (`HDR-05`, 76/76 passing).
+
+### CI, Fuzzing & Native Node 24 Workflow Hardening
+- **GCC 13/14 & Clang libFuzzer Linking**: Moved `extern "C"` out of the anonymous namespace in `tests/unit/test_track_b_security.cpp` to fix GCC 13/14 linking, and added missing `src/htaccess_client_ip.c` to `tests/fuzz/CMakeLists.txt` (restoring all 9 Clang libFuzzer targets).
+- **Go Admin 2-vCPU `-race` Test Stability**: Aligned `TestSetupTokenPersistenceLockoutAndConsume` concurrency to `MaxAuthOpPBKDF2InFlight` (`admin/internal/auth/auth.go`, `auth_test.go`), eliminating 2-vCPU `-race` flakiness.
+- **Native Node 24 GitHub Actions Workflows**: Upgraded all 7 `.github/workflows/*.yml` workflows to native `node24` major versions (`actions/checkout@v7`, `actions/setup-node@v7`, `actions/cache@v6`, `actions/download-artifact@v8`).
+
 ## [3.4.2] - 2026-12-22
 
 Apache `.htaccess` parity, real OpenLiteSpeed 1.9.6 multi-line response header fix (`Set-Cookie` / `Link`), and security/CodeQL hardening release (all **137 `DIR_*` directives**, 0 consistency gaps, 0 open Code Scanning alerts across C/C++ and Go).

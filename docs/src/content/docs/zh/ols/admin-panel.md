@@ -1,9 +1,9 @@
 ---
 title: "litehttpd-admin（零 PHP 控制面板）"
-description: "LiteHTTPD v3.4.2 Paper Grid 零 PHP HTTPS/UDS 控制面板 — TOTP 2FA、多管理员 RBAC、活跃会话、原生边缘鉴权 UI、8 种 DNS-01 驱动、135 路由 OpenAPI 与 19 个 MCP 工具。"
+description: "LiteHTTPD v3.4.3 Paper Grid 零 PHP HTTPS/UDS 控制面板 — TOTP 2FA、多管理员 RBAC、活跃会话、原生边缘鉴权 UI、8 种 DNS-01 驱动、135 路由 OpenAPI 与 19 个 MCP 工具。"
 ---
 
-**`litehttpd-admin`** 是 **LiteHTTPD `v3.4.2`** 的可选独立**零 PHP** HTTPS 与 Unix Domain Socket（UDS）控制面板。基于纯标准库 **Go `1.27.5`**（零第三方 Go 依赖、`CGO_ENABLED=0` 静态 ELF）与全新设计的 **Svelte `5` / Vite `8` Paper Grid** 界面，提供 **TOTP 2FA（SVG QR + 恢复码）**、**Schema v2 多管理员 RBAC**（`admin`/`operator`/`viewer` + `site_scope_mode`）、**活跃会话管理与吊销**、**原生边缘鉴权 UI**（`EdgeApiKey`/`EdgeApiKeyHeader`/`EdgeJwtVerify`）、**完整 OpenLiteSpeed `1.9.6` WebAdmin 对等能力**、**Proxy Gateway Pro**（加权负载均衡、响应头预设、OLS 原生与原生边缘鉴权 Access Lists、主动上游健康监控）、零补丁 **`.rtreport` 遥测与 Prometheus 导出**、**Access Log 实时流 SSE**、**多通道告警中心**、**快照 Myers Diff 与脱敏配置导出/导入**、**多版本 LSPHP 切换**、**ACME DNS-01 通配符证书（8 种驱动）与 RFC 6960 OCSP**、**三路 TLS/PQC 一致性审计**、**Systemd 与可选容器发现**、**双层 5D 边缘防御**以及 **AI Agent 自动化生态**（6 作用域 Bearer 令牌、135 路由 OpenAPI 3.1.0、19 工具 `litehttpd-admin mcp` 与 `skills/litehttpd-admin/SKILL.md`）。
+**`litehttpd-admin`** 是 **LiteHTTPD `v3.4.3`** 的可选独立**零 PHP** HTTPS 与 Unix Domain Socket（UDS）控制面板。基于纯标准库 **Go `1.27.5`**（零第三方 Go 依赖、`CGO_ENABLED=0` 静态 ELF）与全新设计的 **Svelte `5` / Vite `8` Paper Grid** 界面，提供 **TOTP 2FA（SVG QR + 恢复码）**、**Schema v2 多管理员 RBAC**（`admin`/`operator`/`viewer` + `site_scope_mode`）、**活跃会话管理与吊销**、**原生边缘鉴权 UI**（`EdgeApiKey`/`EdgeApiKeyHeader`/`EdgeJwtVerify`）、**完整 OpenLiteSpeed `1.9.6` WebAdmin 对等能力**、**Proxy Gateway Pro**（加权负载均衡、响应头预设、OLS 原生与原生边缘鉴权 Access Lists、主动上游健康监控）、零补丁 **`.rtreport` 遥测与 Prometheus 导出**、**Access Log 实时流 SSE**、**多通道告警中心**、**快照 Myers Diff 与脱敏配置导出/导入**、**多版本 LSPHP 切换**、**ACME DNS-01 通配符证书（8 种驱动）与 RFC 6960 OCSP**、**三路 TLS/PQC 一致性审计**、**Systemd 与可选容器发现**、**双层 5D 边缘防御**以及 **AI Agent 自动化生态**（6 作用域 Bearer 令牌、135 路由 OpenAPI 3.1.0、19 工具 `litehttpd-admin mcp` 与 `skills/litehttpd-admin/SKILL.md`）。
 
 :::tip
 `litehttpd-admin` 以**独立可选包**形式分发（原生支持 `x86_64` 与 `aarch64`）。安装过程不会强制接管 `7080` 端口；运维人员可按需显式执行 `sudo litehttpd-admin takeover-7080`，并可随时通过 `--revert` 一键回退至原版 WebAdmin。
@@ -226,7 +226,7 @@ sudo litehttpd-admin doctor --json
 
 ## 方案对比：`litehttpd-admin` vs 旧版 OLS WebAdmin vs LLStack v2.0
 
-| 特性 | `litehttpd-admin`（`v3.4.2`） | 旧版 OLS WebAdmin | [LLStack v2.0](https://www.llstack.com/) |
+| 特性 | `litehttpd-admin`（`v3.4.3`） | 旧版 OLS WebAdmin | [LLStack v2.0](https://www.llstack.com/) |
 | :--- | :--- | :--- | :--- |
 | **运行时** | 纯标准库 Go `1.27.5`（零 PHP） | 内置 `admin_php`（PHP） | 纯 Go 双进程权限分离 |
 | **OLS `1.9.6` WebAdmin 对等** | 完整（8 标签页 VHost、监听器、Zstd 压缩、调优、安全） | 支持 | 完整 |

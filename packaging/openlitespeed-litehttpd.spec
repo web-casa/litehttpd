@@ -1,5 +1,5 @@
 %global ols_version  1.9.6
-%global litehttpd_version 3.4.2
+%global litehttpd_version 3.4.3
 %global install_dir  /usr/local/lsws
 %global third_party_commit 0ef87715ec57d67d01964cb45e21532b0c97a12b
 %global php_version 7.4.33
@@ -46,7 +46,7 @@
 
 Name:           openlitespeed-litehttpd
 Version:        %{ols_version}
-Release:        11.litehttpd%{?dist}
+Release:        12.litehttpd%{?dist}
 Summary:        OpenLiteSpeed with LiteHTTPD patches (fully static, like official)
 AutoReqProv:    no
 
@@ -1736,6 +1736,20 @@ fi
 %ghost %config(noreplace) /etc/tmpfiles.d/litehttpd.conf
 
 %changelog
+* Tue Dec 22 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.6-12.litehttpd
+- Release LiteHTTPD 3.4.3 on OpenLiteSpeed 1.9.6 (stock OLS RequestHeader
+  unset regression fix, CI/fuzzing hardening, and native node24 Actions):
+  - lsiapi_shim: restore three-tier lsi_session_remove_req_header() dispatch
+    (stock unpatched OLS overwrites HTTP_<NAME> with ""; older patched OLS
+    falls back to LSI_HEADEROP_SET("", 0) + HTTP_<NAME>=""; patched OLS 1.9.6+
+    with LITEHTTPD_FEAT_REQ_HEADER_DELETE keeps LSI_HEADEROP_DELETE for
+    EdgeAuth fail-closed 403 enforcement); verified by AbiHandshakeTest and
+    live Apache 2.4 conformance (HDR-05, 76/76 passing)
+  - CI & fuzzing: move extern "C" out of anonymous namespace in
+    tests/unit/test_track_b_security.cpp for GCC 13/14, add missing
+    src/htaccess_client_ip.c to tests/fuzz/CMakeLists.txt (all 9 libFuzzer
+    targets), align Go admin TestSetupTokenPersistenceLockoutAndConsume to
+    MaxAuthOpPBKDF2InFlight, and upgrade all 7 workflows to native node24
 * Tue Dec 22 2026 LiteHTTPD <noreply@litehttpd.com> - 1.9.6-11.litehttpd
 - Release LiteHTTPD 3.4.2 on OpenLiteSpeed 1.9.6 (Apache .htaccess parity,
   real OLS 1.9.6 multi-line response header fix, and security/CodeQL hardening):

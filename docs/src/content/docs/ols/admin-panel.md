@@ -1,9 +1,9 @@
 ---
 title: "litehttpd-admin (Zero-PHP Control Panel)"
-description: "LiteHTTPD v3.4.2 Paper Grid zero-PHP HTTPS/UDS control panel with TOTP 2FA, Multi-Admin RBAC, Active Sessions, Native Edge Auth UI, 8 DNS-01 providers, 135 OpenAPI routes, and 19 MCP tools."
+description: "LiteHTTPD v3.4.3 Paper Grid zero-PHP HTTPS/UDS control panel with TOTP 2FA, Multi-Admin RBAC, Active Sessions, Native Edge Auth UI, 8 DNS-01 providers, 135 OpenAPI routes, and 19 MCP tools."
 ---
 
-**`litehttpd-admin`** is an optional, standalone, zero-PHP HTTPS and Unix Domain Socket (UDS) control panel for **LiteHTTPD `v3.4.2`**. Built with pure-stdlib **Go `1.27.5`** (zero external Go dependencies, `CGO_ENABLED=0` static ELF) and a redesigned **Svelte `5` / Vite `8` Paper Grid** UI, it delivers **TOTP 2FA (SVG QR + recovery codes)**, **Schema v2 Multi-Admin RBAC** (`admin`/`operator`/`viewer` + `site_scope_mode`), **Active Sessions management**, **Native Edge Auth UI** (`EdgeApiKey`/`EdgeApiKeyHeader`/`EdgeJwtVerify`), **full OpenLiteSpeed `1.9.6` WebAdmin parity (zero PHP)**, **Proxy Gateway Pro** (weighted load balancing, header presets, OLS-native & Native Edge Auth Access Lists, active upstream health monitoring), **zero-patch `.rtreport` telemetry & Prometheus export**, **Access Log Live Tail SSE**, **multi-channel Alerts Center**, **snapshot Myers diff & sanitized config export/import**, **multi-version LSPHP switching**, **ACME DNS-01 wildcard certificates (8 providers) & RFC 6960 OCSP**, **3-way TLS/PQC consistency auditing**, **Systemd & opt-in container discovery**, **dual-layer 5D Edge Defense**, and an **AI Agent automation ecosystem** (6-scope Bearer tokens, 135-route OpenAPI 3.1.0, 19-tool `litehttpd-admin mcp`, and `skills/litehttpd-admin/SKILL.md`).
+**`litehttpd-admin`** is an optional, standalone, zero-PHP HTTPS and Unix Domain Socket (UDS) control panel for **LiteHTTPD `v3.4.3`**. Built with pure-stdlib **Go `1.27.5`** (zero external Go dependencies, `CGO_ENABLED=0` static ELF) and a redesigned **Svelte `5` / Vite `8` Paper Grid** UI, it delivers **TOTP 2FA (SVG QR + recovery codes)**, **Schema v2 Multi-Admin RBAC** (`admin`/`operator`/`viewer` + `site_scope_mode`), **Active Sessions management**, **Native Edge Auth UI** (`EdgeApiKey`/`EdgeApiKeyHeader`/`EdgeJwtVerify`), **full OpenLiteSpeed `1.9.6` WebAdmin parity (zero PHP)**, **Proxy Gateway Pro** (weighted load balancing, header presets, OLS-native & Native Edge Auth Access Lists, active upstream health monitoring), **zero-patch `.rtreport` telemetry & Prometheus export**, **Access Log Live Tail SSE**, **multi-channel Alerts Center**, **snapshot Myers diff & sanitized config export/import**, **multi-version LSPHP switching**, **ACME DNS-01 wildcard certificates (8 providers) & RFC 6960 OCSP**, **3-way TLS/PQC consistency auditing**, **Systemd & opt-in container discovery**, **dual-layer 5D Edge Defense**, and an **AI Agent automation ecosystem** (6-scope Bearer tokens, 135-route OpenAPI 3.1.0, 19-tool `litehttpd-admin mcp`, and `skills/litehttpd-admin/SKILL.md`).
 
 :::tip
 `litehttpd-admin` is distributed as an **independent optional package** (`x86_64` & `aarch64`). You can install it alongside `openlitespeed-litehttpd` or `litehttpd`, leave port `7080` untouched, or explicitly switch over with `sudo litehttpd-admin takeover-7080` (reversible anytime with `--revert`).
@@ -226,7 +226,7 @@ See also [CLI Toolchain](/ols/cli-tools/) for `litehttpd-audit --ols-config`, `l
 
 ## Comparison: `litehttpd-admin` vs Legacy OLS WebAdmin vs LLStack v2.0
 
-| Feature | `litehttpd-admin` (`v3.4.2`) | Legacy OLS WebAdmin | [LLStack v2.0](https://www.llstack.com/) |
+| Feature | `litehttpd-admin` (`v3.4.3`) | Legacy OLS WebAdmin | [LLStack v2.0](https://www.llstack.com/) |
 | :--- | :--- | :--- | :--- |
 | **Runtime** | Pure-stdlib Go `1.27.5` (zero PHP) | Embedded `admin_php` (PHP) | Pure Go dual-process |
 | **OLS `1.9.6` WebAdmin Parity** | Full (VHost 8-tab, Listeners, Compression/Zstd, Tuning, Security) | Yes | Full |
